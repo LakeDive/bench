@@ -6,10 +6,18 @@
 # Untrusted text from inputs/issues reaches Python only through environment variables and
 # is validated there (src/bencholap/request.py) before anything runs.
 name: benchmark
+# Shown in the Actions list instead of just "benchmark": what is being tested and against what.
+run-name: >-
+  ${{ inputs.description || 'benchmark' }}
+  · ${{ inputs.benchmark }} SF${{ inputs.scale_factor }} ${{ inputs.queries }}
+  · ${{ inputs.change }}
 
 on:
   workflow_dispatch:
     inputs:
+      description:
+        description: "What is being tested (feature and source branch); shown as the run name and in the report"
+        default: ""
       baseline:
         description: "Baseline: release (484), image:<ref>, github:<owner>/<repo>@<ref>, pr-base:<n>"
         required: true
@@ -77,6 +85,7 @@ permissions:
   pages: write
   id-token: write
   packages: write   # image cache of source builds (GHCR)
+  actions: write    # delete superseded Maven caches
 
 jobs:
   plan:
@@ -110,6 +119,7 @@ jobs:
           REQ_PUBLISH: ${{ inputs.publish }}
           REQ_PROFILE_MODE: ${{ inputs.profile_mode }}
           REQ_LOADERS: ${{ inputs.loaders }}
+          REQ_DESCRIPTION: ${{ inputs.description }}
           REQ_KIND: manual
         run: |
           if [ -n "$REQ_JSON" ]; then uv run bencholap request from-json; else uv run bencholap request from-inputs; fi
@@ -165,8 +175,12 @@ jobs:
       - name: Import dataset
         if: steps.cache.outputs.cache-matched-key != ''
         run: uv run bencholap stack import dataset-state.tar
-      - name: Cache Maven repository and mvnd (source builds)
-        uses: actions/cache@v4
+      # Restored always, saved only when this run built something from source (a run that
+      # pulls every image from GHCR leaves the repository unchanged), so ~1 GB Maven caches do
+      # not pile up and evict the dataset caches under the repository's 10 GB cache limit.
+      - name: Restore Maven repository and mvnd (source builds)
+        id: m2
+        uses: actions/cache/restore@v4
         with:
           path: |
             .bencholap/cache/trino/m2
@@ -191,6 +205,24 @@ jobs:
         with:
           path: dataset-state.tar
           key: ${{ needs.plan.outputs.dataset_key }}-${{ hashFiles('src/bencholap/benchmarks/**/benchmark.yaml', 'src/bencholap/dataset.py', 'src/bencholap/stack.py') }}
+      - name: Check for source builds
+        id: built
+        if: always()
+        run: if ls .bencholap/cache/trino/overlay/* >/dev/null 2>&1; then echo "built=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/cache/save@v4
+        if: always() && steps.built.outputs.built == 'true'
+        with:
+          path: |
+            .bencholap/cache/trino/m2
+            .bencholap/cache/trino/mvnd
+          key: m2-${{ github.run_id }}
+      - name: Drop older Maven caches
+        if: always() && steps.built.outputs.built == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --key m2- -L 100 --json key --jq '.[].key' \
+            | grep -vx "m2-$GITHUB_RUN_ID" | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -241,6 +241,8 @@ def parse_issue(body: str, title: str | None = None, number: int | None = None,
 def describe(req: Request) -> str:
     """Markdown description of a parsed request (for the issue comment)."""
     lines = ["| | |", "|---|---|"]
+    if req.description:
+        lines.append(f"| testing | {' '.join(req.description.split())[:300].replace('|', chr(92) + '|')} |")
     roles = ["baseline", "change"] + [f"target {i}" for i in range(3, 10)]
     for role, t in zip(roles, req.targets):
         shown = t[:120].replace("|", "\\|")  # keep the Markdown table intact

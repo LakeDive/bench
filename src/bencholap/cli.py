@@ -423,7 +423,8 @@ def request_from_inputs(out: Path) -> None:
         match=e.get("REQ_MATCH") or None,
         variants=None if e.get("REQ_VARIANTS", "none") in ("", "none") else e["REQ_VARIANTS"],
         publish=e.get("REQ_PUBLISH", "true") == "true", profile_mode=e.get("REQ_PROFILE_MODE") == "true",
-        title=e.get("REQ_TITLE") or None,
+        title=(e.get("REQ_TITLE") or e.get("REQ_DESCRIPTION") or "")[:150] or None,
+        description=(e.get("REQ_DESCRIPTION") or "")[:2000] or None,
         kind=e.get("REQ_KIND", "request"), requested_by=e.get("GITHUB_ACTOR"),
         issue=int(e["REQ_ISSUE"]) if e.get("REQ_ISSUE") else None,
     ))

@@ -209,6 +209,9 @@ def markdown(result: dict, a: dict) -> str:
              f"{result['settings']['repetitions']} measured runs per query "
              f"({result['settings']['warmup']} warmup, {result['settings']['rounds']} round(s)). "
              f"Machine: {result['machine']['display']}."), ""]
+    about = (result.get("run_config") or {}).get("description")
+    if about and about != result["name"]:
+        lines[1:1] = ["", f"Testing: {' '.join(about.split())[:500]}"]
     if not result.get("comparable", True):
         lines += [("> **Warning:** these results come from different machines or datasets; "
                   "timings are not comparable."), ""]

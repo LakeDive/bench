@@ -42,8 +42,10 @@ jobs:
       - run: uv sync
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
-      - name: Cache Maven repository and mvnd (shared with benchmark runs)
-        uses: actions/cache@v4
+      # Restore only: benchmark runs that build keep the one current Maven cache (~1 GB each,
+      # under the repository's 10 GB cache limit shared with the datasets).
+      - name: Restore Maven repository and mvnd (shared with benchmark runs)
+        uses: actions/cache/restore@v4
         with:
           path: |
             .bencholap/cache/trino/m2
