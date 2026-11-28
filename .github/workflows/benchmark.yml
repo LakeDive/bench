@@ -59,7 +59,7 @@ on:
       variants:
         description: Settings variants (see src/bencholap/profiles/variants)
         type: choice
-        options: [none, dynamic-filtering]
+        options: [none, dynamic-filtering, large-dynamic-filters]
         default: none
       publish:
         description: Publish to the public results site

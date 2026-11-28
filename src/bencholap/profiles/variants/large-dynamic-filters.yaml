@@ -1,0 +1,19 @@
+title: Default and 10x larger dynamic filter limits
+description: >
+  Runs every target with its default settings and with the per-driver dynamic filter collection
+  limits raised 10x. At SF10+ join build sides exceed the default limits (50k distinct values per
+  broadcast driver, 20k per partitioned driver), so the filter degrades to min/max or is dropped.
+variants:
+  - name: default
+  - name: large-df
+    description: dynamic filter limits x10 (distinct values, sizes and range row limits per driver and operator)
+    config:
+      dynamic-filtering.max-distinct-values-per-driver: 500000
+      dynamic-filtering.max-size-per-driver: 40MB
+      dynamic-filtering.range-row-limit-per-driver: 1000000
+      dynamic-filtering.max-size-per-operator: 50MB
+      dynamic-filtering.partitioned.max-distinct-values-per-driver: 200000
+      dynamic-filtering.partitioned.max-size-per-driver: 2MB
+      dynamic-filtering.partitioned.range-row-limit-per-driver: 300000
+      dynamic-filtering.partitioned.max-size-per-operator: 50MB
+      dynamic-filtering.max-size-per-filter: 100MB

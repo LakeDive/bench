@@ -133,6 +133,7 @@ body:
       options:
         - defaults (no variants)
         - dynamic-filtering
+        - large-dynamic-filters
       default: 0
   - type: dropdown
     id: publish
