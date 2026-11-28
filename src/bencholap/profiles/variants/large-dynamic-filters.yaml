@@ -16,4 +16,4 @@ variants:
       dynamic-filtering.partitioned.max-size-per-driver: 2MB
       dynamic-filtering.partitioned.range-row-limit-per-driver: 300000
       dynamic-filtering.partitioned.max-size-per-operator: 50MB
-      dynamic-filtering.max-size-per-filter: 100MB
+      dynamic-filtering.max-size-per-filter: 10MB   # the maximum Trino accepts
