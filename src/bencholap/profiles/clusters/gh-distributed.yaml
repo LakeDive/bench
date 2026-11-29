@@ -7,7 +7,8 @@ description: >
 status: available
 runner: ubuntu-24.04
 cluster: {type: docker, workers: 2}
+access_control: [opa, opa-batched]   # access control profiles (profiles/access/) runs may use
 resources: {memory: 4g}
-scale_factors: {tpch: [1], tpcds: [1], clickbench: [1]}   # per benchmark
+scale_factors: {tpch: [1], tpcds: [1], clickbench: [1], hierarchy: [1], logistics: [1]}   # per benchmark
 max_targets: 2
 hardware: {vcpus: 4, memory_gb: 16, kind: shared cloud VM}

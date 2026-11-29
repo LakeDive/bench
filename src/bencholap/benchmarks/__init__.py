@@ -27,6 +27,7 @@ class TableLayout:
     # parquet_writer_row_group_max_row_count); smaller row groups give min/max and bloom filters
     # something to skip
     row_group_rows: int | None = None
+    analyze: bool = False   # ANALYZE this table after loading even if the layout does not analyze every table
 
     def as_dict(self) -> dict:
         return {k: (list(v) if isinstance(v, tuple) else v) for k, v in self.__dict__.items() if v}
@@ -63,6 +64,11 @@ class Query:
     sql: str
     override: dict | None = None
     statements: tuple[str, ...] = field(default=())
+    # user the query runs as (None: the harness user). With access control the policy decides per user which row
+    # filters and column masks apply, so one SQL file can run as several users (see `user_queries`).
+    user: str | None = None
+    # access control mode the query needs (e.g. "opa"); it is skipped by runs without it
+    requires: str | None = None
 
 
 def _split_statements(sql: str) -> tuple[str, ...]:
@@ -91,6 +97,16 @@ class Benchmark:
     answer_exceptions: dict | None = None
     staging: dict | None = None   # custom raw table DDL / load SELECT files
     subsets: dict | None = None   # named query subsets, e.g. "quick"
+    # engine settings every query of the benchmark needs (config / session / catalog, same shape as a variant),
+    # applied to every target below the target's and variant's own settings; recorded in the results
+    overrides: dict = field(default_factory=dict)
+    # access control modes the benchmark has policies for, e.g. {"opa": {"engines": ["trino"], "policy": "..."}}
+    access_control: dict = field(default_factory=dict)
+    # query id -> {"sql": canonical query file, "user": ..., "requires": ...} for queries that run another file
+    # as another user
+    user_queries: dict = field(default_factory=dict)
+    disclaimer: str = ""   # results notice shown in reports
+    extra_tags: dict = field(default_factory=dict)   # query id -> tags the SQL does not show (see tags.py)
 
     @property
     def dir(self) -> Path:
@@ -113,14 +129,16 @@ class Benchmark:
         sf = format_sf(sf)
         if sf not in self.supported_sf:
             raise ValueError(f"{self.name} supports scale factors {list(self.supported_sf)}, not {sf}")
-        path = self.dir / "queries" / f"sf{sf}" / f"{qid}.sql"
+        uq = self.user_queries.get(qid) or {}
+        qid_sql = uq.get("sql", qid)
+        path = self.dir / "queries" / f"sf{sf}" / f"{qid_sql}.sql"
         if not path.exists():
-            path = self.dir / "queries" / "any" / f"{qid}.sql"
+            path = self.dir / "queries" / "any" / f"{qid_sql}.sql"
         canonical = path.read_text()
         sql, override = canonical, None
         if engine:
-            for cand in (self.dir / "overrides" / engine / f"sf{sf}" / f"{qid}.sql",
-                         self.dir / "overrides" / engine / f"{qid}.sql"):
+            for cand in (self.dir / "overrides" / engine / f"sf{sf}" / f"{qid_sql}.sql",
+                         self.dir / "overrides" / engine / f"{qid_sql}.sql"):
                 if cand.exists():
                     sql = cand.read_text()
                     reason = re.findall(r"^--\s*reason:\s*(.+)$", sql, re.MULTILINE)
@@ -129,7 +147,12 @@ class Benchmark:
                     override = {"engine": engine, "file": str(cand.relative_to(BENCH_DIR)),
                                 "reason": " ".join(reason)}
                     break
-        return Query(qid, self.name, sf, canonical, sql, override, _split_statements(sql))
+        return Query(qid, self.name, sf, canonical, sql, override, _split_statements(sql), uq.get("user"),
+                     uq.get("requires"))
+
+    def queries_for(self, access_control: str | None) -> list[str]:
+        """The benchmark's queries that can run with the given access control mode (None: no access control)."""
+        return [q for q in self.queries if (self.user_queries.get(q) or {}).get("requires") in (None, access_control)]
 
     def answer_file(self, qid: str, sf: str | float) -> list[Path]:
         """Official answer files for a query (TPC-DS may have NULLS FIRST/LAST variants)."""
@@ -167,8 +190,24 @@ def load(name: str) -> Benchmark:
                                 tuple(ld.get("sources") or []), bool(ld.get("analyze", True)), tables,
                                 ld.get("basis", ""))
     answers = d.get("answers") or {}
+    queries = list(d["queries"])
+    user_queries = {}
+    # user_queries: [{queries: [j05, ...], users: [bench_exists, ...], requires: opa}] adds j05_exists, ...: the
+    # canonical query j05 run as user bench_exists ("bench_" is dropped from the id)
+    for group in d.get("user_queries") or []:
+        for base in group["queries"]:
+            if base not in d["queries"]:
+                raise ValueError(f"{name}: user_queries references unknown query {base}")
+            for user in group["users"]:
+                qid = f"{base}_{user.removeprefix('bench_')}"
+                user_queries[qid] = {"sql": base, "user": user, "requires": group.get("requires")}
+                queries.append(qid)
+    access = d.get("access_control") or {}
+    for group in user_queries.values():
+        if group["requires"] and group["requires"] not in access:
+            raise ValueError(f"{name}: queries require access control {group['requires']!r} without a policy for it")
     return Benchmark(
-        name=d["name"], title=d["title"], tables=tuple(d["tables"]), queries=tuple(d["queries"]),
+        name=d["name"], title=d["title"], tables=tuple(d["tables"]), queries=tuple(queries),
         answers_sf=format_sf(answers["scale_factor"]) if answers else None,
         answers_format=answers.get("format"), default_layout=d["default_layout"], layouts=layouts,
         generator=d.get("generator", {}),
@@ -176,6 +215,11 @@ def load(name: str) -> Benchmark:
         answer_exceptions=answers.get("exceptions"),
         staging=d.get("staging"),
         subsets=d.get("subsets") or {},
+        overrides=dict(d.get("overrides") or {}),
+        access_control=dict(access),
+        user_queries=user_queries,
+        disclaimer=" ".join(str(d.get("disclaimer") or "").split()),
+        extra_tags={str(k): list(v) for k, v in (d.get("tags") or {}).items()},
     )
 
 

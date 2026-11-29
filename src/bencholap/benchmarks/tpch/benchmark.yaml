@@ -1,5 +1,6 @@
 name: tpch
 title: TPC-H (derived)
+disclaimer: "Results are derived from TPC-H and are not comparable to published TPC-H results."
 # Results are not audited TPC results and must be labelled "derived from TPC-H".
 spec: https://www.tpc.org/tpc_documents_current_versions/pdf/tpc-h_v3.0.1.pdf
 tables: [region, nation, supplier, customer, part, partsupp, orders, lineitem]

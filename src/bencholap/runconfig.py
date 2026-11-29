@@ -41,7 +41,7 @@ from typing import Any
 
 import yaml
 
-from . import benchmarks
+from . import benchmarks, profiles, tags
 
 
 @dataclass
@@ -49,13 +49,17 @@ class Overrides:
     catalog: dict[str, dict[str, Any]] = field(default_factory=dict)
     config: dict[str, Any] = field(default_factory=dict)
     session: dict[str, Any] = field(default_factory=dict)
+    # JVM options: each replaces the image's jvm.config line with the same option name, or is added
+    jvm: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, d: dict) -> Overrides:
-        return cls(catalog=d.get("catalog") or {}, config=d.get("config") or {}, session=d.get("session") or {})
+        return cls(catalog=d.get("catalog") or {}, config=d.get("config") or {}, session=d.get("session") or {},
+                   jvm=[str(x) for x in d.get("jvm") or []])
 
     def as_dict(self) -> dict:
-        return {k: v for k, v in {"catalog": self.catalog, "config": self.config, "session": self.session}.items() if v}
+        return {k: v for k, v in {"catalog": self.catalog, "config": self.config, "session": self.session,
+                                  "jvm": self.jvm}.items() if v}
 
 
 @dataclass
@@ -72,6 +76,9 @@ class Variant:
     name: str
     overrides: Overrides
     description: str = ""
+    # access control of this variant: "inherit" (the run's), None (off) or a profile name; a variants file can so
+    # run the same targets without access control and with OPA in one run
+    access_control: str | None = "inherit"
 
 
 @dataclass
@@ -93,10 +100,19 @@ class RunConfig:
     # dataset keys: a layout name, or "<layout>@<target name>" for a copy written by that target
     layouts: list[str] = field(default_factory=list)
     profile_mode: bool = False
+    # access control the engines run with: None or "opa" (Trino only: an OPA server with the benchmark's policy)
+    access_control: str | None = None
     raw: dict = field(default_factory=dict)
 
     def configurations(self) -> list[tuple[TargetSpec, Variant]]:
         return [(t, v) for t in self.targets for v in self.variants]
+
+    def access_of(self, v: Variant) -> str | None:
+        """Access control profile a configuration runs with."""
+        return self.access_control if v.access_control == "inherit" else v.access_control
+
+    def access_modes(self) -> list[str | None]:
+        return list(dict.fromkeys(self.access_of(v) for v in self.variants))
 
     def dataset_loader(self, key: str) -> TargetSpec | None:
         """The target that writes the dataset `key`, None for the pinned default loader."""
@@ -108,27 +124,71 @@ def _combine(a: Overrides, b: Overrides) -> Overrides:
     catalog = {k: dict(v) for k, v in a.catalog.items()}
     for name, props in b.catalog.items():
         catalog.setdefault(name, {}).update(props)
-    return Overrides(catalog, {**a.config, **b.config}, {**a.session, **b.session})
+    return Overrides(catalog, {**a.config, **b.config}, {**a.session, **b.session}, [*a.jvm, *b.jvm])
 
 
-def merged_overrides(t: TargetSpec, v: Variant) -> Overrides:
-    return _combine(t.overrides, v.overrides)
+def merged_overrides(t: TargetSpec, v: Variant, benchmark: dict | None = None) -> Overrides:
+    """Settings of a configuration: the benchmark's own, then the target's, then the variant's."""
+    return _combine(_combine(Overrides.from_dict(benchmark or {}), t.overrides), v.overrides)
 
 
-def select_queries(bench: benchmarks.Benchmark, sf: str, queries, match: str | None) -> list[str]:
-    """`queries`: "all", a named subset ("quick"), "q01,q06" or a list; `match`: regex searched (case-insensitive) in the
-    canonical SQL, e.g. "avg\\s*\\(" for every query that computes an average."""
-    if queries in (None, "all"):
-        selected = list(bench.queries)
-    elif isinstance(queries, str) and queries.strip() in (bench.subsets or {}):
-        selected = list(bench.subsets[queries.strip()]["queries"])
-    elif isinstance(queries, str):
-        selected = [q.strip() for q in queries.split(",") if q.strip()]
+def access_control_mode(value) -> str | None:
+    """Name of an access control profile (profiles/access/), or None for no access control."""
+    v = str(value or "").strip().lower()
+    if v in ("", "none", "off", "false", "no", "defaults"):
+        return None
+    profiles.access_control(v)  # raises for unknown names
+    return v
+
+
+def access_family(mode: str | None) -> str | None:
+    """What queries name in `requires:`: the family of an access control profile (e.g. "opa")."""
+    return profiles.access_control(mode)["family"] if mode else None
+
+
+def access_settings(bench: benchmarks.Benchmark, mode: str | None) -> dict | None:
+    """What an engine needs to start with access control `mode`: the profile plus the benchmark's policy file for
+    the profile's family (None: the engine's permissive default policy)."""
+    if not mode:
+        return None
+    prof = dict(profiles.access_control(mode))
+    policy = (bench.access_control.get(prof["family"]) or {}).get("policy")
+    prof["policy"] = str(bench.dir / policy) if policy else None
+    return prof
+
+
+def select_queries(bench: benchmarks.Benchmark, sf: str, queries, match: str | None,
+                   access_control: str | None = None) -> list[str]:
+    """`queries`: "all", a named subset ("quick"), tags ("tag:window,tag:recursive"), "q01,q06" or a mix (comma
+    separated or a list); `match`: regex searched (case-insensitive) in the
+    canonical SQL, e.g. "avg\\s*\\(" for every query that computes an average. Queries that need another access
+    control mode than `access_control` are left out (with "all" and subsets) or rejected (when listed)."""
+    runnable = bench.queries_for(access_family(access_control))
+    items = [q.strip() for q in queries.split(",") if q.strip()] if isinstance(queries, str) else list(queries or [])
+    if not items or items == ["all"]:
+        selected = list(runnable)
     else:
-        selected = list(queries)
+        # ids, named subsets ("quick") and tags ("tag:window"); subsets and tags only bring runnable queries
+        selected = []
+        for item in items:
+            if item in (bench.subsets or {}):
+                selected += [q for q in bench.subsets[item]["queries"] if q in runnable]
+            elif item.startswith("tag:"):
+                selected += [q for q in tags.tagged(bench.name, item[4:]) if q in runnable]
+            else:
+                selected.append(item)
+        selected = list(dict.fromkeys(selected))
     unknown = set(selected) - set(bench.queries)
     if unknown:
         raise ValueError(f"unknown {bench.name} queries: {sorted(unknown)}")
+    blocked = [q for q in selected if q not in runnable]
+    if blocked:
+        need = sorted({bench.user_queries[q]["requires"] for q in blocked})
+        raise ValueError(f"{bench.name} queries {blocked} need access control {', '.join(need)}, "
+                         f"the run has {access_control or 'none'}")
+    if not selected:
+        raise ValueError(f"no {bench.name} query matches the selection {queries!r}"
+                         + ("" if access_control else " (queries that need access control are left out)"))
     if match:
         rx = re.compile(match, re.IGNORECASE)
         selected = [q for q in selected if rx.search(bench.query(q, sf).canonical_sql)]
@@ -140,7 +200,7 @@ def select_queries(bench: benchmarks.Benchmark, sf: str, queries, match: str | N
 def from_dict(d: dict) -> RunConfig:
     bench = benchmarks.load(d.get("benchmark", "tpch"))
     sf = benchmarks.format_sf(d.get("scale_factor", 1))
-    queries = select_queries(bench, sf, d.get("queries", "all"), d.get("match"))
+    access = access_control_mode(d.get("access_control"))
     engine = d.get("engine", "trino")
     targets = []
     for i, t in enumerate(d.get("targets") or []):
@@ -151,10 +211,24 @@ def from_dict(d: dict) -> RunConfig:
                                   cluster=t.get("cluster")))
     if not targets:
         raise ValueError("a run needs at least one target")
+
     if len({t.name for t in targets}) != len(targets):
         raise ValueError("target names must be unique")
-    variants = [Variant(str(v["name"]), Overrides.from_dict(v), v.get("description", ""))
+    variants = [Variant(str(v["name"]), Overrides.from_dict(v), v.get("description", ""),
+                        access_control_mode(v["access_control"]) if "access_control" in v else "inherit")
                 for v in (d.get("variants") or [{"name": "default"}])]
+    modes = list(dict.fromkeys(access if v.access_control == "inherit" else v.access_control for v in variants))
+    # every query that at least one configuration can run; configurations skip the ones they cannot
+    families = {access_family(m) for m in modes}
+    queries = [q for q in select_queries(bench, sf, d.get("queries", "all"), d.get("match"),
+                                         next((m for m in modes if m), None))
+               if (bench.user_queries.get(q) or {}).get("requires") in families | {None}]
+    if any(modes):
+        engines = set.intersection(*(set(profiles.access_control(m)["engines"]) for m in modes if m))
+        unsupported = sorted({t.engine for t in targets} - engines)
+        if unsupported:
+            raise ValueError(f"access control {', '.join(m for m in modes if m)} is supported for engines "
+                             f"{sorted(engines)}, not {unsupported}")
     names = d.get("layouts") or [d.get("layout")]
     if isinstance(names, str):
         names = [x.strip() for x in names.split(",") if x.strip()]
@@ -175,7 +249,8 @@ def from_dict(d: dict) -> RunConfig:
         rounds=int(d.get("rounds", 1)), timeout=str(d.get("timeout", "10m")),
         resources=d.get("resources") or {"memory": "10g"}, capture_plans=bool(d.get("capture_plans", True)),
         cluster=d.get("cluster") or {"type": "docker", "workers": 0},
-        targets=targets, variants=variants, layouts=layouts, profile_mode=bool(d.get("profile_mode")), raw=d,
+        targets=targets, variants=variants, layouts=layouts, profile_mode=bool(d.get("profile_mode")),
+        access_control=access, raw=d,
     )
 
 

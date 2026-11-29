@@ -1,0 +1,15 @@
+name: opa
+title: Open Policy Agent, one request per check
+family: opa        # queries that need access control name the family (`requires: opa`)
+engines: [trino]
+description: >
+  Trino delegates access control, row filters and column masks to an OPA server that runs next to the
+  coordinator with the benchmark's policy (a permissive default policy for benchmarks without one).
+  Without the batch endpoints Trino sends one request per catalog, schema, table or column it filters
+  and one request per masked column.
+trino:
+  access-control.properties:
+    access-control.name: opa
+    opa.policy.uri: "{opa_url}/v1/data/trino/allow"
+    opa.policy.row-filters-uri: "{opa_url}/v1/data/trino/rowFilters"
+    opa.policy.column-masking-uri: "{opa_url}/v1/data/trino/columnMask"

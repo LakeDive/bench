@@ -36,6 +36,13 @@ execution pattern, listed in [benchmarks.md](benchmarks.md)) and Repetitions to 
 (1 warmup, 3 measured runs). That is enough for a first impression of a feature; rerun with
 Queries `all` and Repetitions `standard` or `thorough` before drawing conclusions.
 
+**To test one kind of work** set Queries to tags, e.g. `tag:window` or `tag:point-lookup,tag:filter`
+(any of them). Every query is tagged with what it does (aggregation, group-by, distinct, window, filter,
+point-lookup, top-n, join, many-joins, outer / semi / anti joins, sub-queries, CTEs, recursion, set operations,
+string matching, metadata, authorization, wide tables, many tables); `bencholap tags` and
+[benchmarks.md](benchmarks.md) list them. Maintainers can run the tagged queries of *every* benchmark at once
+with **Actions → by-tag**.
+
 In the report, pick the metrics "Data files scanned", "Manifests skipped", "Bytes read from
 storage" or "Input rows" to see the pruning, not only the time.
 
@@ -105,6 +112,40 @@ that changed most against the baseline; `results/<run>/profiles/<configuration>/
 flame graphs (`cpu.html`, `alloc.html`, one per node); and a `profile` section in
 `result.json`. Download them from the workflow's `results` artifact. A profiling failure is
 listed in `profile.md` and never fails the run.
+
+## Benchmarking access control (OPA)
+
+Use the `logistics` benchmark (or any other one) with **Access control** `opa` or `opa-batched`, or with the
+settings variants `access-control`, which run every target three times in one run: without access control, with
+OPA (one request per check) and with batched OPA. bencholap starts an OPA server next to Trino with the
+benchmark's policy; the policy answers immediately, so the run measures what Trino does with the answers.
+
+| logistics queries | what they measure | access control |
+|---|---|---|
+| `i01`-`i06` | metadata discovery (`information_schema`, `SHOW`) over 1,032 tables and 22,000 columns | with and without |
+| `w01`-`w03` | the 1,000-column table and a query over 140 empty tables | with and without |
+| `j01`, `j05`, `j15`, `j30`, `m05` | 1 to 30 operational tables, as the harness user (no filters) | with and without |
+| `j*_simple` | row filter on a column of the table (`status = 'ACTIVE'`) | needed |
+| `j*_exists`, `j*_in` | row filter with an `EXISTS` / `IN` sub-query on `access_manifest`, on every table | needed |
+| `j05_*_narrow`, `j05_*_wide` | the same at 0.3% and 78% selectivity (17% otherwise) | needed |
+| `j05_mask`, `m05_mask`, `*_mask_exists` | column masks (NULL, SHA-256, redaction), alone and with a row filter | needed |
+
+Compare the same query between configurations (planning time, CPU, peak memory) and in the query details the
+joins of the plan (e.g. how many `SemiJoin` and whether `REPLICATED` or `PARTITIONED`). Things found while
+building it: without batching, `information_schema.columns` over about 1,000 tables fails with Trino's default
+OPA HTTP client settings ("Max requests queued per destination 1024 exceeded"); and an `EXISTS` row filter that
+names the attribute table's key like the filtered column (`m.container_id = container_id`) compares the attribute
+table with itself and filters nothing, so `access_manifest` calls its key `manifest_container_id`.
+
+## Comparing a JMH micro-benchmark
+
+For a change to a function, an operator or a reader, Trino's own JMH benchmarks are often more precise than
+whole queries. **Actions → jmh** (or `bencholap jmh` locally) takes a baseline and a change (release,
+`github:...@ref`, `pr:N`, `pr-base:N`), the Maven module and a JMH include regex, for example module
+`trino-main` and `BenchmarkBlockSerDe.deserialize`, plus optional parameters (`type=BIGINT,VARCHAR`). Both
+builds run on the same runner, alternately, and the summary shows every benchmark and parameter combination with
+the change and its 95% interval. The baseline runs the change's benchmark classes (copied for the build), because
+pull requests often add the benchmark they report; choose `own` to run each build's own benchmark code. The first build of a commit takes a while; later runs reuse it.
 
 ## Exploring results
 

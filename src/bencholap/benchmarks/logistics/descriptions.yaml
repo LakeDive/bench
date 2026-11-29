@@ -1,0 +1,43 @@
+# Query descriptions (from the comment at the top of each query file).
+i01: 'Metadata discovery: the schemas of the catalog (every check of a schema goes to the access control).'
+i02: 'Metadata discovery: every table of the schema (32 tables and 1,000 empty ones).'
+i03: 'Metadata discovery: the columns of every table of the schema (about 22,000 columns in 1,032 tables).'
+i04: 'Metadata discovery over the whole catalog: columns per schema of every schema (all datasets of the catalog;
+  the result depends on which datasets are built, so compare it within a run only).'
+i05: 'Metadata discovery with SHOW: the tables of the schema.'
+i06: 'Metadata discovery with SHOW: the 1,000 columns of the wide table.'
+j01: 'One operational table: shipments per origin port and status (with access control: the row filter of the user
+  on one scan).'
+j05: 'Shipments with bookings, billing, payments and customs per origin port (5 tables, 4 LEFT JOINs on container_id).
+  With access control every table gets the user''s row filter: 5 filters, with EXISTS / IN 5 semi joins on access_manifest.'
+j15: 'Shipments with 14 more operational tables per origin port (15 tables, 14 LEFT JOINs on container_id). With
+  access control every table gets the user''s row filter: 15 filters, with EXISTS / IN 15 semi joins on access_manifest.'
+j30: 'All 30 operational tables per origin port; the three event tables are aggregated per container first (30 tables,
+  29 LEFT JOINs on container_id). With access control every table gets the user''s row filter: 30 filters, with
+  EXISTS / IN 30 semi joins on access_manifest.'
+m05: Billing joined to payments on the invoice id, a masked column (hashed for the mask users), with the amounts
+  (masked to NULL) summed per currency and payment method. Shows whether masks stop dynamic filters and pushdown.
+w01: 'All 1,000 columns of a few rows: Trino checks and asks for a mask of every column.'
+w02: Aggregates over 100 of the 1,000 columns of the wide table.
+w03: 'One query over 140 empty tables (UNION ALL; Trino allows at most 150 stages): 140 table access checks and
+  column requests, no data.'
+j01_simple: J01 as user bench_simple (row filters / column masks of that user in opa/trino.rego).
+j01_exists: J01 as user bench_exists (row filters / column masks of that user in opa/trino.rego).
+j01_in: J01 as user bench_in (row filters / column masks of that user in opa/trino.rego).
+j05_simple: J05 as user bench_simple (row filters / column masks of that user in opa/trino.rego).
+j05_exists: J05 as user bench_exists (row filters / column masks of that user in opa/trino.rego).
+j05_in: J05 as user bench_in (row filters / column masks of that user in opa/trino.rego).
+j15_simple: J15 as user bench_simple (row filters / column masks of that user in opa/trino.rego).
+j15_exists: J15 as user bench_exists (row filters / column masks of that user in opa/trino.rego).
+j15_in: J15 as user bench_in (row filters / column masks of that user in opa/trino.rego).
+j30_simple: J30 as user bench_simple (row filters / column masks of that user in opa/trino.rego).
+j30_exists: J30 as user bench_exists (row filters / column masks of that user in opa/trino.rego).
+j30_in: J30 as user bench_in (row filters / column masks of that user in opa/trino.rego).
+j05_exists_narrow: J05 as user bench_exists_narrow (row filters / column masks of that user in opa/trino.rego).
+j05_in_narrow: J05 as user bench_in_narrow (row filters / column masks of that user in opa/trino.rego).
+j05_exists_wide: J05 as user bench_exists_wide (row filters / column masks of that user in opa/trino.rego).
+j05_in_wide: J05 as user bench_in_wide (row filters / column masks of that user in opa/trino.rego).
+j05_mask: J05 as user bench_mask (row filters / column masks of that user in opa/trino.rego).
+j05_mask_exists: J05 as user bench_mask_exists (row filters / column masks of that user in opa/trino.rego).
+m05_mask: M05 as user bench_mask (row filters / column masks of that user in opa/trino.rego).
+m05_mask_exists: M05 as user bench_mask_exists (row filters / column masks of that user in opa/trino.rego).

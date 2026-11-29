@@ -52,6 +52,8 @@ body:
         - tpch (TPC-H derived, 22 queries)
         - tpcds (TPC-DS derived, 99 queries)
         - clickbench (ClickBench derived, 43 queries on one wide table)
+        - hierarchy (recursive queries over 30-level trees with 15+ joins, on TPC-DS tables)
+        - logistics (access control - row filters, column masks, metadata - needs access control for most queries)
       default: 0
     validations:
       required: true
@@ -64,6 +66,7 @@ body:
         TPC-H: unpartitioned, date-sorted, date-partitioned, key-bloom-filters.
         TPC-DS: unpartitioned, date-partitioned.
         ClickBench: unpartitioned, small-row-groups, sorted, date-partitioned, bloom-filters.
+        Hierarchy and logistics: unpartitioned.
         Only "unpartitioned" (and TPC-DS date-partitioned) follow published setups; the others are
         bencholap layouts for testing partition, min/max and bloom-filter pruning.
       multiple: true
@@ -118,7 +121,8 @@ body:
       label: Queries
       description: >
         all, quick (a small subset with one query per main execution pattern, for fast feedback while
-        developing a feature; see docs/benchmarks.md), or a comma separated list such as q01,q06,q17
+        developing a feature; see docs/benchmarks.md), query tags such as tag:window,tag:point-lookup (the kind of
+        work a query does; `bencholap tags` lists them), or a comma separated list such as q01,q06,q17
       value: all
   - type: input
     id: match
@@ -132,8 +136,22 @@ body:
       description: Run every target with a reviewed set of settings (src/bencholap/profiles/variants).
       options:
         - defaults (no variants)
+        - access-control
         - dynamic-filtering
         - large-dynamic-filters
+      default: 0
+  - type: dropdown
+    id: access_control
+    attributes:
+      label: Access control
+      description: >
+        Run Trino with Open Policy Agent access control (src/bencholap/profiles/access): `opa` sends one request
+        per check, `opa-batched` uses the batch endpoints. Queries that need it (row filters, column masks) only run
+        with it; all other queries run in both modes.
+      options:
+        - defaults (no access control)
+        - opa
+        - opa-batched
       default: 0
   - type: dropdown
     id: publish

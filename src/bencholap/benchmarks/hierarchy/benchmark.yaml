@@ -1,0 +1,63 @@
+name: hierarchy
+title: Hierarchy (TPC-DS based, derived)
+disclaimer: "Results are derived from TPC-DS (base tables) and are not comparable to published TPC-DS results."
+# A bencholap benchmark, not a published one. The base tables are TPC-DS tables from tpcgen-cli; the
+# three trees and their bridge tables are generated from the TPC-DS keys (src/bencholap/hiergen.py).
+# Results are derived from TPC-DS and must be labelled "derived from TPC-DS".
+spec: https://www.tpc.org/tpc_documents_current_versions/pdf/tpc-ds_v2.10.0.pdf  # the base tables
+tables: [store_sales, store_returns, catalog_sales, web_sales, date_dim, item, customer, customer_address,
+         customer_demographics, household_demographics, income_band, store, promotion, warehouse,
+         employee, category, geo_unit, customer_owner, item_category, address_geo]
+queries: [q01, q02, q03, q04, q05, q06, q07, q08, q09, q10, q11, q12, q13, q14, q15, q16, q17, q18, q19, q20]
+# The same canonical queries run at every scale factor (queries/any/). The scale factor is the TPC-DS one;
+# the trees grow with it (10,000 employees, 1,800 categories and 2,500 geographic units at SF1).
+scale_factors: [1, 10]
+# No answer sets exist: results are compared between configurations only.
+# Trino expands a recursive CTE into one copy of its step per recursion level (default limit 10 levels, at most
+# 150 stages per query), so a tree of 30 levels needs 29 steps and a higher stage limit. The expanded plans have
+# thousands of stages and every task runs task_concurrency drivers on their own threads: with the default (the number
+# of cores) queries run back to back reach 30,000 threads whose stacks outgrow a 10 GB container on a 22-core
+# machine. task_concurrency 4 (what a 4-vCPU runner uses anyway) keeps it below 10,000 threads on every machine, and
+# the heap gets 60% of the container so the thread stacks fit next to it. The expanded plan grows quadratically
+# with the depth, which is part of what the benchmark measures.
+overrides:
+  jvm: ["-XX:InitialRAMPercentage=60", "-XX:MaxRAMPercentage=60"]
+  config:
+    query.max-stage-count: 10000
+  session:
+    max_recursion_depth: 29
+    task_concurrency: 4
+generator:
+  tool: tpcgen-cli
+  version: "4.0.0"
+  base: tpcds
+  base_tables: [store_sales, store_returns, catalog_sales, web_sales, date_dim, item, customer, customer_address,
+                customer_demographics, household_demographics, income_band, store, promotion, warehouse]
+  hierarchies:
+    seed: 20260101
+    employee: {levels: 30, rows_per_key: 10, min_rows: 1000}   # one employee per 10 customers
+    category: {levels: 30, rows_per_key: 10, min_rows: 1000}   # one category per 10 items
+    geo: {levels: 30, rows_per_key: 20, min_rows: 1000}        # one geographic unit per 20 addresses
+
+subsets:
+  quick:
+    description: >
+      Seven queries, one per pattern: top-down recursion with ROLLUP over a 17-join star (Q1), a recursion read
+      on both sides of a FULL OUTER JOIN (Q4), bottom-up recursion with EXISTS / NOT EXISTS (Q5), a fixed-depth
+      walk with 16 self joins instead of recursion (Q6), INTERSECT / EXCEPT (Q10), window functions over the tree
+      (Q12) and path explosion with UNNEST (Q17).
+    queries: [q01, q04, q05, q06, q10, q12, q17]
+
+default_layout: unpartitioned
+layouts:
+  unpartitioned:
+    description: >
+      Unpartitioned, unsorted tables loaded with CREATE TABLE AS SELECT from the generated data, as in
+      Trino's own benchmark setup (no ANALYZE after loading; Trino collects Iceberg statistics while writing).
+    validated: false
+    basis: >
+      bencholap setup for a bencholap benchmark; the TPC-DS tables are loaded like Trino's own TPC-DS setup,
+      the hierarchy tables the same way.
+    sources: []
+    analyze: false
+    tables: {}

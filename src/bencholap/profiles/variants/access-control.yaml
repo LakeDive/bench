@@ -1,0 +1,15 @@
+title: Without access control, with OPA and with batched OPA
+description: >
+  Runs every target three times on the same machine: without access control, with OPA sending one request per check
+  (`opa`) and with OPA's batch endpoints (`opa-batched`). Queries that need access control (row filters and column
+  masks of the benchmark's policy users) run only in the two OPA configurations; all other queries run in all
+  three, so their difference is the cost of the access checks.
+variants:
+  - name: no-access-control
+    access_control: none
+  - name: opa
+    description: OPA, one request per check (profiles/access/opa.yaml)
+    access_control: opa
+  - name: opa-batched
+    description: OPA with batch endpoints (profiles/access/opa-batched.yaml)
+    access_control: opa-batched

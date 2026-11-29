@@ -6,6 +6,7 @@ description: >
 status: planned
 runner: bencholap-large-vm
 cluster: {type: docker, workers: 0}
+access_control: [opa, opa-batched]   # access control profiles (profiles/access/) runs may use
 resources: {memory: 100g}
 scale_factors: [1, 10, 100]
 max_targets: 4

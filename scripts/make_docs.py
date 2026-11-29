@@ -7,7 +7,7 @@ query descriptions, overrides). Re-run after changing src/bencholap/benchmarks/:
 
 from pathlib import Path
 
-from bencholap import benchmarks
+from bencholap import benchmarks, tags
 
 OUT = Path(__file__).resolve().parents[1] / "docs" / "benchmarks.md"
 
@@ -29,6 +29,27 @@ Parquet dataset (100 files of about 1 million rows); SF N loads the first N file
 the full ClickBench dataset. The queries and the load (raw table plus timestamp conversion) are
 ClickBench's own Trino versions. ClickBench publishes no answers, so results are compared between
 configurations only.""",
+    "hierarchy": """A bencholap benchmark for recursive queries and wide joins. It reuses 14 TPC-DS tables
+(`tpcgen-cli`) and adds three trees of exactly 30 levels generated from the TPC-DS keys by
+`src/bencholap/hiergen.py` (numpy, seeded): employees (`employee`, one per 10 customers), product
+categories (`category`) and geographic units (`geo_unit`), plus the bridge tables `customer_owner`,
+`item_category` and `address_geo`. Level sizes grow towards the leaves and parents are picked with skewed
+probabilities, so subtrees differ a lot in size. The 20 queries walk the trees top-down and bottom-up with
+`WITH RECURSIVE` (19 of them; q06 walks a fixed depth with 16 self joins instead) and combine that with 15 to
+22 joins of every kind (inner, left, right, full outer, cross, lateral UNNEST, semi and anti joins, range
+joins), the same question in different join orders (q07, q08), CTEs read several times, aggregations with
+ROLLUP / CUBE / GROUPING SETS, window functions, COALESCE and DISTINCT. Trino expands a recursive CTE into
+one copy per level, so the benchmark sets `max_recursion_depth` and the stage limit (see the benchmark
+definition). No answer sets exist; results are compared between configurations.""",
+    "logistics": """A bencholap benchmark for Trino with Open Policy Agent access control: what row filters, column
+masks and metadata access checks cost Trino itself. The data (`src/bencholap/loggen.py`, numpy, seeded) is a
+maritime logistics domain: 30 operational tables keyed by `container_id`, the security attribute table
+`access_manifest`, a 1,000-column table `wide_events` and 1,000 empty tables (`meta_0001` ...). The policy
+(`benchmarks/logistics/opa/trino.rego`) allows everything and picks row filters and column masks by user, so OPA
+answers immediately. Queries run as the harness user (no filters: they run with and without access control) or
+as policy users (`j05_exists` is query `j05` as user `bench_exists`; these need access control). Run it with an
+access control profile (`opa`, `opa-batched`) or the `access-control` variants, which run the same target
+without access control, with OPA and with batched OPA in one run.""",
 }
 
 
@@ -39,8 +60,19 @@ def main() -> None:
              "Iceberg REST catalog and S3-compatible storage, and the only engine plugin today is **Trino**",
              "(Iceberg connector). Other table formats or connectors (Hive, Delta Lake, ...) and other engines",
              "need a plugin; see \"Adding an engine\" in the README.", "",
-             "Results are derived from TPC-H / TPC-DS / ClickBench and are not comparable to published results.", ""]
-    for name in ("tpch", "tpcds", "clickbench"):
+             "Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results; the",
+             "bencholap benchmarks (hierarchy, logistics) are only comparable between configurations of a run.", "",
+             "Every query has tags that say what kind of work it does (derived from the SQL by",
+             "`src/bencholap/tags.py`, plus a few the SQL does not show). Select them with `queries: tag:<name>`",
+             "(comma separated: any of them) in a run, request or `bencholap queries`; the `by-tag` workflow runs the",
+             "queries with the tags from every benchmark.", "",
+             "| tag | meaning | " + " | ".join(benchmarks.available()) + " |",
+             "|---|---|" + "---|" * len(benchmarks.available())]
+    for tag, meaning in tags.TAGS.items():
+        lines.append(f"| `{tag}` | {meaning} | "
+                     + " | ".join(str(len(tags.tagged(n, tag))) for n in benchmarks.available()) + " |")
+    lines.append("")
+    for name in ("tpch", "tpcds", "clickbench", "hierarchy", "logistics"):
         b = benchmarks.load(name)
         lines += [f"## {b.title}", "", INTRO[name], "",
                   f"- Tables: {', '.join(f'`{t}`' for t in b.tables)}",
@@ -60,17 +92,19 @@ def main() -> None:
                 lines.append(f"- `{sname}`: {' '.join(sub['description'].split())}")
             lines.append("")
         desc = b.descriptions()
-        lines += ["### Queries", "", "| query | what it does | Trino override |", "|---|---|---|"]
+        lines += ["### Queries", "", "| query | what it does | tags | Trino override |", "|---|---|---|---|"]
         sf = b.scale_factors()[0]
         for q in b.queries:
             o = b.query(q, sf, "trino").override
-            lines.append(f"| `{q}` | {desc.get(q, '')} | {o['reason'] if o else ''} |")
+            lines.append(f"| `{q}` | {desc.get(q, '')} | {' '.join(tags.query_tags(name, q))} | "
+                         f"{o['reason'] if o else ''} |")
         lines.append("")
     lines += ["## Sources", "",
               "- TPC-H and TPC-DS specifications: https://www.tpc.org (query names and business questions above are",
               "  taken from the specifications; TPC-DS business questions from Appendix B, v2.10.0).",
               "- tpcgen-cli: https://github.com/datafusion-contrib/tpcgen-rs",
-              "- ClickBench: https://github.com/ClickHouse/ClickBench", ""]
+              "- ClickBench: https://github.com/ClickHouse/ClickBench",
+              "- Trino OPA access control: https://trino.io/docs/current/security/opa-access-control.html", ""]
     OUT.write_text("\n".join(lines))
     print(f"wrote {OUT}")
 

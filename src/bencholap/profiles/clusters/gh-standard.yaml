@@ -7,7 +7,8 @@ description: >
 status: available
 runner: ubuntu-24.04
 cluster: {type: docker, workers: 0}
+access_control: [opa, opa-batched]   # access control profiles (profiles/access/) runs may use
 resources: {memory: 10g}
-scale_factors: {tpch: [1, 10], tpcds: [1, 10], clickbench: [1, 10]}   # per benchmark; SF10 (TPC-H lineitem 60M rows) for CPU-bound work at scale
+scale_factors: {tpch: [1, 10], tpcds: [1, 10], clickbench: [1, 10], hierarchy: [1], logistics: [1, 10]}   # per benchmark; SF10 (TPC-H lineitem 60M rows) for CPU-bound work at scale
 max_targets: 3
 hardware: {vcpus: 4, memory_gb: 16, kind: shared cloud VM}

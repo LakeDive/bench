@@ -372,15 +372,75 @@ def _image_label(image: str, label: str) -> str | None:
     return value if out.returncode == 0 and value and value != "<no value>" else None
 
 
-def _from_source(url: str, ref: str, spec: str) -> ResolvedTarget:
+def source_of(spec: str) -> dict:
+    """Where the source of a target is: {"url", "ref", "commit", ...} for git, pull request and release specs
+    (a release N is the tag N of trinodb/trino). Used by builds that need the source, not an image (JMH)."""
+    s = spec.strip()
+    extra: dict = {}
+    if s.startswith(("pr:", "pr-base:")):
+        repo, num = _pull_request(s)
+        pr = _github_get(f"repos/{repo}/pulls/{num}")
+        if s.startswith("pr:"):
+            url, ref = pr["head"]["repo"]["clone_url"], pr["head"]["sha"]
+        else:
+            cmp = _github_get(f"repos/{repo}/compare/{pr['base']['sha']}...{pr['head']['sha']}")
+            url, ref = pr["base"]["repo"]["clone_url"], cmp["merge_base_commit"]["sha"]
+        extra = {"pull_request": f"{repo}#{num}", "pr_title": pr.get("title")}
+    elif re.fullmatch(r"(?:release:|trino:)?\d+", s):
+        url, ref = "https://github.com/trinodb/trino.git", re.sub(r"\D", "", s)
+    elif _parse_git(s):
+        url, ref, _ = _parse_git(s)
+    else:
+        raise ValueError(f"{spec!r} has no source repository (use a release, github:..., git:... or pr:N)")
+    return {"url": url, "ref": ref, "commit": _commit_of(url, ref), **extra}
+
+
+def _commit_of(url: str, ref: str) -> str:
     out = run(["git", "ls-remote", url, ref, f"refs/heads/{ref}", f"refs/tags/{ref}"], capture=True)
     lines = [ln.split() for ln in out.stdout.splitlines() if ln.strip()]
     if lines:
-        commit = lines[0][0]
-    elif re.fullmatch(r"[0-9a-f]{7,40}", ref):
-        commit = ref
-    else:
-        raise ValueError(f"ref {ref!r} not found in {url}")
+        return lines[0][0]
+    if re.fullmatch(r"[0-9a-f]{7,40}", ref):
+        return ref
+    raise ValueError(f"ref {ref!r} not found in {url}")
+
+
+def checkout(url: str, commit: str) -> Path:
+    """Shallow checkout of a commit in the source cache (shared by image builds and JMH builds)."""
+    src = _cache() / "src" / commit[:12]
+    if not (src / "pom.xml").exists():
+        src.mkdir(parents=True, exist_ok=True)
+        run(["git", "init", "-q", str(src)])
+        run(["git", "-C", str(src), "fetch", "-q", "--depth", "1", url, commit])
+        run(["git", "-C", str(src), "checkout", "-q", "FETCH_HEAD"])
+    return src
+
+
+def source_version(src: Path) -> str:
+    m = re.search(r"<artifactId>trino-root</artifactId>\s*<version>([^<]+)</version>", (src / "pom.xml").read_text())
+    return m.group(1) if m else "unknown"
+
+
+def maven_in_docker(src: Path, base_image: str, goals: str | list[str], extra_mounts: list[str] | None = None,
+                    then: str = "") -> None:
+    """Run Maven `goals` (one invocation, or several one after the other) on the checkout inside `base_image` (its
+    JDK), with the shared local repository and mvnd when available; `then` is a shell command run afterwards in the
+    same container."""
+    m2 = _cache() / "m2"
+    m2.mkdir(exist_ok=True)
+    mvnd = _mvnd()
+    maven = "/mvnd/bin/mvnd -Dmvnd.noBuffering=true" if mvnd else "./mvnw -T 1C"
+    build = " && ".join(f"{maven} {g}" for g in ([goals] if isinstance(goals, str) else goals))
+    mounts = ["-v", f"{mvnd}:/mvnd:ro"] if mvnd else []
+    log.info("building with %s", "mvnd" if mvnd else "./mvnw")
+    run(["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+         "-e", "MAVEN_OPTS=-Xmx3g", "-e", "HOME=/tmp", "-e", "MVND_DAEMON_STORAGE=/tmp/mvnd",
+         "-v", f"{src}:/src", "-v", f"{m2}:/m2", *mounts, *(extra_mounts or []), "-w", "/src",
+         "--entrypoint", "bash", base_image, "-c", build + (f" && {then}" if then else "")])
+
+
+def _from_source(url: str, ref: str, spec: str) -> ResolvedTarget:
+    commit = _commit_of(url, ref)
     tag = f"bencholap/trino:git-{commit[:12]}"
     source = {"kind": "git", "repo": url, "ref": ref, "commit": commit, "image": tag}
     if _image_exists_locally(tag) or _pull_cached(commit, tag):
@@ -390,37 +450,21 @@ def _from_source(url: str, ref: str, spec: str) -> ResolvedTarget:
             source["base_image"] = base
         return ResolvedTarget("trino", spec, tag, version or "unknown", version_number(version), source)
 
-    src = _cache() / "src" / commit[:12]
-    if not (src / "pom.xml").exists():
-        src.mkdir(parents=True, exist_ok=True)
-        run(["git", "init", "-q", str(src)])
-        run(["git", "-C", str(src), "fetch", "-q", "--depth", "1", url, commit])
-        run(["git", "-C", str(src), "checkout", "-q", "FETCH_HEAD"])
-    pom = (src / "pom.xml").read_text()
-    m = re.search(r"<artifactId>trino-root</artifactId>\s*<version>([^<]+)</version>", pom)
-    version = m.group(1) if m else "unknown"
+    src = checkout(url, commit)
+    version = source_version(src)
     base = os.environ.get("BENCHOLAP_TRINO_BASE_IMAGE") or _base_image_for(version)
     ensure_image(base)
-    m2 = _cache() / "m2"
-    m2.mkdir(exist_ok=True)
     log.info("building Trino %s from %s@%s (%s) inside %s; this takes a while", version, url, ref,
              commit[:12], base)
     # Build with the JDK of the base release image so the result runs on it. mvnd (the Maven
     # daemon, parallel by default) is used when it can be installed; plain ./mvnw otherwise.
-    mvnd = _mvnd()
     modules = _server_modules(src)
     if "trino-server" not in modules:
         raise RuntimeError(f"no trino-server module found in {url}@{ref}")
     log.info("building trino-server and the %d modules its tarball contains", len(modules) - 1)
-    goals = ("-B -Dmaven.repo.local=/m2 -DskipTests -Dair.check.skip-all=true -Dmaven.javadoc.skip=true "
-             f"-Dmaven.source.skip=true -pl {','.join(':' + m for m in modules)} -am package")
-    build = (f"/mvnd/bin/mvnd -Dmvnd.noBuffering=true {goals}" if mvnd else f"./mvnw -T 1C {goals}")
-    mounts = ["-v", f"{mvnd}:/mvnd:ro"] if mvnd else []
-    log.info("building with %s", "mvnd" if mvnd else "./mvnw")
-    run(["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
-         "-e", "MAVEN_OPTS=-Xmx3g", "-e", "HOME=/tmp", "-e", "MVND_DAEMON_STORAGE=/tmp/mvnd",
-         "-v", f"{src}:/src", "-v", f"{m2}:/m2", *mounts, "-w", "/src", "--entrypoint", "bash", base,
-         "-c", build])
+    maven_in_docker(src, base, "-B -Dmaven.repo.local=/m2 -DskipTests -Dair.check.skip-all=true "
+                    "-Dmaven.javadoc.skip=true -Dmaven.source.skip=true "
+                    f"-pl {','.join(':' + m for m in modules)} -am package")
     tarballs = list((src / "core" / "trino-server" / "target").glob("trino-server-*.tar.gz"))
     if not tarballs:
         raise RuntimeError("source build finished but no trino-server tarball was produced")

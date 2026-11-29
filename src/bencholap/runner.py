@@ -14,7 +14,7 @@ from . import __version__, benchmarks, dataset, machine, stack, validate
 from .engines import get as get_engine
 from .engines.base import ResolvedTarget
 from .plans import plan_hash
-from .runconfig import RunConfig, merged_overrides
+from .runconfig import RunConfig, access_family, access_settings, merged_overrides
 from .stats import summarize
 from .util import PACKAGE_DIR, log, run, sha256_text, stable_hash, write_json
 
@@ -100,6 +100,19 @@ def _execute_query(session, q: benchmarks.Query) -> tuple[float, dict, list[list
     return wall, _sum_stats(stats), result_sets, ids
 
 
+def plan_joins(text: str) -> dict[str, int]:
+    """Join operators of a distributed plan by kind and distribution, e.g. {"InnerJoin REPLICATED": 3, "SemiJoin
+    PARTITIONED": 1}: shows whether row filters with sub-queries turn into broadcast or partitioned semi joins."""
+    out: dict[str, int] = {}
+    for line in text.splitlines():
+        m = re.search(r"\b(\w*Join)\[", line)
+        if m:
+            dist = re.search(r"distribution = (\w+)", line)
+            key = f"{m.group(1)} {dist.group(1)}" if dist else m.group(1)
+            out[key] = out.get(key, 0) + 1
+    return dict(sorted(out.items()))
+
+
 def _capture_plan(session, q: benchmarks.Query) -> dict | None:
     texts = []
     for stmt in q.statements:
@@ -110,7 +123,7 @@ def _capture_plan(session, q: benchmarks.Query) -> dict | None:
     if not texts:
         return None
     text = "\n\n".join(texts)
-    return {"hash": plan_hash(text), "text": text}
+    return {"hash": plan_hash(text), "text": text, "joins": plan_joins(text)}
 
 
 def _dataset_summary(manifest: dict) -> dict:
@@ -144,12 +157,14 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
             manifest = manifests[lay]
             config_id = f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "")
             target = resolved[t.name]
-            ov = merged_overrides(t, v)
+            ov = merged_overrides(t, v, bench.overrides)
+            mode = cfg.access_of(v)
+            access = access_settings(bench, mode)
             engine = get_engine(t.engine)
             log.info("round %d/%d: %s (%s %s)", rnd + 1, cfg.rounds, config_id, t.engine, target.version)
             try:
                 running = engine.start(target, ov.as_dict(), cfg.resources, label=config_id,
-                                       cluster=t.cluster or cfg.cluster)
+                                       cluster=t.cluster or cfg.cluster, access_control=access)
             except Exception as e:  # noqa: BLE001
                 log.error("could not start %s: %s", config_id, e)
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
@@ -161,12 +176,25 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                 "image": target.image, "source": target.source,
                 "variant_description": v.description, "overrides": ov.as_dict(),
                 "session": {**timeout_session, **ov.session},
+                "access_control": mode,
                 "effective_config": running.effective_config,
             }
-            session = running.session(manifest["schema"], {**timeout_session, **ov.session})
+            sessions: dict[str | None, object] = {}
+            props = {**timeout_session, **ov.session}
+
+            def session_for(user: str | None, sessions=sessions, running=running, schema=manifest["schema"],
+                            props=props):
+                # one session per user: with access control the user selects the row filters and column masks
+                if user not in sessions:
+                    sessions[user] = running.session(schema, props, user)
+                return sessions[user]
+
             try:
                 for qid in cfg.queries:
                     q = bench.query(qid, cfg.scale_factor, t.engine)
+                    if q.requires and q.requires != access_family(mode):
+                        continue  # needs access control this configuration does not have
+                    session = session_for(q.user)
                     rec = records.setdefault((config_id, qid), QueryRecord(config_id, qid, q.sql, q.override))
                     if rec.status == "error":
                         continue
@@ -200,7 +228,8 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
             except Exception:  # noqa: BLE001
                 log.error("run of %s aborted:\n%s", config_id, traceback.format_exc())
             finally:
-                session.close()
+                for sess in sessions.values():
+                    sess.close()
                 running.stop()
 
     profile = None

@@ -16,6 +16,7 @@ from ..util import read_json
 
 TEMPLATES = Path(__file__).with_name("templates")
 SIGNIFICANT_CHANGE = 0.05   # report changes of at least 5% whose CI excludes "no change"
+INPUT_CHANGE = 0.10         # report changes of at least 10% in bytes read from storage (scan pruning / pushdown)
 MAX_LISTED = 15             # rows per list in the Markdown summary (issue comments stay readable)
 
 
@@ -69,7 +70,7 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
     base = baseline or configs[0]["id"]
     by = {(q["config_id"], q["query"]): q for q in result["queries"]}
     qids = list(dict.fromkeys(q["query"] for q in result["queries"]))
-    rows, changes = [], []
+    rows, changes, cpu_changes, input_changes = [], [], [], []
     all_ok = []
     for qid in qids:
         cells = {}
@@ -103,6 +104,16 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
                 if r and r["significant"] and abs(r["ratio"] - 1) >= SIGNIFICANT_CHANGE:
                     changes.append({"query": qid, "config": c["id"], "ratio": r["ratio"], "low": r["low"],
                                     "high": r["high"], "plan_changed": cell["plan_changed"]})
+                # CPU time is what Trino's own release benchmarks (Benchto) flag regressions on: it is less
+                # sensitive to noisy neighbours than wall time
+                r = cell["cpu_ratio"]
+                if r and r["significant"] and abs(r["ratio"] - 1) >= SIGNIFICANT_CHANGE:
+                    cpu_changes.append({"query": qid, "config": c["id"], "ratio": r["ratio"], "low": r["low"],
+                                        "high": r["high"], "plan_changed": cell["plan_changed"]})
+                # bytes read from storage do not depend on timing noise: a change means pruning or pushdown changed
+                if cell["input_ratio"] is not None and abs(cell["input_ratio"] - 1) >= INPUT_CHANGE:
+                    input_changes.append({"query": qid, "config": c["id"], "ratio": cell["input_ratio"],
+                                          "base_bytes": bi, "bytes": hi, "plan_changed": cell["plan_changed"]})
             cells[c["id"]] = cell
         fps = {v["fingerprint"] for v in cells.values() if v and v.get("fingerprint") and v["status"] == "ok"}
         ok_everywhere = all(v and v["status"] == "ok" for v in cells.values())
@@ -116,6 +127,8 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
         medians = [r["cells"][cid]["median_ms"] for r in rows if r["query"] in all_ok]
         ratios = [r["cells"][cid]["ratio"]["ratio"] for r in rows
                   if r["query"] in all_ok and r["cells"][cid] and r["cells"][cid].get("ratio")]
+        cpu_ratios = [r["cells"][cid]["cpu_ratio"]["ratio"] for r in rows
+                      if r["query"] in all_ok and r["cells"][cid] and r["cells"][cid].get("cpu_ratio")]
         statuses = [r["cells"][cid]["status"] for r in rows if r["cells"][cid]]
         validations = [r["cells"][cid]["validation"] for r in rows if r["cells"][cid]]
         totals[cid] = {
@@ -123,14 +136,18 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
             "total_cpu_ms": sum(r["cells"][cid]["cpu_ms"] or 0 for r in rows if r["query"] in all_ok),
             "total_input_bytes": sum(r["cells"][cid]["input_bytes"] or 0 for r in rows if r["query"] in all_ok),
             "geomean_ratio": stats.geomean(ratios) if cid != base else 1.0,
+            "cpu_geomean_ratio": stats.geomean(cpu_ratios) if cid != base else 1.0,
             "ok": statuses.count("ok"), "error": statuses.count("error"),
             "wrong_result": statuses.count("wrong_result"),
             "validated": validations.count("match"),
             "no_reference": validations.count("no-reference"),
         }
     changes.sort(key=lambda x: x["ratio"])
+    cpu_changes.sort(key=lambda x: x["ratio"])
+    input_changes.sort(key=lambda x: x["ratio"])
     return {"configs": configs, "failed_configs": failed_configs, "baseline": base, "queries": rows,
-            "totals": totals, "changes": changes, "common_queries": len(all_ok),
+            "totals": totals, "changes": changes, "cpu_changes": cpu_changes, "input_changes": input_changes,
+            "common_queries": len(all_ok),
             "config_diff": config_diff(configs)}
 
 
@@ -199,6 +216,15 @@ def fmt_ratio(r: dict | None) -> str:
     return s
 
 
+def disclaimer(benchmark: str) -> str:
+    """The results notice a benchmark's definition asks for (benchmark.yaml `disclaimer`)."""
+    try:
+        text = benchmarks.load(benchmark).disclaimer
+    except ValueError:
+        text = ""
+    return text or "Results are derived from TPC benchmarks and are not comparable to published TPC results."
+
+
 def _label(c: dict) -> str:
     return c["id"] + (f" ({c['version']})" if c.get("version") else "")
 
@@ -216,16 +242,20 @@ def markdown(result: dict, a: dict) -> str:
     if not result.get("comparable", True):
         lines += [("> **Warning:** these results come from different machines or datasets; "
                   "timings are not comparable."), ""]
-    lines += ["| configuration | target | total (common queries) | vs baseline (geomean) | CPU | ok | errors | wrong results | validated |",
-              "|---|---|---|---|---|---|---|---|---|"]
+    lines += [("| configuration | target | total (common queries) | vs baseline (geomean) | CPU "
+               "| CPU vs baseline (geomean) | ok | errors | wrong results | validated |"),
+              "|---|---|---|---|---|---|---|---|---|---|"]
+
+    def rel(c, g):
+        return "baseline" if c["id"] == a["baseline"] else (f"{(g - 1) * 100:+.1f}%" if g else "–")
+
     for c in a["configs"]:
         t = a["totals"][c["id"]]
-        g = t["geomean_ratio"]
-        lines.append(f"| {_label(c)} | `{c['target_spec']}` | {fmt_ms(t['total_ms'])} | "
-                     f"{'baseline' if c['id'] == a['baseline'] else (f'{(g - 1) * 100:+.1f}%' if g else '–')} | "
-                     f"{fmt_ms(t['total_cpu_ms'])} | {t['ok']} | {t['error']} | {t['wrong_result']} | {t['validated']} |")
+        lines.append(f"| {_label(c)} | `{c['target_spec']}` | {fmt_ms(t['total_ms'])} | {rel(c, t['geomean_ratio'])} | "
+                     f"{fmt_ms(t['total_cpu_ms'])} | {rel(c, t.get('cpu_geomean_ratio'))} | {t['ok']} | {t['error']} | "
+                     f"{t['wrong_result']} | {t['validated']} |")
     for c in a["failed_configs"]:
-        lines.append(f"| {c['id']} | – | failed to start | | | | | | |")
+        lines.append(f"| {c['id']} | – | failed to start | | | | | | | |")
     lines.append("")
     features = feature_manifest.markdown(result.get("manifest"))
     if features:
@@ -243,6 +273,25 @@ def markdown(result: dict, a: dict) -> str:
         lines.append("")
     else:
         lines += ["No significant per-query timing changes.", ""]
+    if a.get("cpu_changes"):
+        lines += [f"**Significant CPU time changes** (≥{SIGNIFICANT_CHANGE:.0%}, 95% CI excludes no change):", "",
+                  "| query | configuration | CPU change [95% CI] | plan changed |", "|---|---|---|---|"]
+        shown = sorted(a["cpu_changes"], key=lambda c: -abs(c["ratio"] - 1))[:MAX_LISTED]
+        for ch in sorted(shown, key=lambda c: c["ratio"]):
+            lines.append(f"| {ch['query']} | {ch['config']} | {fmt_ratio(ch)} | {'yes' if ch['plan_changed'] else ''} |")
+        if len(a["cpu_changes"]) > MAX_LISTED:
+            lines.append(f"\n{len(a['cpu_changes'])} significant CPU time changes in total; the {MAX_LISTED} largest "
+                         "are listed.")
+        lines.append("")
+    if a.get("input_changes"):
+        lines += [f"**Bytes read from storage changed** (≥{INPUT_CHANGE:.0%}; pruning or pushdown changed):", "",
+                  "| query | configuration | baseline | this configuration | change | plan changed |",
+                  "|---|---|---|---|---|---|"]
+        shown = sorted(a["input_changes"], key=lambda c: -abs(c["ratio"] - 1))[:MAX_LISTED]
+        for ch in sorted(shown, key=lambda c: c["ratio"]):
+            lines.append(f"| {ch['query']} | {ch['config']} | {fmt_bytes(ch['base_bytes'])} | {fmt_bytes(ch['bytes'])} | "
+                         f"{(ch['ratio'] - 1) * 100:+.1f}% | {'yes' if ch['plan_changed'] else ''} |")
+        lines.append("")
     problems = [(r["query"], cid, c) for r in a["queries"] for cid, c in r["cells"].items()
                 if c and c["status"] != "ok"]
     if problems:
@@ -262,7 +311,7 @@ def markdown(result: dict, a: dict) -> str:
             lines.append(f"| `{row['key']}` | " + " | ".join(
                 html.escape(row["values"].get(c["id"]) or "–") for c in a["configs"]) + " |")
         lines += ["", "</details>", ""]
-    lines.append("_Results are derived from TPC benchmarks and are not comparable to published TPC results._")
+    lines.append(f"_{disclaimer(b['name'])}_")
     return "\n".join(lines) + "\n"
 
 

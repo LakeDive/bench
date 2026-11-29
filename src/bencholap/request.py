@@ -49,6 +49,8 @@ class Request:
     queries: str = "all"
     match: str | None = None
     variants: str | None = None
+    # access control profile (profiles/access/: opa, opa-batched) or None; the cluster profile must allow it
+    access_control: str | None = None
     publish: bool = True
     profile_mode: bool = False
     # which engines write the datasets: "default" (the pinned loader) and/or target roles
@@ -99,6 +101,10 @@ def validate(req: Request) -> Request:
         if req.scale_factor not in allowed:
             errs.append(f"profile `{req.profile}` supports scale factors {allowed} for {req.benchmark}, "
                         f"not {req.scale_factor}")
+        req.access_control = runconfig.access_control_mode(req.access_control)
+        if req.access_control and req.access_control not in (prof.get("access_control") or []):
+            errs.append(f"profile `{req.profile}` cannot run access control `{req.access_control}`; it allows "
+                        f"{', '.join(prof.get('access_control') or []) or 'none'}")
         if req.kind != "sweep" and len(req.targets) > prof.get("max_targets", 3):
             errs.append(f"profile `{req.profile}` allows at most {prof['max_targets']} targets")
     except (ValueError, TypeError) as e:
@@ -107,6 +113,15 @@ def validate(req: Request) -> Request:
         errs.append(f"unknown preset `{req.preset}`; choose one of {', '.join(profiles.presets())}")
     if req.variants and req.variants not in profiles.variants():
         errs.append(f"unknown variants `{req.variants}`; choose one of {', '.join(profiles.variants())}")
+    elif req.variants:
+        used = {str(v["access_control"]).lower() for v in profiles.variants()[req.variants]["variants"]
+                if v.get("access_control") not in (None, "none")}
+        try:
+            allowed_ac = profiles.cluster(req.profile).get("access_control") or []
+            for m in sorted(used - set(allowed_ac)):
+                errs.append(f"profile `{req.profile}` cannot run access control `{m}` (variants `{req.variants}`)")
+        except ValueError:
+            pass
     if req.match:
         if len(req.match) > 100:
             errs.append("query filter is longer than 100 characters")
@@ -145,7 +160,8 @@ def validate(req: Request) -> Request:
     if not errs:
         try:
             bench = benchmarks.load(req.benchmark)
-            runconfig.select_queries(bench, req.scale_factor, req.queries or "all", req.match)
+            runconfig.select_queries(bench, req.scale_factor, req.queries or "all", req.match,
+                                     req.access_control or _variant_access(req))
         except ValueError as e:
             errs.append(str(e))
     req.errors = errs
@@ -163,7 +179,15 @@ def _role(i: int) -> str:
 
 def selected_queries(req: Request) -> list[str]:
     return runconfig.select_queries(benchmarks.load(req.benchmark), req.scale_factor, req.queries or "all",
-                                    req.match)
+                                    req.match, req.access_control or _variant_access(req))
+
+
+def _variant_access(req: Request) -> str | None:
+    """An access control profile used by the request's variants (queries that need it are selectable)."""
+    if not req.variants or req.variants not in profiles.variants():
+        return None
+    return next((v["access_control"] for v in profiles.variants()[req.variants]["variants"]
+                 if v.get("access_control") not in (None, "none")), None)
 
 
 def to_run_config(req: Request) -> dict:
@@ -194,6 +218,7 @@ def to_run_config(req: Request) -> dict:
         "targets": targets,
         "profile": prof["name"], "preset": req.preset,
         "profile_mode": bool(req.profile_mode),
+        "access_control": req.access_control,
         "loaders": [names_by_role.get(x, "default") for x in req.loaders] if req.loaders else ["default"],
         "manifest": feature_manifest.with_names(req.manifest, names_by_role),
         "request": {"issue": req.issue, "requested_by": req.requested_by, "variants": req.variants,
@@ -210,7 +235,7 @@ ISSUE_FIELDS = {
     "benchmark": "benchmark", "scale factor": "scale_factor", "cluster profile": "profile",
     "repetitions": "preset", "queries": "queries", "query filter": "match",
     "settings variants": "variants", "publish results": "publish", "what are you testing?": "description",
-    "table layouts": "layouts", "profile mode": "profile_mode",
+    "table layouts": "layouts", "profile mode": "profile_mode", "access control": "access_control",
 }
 
 
@@ -242,6 +267,7 @@ def parse_issue(body: str, title: str | None = None, number: int | None = None,
         variants=None if (v["variants"] or "none").split()[0] in ("none", "defaults") else v["variants"].split()[0],
         publish=(v["publish"] or "yes").lower().startswith("yes"),
         profile_mode=(v["profile_mode"] or "no").lower().startswith(("yes", "true")),
+        access_control=first_word(v["access_control"], "none"),
         title=(title or "")[:150] or None,
         description=(v["description"] or "")[:2000] or None,
         kind="request", issue=number, requested_by=author,
@@ -281,6 +307,9 @@ def describe(req: Request) -> str:
     if req.loaders:
         lines.append(f"| dataset loaders | {', '.join(f'`{x}`' for x in req.loaders)}: every layout is written by "
                      "each of them and every configuration reads every copy |")
+    if req.access_control:
+        lines.append(f"| access control | `{req.access_control}`: "
+                     f"{profiles.access_controls()[req.access_control]['title']} |")
     if req.profile_mode:
         lines.append("| profile mode | yes: after the measurements, one more profiled pass per configuration |")
     lines.append(f"| publish | {'yes' if req.publish else 'no (results only in the workflow artifact)'} |")

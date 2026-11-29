@@ -1,0 +1,82 @@
+# Compare a JMH benchmark from Trino's test sources between two builds on one runner (what most Trino performance
+# pull requests report by hand). Inputs reach Python through environment variables and are validated there
+# (src/bencholap/jmh.py) before anything is built or run. Maintainers only (workflow_dispatch).
+name: jmh
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: "Baseline: release (484), github:<owner>/<repo>@<ref>, pr-base:<n>"
+        required: true
+        default: "pr-base:31502"
+      change:
+        description: "Change: github:<you>/trino@<branch> or pr:<n>"
+        required: true
+        default: "pr:31502"
+      module:
+        description: "Maven module of the benchmark (artifactId), e.g. trino-main, trino-spi, trino-parquet"
+        required: true
+        default: trino-spi
+      benchmark:
+        description: "JMH include regex, e.g. BenchmarkFloatingPointToDecimal or BenchmarkBlockSerDe.deserialize"
+        required: true
+        default: BenchmarkFloatingPointToDecimal
+      params:
+        description: "Optional JMH parameters, space separated, e.g. type=BIGINT,VARCHAR nullRate=0.0"
+        default: ""
+      warmup:
+        description: Warmup iterations per fork
+        default: "5"
+      iterations:
+        description: Measurement iterations per fork
+        default: "8"
+      rounds:
+        description: Forks per build, alternating between the builds
+        default: "3"
+      benchmark_source:
+        description: "change: both builds run the change's benchmark classes (PRs often add or fix them); own: each its own"
+        type: choice
+        options: [change, own]
+        default: change
+
+permissions:
+  contents: read
+
+jobs:
+  jmh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      BENCHOLAP_HOME: ${{ github.workspace }}/.bencholap
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - uses: actions/cache@v4
+        with:
+          path: .bencholap/cache/trino/m2
+          key: jmh-m2-${{ inputs.module }}-${{ github.run_id }}
+          restore-keys: jmh-m2-
+      - id: run
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          CHANGE: ${{ inputs.change }}
+          MODULE: ${{ inputs.module }}
+          BENCH: ${{ inputs.benchmark }}
+          PARAMS: ${{ inputs.params }}
+          WARMUP: ${{ inputs.warmup }}
+          ITERATIONS: ${{ inputs.iterations }}
+          ROUNDS: ${{ inputs.rounds }}
+          SOURCE: ${{ inputs.benchmark_source }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=()
+          for p in $PARAMS; do args+=(-p "$p"); done
+          uv run bencholap jmh "$BASELINE" "$CHANGE" -m "$MODULE" -b "$BENCH" "${args[@]}" \
+            --warmup "$WARMUP" -i "$ITERATIONS" --rounds "$ROUNDS" --benchmark-source "$SOURCE" -o results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jmh-results
+          path: results/

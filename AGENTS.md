@@ -1,0 +1,192 @@
+# AGENTS.md: working on and with bencholap
+
+This file is for anyone (people and coding agents) who changes this repository or uses it to benchmark Trino.
+Read it before editing; the README is the user-facing overview, `docs/how-to.md` the user guide and
+`docs/benchmarks.md` (generated) the reference of every benchmark, table, layout, query and tag.
+
+## What the project is
+
+bencholap runs analytical benchmarks against any Trino build (release, image, fork branch, pull request) on
+Apache Iceberg tables in a local or external S3 + Iceberg REST catalog stack, and reports per-query wall time,
+CPU, planning time, input bytes, memory, plans and result correctness with bootstrap confidence intervals.
+
+Principles every change must keep:
+
+1. **Canonical queries are the source of truth.** Benchmark queries are the official generator output (TPC-H,
+   TPC-DS, ClickBench) or, for bencholap's own benchmarks, the checked-in SQL files. An engine that cannot run a
+   query gets an override file with a `-- reason:` line; never edit canonical files to make an engine pass.
+2. **Requests only pick reviewed names.** Cluster profiles, presets, variants and access control profiles live in
+   `src/bencholap/profiles/` and are added by pull request. Nobody passes Trino properties, worker counts or
+   shell text through a request.
+3. **Untrusted input never reaches a shell.** Workflow inputs and issue text go to Python through environment
+   variables and are validated (`request.py`, `jmh.py`) before anything is built or run. In workflows, never
+   interpolate `${{ inputs.* }}` into `run:` scripts; pass them through `env:`.
+4. **Measure fairly.** One fresh cluster per configuration (target x variant x layout), the same warmups and
+   repetitions for everyone, rounds that alternate targets, preparation (builds, datasets) before the first
+   measurement. All targets read the same Iceberg snapshot.
+5. **Deterministic data.** Generated data (`hiergen.py`, `loggen.py`) uses numpy's seeded generator; the
+   generator section of `benchmark.yaml` is stored in the dataset manifest, so changing it (seed, sizes,
+   `version`) rebuilds the dataset. Bump `generator.version` when you change generator code.
+6. **Say what is not standard.** Layouts that are not a published setup need a `basis:`; benchmark-level engine
+   settings (`overrides:`) are recorded in every result and must be explained in a comment.
+
+## Repository map
+
+```
+src/bencholap/
+  cli.py                 click commands (bencholap ...)
+  request.py             request model + validation (issue form, workflow form, JSON)
+  runconfig.py           run config model: targets, variants, overrides, access control, query selection
+  runner.py              measurement loop, per-user sessions, plan capture (plan_joins), result.json
+  profiling.py           optional profile pass (async-profiler, JMX)
+  dataset.py             generate / download raw Parquet -> staging -> Iceberg CTAS, empty tables, manifest
+  hiergen.py loggen.py   data of the hierarchy and logistics benchmarks
+  tags.py                query tags derived from the SQL (sqlglot) + manual tags from benchmark.yaml
+  jmh.py                 JMH comparisons of two builds
+  validate.py stats.py   answer checks, fingerprints, bootstrap ratios
+  report/ site.py        Markdown + HTML reports, results site
+  sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
+  stack.py               SeaweedFS + Iceberg REST catalog (docker compose) or an external stack
+  engines/base.py        engine plugin protocol
+  engines/trino/         target resolution and source builds (target.py), version profiles (profiles.yaml,
+                         config.py), engine start incl. OPA (__init__.py), profiler, opa/default.rego
+  benchmarks/<name>/     benchmark.yaml, queries/{any,sfN}/, answers/, overrides/<engine>/, variants/,
+                         descriptions.yaml, schema.yaml, opa/ (policy)
+  profiles/              clusters/*.yaml, presets.yaml, variants/*.yaml, access/*.yaml
+scripts/                 make_docs.py, make_generated_schemas.py, query generation, ClickBench import
+.github/workflows/       ci, benchmark, issue-benchmark, sweep, by-tag, jmh, release-watch, site, source-build
+docs/                    how-to.md, benchmarks.md (generated), funding.md, research-and-plan.md
+```
+
+## Development setup and checks
+
+```bash
+uv sync --extra dev                          # Python deps + ruff/pytest
+uv run ruff check src scripts                # lint (line length 110); must pass
+uv run bencholap profiles check              # workflow and issue form choices match the profiles
+uv run python scripts/make_docs.py           # regenerate docs/benchmarks.md after benchmark changes
+uv run python scripts/make_generated_schemas.py   # after changing hiergen.py / loggen.py tables
+uv run bencholap check-sql -b <benchmark> -t latest [--access-control opa-batched]
+```
+
+There is no unit test suite; CI runs lint, `profiles check` and `check-sql` for every benchmark (and logistics
+with access control). Verify behavior changes by running the affected benchmark on a real Trino (below) and
+reading `summary.md` and `result.json`.
+
+### Running locally without touching shared state
+
+Docker and uv are required. `BENCHOLAP_HOME` (default `./.bencholap`) holds the stack state, datasets, engine
+work directories and caches; point it elsewhere for experiments:
+
+```bash
+export BENCHOLAP_HOME=/tmp/bhome
+uv run bencholap stack up
+uv run bencholap dataset build -b hierarchy --sf 1      # ~1 min; logistics ~2 min; TPC-DS SF1 ~2 min
+uv run bencholap compare 484 -b hierarchy -q quick --warmup 0 -n 1 -o /tmp/bhome/results
+```
+
+Fixed names and ports: one Trino at a time (`bencholap-trino`, host port 18080), OPA `bencholap-opa`, storage on
+18333, catalog on 18181. A second run, `check-sql` or dataset build while a run is going kills the first
+cluster. Long commands (dataset builds, runs, source builds) belong in the background with their output in a
+log file.
+
+## How things are done
+
+### A benchmark (`benchmarks/<name>/benchmark.yaml`)
+
+Keys: `name`, `title`, `disclaimer` (report footer), `spec`, `tables`, `queries`, `scale_factors`, `answers`
+(official answer sets), `generator` (`tool: tpcgen-cli` with `base`/`base_tables`/`hierarchies`, `tool:
+download`, or `tool: bencholap` with `module` and `empty_tables`), `staging` (custom raw DDL / load SELECT),
+`subsets` (named query lists such as `quick`), `default_layout` + `layouts` (per-table partitioning, sorting,
+bloom filters, row group size, `analyze`), `overrides` (engine settings the benchmark needs: `config`,
+`session`, `catalog`, `jvm`), `user_queries` (run a query as other users: ids `<query>_<user without bench_>`,
+`requires: opa`), `access_control` (`opa: {policy: opa/trino.rego}`) and `tags` (manual tags per query).
+
+To add one: write the yaml, the queries (one file per query, a `--` comment at the top saying what it does and
+its join count), `descriptions.yaml` (from the comments), `schema.yaml` (columns for `check-sql`), register it in
+`.github/workflows/{benchmark,sweep,ci}.yml`, the issue form and the cluster profiles' `scale_factors`, then
+`make_docs.py`, `check-sql` and a real run.
+
+### Queries
+
+- Trino SQL, one statement per file (several statements separated by `;` run in one session, e.g. a `CREATE
+  VIEW` followed by the query).
+- Deterministic results: total `ORDER BY` (tie-breakers) before `LIMIT`, no `now()`, no `random()`.
+- In `WITH RECURSIVE`, every CTE of the list needs a column alias list, outer joins and set operations are
+  limited in the step, and the recursion depth is fixed by `max_recursion_depth` (the step is expanded that many
+  times whatever the data). Keep recursive CTEs read once where possible: each reference is expanded again.
+- A query may not exceed 150 stages by default (`query.max-stage-count`), e.g. a `UNION ALL` of 200 tables.
+
+### Tags
+
+`tags.py` derives tags from the SQL; benchmark.yaml `tags:` adds what the SQL cannot show (`point-lookup`,
+`wide-table`, `many-tables`); user queries that need access control get `authorization`. A new tag goes into
+`TAGS` with its meaning. Check with `bencholap tags` and `bencholap queries -b all -t <tag>`.
+
+### Profiles (reviewed choices)
+
+- `profiles/clusters/<name>.yaml`: runner label, cluster (`docker` / `command` / `external`, workers), resources,
+  `scale_factors` per benchmark, `access_control` (which access control profiles it can run), `max_targets`.
+- `profiles/variants/<name>.yaml`: a list of variants with `config` / `session` / `catalog` / `jvm` overrides and
+  optionally `access_control` (`none` or a profile), e.g. `access-control.yaml`.
+- `profiles/access/<name>.yaml`: `family` (what queries name in `requires:`), `engines`, and the Trino
+  `access-control.properties` with `{opa_url}`.
+
+After adding one, update the choices in `.github/workflows/benchmark.yml` and the issue form and run
+`bencholap profiles check`.
+
+### Settings precedence
+
+Benchmark `overrides` < target overrides < variant overrides; `jvm` options replace the image's `jvm.config` line
+with the same option name. Everything effective is recorded in `result.json` and differences between
+configurations are listed in the summary.
+
+### Engines
+
+An engine plugin implements `resolve(spec)` and `start(target, overrides, resources, access_control=...)`
+returning a running engine whose `session(schema, props, user)` executes SQL and reports stats. Only Trino exists;
+access control and JMH are Trino-only.
+
+## Using the benchmark system
+
+| goal | how |
+|---|---|
+| compare a change to its base | `bencholap compare pr-base:N pr:N -b tpcds` or an issue request |
+| fast feedback | `-q quick` and preset `quick`; or a regex `-m 'avg\s*\('`; or tags `-q tag:window` |
+| one kind of query everywhere | `bencholap queries -b all -t point-lookup`; workflow `by-tag` |
+| data layout effects | `--layout date-partitioned` (several layouts in one request) |
+| settings effects | `--variants profiles/variants/<x>.yaml` |
+| access control cost | `-b logistics --variants src/bencholap/profiles/variants/access-control.yaml` |
+| recursive / many-join planning | `-b hierarchy` |
+| a function or operator | `bencholap jmh BASE HEAD -m <module> -b <JMH regex>` (workflow `jmh`) |
+| where time goes | `profile_mode: true` (flame graphs, operator summaries) |
+| many releases | `bencholap sweep --every 10` |
+
+Reading results: on shared runners trust CPU time, input bytes, plan changes and the CPU-change list more than
+small wall-time differences; a change counts only when its 95% interval excludes no change and it is at least
+5%. Results of different machines or profiles are not comparable (the report warns).
+
+## Pitfalls already found
+
+- **Recursive queries and threads.** Trino expands a recursive CTE into one copy per level; a 30-level tree gives
+  thousands of stages, and every task runs `task_concurrency` drivers on their own threads. With the default (the
+  core count) back-to-back queries reached 30,000 threads whose stacks got a 10 GB container OOM-killed on a
+  22-core machine. The hierarchy benchmark therefore sets `task_concurrency: 4`, `query.max-stage-count: 10000`,
+  `max_recursion_depth: 29` and a 60% heap.
+- **OPA without batching** fails `information_schema.columns` over about 1,000 tables with Trino's default HTTP
+  client ("Max requests queued per destination 1024 exceeded"). This is a finding, not a harness bug.
+- **Row filter scoping.** In `EXISTS (SELECT 1 FROM manifest m WHERE m.container_id = container_id)` the
+  unqualified column resolves to `m`, so the filter filters nothing. Name the attribute key differently
+  (`manifest_container_id`).
+- **Staging timestamps.** The Hive staging catalog reads Parquet timestamps with millisecond precision; write
+  generated timestamps as milliseconds (Iceberg stores them as `timestamp(6)`).
+- **JMH and JDK 23+.** javac no longer runs annotation processors found on the classpath, so JMH generates no
+  benchmarks (no `META-INF/BenchmarkList`) unless the build passes `-Dmaven.compiler.proc=full` (jmh.py does).
+- **Image pulls** can hang on slow networks; `BENCHOLAP_TRINO_BASE_IMAGE` makes source and JMH builds use an image
+  that is already local (only its JDK is used).
+
+## Changing documentation
+
+Update the README (overview, commands, automation table), `docs/how-to.md` (user guide) and this file when you
+add a feature; regenerate `docs/benchmarks.md` with `scripts/make_docs.py`. Write plainly: what it does, how to
+use it, what it costs or does not cover.

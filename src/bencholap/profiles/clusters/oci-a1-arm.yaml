@@ -7,6 +7,7 @@ description: >
 status: planned
 runner: bencholap-oci-a1
 cluster: {type: docker, workers: 0}
+access_control: [opa, opa-batched]   # access control profiles (profiles/access/) runs may use
 resources: {memory: 18g}
 scale_factors: [1, 10]
 max_targets: 3

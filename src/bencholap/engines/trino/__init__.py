@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,9 @@ from . import target as tgt
 HOST_PORT = 18080
 CONTAINER = "bencholap-trino"
 USER = "bencholap"
+OPA_CONTAINER = "bencholap-opa"
+OPA_IMAGE = os.environ.get("BENCHOLAP_OPA_IMAGE", "openpolicyagent/opa:1.5.1")
+DEFAULT_POLICY = Path(__file__).resolve().parent / "opa" / "default.rego"
 SECRET_KEYS = re.compile(r"(secret|password|access-key)", re.IGNORECASE)
 
 _DURATION_UNITS = {"ns": 1e-6, "us": 1e-3, "ms": 1.0, "s": 1e3, "m": 6e4, "h": 3.6e6, "d": 8.64e7}
@@ -184,12 +189,13 @@ class RunningTrino:
         self.containers = containers
         self.teardown = teardown
         self.env = env or {}
+        self.side_containers: list[str] = []   # e.g. the OPA server, removed with the cluster
 
-    def session(self, schema: str, session_properties: dict[str, Any]) -> TrinoSession:
-        return TrinoSession(self.base_url, schema, session_properties)
+    def session(self, schema: str, session_properties: dict[str, Any], user: str | None = None) -> TrinoSession:
+        return TrinoSession(self.base_url, schema, session_properties, user or USER)
 
     def stop(self) -> None:
-        for c in self.containers:
+        for c in self.containers + self.side_containers:
             (self.workdir / f"{c}.log").write_text(run(["docker", "logs", c], capture=True, check=False).stdout or "")
             run(["docker", "rm", "-f", c], capture=True, check=False)
         if self.teardown:
@@ -246,11 +252,41 @@ class TrinoEngine:
         (workdir / "worker-config.properties").write_text(cfg.format_properties(_worker_config(config_props)))
         for name, props in catalog_props.items():
             (workdir / "catalog" / f"{name}.properties").write_text(cfg.format_properties(props))
+        jvm = cfg.render_jvm(image_jvm, overrides.get("jvm"))
+        (workdir / "jvm.config").unlink(missing_ok=True)
+        if jvm:
+            (workdir / "jvm.config").write_text(jvm)
+            image_jvm = jvm
         return config_props, catalog_props, applied, image_jvm
+
+    def _start_opa(self, access: dict, workdir: Path) -> str:
+        """Start the OPA server with the policy; returns its URL inside the docker network."""
+        policy_dir = workdir / "opa"
+        shutil.rmtree(policy_dir, ignore_errors=True)
+        policy_dir.mkdir(parents=True)
+        shutil.copy(access.get("policy") or DEFAULT_POLICY, policy_dir / "policy.rego")
+        run(["docker", "rm", "-f", OPA_CONTAINER], capture=True, check=False)
+        run(["docker", "run", "-d", "--name", OPA_CONTAINER, "--hostname", OPA_CONTAINER, "--network", NETWORK,
+             "-v", f"{policy_dir}:/policy:ro", OPA_IMAGE, "run", "--server", "--addr=0.0.0.0:8181",
+             "--log-level=error", "/policy/policy.rego"], capture=True)
+
+        def opa_ready() -> bool:
+            r = run(["docker", "exec", OPA_CONTAINER, "/opa", "eval", "-f", "raw", "1"], capture=True, check=False)
+            if run(["docker", "inspect", "-f", "{{.State.Running}}", OPA_CONTAINER], capture=True,
+                   check=False).stdout.strip() == "false":
+                raise RuntimeError("OPA exited:\n" + (run(["docker", "logs", OPA_CONTAINER], capture=True,
+                                                            check=False).stdout or ""))
+            return r.returncode == 0
+
+        wait_until(opa_ready, 60, interval=1, what="OPA server")
+        log.info("access control %s: OPA %s with %s", access["name"], OPA_IMAGE,
+                 Path(access.get("policy") or DEFAULT_POLICY).name)
+        return f"http://{OPA_CONTAINER}:8181"
 
     def start(self, target: ResolvedTarget, overrides: dict[str, Any], resources: dict[str, Any],
               catalogs: tuple[str, ...] = ("iceberg",), label: str = "run",
-              cluster: dict[str, Any] | None = None) -> RunningTrino:
+              cluster: dict[str, Any] | None = None, access_control: dict[str, Any] | None = None) -> RunningTrino:
+        """`access_control`: an access control profile (profiles/access/) plus `policy` (path of the OPA policy)."""
         cfg.check_supported(target.version_number)
         cluster = dict(cluster or {"type": "docker"})
         ctype = cluster.get("type", "docker")
@@ -259,8 +295,8 @@ class TrinoEngine:
         workdir.mkdir(parents=True, exist_ok=True)
 
         if ctype == "external":
-            if overrides.get("config") or overrides.get("catalog"):
-                raise ValueError("an external cluster cannot apply config/catalog overrides; use session properties")
+            if overrides.get("config") or overrides.get("catalog") or overrides.get("jvm"):
+                raise ValueError("an external cluster cannot apply config/catalog/jvm overrides; use session properties")
             base_url = cluster["url"].rstrip("/")
             info = _cluster_info(base_url)
             if target.version not in ("unknown", info["version"]):
@@ -269,6 +305,18 @@ class TrinoEngine:
                                 workdir, base_url, [])
 
         config_props, catalog_props, applied, image_jvm = self._render(target, overrides, catalogs, workdir, workers)
+        access_props: dict[str, str] = {}
+        (workdir / "access-control.properties").unlink(missing_ok=True)
+        if access_control:
+            if ctype != "docker":
+                raise ValueError(f"access control {access_control['name']} needs a docker cluster (the OPA server "
+                                 "runs on the same docker network)")
+            if run(["docker", "network", "inspect", NETWORK], capture=True, check=False).returncode != 0:
+                run(["docker", "network", "create", NETWORK], capture=True)
+            opa_url = self._start_opa(access_control, workdir)
+            access_props = {k: str(v).format(opa_url=opa_url)
+                            for k, v in access_control["trino"]["access-control.properties"].items()}
+            (workdir / "access-control.properties").write_text(cfg.format_properties(access_props))
         containers: list[str] = []
         teardown, env = None, {}
         if ctype == "docker":
@@ -288,8 +336,12 @@ class TrinoEngine:
                 cmd = ["docker", "run", "-d", "--name", n, "--hostname", n, "--network", NETWORK, *limits,
                        "-v", f"{workdir / 'catalog'}:/etc/trino/catalog:ro",
                        "-v", f"{workdir / conf}:/etc/trino/config.properties:ro"]
+                if (workdir / "jvm.config").exists():
+                    cmd += ["-v", f"{workdir / 'jvm.config'}:/etc/trino/jvm.config:ro"]
                 if i == 0:
                     cmd += ["-p", f"127.0.0.1:{HOST_PORT}:8080"]
+                    if access_props:
+                        cmd += ["-v", f"{workdir / 'access-control.properties'}:/etc/trino/access-control.properties:ro"]
                 run(cmd + [target.image], capture=True)
                 containers.append(n)
             log.info("starting Trino %s (%s): coordinator + %d worker(s)", target.version, target.image, workers)
@@ -322,7 +374,9 @@ class TrinoEngine:
             for c in containers:
                 log.error("%s last log lines:\n%s", c, run(["docker", "logs", "--tail", "40", c], capture=True,
                                                              check=False).stdout)
-            RunningTrino(target, {}, workdir, base_url, containers, teardown, env).stop()
+            failed = RunningTrino(target, {}, workdir, base_url, containers, teardown, env)
+            failed.side_containers = [OPA_CONTAINER] if access_props else []
+            failed.stop()
             raise
         info = _cluster_info(base_url)
         effective = {
@@ -335,13 +389,20 @@ class TrinoEngine:
                         "node_versions": info["node_versions"],
                         **({"url": base_url} if ctype != "docker" else {})},
         }
+        if access_props:
+            effective["access-control.properties"] = access_props
+            effective["access_control"] = {"name": access_control["name"], "opa_image": OPA_IMAGE,
+                                           "policy": Path(access_control.get("policy") or DEFAULT_POLICY).name}
         if ctype == "command":
             effective["cluster"]["deploy"] = cluster["deploy"]
             deployed = workdir / "deployment.yaml"
             if deployed.exists():
                 # what the deploy script actually applied (e.g. Helm values: heap, resources)
                 effective["deployment"] = deployed.read_text()
-        return RunningTrino(target, effective, workdir, base_url, containers, teardown, env)
+        running = RunningTrino(target, effective, workdir, base_url, containers, teardown, env)
+        if access_props:
+            running.side_containers = [OPA_CONTAINER]
+        return running
 
 
 ENGINE = TrinoEngine()

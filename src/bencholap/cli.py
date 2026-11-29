@@ -146,30 +146,66 @@ def sweep_versions(every: int, from_: int | None, to: str) -> list[int]:
 
 
 @main.command("queries")
-@click.option("--benchmark", "-b", default="tpch", show_default=True)
-@click.option("--sf", default="1", show_default=True)
+@click.option("--benchmark", "-b", default="tpch", show_default=True, help="A benchmark, or `all`.")
+@click.option("--sf", default=None, help="Scale factor (default: the benchmark's smallest).")
+@click.option("--queries", "-q", "selection", default="all", show_default=True,
+              help="Ids, subsets and tags, e.g. quick or tag:window,tag:recursive.")
+@click.option("--tag", "-t", "tag_list", multiple=True, help="Only queries with this tag (repeatable: any of them).")
 @click.option("--match", "-m", default=None, help="Regex searched in the canonical SQL.")
+@click.option("--access-control", default="opa", show_default=True,
+              help="List queries runnable with this access control (none: without).")
 @click.option("--engine", default="trino", show_default=True, help="Show overrides for this engine.")
 @click.option("--show", is_flag=True, help="Print the SQL that would run.")
-def queries_cmd(benchmark, sf, match, engine, show) -> None:
-    """List the queries a selection would run, e.g. `bencholap queries -b tpcds -m 'avg\\s*\\('`."""
-    bench = benchmarks.load(benchmark)
-    for qid in runconfig.select_queries(bench, benchmarks.format_sf(sf), "all", match):
-        q = bench.query(qid, sf, engine)
-        click.echo(f"{qid}{'  [override: ' + q.override['reason'] + ']' if q.override else ''}")
-        if show:
-            click.echo(q.sql)
+def queries_cmd(benchmark, sf, selection, tag_list, match, access_control, engine, show) -> None:
+    """List the queries a selection would run with their tags, e.g. `bencholap queries -b all -t window` or
+    `bencholap queries -b tpcds -m 'avg\\s*\\('`."""
+    from . import tags
+
+    names = benchmarks.available() if benchmark == "all" else [benchmark]
+    if tag_list:
+        selection = ",".join(f"tag:{t}" for t in tag_list)
+    for name in names:
+        bench = benchmarks.load(name)
+        scale = benchmarks.format_sf(sf) if sf else bench.scale_factors()[0]
+        try:
+            selected = runconfig.select_queries(bench, scale, selection, match, runconfig.access_control_mode(
+                access_control))
+        except ValueError as e:
+            if benchmark != "all":
+                raise click.ClickException(str(e)) from e
+            continue
+        for qid in selected:
+            q = bench.query(qid, scale, engine)
+            prefix = f"{name:11s} " if benchmark == "all" else ""
+            click.echo(f"{prefix}{qid:20s} {' '.join(tags.query_tags(name, qid))}"
+                       f"{'  [override: ' + q.override['reason'] + ']' if q.override else ''}")
+            if show:
+                click.echo(q.sql)
+
+
+@main.command("tags")
+def tags_cmd() -> None:
+    """The query tags and how many queries of each benchmark have them."""
+    from . import tags
+
+    names = benchmarks.available()
+    click.echo(f"{'tag':15s} " + " ".join(f"{n:>10s}" for n in names) + "  meaning")
+    for tag, meaning in tags.TAGS.items():
+        counts = [len(tags.tagged(n, tag)) for n in names]
+        click.echo(f"{tag:15s} " + " ".join(f"{c:>10d}" for c in counts) + f"  {meaning}")
 
 
 @main.command("check-sql")
 @click.option("--benchmark", "-b", default="tpch", show_default=True)
 @click.option("--target", "-t", default="latest", show_default=True)
 @click.option("--engine", default="trino", show_default=True)
-def check_sql(benchmark, target, engine) -> None:
+@click.option("--access-control", default="none", show_default=True,
+              help="Access control profile (profiles/access/), e.g. opa; also plans the queries that need it.")
+def check_sql(benchmark, target, engine, access_control) -> None:
     """Plan every query on empty tables (no data, no execution) to find needed overrides."""
     from . import sqlcheck
 
-    results = sqlcheck.check(benchmark, target, engine)
+    results = sqlcheck.check(benchmark, target, engine, access_control=access_control)
     for r in results:
         mark = "ok " if r["status"] == "ok" else "ERR"
         click.echo(f"{mark} {r['query']}{' (override)' if r['override'] else ''} {r.get('error', '')}")
@@ -283,6 +319,8 @@ _compare_options = [
     click.option("--variants", type=click.Path(exists=True), default=None,
                  help="YAML file with a list of variants (config/catalog/session overrides)."),
     click.option("--name", default=None),
+    click.option("--access-control", default="none", show_default=True,
+                 help="Access control profile (profiles/access/: opa, opa-batched); runs the queries that need it."),
 ]
 
 
@@ -294,6 +332,7 @@ def compare_cmd(targets, kind, output, queries, match, warmup, repetitions, roun
     """Compare targets, e.g. `bencholap compare 483 github:me/trino@my-branch`. The first is the baseline."""
     d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"],
                       kw["variants"], kw["name"] or " vs ".join(targets), kind, kw["workers"], kw["cluster_file"])
+    d["access_control"] = kw["access_control"]
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 
@@ -315,11 +354,46 @@ def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rou
                       f"{min(versions)}..{max(versions)}", "sweep", kw["workers"], kw["cluster_file"])
     for t, v in zip(d["targets"], sorted(versions)):
         t["name"] = f"trino-{v}"
+    d["access_control"] = kw["access_control"]
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 
 for _opt in reversed(_compare_options):
     sweep_cmd = _opt(sweep_cmd)
+
+
+@main.command("jmh")
+@click.argument("baseline")
+@click.argument("change")
+@click.option("--module", "-m", required=True, help="Maven artifactId of the module with the benchmark, e.g. trino-main.")
+@click.option("--benchmark", "-b", required=True, help="JMH include regex, e.g. BenchmarkBlockSerDe.deserialize.")
+@click.option("--param", "-p", "params", multiple=True, help="JMH parameter, e.g. -p type=BIGINT,VARCHAR (repeatable).")
+@click.option("--warmup", default=5, show_default=True, help="Warmup iterations per fork.")
+@click.option("--iterations", "-i", default=8, show_default=True, help="Measurement iterations per fork.")
+@click.option("--rounds", default=2, show_default=True, help="Forks per build, alternating between the builds.")
+@click.option("--iteration-time", default="1s", show_default=True)
+@click.option("--cpus", default=None, help="CPU limit of the JMH container.")
+@click.option("--benchmark-source", type=click.Choice(["change", "own"]), default="change", show_default=True,
+              help="change: both builds run the change's benchmark classes (PRs often add or fix them); own: each its own.")
+@click.option("--name", default=None)
+@click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
+def jmh_cmd(baseline, change, module, benchmark, params, warmup, iterations, rounds, iteration_time, cpus,
+            benchmark_source, name, output) -> None:
+    """Compare a JMH benchmark of Trino's test sources between two builds on this machine, e.g.
+    `bencholap jmh 484 pr:31502 -m trino-spi -b BenchmarkFloatingPointToDecimal`."""
+    from . import jmh
+
+    req = jmh.JmhRequest(baseline, change, module, benchmark, list(params), warmup, iterations, rounds,
+                         iteration_time, cpus, name, benchmark_source)
+    result = jmh.compare(req, output)
+    summary = (result.parent / "summary.md").read_text()
+    click.echo(summary)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(summary + "\n")
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write(f"run_dir={result.parent}\nrun_id={result.parent.name}\n")
 
 
 # ---------------------------------------------------------------- reports & site
@@ -431,6 +505,7 @@ def request_from_inputs(out: Path) -> None:
         match=e.get("REQ_MATCH") or None,
         variants=None if e.get("REQ_VARIANTS", "none") in ("", "none") else e["REQ_VARIANTS"],
         publish=e.get("REQ_PUBLISH", "true") == "true", profile_mode=e.get("REQ_PROFILE_MODE") == "true",
+        access_control=e.get("REQ_ACCESS_CONTROL") or None,
         title=(e.get("REQ_TITLE") or e.get("REQ_DESCRIPTION") or "")[:150] or None,
         description=(e.get("REQ_DESCRIPTION") or "")[:2000] or None,
         kind=e.get("REQ_KIND", "request"), requested_by=e.get("GITHUB_ACTOR"),
@@ -478,6 +553,37 @@ def request_sweep(every, from_, to, benchmark, sf, profile, preset, layouts, kin
     _finish_request(req, out)
 
 
+@request_cmd.command("by-tag")
+@click.option("--target", "-t", "targets", multiple=True, required=True, help="Targets, baseline first.")
+@click.option("--tags", required=True, help="Query tags, comma separated (any of them), e.g. window,recursive.")
+@click.option("--profile", default="gh-standard", show_default=True)
+@click.option("--preset", default="standard", show_default=True)
+@click.option("--access-control", default="none", show_default=True)
+@click.option("--sf", default="1", show_default=True)
+def request_by_tag(targets, tags, profile, preset, access_control, sf) -> None:
+    """One request per benchmark that has queries with the tags (GitHub output `requests`, a JSON list for a
+    matrix), so one kind of query runs from every benchmark."""
+    from . import request as rq
+
+    names = [t.strip() for t in tags.split(",") if t.strip()]
+    selection = ",".join(f"tag:{t}" for t in names)
+    out, lines = [], []
+    for name in benchmarks.available():
+        req = rq.validate(rq.Request(targets=list(targets), benchmark=name, scale_factor=sf, profile=profile,
+                                     preset=preset, queries=selection, access_control=access_control,
+                                     title=f"{' / '.join(names)} queries of {name}: {' vs '.join(targets)}",
+                                     kind="manual", requested_by=os.environ.get("GITHUB_ACTOR")))
+        if req.errors:
+            lines.append(f"- {name}: skipped ({'; '.join(req.errors)[:200]})")
+            continue
+        lines.append(f"- {name}: {len(rq.selected_queries(req))} queries")
+        out.append(req.to_json())
+    click.echo("\n".join(lines))
+    if not out:
+        raise click.ClickException("no benchmark has queries with these tags for this profile")
+    _gh_output(requests=json.dumps(out))
+
+
 @request_cmd.command("from-issue")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("request"), show_default=True)
 def request_from_issue(out: Path) -> None:
@@ -505,7 +611,7 @@ def request_run(request_file: Path, output: Path) -> None:
 
 @main.group("profiles")
 def profiles_cmd() -> None:
-    """Cluster profiles, presets and variants that requests can choose from."""
+    """Cluster profiles, presets, variants and access control profiles that requests can choose from."""
 
 
 @profiles_cmd.command("list")
@@ -516,6 +622,7 @@ def profiles_list() -> None:
         click.echo(f"{name:16s} {p['status']:9s} runner={p['runner']:20s} SF {p['scale_factors']}  {p['title']}")
     click.echo("presets: " + ", ".join(profiles.presets()))
     click.echo("variants: " + ", ".join(profiles.variants()))
+    click.echo("access control: none, " + ", ".join(profiles.access_controls()))
 
 
 @profiles_cmd.command("check")
@@ -528,6 +635,7 @@ def profiles_check(repo_root: Path) -> None:
         "profile": [n for n, p in profiles.clusters().items() if p["status"] == "available"],
         "preset": list(profiles.presets()),
         "variants": ["none", *profiles.variants()],
+        "access_control": ["none", *profiles.access_controls()],
     }
     wf = yaml.safe_load((repo_root / ".github/workflows/benchmark.yml").read_text())
     inputs = wf.get("on", wf.get(True))["workflow_dispatch"]["inputs"]

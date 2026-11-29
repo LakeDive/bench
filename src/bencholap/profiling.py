@@ -25,7 +25,7 @@ from . import benchmarks
 from .engines import get as get_engine
 from .engines.trino import extract_stats
 from .engines.trino.profiler import AsyncProfiler, JmxCounters, operator_summary
-from .runconfig import RunConfig, merged_overrides
+from .runconfig import RunConfig, access_family, access_settings, merged_overrides
 from .util import log
 
 TOP_FRAMES = 30
@@ -37,11 +37,16 @@ def _dirname(config_id: str) -> str:
     return "/".join(re.sub(r"[^A-Za-z0-9._-]+", "_", p) for p in config_id.split("/"))
 
 
-def _profile_queries(session, bench, cfg: RunConfig, engine: str, counters, record: bool) -> dict[str, dict]:
+def _profile_queries(sessions, bench, cfg: RunConfig, engine: str, counters, record: bool,
+                     access: str | None = None) -> dict[str, dict]:
+    """`sessions(user)`: the session that runs a query as `user` (None: the harness user)."""
     out: dict[str, dict] = {}
     before = counters.snapshot() if counters and record else {}
     for qid in cfg.queries:
         q = bench.query(qid, cfg.scale_factor, engine)
+        if q.requires and q.requires != access_family(access):
+            continue
+        session = sessions(q.user)
         t0 = time.perf_counter()
         infos, error = [], None
         try:
@@ -72,12 +77,20 @@ def _profile_queries(session, bench, cfg: RunConfig, engine: str, counters, reco
 
 def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label: str, dest: Path) -> dict:
     engine = get_engine(t.engine)
-    ov = merged_overrides(t, v)
+    ov = merged_overrides(t, v, bench.overrides)
     session_props = {"query_max_execution_time": cfg.timeout, **ov.session}
     res: dict[str, Any] = {"errors": []}
     running = engine.start(target, ov.as_dict(), cfg.resources, catalogs=("iceberg", "jmx"),
+                           access_control=access_settings(bench, cfg.access_of(v)),
                            label=label, cluster=t.cluster or cfg.cluster)
     session = running.session(manifest["schema"], session_props)
+    by_user = {None: session}
+
+    def sessions(user):
+        if user not in by_user:
+            by_user[user] = running.session(manifest["schema"], session_props, user)
+        return by_user[user]
+
     profiler = None
     try:
         try:
@@ -86,7 +99,7 @@ def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label:
         except Exception as e:  # noqa: BLE001
             counters = None
             res["errors"].append(f"jmx: {str(e)[:300]}")
-        _profile_queries(session, bench, cfg, t.engine, None, record=False)
+        _profile_queries(sessions, bench, cfg, t.engine, None, record=False, access=cfg.access_of(v))
         try:
             profiler = AsyncProfiler(running.containers) if running.containers else None
         except Exception as e:  # noqa: BLE001
@@ -101,7 +114,8 @@ def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label:
                 except Exception as e:  # noqa: BLE001
                     res["errors"].append(f"async-profiler {mode}: {str(e)[:300]}")
             t0 = time.perf_counter()
-            queries = _profile_queries(session, bench, cfg, t.engine, counters, record=mode == "cpu")
+            queries = _profile_queries(sessions, bench, cfg, t.engine, counters, record=mode == "cpu",
+                                       access=cfg.access_of(v))
             res[f"{mode}_pass_seconds"] = round(time.perf_counter() - t0, 1)
             if mode == "cpu":
                 res["queries"] = queries
@@ -113,7 +127,8 @@ def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label:
     finally:
         if profiler:
             profiler.close()
-        session.close()
+        for s in by_user.values():
+            s.close()
         running.stop()
     return res
 

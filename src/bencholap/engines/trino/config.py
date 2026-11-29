@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,36 @@ def parse_properties(text: str) -> dict[str, str]:
 
 def format_properties(props: dict[str, str]) -> str:
     return "".join(f"{k}={v}\n" for k, v in props.items())
+
+
+def _jvm_key(option: str) -> str:
+    """What identifies a JVM option: -XX:Name for -XX:+Name / -XX:-Name / -XX:Name=v, -Dname for -Dname=v,
+    -Xmx / -Xms / -Xss, else the option itself."""
+    m = re.match(r"^-XX:[+-]?([A-Za-z0-9_]+)", option)
+    if m:
+        return "-XX:" + m.group(1)
+    m = re.match(r"^(-D[^=]+)=", option)
+    if m:
+        return m.group(1)
+    m = re.match(r"^(-Xm[sx]|-Xss)", option)
+    return m.group(1) if m else option
+
+
+def render_jvm(image_jvm: str, options: list[str] | None) -> str | None:
+    """The image's jvm.config with `options` applied (None: keep the image's file)."""
+    if not options:
+        return None
+    lines = [ln.strip() for ln in image_jvm.splitlines() if ln.strip()]
+    for opt in options:
+        key = _jvm_key(opt)
+        idx = [i for i, ln in enumerate(lines) if _jvm_key(ln) == key]
+        if idx:
+            lines[idx[0]] = opt
+            for i in reversed(idx[1:]):
+                del lines[i]
+        else:
+            lines.append(opt)
+    return "\n".join(lines) + "\n"
 
 
 def render_config(version: int | None, image_defaults: dict[str, str], overrides: dict | None) -> dict[str, str]:

@@ -1,0 +1,66 @@
+# Run one kind of query from every benchmark: the queries with the given tags (see `bencholap tags`), one
+# benchmark run per benchmark that has such queries, with the usual reviewed profiles and presets. Maintainers only.
+name: by-tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: "Baseline: release (484), image:<ref>, github:<owner>/<repo>@<ref>, pr-base:<n>"
+        required: true
+        default: "483"
+      change:
+        description: "Change: github:<you>/trino@<branch>, pr:<n>, image:<ref> or another release"
+        required: true
+        default: "484"
+      tags:
+        description: "Query tags, comma separated (any of them), e.g. window,recursive or point-lookup"
+        required: true
+        default: window
+      profile:
+        type: choice
+        options: [gh-distributed, gh-standard]
+        default: gh-standard
+      preset:
+        type: choice
+        options: [quick, standard, thorough]
+        default: standard
+      access_control:
+        description: "Access control (src/bencholap/profiles/access); authorization queries need opa or opa-batched"
+        type: choice
+        options: [none, opa, opa-batched]
+        default: none
+
+permissions:
+  contents: write
+  issues: write
+  pages: write
+  id-token: write
+  packages: write   # image cache of source builds (GHCR)
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      requests: ${{ steps.r.outputs.requests }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - id: r
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          CHANGE: ${{ inputs.change }}
+          TAGS: ${{ inputs.tags }}
+          PROFILE: ${{ inputs.profile }}
+          PRESET: ${{ inputs.preset }}
+          ACCESS: ${{ inputs.access_control }}
+        run: uv run bencholap request by-tag -t "$BASELINE" -t "$CHANGE" --tags "$TAGS" --profile "$PROFILE" --preset "$PRESET" --access-control "$ACCESS" >> "$GITHUB_STEP_SUMMARY"
+  run:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        request: ${{ fromJSON(needs.plan.outputs.requests) }}
+    uses: ./.github/workflows/benchmark.yml
+    with: {request: "${{ matrix.request }}"}

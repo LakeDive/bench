@@ -7,7 +7,40 @@ Iceberg REST catalog and S3-compatible storage, and the only engine plugin today
 (Iceberg connector). Other table formats or connectors (Hive, Delta Lake, ...) and other engines
 need a plugin; see "Adding an engine" in the README.
 
-Results are derived from TPC-H / TPC-DS / ClickBench and are not comparable to published results.
+Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results; the
+bencholap benchmarks (hierarchy, logistics) are only comparable between configurations of a run.
+
+Every query has tags that say what kind of work it does (derived from the SQL by
+`src/bencholap/tags.py`, plus a few the SQL does not show). Select them with `queries: tag:<name>`
+(comma separated: any of them) in a run, request or `bencholap queries`; the `by-tag` workflow runs the
+queries with the tags from every benchmark.
+
+| tag | meaning | clickbench | hierarchy | logistics | tpcds | tpch |
+|---|---|---|---|---|---|---|
+| `aggregation` | aggregate functions (sum, count, avg, ...) | 38 | 20 | 30 | 96 | 22 |
+| `group-by` | GROUP BY | 29 | 20 | 28 | 82 | 16 |
+| `grouping-sets` | ROLLUP, CUBE or GROUPING SETS | 0 | 4 | 0 | 11 | 0 |
+| `distinct` | SELECT DISTINCT or an aggregate over DISTINCT values | 8 | 17 | 26 | 9 | 1 |
+| `window` | window functions (OVER) | 0 | 12 | 0 | 15 | 0 |
+| `filter` | WHERE / HAVING conditions beyond join conditions | 26 | 20 | 26 | 99 | 21 |
+| `point-lookup` | a few rows from a large table by key | 3 | 0 | 1 | 0 | 0 |
+| `top-n` | ORDER BY with LIMIT | 31 | 18 | 1 | 80 | 5 |
+| `join` | at least one join | 0 | 20 | 21 | 97 | 18 |
+| `many-joins` | at least 8 joins | 0 | 20 | 8 | 18 | 0 |
+| `outer-join` | LEFT, RIGHT or FULL OUTER JOIN | 0 | 14 | 21 | 11 | 1 |
+| `semi-join` | EXISTS or IN sub-query | 0 | 2 | 0 | 15 | 4 |
+| `anti-join` | NOT EXISTS or NOT IN sub-query | 0 | 1 | 0 | 3 | 3 |
+| `subquery` | scalar or correlated sub-query | 0 | 0 | 0 | 14 | 6 |
+| `cte` | WITH | 0 | 20 | 0 | 30 | 0 |
+| `cte-reuse` | a common table expression read more than once | 0 | 7 | 0 | 18 | 0 |
+| `recursive` | WITH RECURSIVE | 0 | 19 | 0 | 0 | 0 |
+| `set-operation` | UNION, INTERSECT or EXCEPT | 0 | 3 | 1 | 21 | 0 |
+| `string-match` | LIKE or regular expressions | 5 | 0 | 0 | 1 | 6 |
+| `unnest` | UNNEST (lateral explode) | 0 | 2 | 0 | 0 | 0 |
+| `metadata` | information_schema, SHOW or system tables | 0 | 0 | 6 | 0 | 0 |
+| `authorization` | row filters or column masks of an access control policy | 0 | 0 | 20 | 0 | 0 |
+| `wide-table` | a table with very many columns | 0 | 0 | 5 | 0 | 0 |
+| `many-tables` | very many tables in one query or listing | 0 | 0 | 6 | 0 | 0 |
 
 ## TPC-H (derived)
 
@@ -36,30 +69,30 @@ are checked against the official answer set.
 
 ### Queries
 
-| query | what it does | Trino override |
-|---|---|---|
-| `q01` | Pricing Summary Report: scan of almost all of lineitem with a date filter and 8 aggregates over 4 groups |  |
-| `q02` | Minimum Cost Supplier: 5-table join with a correlated MIN subquery, top 100 |  |
-| `q03` | Shipping Priority: 3-table join with date filters, group by and top 10 by revenue |  |
-| `q04` | Order Priority Checking: EXISTS semi-join from orders to lineitem with a date range |  |
-| `q05` | Local Supplier Volume: 6-table join (customer, orders, lineitem, supplier, nation, region) |  |
-| `q06` | Forecasting Revenue Change: selective filter scan of lineitem (date, discount, quantity ranges) |  |
-| `q07` | Volume Shipping: 6-table join with two nation aliases and an OR condition |  |
-| `q08` | National Market Share: 8-table join with a CASE inside an aggregation |  |
-| `q09` | Product Type Profit Measure: 6-table join with LIKE on part name, group by year and nation |  |
-| `q10` | Returned Item Reporting: 4-table join with group by on many columns, top 20 |  |
-| `q11` | Important Stock Identification: group by with HAVING against a scalar subquery (fraction depends on SF) |  |
-| `q12` | Shipping Modes and Order Priority: join with IN list and date ranges, CASE aggregates |  |
-| `q13` | Customer Distribution: LEFT OUTER JOIN with NOT LIKE, aggregation over an aggregation |  |
-| `q14` | Promotion Effect: join with a one-month filter and a conditional SUM ratio |  |
-| `q15` | Top Supplier: CTE (view) with aggregation and a MAX scalar subquery | Trino does not support a column list in CREATE VIEW ("create view revenue0 (supplier_no, total_revenue) as"). Uses a common table expression with the same definition as the revenue0 view, the form used by Trino's own benchmark query (testing/trino-benchmark-queries/src/main/resources/sql/trino/tpch/q15.sql). |
-| `q16` | Parts/Supplier Relationship: NOT IN subquery, IN list, COUNT DISTINCT |  |
-| `q17` | Small-Quantity-Order Revenue: correlated AVG subquery per part |  |
-| `q18` | Large Volume Customer: IN subquery with group by and HAVING over lineitem, top 100 |  |
-| `q19` | Discounted Revenue: join with three OR-ed groups of predicates |  |
-| `q20` | Potential Part Promotion: nested IN subqueries with a correlated SUM |  |
-| `q21` | Suppliers Who Kept Orders Waiting: EXISTS and NOT EXISTS on lineitem (semi and anti joins) |  |
-| `q22` | Global Sales Opportunity: SUBSTRING IN list, scalar AVG subquery and NOT EXISTS |  |
+| query | what it does | tags | Trino override |
+|---|---|---|---|
+| `q01` | Pricing Summary Report: scan of almost all of lineitem with a date filter and 8 aggregates over 4 groups | aggregation group-by filter |  |
+| `q02` | Minimum Cost Supplier: 5-table join with a correlated MIN subquery, top 100 | aggregation filter top-n join subquery string-match |  |
+| `q03` | Shipping Priority: 3-table join with date filters, group by and top 10 by revenue | aggregation group-by filter top-n join |  |
+| `q04` | Order Priority Checking: EXISTS semi-join from orders to lineitem with a date range | aggregation group-by filter semi-join |  |
+| `q05` | Local Supplier Volume: 6-table join (customer, orders, lineitem, supplier, nation, region) | aggregation group-by filter join |  |
+| `q06` | Forecasting Revenue Change: selective filter scan of lineitem (date, discount, quantity ranges) | aggregation filter |  |
+| `q07` | Volume Shipping: 6-table join with two nation aliases and an OR condition | aggregation group-by filter join |  |
+| `q08` | National Market Share: 8-table join with a CASE inside an aggregation | aggregation group-by filter join |  |
+| `q09` | Product Type Profit Measure: 6-table join with LIKE on part name, group by year and nation | aggregation group-by filter join string-match |  |
+| `q10` | Returned Item Reporting: 4-table join with group by on many columns, top 20 | aggregation group-by filter top-n join |  |
+| `q11` | Important Stock Identification: group by with HAVING against a scalar subquery (fraction depends on SF) | aggregation group-by filter join subquery |  |
+| `q12` | Shipping Modes and Order Priority: join with IN list and date ranges, CASE aggregates | aggregation group-by filter join |  |
+| `q13` | Customer Distribution: LEFT OUTER JOIN with NOT LIKE, aggregation over an aggregation | aggregation group-by join outer-join string-match |  |
+| `q14` | Promotion Effect: join with a one-month filter and a conditional SUM ratio | aggregation filter join string-match |  |
+| `q15` | Top Supplier: CTE (view) with aggregation and a MAX scalar subquery | aggregation group-by filter join subquery | Trino does not support a column list in CREATE VIEW ("create view revenue0 (supplier_no, total_revenue) as"). Uses a common table expression with the same definition as the revenue0 view, the form used by Trino's own benchmark query (testing/trino-benchmark-queries/src/main/resources/sql/trino/tpch/q15.sql). |
+| `q16` | Parts/Supplier Relationship: NOT IN subquery, IN list, COUNT DISTINCT | aggregation group-by distinct filter join anti-join string-match |  |
+| `q17` | Small-Quantity-Order Revenue: correlated AVG subquery per part | aggregation filter join subquery |  |
+| `q18` | Large Volume Customer: IN subquery with group by and HAVING over lineitem, top 100 | aggregation group-by filter top-n join semi-join |  |
+| `q19` | Discounted Revenue: join with three OR-ed groups of predicates | aggregation filter join |  |
+| `q20` | Potential Part Promotion: nested IN subqueries with a correlated SUM | aggregation filter join semi-join subquery string-match |  |
+| `q21` | Suppliers Who Kept Orders Waiting: EXISTS and NOT EXISTS on lineitem (semi and anti joins) | aggregation group-by filter top-n join semi-join anti-join |  |
+| `q22` | Global Sales Opportunity: SUBSTRING IN list, scalar AVG subquery and NOT EXISTS | aggregation group-by filter anti-join subquery |  |
 
 ## TPC-DS (derived)
 
@@ -86,107 +119,107 @@ checked against the kit's answer sets (except Q85 and Q93, see the benchmark def
 
 ### Queries
 
-| query | what it does | Trino override |
-|---|---|---|
-| `q01` | Find customers who have returned items more than 20% more often than the average customer returns for a store in a given state for a given year. |  |
-| `q02` | Report the ratios of weekly web and catalog sales increases from one year to the next year for each week. |  |
-| `q03` | Report the total extended sales price per item brand of a specific manufacturer for all sales in a specific month of the year. |  |
-| `q04` | Find customers who spend more money via catalog than in stores. |  |
-| `q05` | Report sales, profit, return amount, and net loss in the store, catalog, and web channels for a 14-day window. |  |
-| `q06` | List all the states with at least 10 customers who during a given month bought items with the price tag at least 20% higher than the average price of items … |  |
-| `q07` | Compute the average quantity, list price, discount, and sales price for promotional items sold in stores where the promotion is not offered by mail or a special event. |  |
-| `q08` | Compute the net profit of stores located in 400 Metropolitan areas with more than 10 preferred customers. |  |
-| `q09` | Categorize store sales transactions into 5 buckets according to the number of items sold. |  |
-| `q10` | Count the customers with the same gender, marital status, education status, purchase estimate, credit rating, dependent count, employed dependent count and college dependent count who live in certain counties and … |  |
-| `q11` | Find customers whose increase in spending was large over the web than in stores this year compared to last year. |  |
-| `q12` | Compute the revenue ratios across item classes: For each item in a list of given categories, during a 30 day time period, sold through the web channel compute the ratio … |  |
-| `q13` | Calculate the average sales quantity, average sales price, average wholesale cost, total wholesale cost for store sales of different customer types (e.g., based on marital status, education status) including their … |  |
-| `q14` | This query contains multiple iterations: Iteration 1: First identify items in the same brand, class and category that are sold in all three sales channels in two consecutive years. |  |
-| `q15` | Report the total catalog sales for customers in selected geographical regions or who made large purchases for a given year and quarter. |  |
-| `q16` | Report number of orders, total shipping costs and profits from catalog sales of particular counties and states for a given 60 day period for non-returned sales filled from an alternate … | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
-| `q17` | Analyze, for each state, all items that were sold in stores in a particular quarter and returned in the next three quarters and then re-purchased by the customer through the … |  |
-| `q18` | Compute, for each county, the average quantity, list price, coupon amount, sales price, net profit, age, and number of dependents for all items purchased through catalog sales in a given … |  |
-| `q19` | Select the top revenue generating products bought by out of zip code customers for a given year, month and manager. |  |
-| `q20` | Compute the total revenue and the ratio of total revenue to revenue by item class for specified item categories and time periods. |  |
-| `q21` | For all items whose price was changed on a given date, compute the percentage change in inventory between the 30-day period BEFORE the price change and the 30-day period AFTER … | integer / integer truncates in Trino, while the TPC-DS answers assume exact division; the dividend is cast to decimal, as in Trino's own benchmark query. |
-| `q22` | For each product name, brand, class, category, calculate the average quantity on hand. |  |
-| `q23` | This query contains multiple, related iterations: Find frequently sold items that were sold more than 4 times on any day during four consecutive years through the store sales channel. |  |
-| `q24` | This query contains multiple, related iterations: Iteration 1: Calculate the total specified monetary value of items in a specific color for store sales transactions by customer name and store, in … |  |
-| `q25` | Get all items that were • sold in stores in a particular month and year and • returned and re-purchased by the customer through the catalog channel in the same … |  |
-| `q26` | Computes the average quantity, list price, discount, sales price for promotional items sold through the catalog channel where the promotion was not offered by mail or in an event for … |  |
-| `q27` | For all items sold in stores located in six states during a given year, find the average quantity, average list price, average list sales price, average coupon amount for a … |  |
-| `q28` | Calculate the average list price, number of non empty (null) list prices and number of distinct list prices of six different sales buckets of the store sales channel. |  |
-| `q29` | Get all items that were sold in stores in a specific month and year and which were returned in the next six months of the same year and re-purchased by … |  |
-| `q30` | Find customers and their detailed customer data who have returned items, which they bought on the web, for an amount that is 20% higher than the average amount a customer … |  |
-| `q31` | List counties where the percentage growth in web sales is consistently higher compared to the percentage growth in store sales in the first three consecutive quarters for a given year. |  |
-| `q32` | Compute the total discounted amount for a particular manufacturer in a particular 90 day period for catalog sales whose discounts exceeded the average discount by at least 30%. | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
-| `q33` | What is the monthly sales figure based on extended price for a specific month in a specific year, for manufacturers in a specific category in a given time zone. |  |
-| `q34` | Display all customers with specific buy potentials and whose dependent count to vehicle count ratio is larger than 1.2, who in three consecutive years made purchases with between 15 and … | integer / integer truncates in Trino, while the TPC-DS answers assume exact division; the dividend is cast to decimal, as in Trino's own benchmark query. |
-| `q35` | For the groups of customers living in the same state, having the same gender and marital status who have purchased from stores and from either the catalog or the web … |  |
-| `q36` | Compute store sales gross profit margin ranking for items in a given year for a given list of states.\ |  |
-| `q37` | List all items and current prices sold through the catalog channel from certain manufacturers in a given $30 price range and consistently had a quantity between 100 and 500 on … |  |
-| `q38` | Display count of customers with purchases from all 3 channels in a given year. |  |
-| `q39` | This query contains multiple, related iterations: Iteration 1: Calculate the coefficient of variation and mean of every item and warehouse of two consecutive months Iteration 2: Find items that had … |  |
-| `q40` | Compute the impact of an item price change on the sales by computing the total sales for items in a 30 day period before and after the price change. |  |
-| `q41` | How many items do we carry with specific combinations of color, units, size and category. |  |
-| `q42` | For each item and a specific year and month calculate the sum of the extended sales price of store transactions. |  |
-| `q43` | Report the sum of all sales from Sunday to Saturday for stores in a given data range by stores. |  |
-| `q44` | List the best and worst performing products measured by net profit. |  |
-| `q45` | Report the total web sales for customers in specific zip codes, cities, counties or states, or specific items for a given year and quarter. |  |
-| `q46` | Compute the per-customer coupon amount and net profit of all "out of town" customers buying from stores located in 5 cities on weekends in three consecutive years. |  |
-| `q47` | Find the item brands and categories for each store and company, the monthly sales figures for a specified year, where the monthly sales figure deviated more than 10% of the … | ORDER BY references v1.s_store_name outside the CTE where v1 is in scope; the equivalent output column s_store_name of v2 is used. |
-| `q48` | Calculate the total sales by different types of customers (e.g., based on marital status, education status), sales price and different combinations of state and sales profit. |  |
-| `q49` | Report the worst return ratios (sales to returns) of all items for each channel by quantity and currency sorted by ratio. |  |
-| `q50` | For each store count the number of items in a specified month that were returned after 30, 60, 90, 120 and more than 120 days from the day of purchase. |  |
-| `q51` | Compute the count of store sales resulting from promotions, the count of all store sales and their ratio for specific categories in a particular time zone and for a given … |  |
-| `q52` | Report the total of extended sales price for all items of a specific brand in a specific year and month. |  |
-| `q53` | Find the ID, quarterly sales and yearly sales of those manufacturers who produce items with specific characteristics and whose average monthly sales are larger than 10% of their monthly sales. |  |
-| `q54` | Find all customers who purchased items of a given category and class on the web or through catalog in a given month and year that was followed by an in-store … |  |
-| `q55` | For a given year, month and store manager calculate the total store sales of any combination all brands. |  |
-| `q56` | Compute the monthly sales amount for a specific month in a specific year, for items with three specific colors across all sales channels. |  |
-| `q57` | Find the item brands and categories for each call center and their monthly sales figures for a specified year, where the monthly sales figure deviated more than 10% of the … | ORDER BY references v1.cc_name outside the CTE where v1 is in scope; the equivalent output column cc_name of v2 is used. |
-| `q58` | Retrieve the items generating the highest revenue and which had a revenue that was approximately equivalent across all of store, catalog and web within the week ending a given date. | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
-| `q59` | Report the increase of weekly store sales from one year to the next year for each store and day of the week. |  |
-| `q60` | What is the monthly sales amount for a specific month in a specific year, for items in a specific category, purchased by customers residing in a specific time zone. |  |
-| `q61` | Find the ratio of items sold with and without promotions in a given month and year. |  |
-| `q62` | For web sales, create a report showing the counts of orders shipped within 30 days, from 31 to 60 days, from 61 to 90 days, from 91 to 120 days … |  |
-| `q63` | For a given year calculate the monthly sales of items of specific categories, classes and brands that were sold in stores and group the results by store manager. |  |
-| `q64` | Find those stores that sold more cross-sales items from one year to another. |  |
-| `q65` | In a given period, for each store, report the list of items with revenue less than 10% the average revenue for all the items in that store. |  |
-| `q66` | Compute web and catalog sales and profits by warehouse. |  |
-| `q67` | Find top stores for each category based on store sales in a specific year. |  |
-| `q68` | Compute the per customer extended sales price, extended list price and extended tax for "out of town" shoppers buying from stores located in two cities in the first two days … |  |
-| `q69` | Count the customers with the same gender, marital status, education status, education status, purchase estimate and credit rating who live in certain states and who have purchased from stores but … |  |
-| `q70` | Compute store sales net profit ranking by state and county for a given year and determine the five most profitable states. |  |
-| `q71` | Select the top revenue generating products, sold during breakfast or dinner time for one month managed by a given manager across all three sales channels. |  |
-| `q72` | For each item, warehouse and week combination count the number of sales with and without promotion. | date + integer is not defined in Trino; written as date + interval 'N' day. |
-| `q73` | Count the number of customers with specific buy potentials and whose dependent count to vehicle count ratio is larger than 1 and who in three consecutive years bought in stores … | integer / integer truncates in Trino, while the TPC-DS answers assume exact division; the dividend is cast to decimal, as in Trino's own benchmark query. |
-| `q74` | Display customers with both store and web sales in consecutive years for whom the increase in web sales exceeds the increase in store sales for a specified year. |  |
-| `q75` | For two consecutive years track the sales of items by brand, class and category. |  |
-| `q76` | Computes the average quantity, list price, discount, sales price for promotional items sold through the web channel where the promotion is not offered by mail or in an event for … |  |
-| `q77` | Report the total sales, returns and profit for all three sales channels for a given 30 day period. |  |
-| `q78` | Report the top customer / item combinations having the highest ratio of store channel sales to all other channel sales (minimum 2 to 1 ratio), for combinations with at least … | integer / integer truncates in Trino, while the TPC-DS answers assume exact division; the dividend is cast to decimal, as in Trino's own benchmark query. |
-| `q79` | Compute the per customer coupon amount and net profit of Monday shoppers. |  |
-| `q80` | Report extended sales, extended net profit and returns in the store, catalog, and web channels for a 30 day window for items with prices larger than $50 not promoted on … |  |
-| `q81` | Find customers and their detailed customer data who have returned items bought from the catalog more than 20 percent the average customer returns for customers in a given state in … |  |
-| `q82` | Find customers who tend to spend more money (net-paid) on-line than in stores. |  |
-| `q83` | Retrieve the items with the highest number of returns where the number of returns was approximately equivalent across all store, catalog and web channels (within a tolerance of +/- 10%), … | string literals compared with a date column are wrapped in cast(... as date) (no implicit varchar-to-date coercion in Trino); integer / integer truncates in Trino, while the TPC-DS answers assume exact division; the dividend is cast to decimal, as in Trino's own benchmark query. |
-| `q84` | List all customers living in a specified city, with an income between 2 values. |  |
-| `q85` | For all web return reason calculate the average sales, average refunded cash and average return fee by different combinations of customer and sales types (e.g., based on marital status, education … |  |
-| `q86` | Rollup the web sales for a given year by category and class, and rank the sales among peers within the parent, for each group compute sum of sales, location with … |  |
-| `q87` | Count how many customers have ordered on the same day items on the web and the catalog and on the same day have bought items in a store. |  |
-| `q88` | How many items do we sell between pacific times of a day in certain stores to customers with one dependent count and 2 or less vehicles registered or 2 dependents … |  |
-| `q89` | Within a year list all month and combination of item categories, classes and brands that have had monthly sales larger than 0.1 percent of the total yearly sales. |  |
-| `q90` | What is the ratio between the number of items sold over the internet in the morning (8 to 9am) to the number of items sold in the evening (7 to … |  |
-| `q91` | Display total returns of catalog sales by call center and manager in a particular month for male customers of unknown education or female customers with advanced degrees with a specified … |  |
-| `q92` | Compute the total discount on web sales of items from a given manufacturer over a particular 90 day period for sales whose discount exceeded 30% over the average discount of … | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
-| `q93` | For a given merchandise return reason, report on customers’ total cost of purchases minus the cost of returned items. |  |
-| `q94` | Produce a count of web sales and total shipping cost and net profit in a given 60 day period to customers in a given state from a named web site … | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
-| `q95` | Produce a count of web sales and total shipping cost and net profit in a given 60 day period to customers in a given state from a named web site … | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
-| `q96` | Compute a count of sales from a named store to customers with a given number of dependents made in a specified half hour period of the day. |  |
-| `q97` | Generate counts of promotional sales and total sales, and their ratio from the web channel for a particular item category and month to customers in a given time zone. |  |
-| `q98` | Report on items sold in a given 30 day period, belonging to the specified category. |  |
-| `q99` | For catalog sales, create a report showing the counts of orders shipped within 30 days, from 31 to 60 days, from 61 to 90 days, from 91 to 120 days … |  |
+| query | what it does | tags | Trino override |
+|---|---|---|---|
+| `q01` | Find customers who have returned items more than 20% more often than the average customer returns for a store in a given state for a given year. | aggregation group-by filter top-n join subquery cte cte-reuse |  |
+| `q02` | Report the ratios of weekly web and catalog sales increases from one year to the next year for each week. | aggregation group-by filter join cte cte-reuse set-operation |  |
+| `q03` | Report the total extended sales price per item brand of a specific manufacturer for all sales in a specific month of the year. | aggregation group-by filter top-n join |  |
+| `q04` | Find customers who spend more money via catalog than in stores. | aggregation group-by filter top-n join many-joins cte cte-reuse set-operation |  |
+| `q05` | Report sales, profit, return amount, and net loss in the store, catalog, and web channels for a 14-day window. | aggregation group-by grouping-sets filter top-n join outer-join cte set-operation |  |
+| `q06` | List all the states with at least 10 customers who during a given month bought items with the price tag at least 20% higher than the average price of items … | aggregation group-by distinct filter top-n join subquery |  |
+| `q07` | Compute the average quantity, list price, discount, and sales price for promotional items sold in stores where the promotion is not offered by mail or a special event. | aggregation group-by filter top-n join |  |
+| `q08` | Compute the net profit of stores located in 400 Metropolitan areas with more than 10 preferred customers. | aggregation group-by filter top-n join set-operation |  |
+| `q09` | Categorize store sales transactions into 5 buckets according to the number of items sold. | aggregation filter subquery |  |
+| `q10` | Count the customers with the same gender, marital status, education status, purchase estimate, credit rating, dependent count, employed dependent count and college dependent count who live in certain counties and … | aggregation group-by filter top-n join semi-join |  |
+| `q11` | Find customers whose increase in spending was large over the web than in stores this year compared to last year. | aggregation group-by filter top-n join cte cte-reuse set-operation |  |
+| `q12` | Compute the revenue ratios across item classes: For each item in a list of given categories, during a 30 day time period, sold through the web channel compute the ratio … | aggregation group-by window filter top-n join |  |
+| `q13` | Calculate the average sales quantity, average sales price, average wholesale cost, total wholesale cost for store sales of different customer types (e.g., based on marital status, education status) including their … | aggregation filter join |  |
+| `q14` | This query contains multiple iterations: Iteration 1: First identify items in the same brand, class and category that are sold in all three sales channels in two consecutive years. | aggregation group-by grouping-sets filter top-n join many-joins semi-join subquery cte cte-reuse set-operation |  |
+| `q15` | Report the total catalog sales for customers in selected geographical regions or who made large purchases for a given year and quarter. | aggregation group-by filter top-n join |  |
+| `q16` | Report number of orders, total shipping costs and profits from catalog sales of particular counties and states for a given 60 day period for non-returned sales filled from an alternate … | aggregation distinct filter top-n join semi-join anti-join | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
+| `q17` | Analyze, for each state, all items that were sold in stores in a particular quarter and returned in the next three quarters and then re-purchased by the customer through the … | aggregation group-by filter top-n join |  |
+| `q18` | Compute, for each county, the average quantity, list price, coupon amount, sales price, net profit, age, and number of dependents for all items purchased through catalog sales in a given … | aggregation group-by grouping-sets filter top-n join |  |
+| `q19` | Select the top revenue generating products bought by out of zip code customers for a given year, month and manager. | aggregation group-by filter top-n join |  |
+| `q20` | Compute the total revenue and the ratio of total revenue to revenue by item class for specified item categories and time periods. | aggregation group-by window filter top-n join |  |
+| `q21` | For all items whose price was changed on a given date, compute the percentage change in inventory between the 30-day period BEFORE the price change and the 30-day period AFTER … | aggregation group-by filter top-n join | integer / integer truncates in Trino, while the TPC-DS answers assume exact division; the dividend is cast to decimal, as in Trino's own benchmark query. |
+| `q22` | For each product name, brand, class, category, calculate the average quantity on hand. | aggregation group-by grouping-sets filter top-n join |  |
+| `q23` | This query contains multiple, related iterations: Find frequently sold items that were sold more than 4 times on any day during four consecutive years through the store sales channel. | aggregation group-by filter top-n join many-joins semi-join subquery cte cte-reuse set-operation |  |
+| `q24` | This query contains multiple, related iterations: Iteration 1: Calculate the total specified monetary value of items in a specific color for store sales transactions by customer name and store, in … | aggregation group-by filter join subquery cte cte-reuse |  |
+| `q25` | Get all items that were • sold in stores in a particular month and year and • returned and re-purchased by the customer through the catalog channel in the same … | aggregation group-by filter top-n join |  |
+| `q26` | Computes the average quantity, list price, discount, sales price for promotional items sold through the catalog channel where the promotion was not offered by mail or in an event for … | aggregation group-by filter top-n join |  |
+| `q27` | For all items sold in stores located in six states during a given year, find the average quantity, average list price, average list sales price, average coupon amount for a … | aggregation group-by grouping-sets filter top-n join |  |
+| `q28` | Calculate the average list price, number of non empty (null) list prices and number of distinct list prices of six different sales buckets of the store sales channel. | aggregation distinct filter join |  |
+| `q29` | Get all items that were sold in stores in a specific month and year and which were returned in the next six months of the same year and re-purchased by … | aggregation group-by filter top-n join |  |
+| `q30` | Find customers and their detailed customer data who have returned items, which they bought on the web, for an amount that is 20% higher than the average amount a customer … | aggregation group-by filter top-n join subquery cte cte-reuse |  |
+| `q31` | List counties where the percentage growth in web sales is consistently higher compared to the percentage growth in store sales in the first three consecutive quarters for a given year. | aggregation group-by filter join many-joins cte cte-reuse |  |
+| `q32` | Compute the total discounted amount for a particular manufacturer in a particular 90 day period for catalog sales whose discounts exceeded the average discount by at least 30%. | aggregation filter join subquery | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
+| `q33` | What is the monthly sales figure based on extended price for a specific month in a specific year, for manufacturers in a specific category in a given time zone. | aggregation group-by filter top-n join many-joins semi-join cte set-operation |  |
+| `q34` | Display all customers with specific buy potentials and whose dependent count to vehicle count ratio is larger than 1.2, who in three consecutive years made purchases with between 15 and … | aggregation group-by filter join | integer / integer truncates in Trino, while the TPC-DS answers assume exact division; the dividend is cast to decimal, as in Trino's own benchmark query. |
+| `q35` | For the groups of customers living in the same state, having the same gender and marital status who have purchased from stores and from either the catalog or the web … | aggregation group-by filter top-n join semi-join |  |
+| `q36` | Compute store sales gross profit margin ranking for items in a given year for a given list of states.\ | aggregation group-by grouping-sets window filter top-n join |  |
+| `q37` | List all items and current prices sold through the catalog channel from certain manufacturers in a given $30 price range and consistently had a quantity between 100 and 500 on … | group-by filter top-n join |  |
+| `q38` | Display count of customers with purchases from all 3 channels in a given year. | aggregation distinct filter join set-operation |  |
+| `q39` | This query contains multiple, related iterations: Iteration 1: Calculate the coefficient of variation and mean of every item and warehouse of two consecutive months Iteration 2: Find items that had … | aggregation group-by filter join cte cte-reuse |  |
+| `q40` | Compute the impact of an item price change on the sales by computing the total sales for items in a 30 day period before and after the price change. | aggregation group-by filter top-n join outer-join |  |
+| `q41` | How many items do we carry with specific combinations of color, units, size and category. | aggregation distinct filter top-n subquery |  |
+| `q42` | For each item and a specific year and month calculate the sum of the extended sales price of store transactions. | aggregation group-by filter top-n join |  |
+| `q43` | Report the sum of all sales from Sunday to Saturday for stores in a given data range by stores. | aggregation group-by filter top-n join |  |
+| `q44` | List the best and worst performing products measured by net profit. | aggregation group-by window filter top-n join subquery |  |
+| `q45` | Report the total web sales for customers in specific zip codes, cities, counties or states, or specific items for a given year and quarter. | aggregation group-by filter top-n join semi-join |  |
+| `q46` | Compute the per-customer coupon amount and net profit of all "out of town" customers buying from stores located in 5 cities on weekends in three consecutive years. | aggregation group-by filter top-n join |  |
+| `q47` | Find the item brands and categories for each store and company, the monthly sales figures for a specified year, where the monthly sales figure deviated more than 10% of the … | aggregation group-by window filter top-n join cte cte-reuse | ORDER BY references v1.s_store_name outside the CTE where v1 is in scope; the equivalent output column s_store_name of v2 is used. |
+| `q48` | Calculate the total sales by different types of customers (e.g., based on marital status, education status), sales price and different combinations of state and sales profit. | aggregation filter join |  |
+| `q49` | Report the worst return ratios (sales to returns) of all items for each channel by quantity and currency sorted by ratio. | aggregation group-by window filter top-n join outer-join set-operation |  |
+| `q50` | For each store count the number of items in a specified month that were returned after 30, 60, 90, 120 and more than 120 days from the day of purchase. | aggregation group-by filter top-n join |  |
+| `q51` | Compute the count of store sales resulting from promotions, the count of all store sales and their ratio for specific categories in a particular time zone and for a given … | aggregation group-by window filter top-n join outer-join cte |  |
+| `q52` | Report the total of extended sales price for all items of a specific brand in a specific year and month. | aggregation group-by filter top-n join |  |
+| `q53` | Find the ID, quarterly sales and yearly sales of those manufacturers who produce items with specific characteristics and whose average monthly sales are larger than 10% of their monthly sales. | aggregation group-by window filter top-n join |  |
+| `q54` | Find all customers who purchased items of a given category and class on the web or through catalog in a given month and year that was followed by an in-store … | aggregation group-by distinct filter top-n join subquery cte set-operation |  |
+| `q55` | For a given year, month and store manager calculate the total store sales of any combination all brands. | aggregation group-by filter top-n join |  |
+| `q56` | Compute the monthly sales amount for a specific month in a specific year, for items with three specific colors across all sales channels. | aggregation group-by filter top-n join many-joins semi-join cte set-operation |  |
+| `q57` | Find the item brands and categories for each call center and their monthly sales figures for a specified year, where the monthly sales figure deviated more than 10% of the … | aggregation group-by window filter top-n join cte cte-reuse | ORDER BY references v1.cc_name outside the CTE where v1 is in scope; the equivalent output column cc_name of v2 is used. |
+| `q58` | Retrieve the items generating the highest revenue and which had a revenue that was approximately equivalent across all of store, catalog and web within the week ending a given date. | aggregation group-by filter top-n join many-joins semi-join subquery cte | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
+| `q59` | Report the increase of weekly store sales from one year to the next year for each store and day of the week. | aggregation group-by filter top-n join cte cte-reuse |  |
+| `q60` | What is the monthly sales amount for a specific month in a specific year, for items in a specific category, purchased by customers residing in a specific time zone. | aggregation group-by filter top-n join many-joins semi-join cte set-operation |  |
+| `q61` | Find the ratio of items sold with and without promotions in a given month and year. | aggregation filter top-n join many-joins |  |
+| `q62` | For web sales, create a report showing the counts of orders shipped within 30 days, from 31 to 60 days, from 61 to 90 days, from 91 to 120 days … | aggregation group-by filter top-n join |  |
+| `q63` | For a given year calculate the monthly sales of items of specific categories, classes and brands that were sold in stores and group the results by store manager. | aggregation group-by window filter top-n join |  |
+| `q64` | Find those stores that sold more cross-sales items from one year to another. | aggregation group-by filter join many-joins cte cte-reuse |  |
+| `q65` | In a given period, for each store, report the list of items with revenue less than 10% the average revenue for all the items in that store. | aggregation group-by filter top-n join |  |
+| `q66` | Compute web and catalog sales and profits by warehouse. | aggregation group-by filter top-n join many-joins set-operation |  |
+| `q67` | Find top stores for each category based on store sales in a specific year. | aggregation group-by grouping-sets window filter top-n join |  |
+| `q68` | Compute the per customer extended sales price, extended list price and extended tax for "out of town" shoppers buying from stores located in two cities in the first two days … | aggregation group-by filter top-n join |  |
+| `q69` | Count the customers with the same gender, marital status, education status, education status, purchase estimate and credit rating who live in certain states and who have purchased from stores but … | aggregation group-by filter top-n join semi-join anti-join |  |
+| `q70` | Compute store sales net profit ranking by state and county for a given year and determine the five most profitable states. | aggregation group-by grouping-sets window filter top-n join semi-join |  |
+| `q71` | Select the top revenue generating products, sold during breakfast or dinner time for one month managed by a given manager across all three sales channels. | aggregation group-by filter join set-operation |  |
+| `q72` | For each item, warehouse and week combination count the number of sales with and without promotion. | aggregation group-by filter top-n join many-joins outer-join | date + integer is not defined in Trino; written as date + interval 'N' day. |
+| `q73` | Count the number of customers with specific buy potentials and whose dependent count to vehicle count ratio is larger than 1 and who in three consecutive years bought in stores … | aggregation group-by filter join | integer / integer truncates in Trino, while the TPC-DS answers assume exact division; the dividend is cast to decimal, as in Trino's own benchmark query. |
+| `q74` | Display customers with both store and web sales in consecutive years for whom the increase in web sales exceeds the increase in store sales for a specified year. | aggregation group-by filter top-n join cte cte-reuse set-operation |  |
+| `q75` | For two consecutive years track the sales of items by brand, class and category. | aggregation group-by filter top-n join many-joins outer-join cte cte-reuse set-operation |  |
+| `q76` | Computes the average quantity, list price, discount, sales price for promotional items sold through the web channel where the promotion is not offered by mail or in an event for … | aggregation group-by filter top-n join set-operation |  |
+| `q77` | Report the total sales, returns and profit for all three sales channels for a given 30 day period. | aggregation group-by grouping-sets filter top-n join many-joins outer-join cte set-operation |  |
+| `q78` | Report the top customer / item combinations having the highest ratio of store channel sales to all other channel sales (minimum 2 to 1 ratio), for combinations with at least … | aggregation group-by filter top-n join many-joins outer-join cte | integer / integer truncates in Trino, while the TPC-DS answers assume exact division; the dividend is cast to decimal, as in Trino's own benchmark query. |
+| `q79` | Compute the per customer coupon amount and net profit of Monday shoppers. | aggregation group-by filter top-n join |  |
+| `q80` | Report extended sales, extended net profit and returns in the store, catalog, and web channels for a 30 day window for items with prices larger than $50 not promoted on … | aggregation group-by grouping-sets filter top-n join many-joins outer-join cte set-operation |  |
+| `q81` | Find customers and their detailed customer data who have returned items bought from the catalog more than 20 percent the average customer returns for customers in a given state in … | aggregation group-by filter top-n join subquery cte cte-reuse |  |
+| `q82` | Find customers who tend to spend more money (net-paid) on-line than in stores. | group-by filter top-n join |  |
+| `q83` | Retrieve the items with the highest number of returns where the number of returns was approximately equivalent across all store, catalog and web channels (within a tolerance of +/- 10%), … | aggregation group-by filter top-n join many-joins semi-join cte | string literals compared with a date column are wrapped in cast(... as date) (no implicit varchar-to-date coercion in Trino); integer / integer truncates in Trino, while the TPC-DS answers assume exact division; the dividend is cast to decimal, as in Trino's own benchmark query. |
+| `q84` | List all customers living in a specified city, with an income between 2 values. | filter top-n join |  |
+| `q85` | For all web return reason calculate the average sales, average refunded cash and average return fee by different combinations of customer and sales types (e.g., based on marital status, education … | aggregation group-by filter top-n join |  |
+| `q86` | Rollup the web sales for a given year by category and class, and rank the sales among peers within the parent, for each group compute sum of sales, location with … | aggregation group-by grouping-sets window filter top-n join |  |
+| `q87` | Count how many customers have ordered on the same day items on the web and the catalog and on the same day have bought items in a store. | aggregation distinct filter join set-operation |  |
+| `q88` | How many items do we sell between pacific times of a day in certain stores to customers with one dependent count and 2 or less vehicles registered or 2 dependents … | aggregation filter join many-joins |  |
+| `q89` | Within a year list all month and combination of item categories, classes and brands that have had monthly sales larger than 0.1 percent of the total yearly sales. | aggregation group-by window filter top-n join |  |
+| `q90` | What is the ratio between the number of items sold over the internet in the morning (8 to 9am) to the number of items sold in the evening (7 to … | aggregation filter top-n join |  |
+| `q91` | Display total returns of catalog sales by call center and manager in a particular month for male customers of unknown education or female customers with advanced degrees with a specified … | aggregation group-by filter join string-match |  |
+| `q92` | Compute the total discount on web sales of items from a given manufacturer over a particular 90 day period for sales whose discount exceeded 30% over the average discount of … | aggregation filter top-n join subquery | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
+| `q93` | For a given merchandise return reason, report on customers’ total cost of purchases minus the cost of returned items. | aggregation group-by filter top-n join outer-join |  |
+| `q94` | Produce a count of web sales and total shipping cost and net profit in a given 60 day period to customers in a given state from a named web site … | aggregation distinct filter top-n join semi-join anti-join | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
+| `q95` | Produce a count of web sales and total shipping cost and net profit in a given 60 day period to customers in a given state from a named web site … | aggregation distinct filter top-n join semi-join cte cte-reuse | string literal compared with a date column; Trino has no implicit varchar-to-date coercion, so the literal is wrapped in cast(... as date). |
+| `q96` | Compute a count of sales from a named store to customers with a given number of dependents made in a specified half hour period of the day. | aggregation filter top-n join |  |
+| `q97` | Generate counts of promotional sales and total sales, and their ratio from the web channel for a particular item category and month to customers in a given time zone. | aggregation group-by filter join outer-join cte |  |
+| `q98` | Report on items sold in a given 30 day period, belonging to the specified category. | aggregation group-by window filter join |  |
+| `q99` | For catalog sales, create a report showing the counts of orders shipped within 30 days, from 31 to 60 days, from 61 to 90 days, from 91 to 120 days … | aggregation group-by filter top-n join |  |
 
 ## ClickBench (derived)
 
@@ -218,51 +251,170 @@ configurations only.
 
 ### Queries
 
-| query | what it does | Trino override |
+| query | what it does | tags | Trino override |
+|---|---|---|---|
+| `q00` | COUNT(*) of the whole table | aggregation |  |
+| `q01` | COUNT(*) with a filter on a small integer column | aggregation filter |  |
+| `q02` | SUM, COUNT and AVG over two columns | aggregation |  |
+| `q03` | AVG of a 64-bit column | aggregation |  |
+| `q04` | COUNT DISTINCT on a high-cardinality integer (UserID) | aggregation distinct |  |
+| `q05` | COUNT DISTINCT on a string column (SearchPhrase) | aggregation distinct |  |
+| `q06` | MIN and MAX of a date column | aggregation |  |
+| `q07` | filtered group-by on a low-cardinality column, ordered by count | aggregation group-by filter |  |
+| `q08` | group-by with COUNT DISTINCT, top 10 | aggregation group-by distinct top-n |  |
+| `q09` | group-by with several aggregates and COUNT DISTINCT, top 10 | aggregation group-by distinct top-n |  |
+| `q10` | string filter, group-by on a string with COUNT DISTINCT | aggregation group-by distinct filter top-n |  |
+| `q11` | group-by on two keys with COUNT DISTINCT | aggregation group-by distinct filter top-n |  |
+| `q12` | group-by on a string column, top 10 by count | aggregation group-by filter top-n |  |
+| `q13` | group-by on a string column with COUNT DISTINCT, top 10 | aggregation group-by distinct filter top-n |  |
+| `q14` | group-by on an integer and a string, top 10 | aggregation group-by filter top-n |  |
+| `q15` | high-cardinality group-by on UserID, top 10 | aggregation group-by top-n |  |
+| `q16` | high-cardinality group-by on UserID and SearchPhrase, ordered | aggregation group-by top-n |  |
+| `q17` | high-cardinality group-by on UserID and SearchPhrase, LIMIT without ORDER BY | aggregation group-by |  |
+| `q18` | group-by on UserID, minute of EventTime and SearchPhrase | aggregation group-by top-n |  |
+| `q19` | point lookup: UserID = constant | filter point-lookup |  |
+| `q20` | COUNT with URL LIKE '%google%' (string search over a wide column) | aggregation filter string-match |  |
+| `q21` | LIKE filter, group-by with MIN of a string | aggregation group-by filter top-n string-match |  |
+| `q22` | two LIKE filters, group-by with several aggregates and COUNT DISTINCT | aggregation group-by distinct filter top-n string-match |  |
+| `q23` | SELECT * with a LIKE filter, ORDER BY EventTime LIMIT 10 (wide rows, top-N) | filter top-n string-match |  |
+| `q24` | filter, ORDER BY EventTime LIMIT 10 (top-N) | filter top-n |  |
+| `q25` | filter, ORDER BY a string LIMIT 10 | filter top-n |  |
+| `q26` | filter, ORDER BY two columns LIMIT 10 | filter top-n |  |
+| `q27` | group-by with AVG(length(URL)) and HAVING | aggregation group-by filter top-n |  |
+| `q28` | REGEXP_REPLACE on Referer as group-by key, with HAVING | aggregation group-by filter top-n string-match |  |
+| `q29` | 90 SUM expressions over one column (expression evaluation) | aggregation |  |
+| `q30` | filtered group-by on two keys with several aggregates | aggregation group-by filter top-n |  |
+| `q31` | filtered very high-cardinality group-by (WatchID, ClientIP) | aggregation group-by filter top-n |  |
+| `q32` | very high-cardinality group-by (WatchID, ClientIP) on the whole table | aggregation group-by top-n |  |
+| `q33` | high-cardinality group-by on URL, top 10 | aggregation group-by top-n |  |
+| `q34` | group-by on a constant and URL, top 10 | aggregation group-by top-n |  |
+| `q35` | group-by on ClientIP and three expressions of it | aggregation group-by top-n |  |
+| `q36` | CounterID = 62 and July 2013: URL page views (date-range and equality filters) | aggregation group-by filter top-n |  |
+| `q37` | CounterID = 62 and July 2013: Title page views | aggregation group-by filter top-n |  |
+| `q38` | CounterID = 62 and July 2013: link page views, OFFSET | aggregation group-by filter top-n |  |
+| `q39` | CounterID = 62 and July 2013: traffic sources with CASE, OFFSET | aggregation group-by filter top-n |  |
+| `q40` | CounterID = 62 and July 2013: RefererHash = constant, group by URLHash and date, OFFSET | aggregation group-by filter point-lookup top-n |  |
+| `q41` | CounterID = 62 and July 2013: URLHash = constant, group by window size, OFFSET | aggregation group-by filter point-lookup top-n |  |
+| `q42` | CounterID = 62 and two days: page views per minute (DATE_TRUNC), OFFSET | aggregation group-by filter top-n |  |
+
+## Hierarchy (TPC-DS based, derived)
+
+A bencholap benchmark for recursive queries and wide joins. It reuses 14 TPC-DS tables
+(`tpcgen-cli`) and adds three trees of exactly 30 levels generated from the TPC-DS keys by
+`src/bencholap/hiergen.py` (numpy, seeded): employees (`employee`, one per 10 customers), product
+categories (`category`) and geographic units (`geo_unit`), plus the bridge tables `customer_owner`,
+`item_category` and `address_geo`. Level sizes grow towards the leaves and parents are picked with skewed
+probabilities, so subtrees differ a lot in size. The 20 queries walk the trees top-down and bottom-up with
+`WITH RECURSIVE` (19 of them; q06 walks a fixed depth with 16 self joins instead) and combine that with 15 to
+22 joins of every kind (inner, left, right, full outer, cross, lateral UNNEST, semi and anti joins, range
+joins), the same question in different join orders (q07, q08), CTEs read several times, aggregations with
+ROLLUP / CUBE / GROUPING SETS, window functions, COALESCE and DISTINCT. Trino expands a recursive CTE into
+one copy per level, so the benchmark sets `max_recursion_depth` and the stage limit (see the benchmark
+definition). No answer sets exist; results are compared between configurations.
+
+- Tables: `store_sales`, `store_returns`, `catalog_sales`, `web_sales`, `date_dim`, `item`, `customer`, `customer_address`, `customer_demographics`, `household_demographics`, `income_band`, `store`, `promotion`, `warehouse`, `employee`, `category`, `geo_unit`, `customer_owner`, `item_category`, `address_geo`
+- Scale factors: 1, 10
+- Definition: [`src/bencholap/benchmarks/hierarchy/benchmark.yaml`](../src/bencholap/benchmarks/hierarchy/benchmark.yaml)
+
+### Table layouts
+
+| layout | published setup | what it is |
 |---|---|---|
-| `q00` | COUNT(*) of the whole table |  |
-| `q01` | COUNT(*) with a filter on a small integer column |  |
-| `q02` | SUM, COUNT and AVG over two columns |  |
-| `q03` | AVG of a 64-bit column |  |
-| `q04` | COUNT DISTINCT on a high-cardinality integer (UserID) |  |
-| `q05` | COUNT DISTINCT on a string column (SearchPhrase) |  |
-| `q06` | MIN and MAX of a date column |  |
-| `q07` | filtered group-by on a low-cardinality column, ordered by count |  |
-| `q08` | group-by with COUNT DISTINCT, top 10 |  |
-| `q09` | group-by with several aggregates and COUNT DISTINCT, top 10 |  |
-| `q10` | string filter, group-by on a string with COUNT DISTINCT |  |
-| `q11` | group-by on two keys with COUNT DISTINCT |  |
-| `q12` | group-by on a string column, top 10 by count |  |
-| `q13` | group-by on a string column with COUNT DISTINCT, top 10 |  |
-| `q14` | group-by on an integer and a string, top 10 |  |
-| `q15` | high-cardinality group-by on UserID, top 10 |  |
-| `q16` | high-cardinality group-by on UserID and SearchPhrase, ordered |  |
-| `q17` | high-cardinality group-by on UserID and SearchPhrase, LIMIT without ORDER BY |  |
-| `q18` | group-by on UserID, minute of EventTime and SearchPhrase |  |
-| `q19` | point lookup: UserID = constant |  |
-| `q20` | COUNT with URL LIKE '%google%' (string search over a wide column) |  |
-| `q21` | LIKE filter, group-by with MIN of a string |  |
-| `q22` | two LIKE filters, group-by with several aggregates and COUNT DISTINCT |  |
-| `q23` | SELECT * with a LIKE filter, ORDER BY EventTime LIMIT 10 (wide rows, top-N) |  |
-| `q24` | filter, ORDER BY EventTime LIMIT 10 (top-N) |  |
-| `q25` | filter, ORDER BY a string LIMIT 10 |  |
-| `q26` | filter, ORDER BY two columns LIMIT 10 |  |
-| `q27` | group-by with AVG(length(URL)) and HAVING |  |
-| `q28` | REGEXP_REPLACE on Referer as group-by key, with HAVING |  |
-| `q29` | 90 SUM expressions over one column (expression evaluation) |  |
-| `q30` | filtered group-by on two keys with several aggregates |  |
-| `q31` | filtered very high-cardinality group-by (WatchID, ClientIP) |  |
-| `q32` | very high-cardinality group-by (WatchID, ClientIP) on the whole table |  |
-| `q33` | high-cardinality group-by on URL, top 10 |  |
-| `q34` | group-by on a constant and URL, top 10 |  |
-| `q35` | group-by on ClientIP and three expressions of it |  |
-| `q36` | CounterID = 62 and July 2013: URL page views (date-range and equality filters) |  |
-| `q37` | CounterID = 62 and July 2013: Title page views |  |
-| `q38` | CounterID = 62 and July 2013: link page views, OFFSET |  |
-| `q39` | CounterID = 62 and July 2013: traffic sources with CASE, OFFSET |  |
-| `q40` | CounterID = 62 and July 2013: RefererHash = constant, group by URLHash and date, OFFSET |  |
-| `q41` | CounterID = 62 and July 2013: URLHash = constant, group by window size, OFFSET |  |
-| `q42` | CounterID = 62 and two days: page views per minute (DATE_TRUNC), OFFSET |  |
+| `unpartitioned` (default) | no | Unpartitioned, unsorted tables loaded with CREATE TABLE AS SELECT from the generated data, as in Trino's own benchmark setup (no ANALYZE after loading; Trino collects Iceberg statistics while writing). _bencholap setup for a bencholap benchmark; the TPC-DS tables are loaded like Trino's own TPC-DS setup, the hierarchy tables the same way._ |
+
+### Query subsets
+
+- `quick`: Seven queries, one per pattern: top-down recursion with ROLLUP over a 17-join star (Q1), a recursion read on both sides of a FULL OUTER JOIN (Q4), bottom-up recursion with EXISTS / NOT EXISTS (Q5), a fixed-depth walk with 16 self joins instead of recursion (Q6), INTERSECT / EXCEPT (Q10), window functions over the tree (Q12) and path explosion with UNNEST (Q17).
+
+### Queries
+
+| query | what it does | tags | Trino override |
+|---|---|---|---|
+| `q01` | Store sales rolled up to the divisions below the CEO (top-down recursion), the kind of geographic unit and the kind of product category. 17 inner joins, fact table first (left-deep), ROLLUP, COUNT(DISTINCT), RANK. | aggregation group-by grouping-sets distinct window filter top-n join many-joins cte recursive |  |
+| `q02` | Chain of command: from every employee on the 4 deepest levels up to the CEO (bottom-up recursion), with the catalog sales of each employee's customers and of every manager on the chain. LEFT JOINs, the sales CTE read twice, SUM / LAG / RANK windows, COALESCE. 17 joins. | aggregation group-by window filter top-n join many-joins outer-join cte cte-reuse recursive |  |
+| `q03` | Web sales attributed to every category on the path from the root to the item's category: top-down recursion builds the path, UNNEST explodes it (a lateral join). HAVING, DENSE_RANK, COALESCE. 17 joins. | aggregation group-by distinct window filter top-n join many-joins cte recursive unnest |  |
+| `q04` | Store sales against store returns per geographic unit at depth 8 of the geography tree. The recursive subtree is read by both sides of a FULL OUTER JOIN (so it is planned twice); COALESCE merges the sides. 17 joins, the sales CTE and the returns CTE are bushy sub-plans joined at the end. | aggregation group-by window filter top-n join many-joins outer-join cte cte-reuse recursive |  |
+| `q05` | Customers in deep geographic units (bottom-up recursion to the root) without a primary owner (anti join through a LEFT JOIN) who bought in all three channels (three EXISTS semi joins) and never returned anything (NOT EXISTS anti join). 15 joins including the sub-queries. | aggregation group-by distinct filter join many-joins outer-join semi-join anti-join cte recursive |  |
+| `q06` | Manager chain without recursion: 16 self joins walk up the employee tree from level 20, the way a query written for a fixed depth would. The per-owner sales CTE is read for the employee and for three of its managers. 22 joins. | aggregation group-by distinct filter top-n join many-joins outer-join cte cte-reuse |  |
+| `q07` | Sales of the subtrees below the level-5 managers against the average subtree, joined the old way: tables in a comma separated FROM list (dimensions first, fact table last) with the join conditions in WHERE, and a CROSS JOIN with a one-row CTE. q08 asks the same question with explicit joins in another order. 16 joins. | aggregation group-by distinct window filter top-n join many-joins cte cte-reuse recursive |  |
+| `q08` | The question of q07 with explicit joins in the opposite order: the subtree and the owners first, the fact table joined in the middle and the small dimensions last, and the one-row CTE as a CROSS JOIN. 16 joins. | aggregation group-by distinct window filter top-n join many-joins cte cte-reuse recursive |  |
+| `q09` | Sales per item category of the three channels. Each channel is aggregated on its own (5 joins each) and the three are combined with FULL OUTER JOINs; the items are then RIGHT JOINed to their (optional) category and LEFT JOINed to the level-2 category found by a top-down recursion. Items without a category fall into one group. 22 joins. | aggregation group-by distinct filter join many-joins outer-join cte recursive |  |
+| `q10` | Loyal customers: buyers in all three channels in 2001 (INTERSECT) who returned nothing in 2001 (EXCEPT), attributed to the level-4 manager above their owner (top-down recursion) and to their geographic unit. Set operations over DISTINCT sub-queries, then 19 joins to describe the survivors. 19 joins. | aggregation group-by distinct filter top-n join many-joins outer-join cte recursive set-operation |  |
+| `q11` | Range joins: a sale only counts for the owner once the customer was assigned to them (co_assigned_date <= sale date), the customer's purchase estimate is matched to an income band by range, and employees are put into salary bands from a VALUES list. Level-6 managers above the owners come from a top-down recursion. 17 joins, three of them non-equi. | aggregation group-by distinct filter top-n join many-joins cte recursive |  |
+| `q12` | Window functions over the employee tree: a top-down recursion builds every employee's path, the owners' store sales are summed per employee, and then ranked among siblings (same manager) and among all employees of the same depth, with running totals along the siblings, LAG / LEAD, NTILE, PERCENT_RANK and FIRST_VALUE. 16 joins. | aggregation group-by distinct window filter top-n join many-joins outer-join cte recursive |  |
+| `q13` | Store sales matched to their returns on the composite key (ticket number, item) and attributed to the level-3 division of the sale's owner (top-down recursion) and to the category and geographic kind. GROUPING SETS give the totals per division, per category kind, per geo kind and overall in one pass. 17 joins. | aggregation group-by grouping-sets filter top-n join many-joins outer-join cte recursive |  |
+| `q14` | Customer growth over four years: one CTE (spend per customer and year) is read four times and self-joined, then the customers are attributed to the level-6 manager above their owner (top-down recursion) and described with 8 more joins. 18 joins; sums of differences, FILTER and COALESCE. | aggregation group-by distinct filter top-n join many-joins outer-join cte cte-reuse recursive |  |
+| `q15` | Two recursions in one query: sales by the level-3 division (employee tree) and the level-2 product family (category tree) of the sale, with CUBE over division, family and quarter. 17 joins. | aggregation group-by grouping-sets distinct filter top-n join many-joins cte recursive |  |
+| `q16` | Customers spending more than the average of their level-6 geographic subtree and in the top decile of all customers (top-down recursion; the averages and deciles are window functions over one read of the recursion). The sales CTE is read twice: web sales per customer, and the customers who also bought from the catalog. 15 joins. | aggregation group-by distinct window filter top-n join many-joins outer-join cte recursive |  |
+| `q17` | Management accounting: every catalog sale counts for all managers on the path from the CEO to the owner's employee. A top-down recursion builds the path of every employee, UNNEST explodes it, and the managers on the 6 levels 8 to 13 are ranked per level. 16 joins. | aggregation group-by distinct window filter top-n join many-joins outer-join cte recursive unnest |  |
+| `q18` | Sibling teams: the teams below level-12 managers (top-down recursion, read once) are ranked among the teams of the same parent by size and by catalog sales (windows), and the siblings are paired with a non-equi self join of the employee table. 16 joins. | aggregation group-by distinct window filter top-n join many-joins outer-join semi-join cte recursive |  |
+| `q19` | Channel mix per level-4 geographic unit: the three channels are stacked in one CTE that is read twice (the sales per unit and channel, and the customers who bought on at least two channels). Shares of the unit and of the channel are window functions over the aggregate; the unit's subtree comes from a top-down recursion. 16 joins. | aggregation group-by distinct window filter top-n join many-joins outer-join cte cte-reuse recursive set-operation |  |
+| `q20` | Everything at once: two recursions (divisions of the employee tree and regions of the geography), the three sales channels stacked in one CTE, the store returns and the dimension tables, 21 joins. ROLLUP over division, category kind and region, a DISTINCT count, COALESCE for customers without returns or second owner, and RANK. | aggregation group-by grouping-sets distinct window filter top-n join many-joins outer-join cte recursive set-operation |  |
+
+## Logistics access control (bencholap)
+
+A bencholap benchmark for Trino with Open Policy Agent access control: what row filters, column
+masks and metadata access checks cost Trino itself. The data (`src/bencholap/loggen.py`, numpy, seeded) is a
+maritime logistics domain: 30 operational tables keyed by `container_id`, the security attribute table
+`access_manifest`, a 1,000-column table `wide_events` and 1,000 empty tables (`meta_0001` ...). The policy
+(`benchmarks/logistics/opa/trino.rego`) allows everything and picks row filters and column masks by user, so OPA
+answers immediately. Queries run as the harness user (no filters: they run with and without access control) or
+as policy users (`j05_exists` is query `j05` as user `bench_exists`; these need access control). Run it with an
+access control profile (`opa`, `opa-batched`) or the `access-control` variants, which run the same target
+without access control, with OPA and with batched OPA in one run.
+
+- Tables: `shipments`, `bookings`, `billing`, `payments`, `customs`, `inspections`, `incidents`, `insurance_claims`, `warehouse_logs`, `yard_positions`, `crane_moves`, `port_calls`, `vessel_assignments`, `rail_transfers`, `truck_dispatches`, `seal_checks`, `documents`, `hazmat_declarations`, `damage_reports`, `demurrage`, `detention`, `empty_returns`, `maintenance`, `delivery_orders`, `carrier_handoffs`, `fuel_surcharges`, `customer_feedback`, `tracking_events`, `temperature_readings`, `gate_moves`, `access_manifest`, `wide_events`
+- Scale factors: 1, 10
+- Definition: [`src/bencholap/benchmarks/logistics/benchmark.yaml`](../src/bencholap/benchmarks/logistics/benchmark.yaml)
+
+### Table layouts
+
+| layout | published setup | what it is |
+|---|---|---|
+| `unpartitioned` (default) | no | Unpartitioned tables loaded with CREATE TABLE AS SELECT; access_manifest is analyzed after loading so the cost-based optimizer knows how selective the row filter sub-queries are. _bencholap benchmark; ANALYZE of the attribute table follows the access control benchmark specification._ |
+
+### Query subsets
+
+- `quick`: Metadata discovery over the whole schema (I03), the 1,000-column table (W01), the 5-table join without and with every kind of row filter and the mask (J05, J05_simple, J05_exists, J05_in, J05_mask).
+
+### Queries
+
+| query | what it does | tags | Trino override |
+|---|---|---|---|
+| `i01` | Metadata discovery: the schemas of the catalog (every check of a schema goes to the access control). | aggregation metadata many-tables |  |
+| `i02` | Metadata discovery: every table of the schema (32 tables and 1,000 empty ones). | metadata many-tables |  |
+| `i03` | Metadata discovery: the columns of every table of the schema (about 22,000 columns in 1,032 tables). | aggregation group-by metadata wide-table many-tables |  |
+| `i04` | Metadata discovery over the whole catalog: columns per schema of every schema (all datasets of the catalog; the result depends on which datasets are built, so compare it within a run only). | aggregation group-by distinct metadata wide-table many-tables |  |
+| `i05` | Metadata discovery with SHOW: the tables of the schema. | metadata many-tables |  |
+| `i06` | Metadata discovery with SHOW: the 1,000 columns of the wide table. | metadata wide-table |  |
+| `w01` | All 1,000 columns of a few rows: Trino checks and asks for a mask of every column. | filter point-lookup top-n wide-table |  |
+| `w02` | Aggregates over 100 of the 1,000 columns of the wide table. | aggregation group-by wide-table |  |
+| `w03` | One query over 140 empty tables (UNION ALL; Trino allows at most 150 stages): 140 table access checks and column requests, no data. | aggregation set-operation many-tables |  |
+| `j01` | One operational table: shipments per origin port and status (with access control: the row filter of the user on one scan). | aggregation group-by distinct filter |  |
+| `j05` | Shipments with bookings, billing, payments and customs per origin port (5 tables, 4 LEFT JOINs on container_id). With access control every table gets the user's row filter: 5 filters, with EXISTS / IN 5 semi joins on access_manifest. | aggregation group-by distinct filter join outer-join |  |
+| `j15` | Shipments with 14 more operational tables per origin port (15 tables, 14 LEFT JOINs on container_id). With access control every table gets the user's row filter: 15 filters, with EXISTS / IN 15 semi joins on access_manifest. | aggregation group-by distinct filter join many-joins outer-join |  |
+| `j30` | All 30 operational tables per origin port; the three event tables are aggregated per container first (30 tables, 29 LEFT JOINs on container_id). With access control every table gets the user's row filter: 30 filters, with EXISTS / IN 30 semi joins on access_manifest. | aggregation group-by distinct filter join many-joins outer-join |  |
+| `m05` | Billing joined to payments on the invoice id, a masked column (hashed for the mask users), with the amounts (masked to NULL) summed per currency and payment method. Shows whether masks stop dynamic filters and pushdown. | aggregation group-by distinct filter join outer-join |  |
+| `j01_simple` | J01 as user bench_simple (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter authorization |  |
+| `j01_exists` | J01 as user bench_exists (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter authorization |  |
+| `j01_in` | J01 as user bench_in (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter authorization |  |
+| `j05_simple` | J05 as user bench_simple (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j05_exists` | J05 as user bench_exists (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j05_in` | J05 as user bench_in (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j15_simple` | J15 as user bench_simple (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join many-joins outer-join authorization |  |
+| `j15_exists` | J15 as user bench_exists (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join many-joins outer-join authorization |  |
+| `j15_in` | J15 as user bench_in (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join many-joins outer-join authorization |  |
+| `j30_simple` | J30 as user bench_simple (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join many-joins outer-join authorization |  |
+| `j30_exists` | J30 as user bench_exists (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join many-joins outer-join authorization |  |
+| `j30_in` | J30 as user bench_in (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join many-joins outer-join authorization |  |
+| `j05_exists_narrow` | J05 as user bench_exists_narrow (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j05_in_narrow` | J05 as user bench_in_narrow (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j05_exists_wide` | J05 as user bench_exists_wide (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j05_in_wide` | J05 as user bench_in_wide (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j05_mask` | J05 as user bench_mask (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j05_mask_exists` | J05 as user bench_mask_exists (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `m05_mask` | M05 as user bench_mask (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `m05_mask_exists` | M05 as user bench_mask_exists (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
 
 ## Sources
 
@@ -270,3 +422,4 @@ configurations only.
   taken from the specifications; TPC-DS business questions from Appendix B, v2.10.0).
 - tpcgen-cli: https://github.com/datafusion-contrib/tpcgen-rs
 - ClickBench: https://github.com/ClickHouse/ClickBench
+- Trino OPA access control: https://trino.io/docs/current/security/opa-access-control.html

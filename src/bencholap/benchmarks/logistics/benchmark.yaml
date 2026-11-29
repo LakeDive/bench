@@ -1,0 +1,72 @@
+name: logistics
+title: Logistics access control (bencholap)
+disclaimer: "bencholap benchmark with generated data; results are only comparable between configurations of a run."
+# A bencholap benchmark for Trino with Open Policy Agent access control: what row filters, column masks and
+# metadata access checks cost Trino (planning, optimization, execution), not OPA's policy evaluation. The policy
+# (opa/trino.rego) answers every check with a constant and picks the row filters and column masks by user.
+spec: https://trino.io/docs/current/security/opa-access-control.html
+tables: [shipments, bookings, billing, payments, customs, inspections, incidents, insurance_claims, warehouse_logs,
+         yard_positions, crane_moves, port_calls, vessel_assignments, rail_transfers, truck_dispatches, seal_checks,
+         documents, hazmat_declarations, damage_reports, demurrage, detention, empty_returns, maintenance,
+         delivery_orders, carrier_handoffs, fuel_surcharges, customer_feedback, tracking_events,
+         temperature_readings, gate_moves, access_manifest, wide_events]
+# Queries run as the harness user unless listed in user_queries; the harness user has no row filters or masks,
+# so these queries run with and without access control and show what the access checks alone cost.
+queries: [i01, i02, i03, i04, i05, i06, w01, w02, w03, j01, j05, j15, j30, m05]
+# The same SQL as users with row filters and column masks (the policy picks them by user). These queries only run
+# with access control (an access control profile of family `opa`). Ids: <query>_<user without bench_>.
+user_queries:
+  - queries: [j01, j05, j15, j30]
+    users: [bench_simple, bench_exists, bench_in]
+    requires: opa
+  - queries: [j05]
+    users: [bench_exists_narrow, bench_in_narrow, bench_exists_wide, bench_in_wide]
+    requires: opa
+  - queries: [j05, m05]
+    users: [bench_mask, bench_mask_exists]
+    requires: opa
+access_control:
+  opa:
+    policy: opa/trino.rego
+scale_factors: [1, 10]
+# No answer sets: results are compared between configurations. The harness user sees the same rows with and
+# without access control, so those results must agree across both modes.
+generator:
+  tool: bencholap
+  module: loggen
+  version: "1"
+  seed: 20260201
+  # 1,000 empty tables of 20 columns (meta_0001 ...): metadata queries and access checks over many tables
+  empty_tables: {count: 1000, columns: 20, prefix: meta_}
+
+subsets:
+  quick:
+    description: >
+      Metadata discovery over the whole schema (I03), the 1,000-column table (W01), the 5-table join without and
+      with every kind of row filter and the mask (J05, J05_simple, J05_exists, J05_in, J05_mask).
+    queries: [i03, w01, j05, j05_simple, j05_exists, j05_in, j05_mask]
+
+# Tags the SQL does not show (tags.py derives the others)
+tags:
+  i01: [many-tables]
+  i02: [many-tables]
+  i03: [many-tables, wide-table]
+  i04: [many-tables, wide-table]
+  i05: [many-tables]
+  i06: [wide-table]
+  w01: [wide-table, point-lookup]
+  w02: [wide-table]
+  w03: [many-tables]
+
+default_layout: unpartitioned
+layouts:
+  unpartitioned:
+    description: >
+      Unpartitioned tables loaded with CREATE TABLE AS SELECT; access_manifest is analyzed after loading so the
+      cost-based optimizer knows how selective the row filter sub-queries are.
+    validated: false
+    basis: bencholap benchmark; ANALYZE of the attribute table follows the access control benchmark specification.
+    sources: []
+    analyze: false
+    tables:
+      access_manifest: {analyze: true}

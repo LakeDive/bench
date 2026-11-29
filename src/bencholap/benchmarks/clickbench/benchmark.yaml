@@ -1,5 +1,6 @@
 name: clickbench
 title: ClickBench (derived)
+disclaimer: "Results are derived from ClickBench and are not comparable to published ClickBench results."
 # ClickBench: one wide table of web analytics events (hits) and 43 queries.
 spec: https://github.com/ClickHouse/ClickBench
 tables: [hits]
@@ -28,6 +29,12 @@ subsets:
       lookup (Q19), ORDER BY ... LIMIT (Q23), REGEXP_REPLACE with group-by (Q28), high-cardinality
       group-by on URL (Q33) and a CounterID + date-range filter (Q36).
     queries: [q00, q02, q05, q09, q13, q19, q23, q28, q33, q36]
+
+# Tags the SQL does not show (tags.py derives the others): look-ups of a few rows by a high-cardinality key
+tags:
+  q19: [point-lookup]
+  q40: [point-lookup]
+  q41: [point-lookup]
 
 default_layout: unpartitioned
 layouts:

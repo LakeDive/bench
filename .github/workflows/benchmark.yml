@@ -31,7 +31,7 @@ on:
         default: ""
       benchmark:
         type: choice
-        options: [tpch, tpcds, clickbench]
+        options: [tpch, tpcds, clickbench, hierarchy, logistics]
         default: tpch
       layouts:
         description: "Table layouts, comma separated (empty = benchmark default; see `bencholap layouts`), e.g. unpartitioned,sorted"
@@ -51,7 +51,7 @@ on:
         options: [quick, standard, thorough]
         default: standard
       queries:
-        description: "Queries: all, quick (small representative subset), or a list like q01,q06"
+        description: "Queries: all, quick (small representative subset), tags like tag:window, or a list like q01,q06"
         default: all
       match:
         description: "Only queries whose SQL matches this regex, e.g. avg\\s*\\("
@@ -59,7 +59,12 @@ on:
       variants:
         description: Settings variants (see src/bencholap/profiles/variants)
         type: choice
-        options: [none, dynamic-filtering, large-dynamic-filters]
+        options: [none, access-control, dynamic-filtering, large-dynamic-filters]
+        default: none
+      access_control:
+        description: "Access control (src/bencholap/profiles/access): Trino with OPA, one request per check or batched"
+        type: choice
+        options: [none, opa, opa-batched]
         default: none
       publish:
         description: Publish to the public results site
@@ -119,6 +124,7 @@ jobs:
           REQ_QUERIES: ${{ inputs.queries }}
           REQ_MATCH: ${{ inputs.match }}
           REQ_VARIANTS: ${{ inputs.variants }}
+          REQ_ACCESS_CONTROL: ${{ inputs.access_control }}
           REQ_PUBLISH: ${{ inputs.publish }}
           REQ_PROFILE_MODE: ${{ inputs.profile_mode }}
           REQ_LOADERS: ${{ inputs.loaders }}

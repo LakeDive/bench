@@ -1,15 +1,16 @@
 # bencholap
 
 Benchmarks for analytical query engines on **Apache Iceberg tables**: standard TPC-H, TPC-DS and
-ClickBench workloads, run against any Trino build (releases, forks, branches, pull requests),
-with results checked against official answers, much more measured than wall time, and every run
-published as an interactive report.
+ClickBench workloads plus bencholap's own recursive-query and access-control benchmarks, run against
+any Trino build (releases, forks, branches, pull requests), with results checked against official
+answers, much more measured than wall time, and every run published as an interactive report. JMH
+micro-benchmarks from Trino's test sources can be compared between two builds the same way.
 
 **Results site:** https://shohamyamin.github.io/bencholap/ ·
 **Benchmark your change:** [open a benchmark request](https://github.com/shohamyamin/bencholap/issues/new?template=benchmark.yml) ·
-**Guides:** [how to benchmark a change](docs/how-to.md) · [benchmarks, data and queries](docs/benchmarks.md) · [hardware and funding](docs/funding.md)
+**Guides:** [how to benchmark a change](docs/how-to.md) · [benchmarks, data and queries](docs/benchmarks.md) · [hardware and funding](docs/funding.md) · [working on this repository (AGENTS.md)](AGENTS.md)
 
-> Results are derived from TPC-H / TPC-DS / ClickBench and are not comparable to published results.
+> Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results.
 
 ## Scope today
 
@@ -19,8 +20,16 @@ published as an interactive report.
 - **Engine: Trino only.** The engine plugin interface (`src/bencholap/engines/base.py`) is
   engine-agnostic and everything else (data, queries, validation, reports) is shared, but Trino is
   the only plugin so far.
-- **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43). What the data is, how it is
-  loaded and what each query does: [docs/benchmarks.md](docs/benchmarks.md).
+- **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two bencholap benchmarks:
+  **hierarchy** (20 queries: `WITH RECURSIVE` over 30-level trees, 15 to 22 joins of every kind, CTEs
+  read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (34 queries: Trino
+  with Open Policy Agent row filters, column masks and metadata access checks, a 1,000-column table
+  and 1,000 empty tables). What the data is, how it is loaded and what each query does:
+  [docs/benchmarks.md](docs/benchmarks.md).
+- **Query tags** say what kind of work each query does (`aggregation`, `window`, `point-lookup`,
+  `many-joins`, `recursive`, `authorization`, `metadata`, ...), so the same kind of query can be
+  selected from every benchmark: `queries: tag:window`, `bencholap queries -b all -t point-lookup`,
+  the `by-tag` workflow. `bencholap tags` lists them with their counts.
 
 ## How to run a benchmark
 
@@ -28,8 +37,9 @@ published as an interactive report.
 
 1. Open [a benchmark request](https://github.com/shohamyamin/bencholap/issues/new?template=benchmark.yml):
    baseline and change (release, image, fork branch or pull request), benchmark, scale factor,
-   table layouts, cluster profile, repetitions, queries (`all`, `quick` or a list) and an optional
-   query filter (regular expression, e.g. `avg\s*\(`).
+   table layouts, cluster profile, repetitions, queries (`all`, `quick`, tags like `tag:window` or a
+   list), an optional query filter (regular expression, e.g. `avg\s*\(`), settings variants and
+   access control (`opa`, `opa-batched`).
 2. A bot checks the request and comments what will run.
 3. A maintainer adds the label `benchmark: approved`.
 4. The run happens on GitHub; the bot posts the summary and a link to the report, and closes the issue.
@@ -37,7 +47,8 @@ published as an interactive report.
 ### 2. From the Actions tab (maintainers)
 
 Actions → **benchmark** → Run workflow, with the same fields. Other workflows: **sweep** (every Nth
-release in one job), **release-watch** (daily, new release vs previous), see [Automation](#automation).
+release in one job), **by-tag** (the queries with given tags from every benchmark), **jmh** (a JMH
+benchmark of two builds), **release-watch** (daily, new release vs previous), see [Automation](#automation).
 
 ### 3. Locally (development)
 
@@ -50,6 +61,11 @@ uv run bencholap dataset build -b tpch --sf 1               # generate + load on
 uv run bencholap compare 483 484 -q quick -n 3              # quick subset, 483 is the baseline
 uv run bencholap compare 483 484 -b tpcds --rounds 2        # full TPC-DS
 uv run bencholap compare 484 github:me/trino@my-branch -m 'avg\s*\('   # queries using avg()
+uv run bencholap compare 484 pr:12345 -b tpcds -q tag:window             # only window-function queries
+uv run bencholap dataset build -b logistics --sf 1                      # access control benchmark
+uv run bencholap compare 484 -b logistics \
+    --variants src/bencholap/profiles/variants/access-control.yaml      # no access control vs OPA vs batched OPA
+uv run bencholap jmh pr-base:31502 pr:31502 -m trino-spi -b BenchmarkFloatingPointToDecimal
 ```
 
 Results go to `results/<run_id>/{result.json,report.html,summary.md}`; open `report.html`.
@@ -77,6 +93,26 @@ Results go to `results/<run_id>/{result.json,report.html,summary.md}`; open `rep
 - **Version-aware configuration:** Trino renames catalog properties between releases; profiles in
   `src/bencholap/engines/trino/profiles.yaml` pick the right ones per version, and the report lists
   every effective setting that differs between configurations.
+
+## Access control (OPA)
+
+Trino can run with [Open Policy Agent access control](https://trino.io/docs/current/security/opa-access-control.html).
+Access control is a reviewed profile in `src/bencholap/profiles/access/`, chosen per run (`access_control:` in a
+request or run config, `--access-control` on the CLI) or per variant, and every cluster profile lists which ones
+it allows:
+
+| profile | what it is |
+|---|---|
+| `opa` | `access-control.name=opa`: one OPA request per check, row filters and per-column masks |
+| `opa-batched` | the same with `opa.policy.batched-uri` and `opa.policy.batch-column-masking-uri` |
+
+bencholap starts an OPA server (`openpolicyagent/opa`, pinned) next to the coordinator with the benchmark's
+policy (`benchmarks/<name>/opa/*.rego`) or a permissive default that only allows; Trino only gets
+`access-control.properties` when access control is on. Queries can run as a policy **user**, which picks the row
+filters and masks; queries that need access control (`requires: opa`) are skipped by configurations without it,
+all other queries run in both modes. The `access-control` variants run the same targets without access control,
+with `opa` and with `opa-batched` in one run, so the difference is the cost of the checks. Only the Trino plugin
+supports it today.
 
 ## Table layouts
 
@@ -121,7 +157,25 @@ Per query and configuration, over the measured runs:
 - **Iceberg scan metrics** (recent Trino versions): data files and manifests scanned or skipped,
   bytes read from storage or from Trino's file cache, Parquet row-selection pushdowns, delete files,
   dynamic filters
-- the distributed plan (and whether it changed), the result fingerprint, and validation status
+- the distributed plan (and whether it changed), its joins by kind and distribution (e.g. `SemiJoin
+  PARTITIONED`), the result fingerprint, and validation status
+
+The summary lists significant changes of wall time **and of CPU time** (what Trino's own release benchmarks flag
+regressions on; less sensitive to noisy neighbours), the CPU geomean per configuration, and every query whose
+bytes read from storage changed by 10% or more (pruning or pushdown changed; this does not depend on timing
+noise).
+
+## JMH micro-benchmarks
+
+Most Trino performance pull requests are justified with a JMH benchmark from Trino's test sources
+(`BenchmarkBlockSerDe`, `BenchmarkFloatingPointToDecimal`, ...) run by hand on master and on the branch.
+`bencholap jmh BASELINE CHANGE -m <module> -b <regex> [-p name=values]` (and the `jmh` workflow) does it on one
+machine: it builds the module with its test classes for both targets inside the JDK of the matching release
+image, runs JMH for both builds alternately (one fork per run, `--rounds` times) and compares every benchmark and
+parameter combination with a bootstrap 95% interval over all measurement iterations. By default both builds run
+the change's benchmark classes (`--benchmark-source change`): pull requests often add or fix the benchmark itself,
+and the same benchmark code then measures both builds' main code. Results:
+`results/<run>/{summary.md,result.json,jmh.json}`.
 
 ## Making runs faster without changing the results
 
@@ -151,30 +205,35 @@ Per query and configuration, over the measured runs:
 | `benchmark.yml` | form (maintainers) / called | validate, prepare, run on the profile's runner, publish, report back |
 | `release-watch.yml` | daily | new Trino release vs previous, TPC-H + TPC-DS |
 | `sweep.yml` | form (maintainers) | releases every N versions in one job, so they are comparable |
+| `by-tag.yml` | form (maintainers) | the queries with given tags from every benchmark that has them, one run each |
+| `jmh.yml` | form (maintainers) | a JMH benchmark of Trino's test sources, two builds on one runner |
 | `site.yml` | after publishing / template changes | build the site from the `results` branch and deploy Pages |
 | `ci.yml` | push / PR | lint, profile choices, plan every query on the latest Trino |
 
 Requests only choose from reviewed options in `src/bencholap/profiles/`: **cluster profiles**
 (where Trino runs, nodes, memory, allowed scale factors), **presets** (warmup / repetitions /
-rounds) and **variants** (sets of settings). New ones are added by pull request. Results are
+rounds), **variants** (sets of settings, including access control) and **access control** profiles. New ones
+are added by pull request. Results are
 stored as `runs/<run_id>/result.json` on the `results` branch.
 
 ## Command reference
 
 ```
 bencholap stack up|down|export FILE|import FILE
-bencholap dataset build -b tpch|tpcds|clickbench --sf N [--layout NAME] [--loader 484]
+bencholap dataset build -b tpch|tpcds|clickbench|hierarchy|logistics --sf N [--layout NAME] [--loader 484]
 bencholap dataset list
 bencholap layouts [-b BENCHMARK]
-bencholap queries -b tpcds [-m REGEX] [--show]      # which queries a selection runs
-bencholap check-sql -b tpcds -t latest              # plan all queries on empty tables
+bencholap queries -b tpcds|all [-q quick|tag:window] [-t TAG] [-m REGEX] [--show]   # selection and tags
+bencholap tags                                      # query tags and their counts per benchmark
+bencholap check-sql -b tpcds -t latest [--access-control opa]   # plan all queries on empty tables
 bencholap targets resolve SPEC... | targets releases --every 10
-bencholap run CONFIG.yaml [-q all|quick|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
+bencholap run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
 bencholap compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m REGEX]
-                  [--variants FILE] [--workers N | --cluster FILE]
+                  [--variants FILE] [--access-control opa|opa-batched] [--workers N | --cluster FILE]
 bencholap sweep --every 10 [--from 405] [--to latest]
+bencholap jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
 bencholap report RESULT.json [OTHER.json ...] [--markdown summary.md]
-bencholap request from-inputs|from-issue|from-json|sweep|run    # used by the workflows
+bencholap request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by the workflows
 bencholap profiles list|check
 bencholap publish RUN_DIR --results-repo PATH
 bencholap site build --results PATH --out _site
@@ -188,11 +247,14 @@ See `configs/example-compare.yaml` for a full run config.
 
 ```
 src/bencholap/
-  benchmarks/<name>/      benchmark.yaml (tables, scale factors, layouts, subsets), queries/,
-                          answers/, overrides/<engine>/, descriptions.yaml, schema.yaml
-  engines/trino/          target resolution and builds, version profiles, engine plugin
-  profiles/               cluster profiles, presets, variants (reviewed choices for requests)
+  benchmarks/<name>/      benchmark.yaml (tables, scale factors, layouts, subsets, overrides, user queries,
+                          tags), queries/, answers/, overrides/<engine>/, descriptions.yaml, schema.yaml,
+                          opa/ (access control policy)
+  engines/trino/          target resolution and builds, version profiles, engine plugin, OPA default policy
+  profiles/               cluster profiles, presets, variants, access control (reviewed choices for requests)
   stack.py dataset.py     shared storage and catalog, dataset build
+  hiergen.py loggen.py    generated data of the hierarchy and logistics benchmarks (numpy, seeded)
+  tags.py jmh.py          query tags (from the SQL), JMH comparisons
   runner.py validate.py   execution, metrics, plans, answer validation
   request.py              request parsing and validation (issues, forms)
   stats.py report/ site.py  statistics, reports, results site
@@ -211,4 +273,5 @@ docs/                     how-to, benchmarks, funding, research and plan
    `benchmarks/<b>/overrides/<name>/` only where needed, each with a `-- reason:` line.
 
 After changing benchmark definitions, regenerate `docs/benchmarks.md` with
-`uv run python scripts/make_docs.py`.
+`uv run python scripts/make_docs.py` (and `scripts/make_generated_schemas.py` after changing a data generator).
+[AGENTS.md](AGENTS.md) describes the conventions for working on this repository.

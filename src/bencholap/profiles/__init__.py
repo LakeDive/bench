@@ -5,6 +5,7 @@ Requests from the GitHub form or an issue can only pick names defined here:
 * ``clusters/<name>.yaml``  where and how Trino runs (runner, nodes, memory, scale factors)
 * ``presets.yaml``          how many warmups / repetitions / rounds
 * ``variants/<name>.yaml``  sets of settings to run every target with
+* ``access/<name>.yaml``    access control the engines run with (e.g. OPA with or without batch endpoints)
 
 Nobody sets worker counts or Trino properties in a request. New choices are added by
 pull request, so maintainers review them.
@@ -39,6 +40,23 @@ def presets() -> dict[str, dict]:
 @cache
 def variants() -> dict[str, dict]:
     return {p.stem: yaml.safe_load(p.read_text()) for p in sorted((DIR / "variants").glob("*.yaml"))}
+
+
+@cache
+def access_controls() -> dict[str, dict]:
+    out = {}
+    for p in sorted((DIR / "access").glob("*.yaml"), key=lambda p: p.stem):
+        d = yaml.safe_load(p.read_text())
+        if d["name"] != p.stem:
+            raise ValueError(f"{p}: name must match the file name")
+        out[d["name"]] = d
+    return out
+
+
+def access_control(name: str) -> dict:
+    if name not in access_controls():
+        raise ValueError(f"unknown access control {name!r}; available: none, {', '.join(access_controls())}")
+    return access_controls()[name]
 
 
 def cluster(name: str) -> dict:

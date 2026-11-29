@@ -1,0 +1,58 @@
+# Query descriptions (from the comment at the top of each query file).
+q01: Store sales rolled up to the divisions below the CEO (top-down recursion), the kind of geographic unit and
+  the kind of product category. 17 inner joins, fact table first (left-deep), ROLLUP, COUNT(DISTINCT), RANK.
+q02: 'Chain of command: from every employee on the 4 deepest levels up to the CEO (bottom-up recursion), with the
+  catalog sales of each employee''s customers and of every manager on the chain. LEFT JOINs, the sales CTE read
+  twice, SUM / LAG / RANK windows, COALESCE. 17 joins.'
+q03: 'Web sales attributed to every category on the path from the root to the item''s category: top-down recursion
+  builds the path, UNNEST explodes it (a lateral join). HAVING, DENSE_RANK, COALESCE. 17 joins.'
+q04: Store sales against store returns per geographic unit at depth 8 of the geography tree. The recursive subtree
+  is read by both sides of a FULL OUTER JOIN (so it is planned twice); COALESCE merges the sides. 17 joins, the
+  sales CTE and the returns CTE are bushy sub-plans joined at the end.
+q05: Customers in deep geographic units (bottom-up recursion to the root) without a primary owner (anti join through
+  a LEFT JOIN) who bought in all three channels (three EXISTS semi joins) and never returned anything (NOT EXISTS
+  anti join). 15 joins including the sub-queries.
+q06: 'Manager chain without recursion: 16 self joins walk up the employee tree from level 20, the way a query written
+  for a fixed depth would. The per-owner sales CTE is read for the employee and for three of its managers. 22 joins.'
+q07: 'Sales of the subtrees below the level-5 managers against the average subtree, joined the old way: tables in
+  a comma separated FROM list (dimensions first, fact table last) with the join conditions in WHERE, and a CROSS
+  JOIN with a one-row CTE. q08 asks the same question with explicit joins in another order. 16 joins.'
+q08: 'The question of q07 with explicit joins in the opposite order: the subtree and the owners first, the fact
+  table joined in the middle and the small dimensions last, and the one-row CTE as a CROSS JOIN. 16 joins.'
+q09: Sales per item category of the three channels. Each channel is aggregated on its own (5 joins each) and the
+  three are combined with FULL OUTER JOINs; the items are then RIGHT JOINed to their (optional) category and LEFT
+  JOINed to the level-2 category found by a top-down recursion. Items without a category fall into one group. 22
+  joins.
+q10: 'Loyal customers: buyers in all three channels in 2001 (INTERSECT) who returned nothing in 2001 (EXCEPT), attributed
+  to the level-4 manager above their owner (top-down recursion) and to their geographic unit. Set operations over
+  DISTINCT sub-queries, then 19 joins to describe the survivors. 19 joins.'
+q11: 'Range joins: a sale only counts for the owner once the customer was assigned to them (co_assigned_date <=
+  sale date), the customer''s purchase estimate is matched to an income band by range, and employees are put into
+  salary bands from a VALUES list. Level-6 managers above the owners come from a top-down recursion. 17 joins, three
+  of them non-equi.'
+q12: 'Window functions over the employee tree: a top-down recursion builds every employee''s path, the owners''
+  store sales are summed per employee, and then ranked among siblings (same manager) and among all employees of
+  the same depth, with running totals along the siblings, LAG / LEAD, NTILE, PERCENT_RANK and FIRST_VALUE. 16 joins.'
+q13: Store sales matched to their returns on the composite key (ticket number, item) and attributed to the level-3
+  division of the sale's owner (top-down recursion) and to the category and geographic kind. GROUPING SETS give
+  the totals per division, per category kind, per geo kind and overall in one pass. 17 joins.
+q14: 'Customer growth over four years: one CTE (spend per customer and year) is read four times and self-joined,
+  then the customers are attributed to the level-6 manager above their owner (top-down recursion) and described
+  with 8 more joins. 18 joins; sums of differences, FILTER and COALESCE.'
+q15: 'Two recursions in one query: sales by the level-3 division (employee tree) and the level-2 product family
+  (category tree) of the sale, with CUBE over division, family and quarter. 17 joins.'
+q16: 'Customers spending more than the average of their level-6 geographic subtree and in the top decile of all
+  customers (top-down recursion; the averages and deciles are window functions over one read of the recursion).
+  The sales CTE is read twice: web sales per customer, and the customers who also bought from the catalog. 15 joins.'
+q17: 'Management accounting: every catalog sale counts for all managers on the path from the CEO to the owner''s
+  employee. A top-down recursion builds the path of every employee, UNNEST explodes it, and the managers on the
+  6 levels 8 to 13 are ranked per level. 16 joins.'
+q18: 'Sibling teams: the teams below level-12 managers (top-down recursion, read once) are ranked among the teams
+  of the same parent by size and by catalog sales (windows), and the siblings are paired with a non-equi self join
+  of the employee table. 16 joins.'
+q19: 'Channel mix per level-4 geographic unit: the three channels are stacked in one CTE that is read twice (the
+  sales per unit and channel, and the customers who bought on at least two channels). Shares of the unit and of
+  the channel are window functions over the aggregate; the unit''s subtree comes from a top-down recursion. 16 joins.'
+q20: 'Everything at once: two recursions (divisions of the employee tree and regions of the geography), the three
+  sales channels stacked in one CTE, the store returns and the dimension tables, 21 joins. ROLLUP over division,
+  category kind and region, a DISTINCT count, COALESCE for customers without returns or second owner, and RANK.'

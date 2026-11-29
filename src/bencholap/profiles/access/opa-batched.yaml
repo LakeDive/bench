@@ -1,0 +1,15 @@
+name: opa-batched
+title: Open Policy Agent with batch endpoints
+family: opa
+engines: [trino]
+description: >
+  Like `opa`, but with opa.policy.batched-uri and opa.policy.batch-column-masking-uri: Trino filters a list of
+  catalogs, schemas, tables or columns in one request and fetches the masks of all columns of a table in one
+  request. Compare with `opa` to see what batching saves on metadata queries and wide tables.
+trino:
+  access-control.properties:
+    access-control.name: opa
+    opa.policy.uri: "{opa_url}/v1/data/trino/allow"
+    opa.policy.batched-uri: "{opa_url}/v1/data/trino/batch"
+    opa.policy.row-filters-uri: "{opa_url}/v1/data/trino/rowFilters"
+    opa.policy.batch-column-masking-uri: "{opa_url}/v1/data/trino/batchColumnMasks"

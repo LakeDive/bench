@@ -1,5 +1,6 @@
 name: tpcds
 title: TPC-DS (derived)
+disclaimer: "Results are derived from TPC-DS and are not comparable to published TPC-DS results."
 # Results are not audited TPC results and must be labelled "derived from TPC-DS".
 spec: https://www.tpc.org/tpc_documents_current_versions/pdf/tpc-ds_v2.10.0.pdf  # version of the kit used
 tables: [call_center, catalog_page, catalog_returns, catalog_sales, customer, customer_address,

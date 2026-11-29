@@ -16,7 +16,7 @@ on:
         default: latest
       benchmark:
         type: choice
-        options: [tpch, tpcds, clickbench]
+        options: [tpch, tpcds, clickbench, hierarchy, logistics]
         default: tpch
       layouts:
         description: Table layouts, comma separated (empty = benchmark default)
