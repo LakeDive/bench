@@ -115,13 +115,17 @@ class FakeColab:
         return subprocess.run([sys.executable, "-c", code], check=False, cwd=self.vm, env=env, capture_output=True, text=True,
                               timeout=timeout).stdout
 
+    def _vm_path(self, remote):
+        assert remote.startswith(colab.ROOT + "/"), f"transfers must use absolute paths: {remote}"
+        return self.vm / remote[len(colab.ROOT) + 1:]
+
     def upload(self, local, remote):
         import shutil
-        shutil.copy(local, self.vm / remote)
+        shutil.copy(local, self._vm_path(remote))
 
     def download(self, remote, local):
         import shutil
-        shutil.copy(self.vm / remote, local)
+        shutil.copy(self._vm_path(remote), local)
 
     def stop(self):
         FakeColab.calls.append(("stop", self.session))
@@ -154,6 +158,7 @@ def test_colab_driver_end_to_end(tmp_path, monkeypatch, capsys, exit_code):
     monkeypatch.setenv("COLAB_ADC_JSON", "{}")   # as in CI; the fake CLI ignores it
     monkeypatch.delenv("BENCHOLAP_JOB_STARTED", raising=False)
     monkeypatch.setattr(colab, "Colab", lambda session, creds: FakeColab(session, creds, vm, bin_dir))
+    monkeypatch.setattr(colab, "ROOT", str(vm))
     req = tmp_path / "request.json"
     req.write_text('{"targets": ["483", "484"]}')
     out = tmp_path / "out" / "results"

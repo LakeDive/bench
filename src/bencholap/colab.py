@@ -36,8 +36,9 @@ from .util import log
 COLAB_CLI = os.environ.get("BENCHOLAP_COLAB_CLI", "google-colab-cli==0.8.0")
 GPUS = {"T4", "L4", "G4", "A100", "H100"}
 TPUS = {"v5e1", "v6e1"}
-# Paths on the VM, relative to the kernel's working directory ($UP in the scripts, /content on Colab), which is
-# also where `colab upload` / `colab download` resolve relative paths.
+# Everything on the VM lives under ROOT ($UP in the scripts), the Colab kernel's working directory. Transfers use
+# absolute paths: `colab upload` puts a relative path at the file system root, not in the kernel's directory.
+ROOT = "/content"
 REMOTE_DIR = "$UP/bencholap"        # repository checkout
 REMOTE_HOME = "$UP/bencholap-home"  # BENCHOLAP_HOME
 MARK = "@@bencholap"
@@ -112,7 +113,7 @@ def _bash(script: str) -> str:
     """Python for the kernel that runs a fixed bash script and prints its output and exit code."""
     return ("import os, subprocess\n"
             f"r = subprocess.run(['bash', '-c', {script!r}], capture_output=True, text=True,\n"
-            "                   env=dict(os.environ, UP=os.getcwd()))\n"
+            f"                   env=dict(os.environ, UP={ROOT!r}))\n"
             "print(r.stdout[-20000:]); print(r.stderr[-20000:])\n"
             f"print('{MARK} rc=%d' % r.returncode)\n")
 
@@ -187,9 +188,9 @@ def run_request(request_file: Path, output: Path, profile: dict, poll_seconds: i
         _bundle(bundle)
         log.info("allocating Colab runtime %s (%s)", session, remote)
         colab.new(remote)
-        colab.upload(bundle, "bundle.tar.gz")
-        colab.upload(request_file, "request.json")
-        colab.upload(work / "resolved.json", "resolved.json")
+        colab.upload(bundle, f"{ROOT}/bundle.tar.gz")
+        colab.upload(request_file, f"{ROOT}/request.json")
+        colab.upload(work / "resolved.json", f"{ROOT}/resolved.json")
 
         env = {
             "BENCHOLAP_RUNTIME": "process",
@@ -233,11 +234,11 @@ def run_request(request_file: Path, output: Path, profile: dict, poll_seconds: i
         offset, rc = 0, None
         last_answer = last_growth = time.time()
         poll = ("import os\n"
-                f"p='run/run.log'; o={{offset}}\n"
+                f"p='{ROOT}/run/run.log'; o={{offset}}\n"
                 "d=open(p,'rb').read() if os.path.exists(p) else b''\n"
                 "print(d[o:o+200000].decode('utf-8','replace'), end='')\n"
                 f"print('\\n{MARK} offset=%d' % min(len(d), o+200000))\n"
-                f"e='run/exit'\n"
+                f"e='{ROOT}/run/exit'\n"
                 f"print('{MARK} exit=' + (open(e).read().strip() if os.path.exists(e) else ''))\n")
         while time.time() < deadline + 120:
             time.sleep(poll_seconds)
@@ -280,11 +281,11 @@ def run_request(request_file: Path, output: Path, profile: dict, poll_seconds: i
             for remote_log in ("run/run.log", "bencholap-home/procs/bencholap-trino.log",
                                "bencholap-home/procs/storage.log", "bencholap-home/procs/catalog.log"):
                 try:
-                    colab.download(remote_log, logs / Path(remote_log).name)
+                    colab.download(f"{ROOT}/{remote_log}", logs / Path(remote_log).name)
                 except (RuntimeError, subprocess.TimeoutExpired) as e:
                     log.warning("downloading %s failed: %s", remote_log, str(e)[:200])
         if packed:
-            colab.download("out.tar.gz", work / "out.tar.gz")
+            colab.download(f"{ROOT}/out.tar.gz", work / "out.tar.gz")
             output.mkdir(parents=True, exist_ok=True)
             with tarfile.open(work / "out.tar.gz") as tar:
                 tar.extractall(work / "out", filter="data")
