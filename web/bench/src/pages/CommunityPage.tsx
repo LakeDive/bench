@@ -217,6 +217,10 @@ export function CommunityPage() {
                       {item.pr?.pr_title || item.name}
                     </Link>
 
+                    {item.description && (
+                      <p className="text-xs text-slate-300 line-clamp-2 max-w-2xl">{item.description}</p>
+                    )}
+
                     <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
                       <span>
                         {item.benchmark} SF{item.scale_factor} ({item.layout})

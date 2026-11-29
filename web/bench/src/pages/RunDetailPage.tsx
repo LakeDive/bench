@@ -67,6 +67,9 @@ export function RunDetailPage() {
             <ArrowLeft className="w-3.5 h-3.5" /> Back to runs
           </Link>
           <h1 className="text-2xl font-extrabold text-white">{res.name}</h1>
+          {res.run_config?.description && (
+            <p className="text-sm text-slate-300 mt-1.5 max-w-3xl">{res.run_config.description}</p>
+          )}
           <div className="text-xs text-slate-400 mt-1">
             {res.benchmark.title} SF{res.benchmark.scale_factor} · {res.benchmark.layout} · {res.machine.display} ·{' '}
             {res.started_at.replace('T', ' ').slice(0, 19)}

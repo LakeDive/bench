@@ -23,6 +23,14 @@ body:
         > [!TIP]
         > Compare against the commit your change is based on (for a PR: `pr-base:<n>`), not against an unrelated
         > release. Branches and PRs are built from source, which takes a while; a published image avoids the build.
+  - type: textarea
+    id: description
+    attributes:
+      label: What are you testing?
+      description: Briefly describe your change, PR, or optimization (shown in the report and on bench.lakedive.org if published).
+      placeholder: e.g. Push dynamic filter bounds into Iceberg row-group pruning to reduce S3 bytes read
+    validations:
+      required: true
   - type: input
     id: baseline
     attributes:
@@ -156,15 +164,3 @@ body:
         - opa
         - opa-batched
       default: 0
-  - type: dropdown
-    id: publish
-    attributes:
-      label: Publish results
-      description: Only runs explicitly marked `yes` are published to bench.lakedive.org (default is `no` — results stay in the issue & workflow artifact).
-      options: ["no", "yes"]
-      default: 0
-  - type: textarea
-    id: description
-    attributes:
-      label: What are you testing?
-      description: Shown in the report.

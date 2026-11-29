@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       status: ${{ steps.req.outputs.status }}
-      request: ${{ steps.req.outputs.request }}
+      request: ${{ steps.approve.outputs.request || steps.req.outputs.request }}
       approved: ${{ steps.approve.outputs.approved }}
     steps:
       - uses: actions/checkout@v4
@@ -85,10 +85,18 @@ jobs:
           SENDER: ${{ github.event.sender.login }}
           NUMBER: ${{ github.event.issue.number }}
           STATUS: ${{ steps.req.outputs.status }}
+          LABELS: ${{ toJSON(github.event.issue.labels.*.name) }}
         run: |
           perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$SENDER/permission" --jq .permission)
           if [[ "$perm" =~ ^(admin|maintain|write)$ ]] && [ "$STATUS" = "valid" ]; then
             echo "approved=true" >> "$GITHUB_OUTPUT"
+            # Maintainers opt into publishing to bench.lakedive.org by also adding `benchmark: publish`
+            if jq -e 'index("benchmark: publish") != null' <<< "$LABELS" >/dev/null; then
+              jq '.publish = true' request/request.json > request/request.tmp && mv request/request.tmp request/request.json
+              { echo "request<<__EOF__"; cat request/request.json; echo "__EOF__"; } >> "$GITHUB_OUTPUT"
+            else
+              { echo "request<<__EOF__"; cat request/request.json; echo "__EOF__"; } >> "$GITHUB_OUTPUT"
+            fi
           else
             gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --remove-label "benchmark: approved" || true
             gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body "Not started: approval needs write access to the repository and a valid request (approver: @$SENDER, permission: $perm, request: $STATUS)."
@@ -100,11 +108,11 @@ jobs:
     uses: ./.github/workflows/benchmark.yml
     with:
       request: ${{ needs.parse.outputs.request }}
-    secrets:
-      COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}   # only used by Colab profiles
+    secrets: inherit
     permissions:
       contents: write
       issues: write
       pages: write
       id-token: write
       packages: write
+      actions: write

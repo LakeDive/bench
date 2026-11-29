@@ -118,12 +118,13 @@ const TOOLS = [
   },
   {
     name: "open_benchmark_issue",
-    description: "Open a validated benchmark request issue on LakeDive/bench under the authenticated user's GitHub account. Publish defaults to 'no' (opt-in only).",
+    description: "Open a validated benchmark request issue on LakeDive/bench under the authenticated user's GitHub account. Publishing to bench.lakedive.org is controlled by maintainers via the `benchmark: publish` label.",
     inputSchema: {
       type: "object",
-      required: ["baseline", "change", "benchmark"],
+      required: ["baseline", "change", "benchmark", "description"],
       properties: {
         title: { type: "string", description: "Short issue title (e.g. 'Trino PR 24512: Iceberg pruning speedup')." },
+        description: { type: "string", description: "Short description of what the change or optimization does (shown in reports)." },
         baseline: { type: "string", description: "Baseline target: release (484), pr-base:N, image:..., or github:owner/repo@ref." },
         change: { type: "string", description: "Change target: pr:N, github:owner/repo@branch, image:..., or release." },
         more_targets: { type: "string", description: "Optional space-separated extra targets." },
@@ -136,8 +137,6 @@ const TOOLS = [
         match: { type: "string", description: "Optional regex filter over canonical SQL." },
         variants: { type: "string", enum: [...VARIANTS], default: "defaults" },
         access_control: { type: "string", enum: [...ACCESS_CONTROLS], default: "defaults" },
-        publish: { type: "boolean", default: false, description: "Opt-in: publish results to bench.lakedive.org (default false)." },
-        description: { type: "string", description: "Short explanation of what is being tested." },
       },
     },
   },
