@@ -111,7 +111,9 @@ policy (`benchmarks/<name>/opa/*.rego`) or a permissive default that only allows
 `access-control.properties` when access control is on. Queries can run as a policy **user**, which picks the row
 filters and masks; queries that need access control (`requires: opa`) are skipped by configurations without it,
 all other queries run in both modes. The `access-control` variants run the same targets without access control,
-with `opa` and with `opa-batched` in one run, so the difference is the cost of the checks. Only the Trino plugin
+with `opa` and with `opa-batched` in one run, so the difference is the cost of the checks. The OPA container
+publishes its `/metrics` on a free loopback port; the runner reads the count of policy queries (`v1/data`) before and
+after each execution, so every query records `opa_requests` (a metric in the report, and a table in `summary.md`). Only the Trino plugin
 supports it today.
 
 ## Table layouts

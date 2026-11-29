@@ -118,7 +118,9 @@ listed in `profile.md` and never fails the run.
 Use the `logistics` benchmark (or any other one) with **Access control** `opa` or `opa-batched`, or with the
 settings variants `access-control`, which run every target three times in one run: without access control, with
 OPA (one request per check) and with batched OPA. bencholap starts an OPA server next to Trino with the
-benchmark's policy; the policy answers immediately, so the run measures what Trino does with the answers.
+benchmark's policy; the policy answers immediately, so the run measures what Trino does with the answers. Each query also records how many policy queries it sent
+to OPA (`opa_requests`, read from OPA's `/metrics` before and after the execution; a metric in the report and a
+table in `summary.md`), which shows whether a change saves round trips even when wall time does not move.
 
 | logistics queries | what they measure | access control |
 |---|---|---|

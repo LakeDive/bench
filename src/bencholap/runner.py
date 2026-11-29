@@ -205,8 +205,12 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                             rec.plan = {"error": str(e)[:1000]}
                     for i in range(cfg.warmup + cfg.repetitions):
                         warm = i < cfg.warmup
+                        opa_before = running.opa_request_count() if hasattr(running, "opa_request_count") else None
                         try:
                             wall, stats, result_sets, ids = _execute_query(session, q)
+                            opa_after = running.opa_request_count() if opa_before is not None else None
+                            if opa_after is not None:  # policy queries this query sent to OPA
+                                stats["opa_requests"] = opa_after - opa_before
                         except Exception as e:  # noqa: BLE001
                             rec.status, rec.error = "error", str(e)[:2000]
                             rec.executions.append({"round": rnd, "rep": i, "warmup": warm, "ok": False})

@@ -300,6 +300,17 @@ def markdown(result: dict, a: dict) -> str:
         if len(problems) > MAX_LISTED:
             lines.append(f"- … {len(problems) - MAX_LISTED} more in the report")
         lines.append("")
+    opa = {(q["config_id"], q["query"]): _median(q, "opa_requests") for q in result["queries"]}
+    opa_configs = [c for c in a["configs"] if any(v is not None for (cid, _), v in opa.items() if cid == c["id"])]
+    if opa_configs:
+        lines += ["<details><summary>Requests to OPA per query (median)</summary>", "",
+                  "| query | " + " | ".join(c["id"] for c in opa_configs) + " |",
+                  "|---|" + "---|" * len(opa_configs)]
+        for r in a["queries"]:
+            vals = [opa.get((c["id"], r["query"])) for c in opa_configs]
+            if any(v is not None for v in vals):
+                lines.append(f"| {r['query']} | " + " | ".join("–" if v is None else f"{v:,.0f}" for v in vals) + " |")
+        lines += ["", "</details>", ""]
     differ = [r["query"] for r in a["queries"] if r["results_differ"]]
     if differ:
         lines += [f"**Result sets differ between configurations:** {', '.join(differ)}", ""]
@@ -362,6 +373,7 @@ METRICS = [
     ("scan_positional_delete_files", "Positional delete files", "count"),
     ("scan_equality_delete_files", "Equality delete files", "count"),
     ("dynamic_filters", "Dynamic filters", "count"),
+    ("opa_requests", "OPA requests", "count"),
 ]
 BOOTSTRAP_METRICS = {"wall_ms", "total_cpu_ms", "total_scheduled_ms", "elapsed_ms"}
 

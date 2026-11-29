@@ -190,6 +190,18 @@ class RunningTrino:
         self.teardown = teardown
         self.env = env or {}
         self.side_containers: list[str] = []   # e.g. the OPA server, removed with the cluster
+        self.opa_metrics_url: str | None = None  # OPA's Prometheus endpoint on the host, set with access control
+
+    def opa_request_count(self) -> int | None:
+        """Policy queries OPA has answered so far (its v1/data requests), None without OPA or when unreadable.
+        The runner reads it before and after a query; the difference is the query's `opa_requests`."""
+        if not self.opa_metrics_url:
+            return None
+        try:
+            text = requests.get(self.opa_metrics_url, timeout=10).text
+        except requests.RequestException:
+            return None
+        return opa_requests_in(text)
 
     def session(self, schema: str, session_properties: dict[str, Any], user: str | None = None) -> TrinoSession:
         return TrinoSession(self.base_url, schema, session_properties, user or USER)
@@ -201,6 +213,16 @@ class RunningTrino:
         if self.teardown:
             log.info("cluster teardown: %s", self.teardown)
             run(["bash", "-c", self.teardown], env=self.env, check=False)
+
+
+def opa_requests_in(metrics: str) -> int | None:
+    """Sum of OPA's `http_request_duration_seconds_count` over the policy data API (all status codes)."""
+    total, found = 0, False
+    for line in metrics.splitlines():
+        if line.startswith("http_request_duration_seconds_count{") and 'handler="v1/data"' in line:
+            total += int(float(line.rsplit(" ", 1)[1]))
+            found = True
+    return total if found else None
 
 
 def _mask(props: dict[str, str]) -> dict[str, str]:
@@ -259,15 +281,16 @@ class TrinoEngine:
             image_jvm = jvm
         return config_props, catalog_props, applied, image_jvm
 
-    def _start_opa(self, access: dict, workdir: Path) -> str:
-        """Start the OPA server with the policy; returns its URL inside the docker network."""
+    def _start_opa(self, access: dict, workdir: Path) -> tuple[str, str | None]:
+        """Start the OPA server with the policy; returns its URL inside the docker network and the URL of its
+        metrics endpoint on the host (published on a free loopback port; None if the port cannot be found)."""
         policy_dir = workdir / "opa"
         shutil.rmtree(policy_dir, ignore_errors=True)
         policy_dir.mkdir(parents=True)
         shutil.copy(access.get("policy") or DEFAULT_POLICY, policy_dir / "policy.rego")
         run(["docker", "rm", "-f", OPA_CONTAINER], capture=True, check=False)
         run(["docker", "run", "-d", "--name", OPA_CONTAINER, "--hostname", OPA_CONTAINER, "--network", NETWORK,
-             "-v", f"{policy_dir}:/policy:ro", OPA_IMAGE, "run", "--server", "--addr=0.0.0.0:8181",
+             "-p", "127.0.0.1::8181", "-v", f"{policy_dir}:/policy:ro", OPA_IMAGE, "run", "--server", "--addr=0.0.0.0:8181",
              "--log-level=error", "/policy/policy.rego"], capture=True)
 
         def opa_ready() -> bool:
@@ -281,7 +304,9 @@ class TrinoEngine:
         wait_until(opa_ready, 60, interval=1, what="OPA server")
         log.info("access control %s: OPA %s with %s", access["name"], OPA_IMAGE,
                  Path(access.get("policy") or DEFAULT_POLICY).name)
-        return f"http://{OPA_CONTAINER}:8181"
+        port = run(["docker", "port", OPA_CONTAINER, "8181/tcp"], capture=True, check=False).stdout or ""
+        m = re.search(r"127\.0\.0\.1:(\d+)", port)
+        return f"http://{OPA_CONTAINER}:8181", (f"http://127.0.0.1:{m.group(1)}/metrics" if m else None)
 
     def start(self, target: ResolvedTarget, overrides: dict[str, Any], resources: dict[str, Any],
               catalogs: tuple[str, ...] = ("iceberg",), label: str = "run",
@@ -313,7 +338,7 @@ class TrinoEngine:
                                  "runs on the same docker network)")
             if run(["docker", "network", "inspect", NETWORK], capture=True, check=False).returncode != 0:
                 run(["docker", "network", "create", NETWORK], capture=True)
-            opa_url = self._start_opa(access_control, workdir)
+            opa_url, opa_metrics_url = self._start_opa(access_control, workdir)
             access_props = {k: str(v).format(opa_url=opa_url)
                             for k, v in access_control["trino"]["access-control.properties"].items()}
             (workdir / "access-control.properties").write_text(cfg.format_properties(access_props))
@@ -402,6 +427,7 @@ class TrinoEngine:
         running = RunningTrino(target, effective, workdir, base_url, containers, teardown, env)
         if access_props:
             running.side_containers = [OPA_CONTAINER]
+            running.opa_metrics_url = opa_metrics_url
         return running
 
 
