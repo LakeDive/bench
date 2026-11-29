@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lakedive-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-30",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "routes": [
+    {
+      "pattern": "mcp.lakedive.org",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "GITHUB_REPO": "LakeDive/bench",
+    "BENCH_SITE_URL": "https://bench.lakedive.org"
+  }
+}

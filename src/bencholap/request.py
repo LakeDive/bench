@@ -51,7 +51,7 @@ class Request:
     variants: str | None = None
     # access control profile (profiles/access/: opa, opa-batched) or None; the cluster profile must allow it
     access_control: str | None = None
-    publish: bool = True
+    publish: bool = False
     profile_mode: bool = False
     # which engines write the datasets: "default" (the pinned loader) and/or target roles
     # ("baseline", "change", "target2", ...); each one writes its own copy of every layout
@@ -265,7 +265,7 @@ def parse_issue(body: str, title: str | None = None, number: int | None = None,
         match=v["match"],
         layouts=[x.split()[0] for x in (v["layouts"] or "").split(",") if x.strip()],
         variants=None if (v["variants"] or "none").split()[0] in ("none", "defaults") else v["variants"].split()[0],
-        publish=(v["publish"] or "yes").lower().startswith("yes"),
+        publish=(v["publish"] or "no").lower().startswith("yes"),
         profile_mode=(v["profile_mode"] or "no").lower().startswith(("yes", "true")),
         access_control=first_word(v["access_control"], "none"),
         title=(title or "")[:150] or None,

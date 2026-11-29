@@ -160,8 +160,8 @@ body:
     id: publish
     attributes:
       label: Publish results
-      description: Publish the report on the public results site.
-      options: ["yes", "no"]
+      description: Only runs explicitly marked `yes` are published to bench.lakedive.org (default is `no` — results stay in the issue & workflow artifact).
+      options: ["no", "yes"]
       default: 0
   - type: textarea
     id: description

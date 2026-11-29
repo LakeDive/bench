@@ -1,0 +1,219 @@
+{% extends "base.html" %}
+{% block title %}LakeDive Bench · Side-by-Side Compare{% endblock %}
+{% block content %}
+<h1>Side-by-Side Comparison</h1>
+<div class="muted">Compare any two published runs (or two configurations within the same run) across wall time, CPU time, peak memory, physical input bytes, and query plans.</div>
+
+<div class="grid g2" style="margin-top:16px">
+  <div class="card">
+    <h3>Baseline (Side A)</h3>
+    <div class="controls" style="margin:6px 0 0">
+      <select id="runA" style="flex:1;min-width:220px"></select>
+      <select id="cfgA" style="min-width:160px"></select>
+    </div>
+    <div id="metaA" class="tiny muted" style="margin-top:8px"></div>
+  </div>
+  <div class="card">
+    <h3>Target (Side B)</h3>
+    <div class="controls" style="margin:6px 0 0">
+      <select id="runB" style="flex:1;min-width:220px"></select>
+      <select id="cfgB" style="min-width:160px"></select>
+    </div>
+    <div id="metaB" class="tiny muted" style="margin-top:8px"></div>
+  </div>
+</div>
+
+<div id="compat"></div>
+
+<div class="grid g4" id="kpis" style="margin-top:14px"></div>
+
+<div class="card" style="margin-top:16px">
+  <div class="row" style="justify-content:space-between;margin-bottom:8px">
+    <h3 style="margin:0">Per-Query Side-by-Side</h3>
+    <div class="chips" id="metricChips">
+      <button class="chip on" data-m="wall_ms">Wall time</button>
+      <button class="chip" data-m="total_cpu_ms">CPU time</button>
+      <button class="chip" data-m="physical_input_bytes">Input bytes</button>
+      <button class="chip" data-m="peak_memory_bytes">Peak memory</button>
+    </div>
+  </div>
+  <div class="chart" id="cmpChart" style="height:300px"></div>
+</div>
+
+<div class="controls" style="margin-top:18px">
+  <input type="search" id="qFilter" placeholder="filter query id…" size="24">
+  <label class="chk"><input type="checkbox" id="onlyChanged"> only changed (&ge;5%)</label>
+  <label class="chk"><input type="checkbox" id="onlyPlanDiff"> plan changed</label>
+  <span class="small muted" id="qCount"></span>
+</div>
+<div class="tablewrap"><table class="t" id="cmpTable"><thead><tr>
+  <th class="sortable" data-key="query">query</th>
+  <th class="num sortable" data-type="num" data-key="a_wall">A wall</th>
+  <th class="num sortable" data-type="num" data-key="b_wall">B wall</th>
+  <th class="num sortable" data-type="num" data-asc="1" data-key="wall_ratio">wall &Delta;</th>
+  <th class="num sortable" data-type="num" data-key="a_cpu">A CPU</th>
+  <th class="num sortable" data-type="num" data-key="b_cpu">B CPU</th>
+  <th class="num sortable" data-type="num" data-asc="1" data-key="cpu_ratio">CPU &Delta;</th>
+  <th class="num sortable" data-type="num" data-asc="1" data-key="in_ratio">input &Delta;</th>
+  <th>plan</th>
+  <th>status</th>
+</tr></thead><tbody><tr><td colspan="10" class="empty">Select two runs above to compare.</td></tr></tbody></table></div>
+{% endblock %}
+{% block scripts %}
+<script>
+const RUNS = {{ runs_json|safe }};
+const {esc, fmt, delta} = BL;
+const cache = {};
+const loadRun = async id => cache[id] || (cache[id] = await fetch(`runs/${encodeURIComponent(id)}/result.json`).then(r => r.json()));
+
+const runA = document.getElementById('runA'), runB = document.getElementById('runB');
+const cfgA = document.getElementById('cfgA'), cfgB = document.getElementById('cfgB');
+let metric = 'wall_ms', lastRows = [];
+
+function populateRuns() {
+  if (!RUNS.length) {
+    runA.innerHTML = runB.innerHTML = '<option value="">No published runs yet</option>';
+    return;
+  }
+  const opts = RUNS.map(r => `<option value="${esc(r.run_id)}">${r.verified ? '✓ ' : '⚠ '}${esc(r.name)} · ${esc(r.benchmark)} SF${esc(r.scale_factor)} (${esc(r.profile || '?')})</option>`).join('');
+  runA.innerHTML = runB.innerHTML = opts;
+  const qp = new URLSearchParams(location.search);
+  if (qp.get('a') && RUNS.some(r => r.run_id === qp.get('a'))) runA.value = qp.get('a');
+  if (qp.get('b') && RUNS.some(r => r.run_id === qp.get('b'))) runB.value = qp.get('b');
+  else if (RUNS.length > 1) runB.value = RUNS[0].run_id === runA.value ? RUNS[1].run_id : RUNS[0].run_id;
+}
+
+function populateCfgs(runSel, cfgSel, pickLast) {
+  const r = RUNS.find(x => x.run_id === runSel.value);
+  if (!r) { cfgSel.innerHTML = ''; return; }
+  cfgSel.innerHTML = r.configs.map(c => `<option value="${esc(c.id)}">${esc(c.id)}${c.version ? ` (${esc(c.version)})` : ''}</option>`).join('');
+  if (pickLast && r.configs.length > 1) cfgSel.value = r.configs[r.configs.length - 1].id;
+}
+
+const byQuery = (res, cid) => {
+  const m = {};
+  (res.queries || []).forEach(q => { if (q.config_id === cid) m[q.query] = q; });
+  return m;
+};
+
+const med = (q, k) => q?.summary?.[k]?.median ?? null;
+const ratio = (a, b) => (a && b && a > 0) ? b / a : null;
+
+async function render() {
+  if (!runA.value || !runB.value || !cfgA.value || !cfgB.value) return;
+  const qp = new URLSearchParams({a: runA.value, ca: cfgA.value, b: runB.value, cb: cfgB.value});
+  history.replaceState(null, '', '?' + qp.toString());
+  const [resA, resB] = await Promise.all([loadRun(runA.value), loadRun(runB.value)]);
+  const sA = RUNS.find(r => r.run_id === runA.value), sB = RUNS.find(r => r.run_id === runB.value);
+  document.getElementById('metaA').innerHTML = `${sA.verified ? '<span class="pill ok">✓ Verified</span> ' : '<span class="pill err">Unverified</span> '}${esc(resA.machine.display)} · ${esc(resA.benchmark.title)} SF${esc(resA.benchmark.scale_factor)}`;
+  document.getElementById('metaB').innerHTML = `${sB.verified ? '<span class="pill ok">✓ Verified</span> ' : '<span class="pill err">Unverified</span> '}${esc(resB.machine.display)} · ${esc(resB.benchmark.title)} SF${esc(resB.benchmark.scale_factor)}`;
+
+  const sameMachine = resA.machine.fingerprint === resB.machine.fingerprint;
+  const sameBench = resA.benchmark.name === resB.benchmark.name && String(resA.benchmark.scale_factor) === String(resB.benchmark.scale_factor);
+  const compat = document.getElementById('compat');
+  if (sameMachine && sameBench) {
+    compat.innerHTML = `<div class="banner ok">✓ <b>Directly comparable:</b> same machine class (${esc(resA.machine.display)}) and benchmark (${esc(resA.benchmark.title)} SF${esc(resA.benchmark.scale_factor)}).</div>`;
+  } else {
+    compat.innerHTML = `<div class="banner">⚠ <b>Different ${!sameBench ? 'benchmark/SF' : 'machine class'}:</b> treat wall-time differences carefully and focus on deterministic metrics (CPU, input bytes, query plans).</div>`;
+  }
+
+  const mA = byQuery(resA, cfgA.value), mB = byQuery(resB, cfgB.value);
+  const qs = [...new Set([...Object.keys(mA), ...Object.keys(mB)])].sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+  lastRows = qs.map(q => {
+    const qa = mA[q], qb = mB[q];
+    const aw = med(qa, 'wall_ms'), bw = med(qb, 'wall_ms');
+    const ac = med(qa, 'total_cpu_ms'), bc = med(qb, 'total_cpu_ms');
+    const ai = med(qa, 'physical_input_bytes'), bi = med(qb, 'physical_input_bytes');
+    const am = med(qa, 'peak_memory_bytes'), bm = med(qb, 'peak_memory_bytes');
+    const planDiff = qa?.plan_hash && qb?.plan_hash && qa.plan_hash !== qb.plan_hash;
+    return {
+      query: q, a_wall: aw, b_wall: bw, wall_ratio: ratio(aw, bw),
+      a_cpu: ac, b_cpu: bc, cpu_ratio: ratio(ac, bc),
+      a_in: ai, b_in: bi, in_ratio: ratio(ai, bi),
+      a_mem: am, b_mem: bm, mem_ratio: ratio(am, bm),
+      plan_changed: !!planDiff,
+      status: (qa?.status === 'ok' && qb?.status === 'ok') ? 'ok' : `${qa?.status || '–'} / ${qb?.status || '–'}`,
+    };
+  });
+
+  const okBoth = lastRows.filter(r => r.a_wall && r.b_wall);
+  const sum = (k) => okBoth.reduce((acc, r) => acc + (r[k] || 0), 0);
+  const geomean = okBoth.length ? Math.exp(okBoth.reduce((s, r) => s + Math.log(r.b_wall / r.a_wall), 0) / okBoth.length) : null;
+  const kpi = (label, aVal, bVal, kind, rVal) => `<div class="card stat">
+    <div class="v">${rVal ? delta(rVal, true) : '–'}</div>
+    <div class="l">${label}</div>
+    <div class="tiny muted" style="margin-top:4px">A: ${fmt(aVal, kind)} · B: ${fmt(bVal, kind)}</div>
+  </div>`;
+  document.getElementById('kpis').innerHTML = [
+    `<div class="card stat"><div class="v">${geomean ? delta(geomean, true) : '–'}</div><div class="l">Geomean Wall Speedup</div><div class="tiny muted" style="margin-top:4px">${okBoth.length} common queries</div></div>`,
+    kpi('Total Wall Time', sum('a_wall'), sum('b_wall'), 'time', ratio(sum('a_wall'), sum('b_wall'))),
+    kpi('Total CPU Time', sum('a_cpu'), sum('b_cpu'), 'time', ratio(sum('a_cpu'), sum('b_cpu'))),
+    kpi('Physical Input Bytes', sum('a_in'), sum('b_in'), 'bytes', ratio(sum('a_in'), sum('b_in'))),
+  ].join('');
+
+  drawChart();
+  drawTable();
+}
+
+function drawChart() {
+  const keyMap = {wall_ms: ['a_wall', 'b_wall', 'time'], total_cpu_ms: ['a_cpu', 'b_cpu', 'time'], physical_input_bytes: ['a_in', 'b_in', 'bytes'], peak_memory_bytes: ['a_mem', 'b_mem', 'bytes']};
+  const [ka, kb, kind] = keyMap[metric];
+  const shown = lastRows.filter(r => r[ka] != null || r[kb] != null).slice(0, 40);
+  BL.chart(document.getElementById('cmpChart'), {
+    type: 'bar',
+    data: {
+      labels: shown.map(r => r.query),
+      datasets: [
+        {label: `A: ${cfgA.value}`, data: shown.map(r => r[ka]), backgroundColor: 'rgba(100,116,139,.65)', borderRadius: 4},
+        {label: `B: ${cfgB.value}`, data: shown.map(r => r[kb]), backgroundColor: 'rgba(2,132,199,.85)', borderRadius: 4},
+      ]
+    },
+    options: {
+      maintainAspectRatio: false,
+      plugins: {tooltip: {callbacks: {label: ctx => `${ctx.dataset.label}: ${fmt(ctx.raw, kind)}`}}},
+      scales: {y: {beginAtZero: true, ticks: {callback: v => fmt(v, kind)}}}
+    }
+  });
+}
+
+const qFilter = document.getElementById('qFilter'), onlyChanged = document.getElementById('onlyChanged'), onlyPlanDiff = document.getElementById('onlyPlanDiff');
+const drawTable = BL.sortable(document.getElementById('cmpTable'), () => {
+  const rows = lastRows.filter(r => (!qFilter.value || r.query.toLowerCase().includes(qFilter.value.toLowerCase()))
+    && (!onlyChanged.checked || (r.wall_ratio && Math.abs(r.wall_ratio - 1) >= 0.05))
+    && (!onlyPlanDiff.checked || r.plan_changed));
+  document.getElementById('qCount').textContent = `${rows.length} of ${lastRows.length} queries`;
+  return rows;
+}, r => `<tr>
+  <td><b>${esc(r.query)}</b></td>
+  <td class="num">${fmt(r.a_wall, 'time')}</td>
+  <td class="num">${fmt(r.b_wall, 'time')}</td>
+  <td class="num">${delta(r.wall_ratio, true)}</td>
+  <td class="num">${fmt(r.a_cpu, 'time')}</td>
+  <td class="num">${fmt(r.b_cpu, 'time')}</td>
+  <td class="num">${delta(r.cpu_ratio, true)}</td>
+  <td class="num">${delta(r.in_ratio, true)}</td>
+  <td>${r.plan_changed ? '<span class="pill warn">changed</span>' : '<span class="tiny muted">same</span>'}</td>
+  <td>${r.status === 'ok' ? '<span class="pill ok">ok</span>' : `<span class="pill err">${esc(r.status)}</span>`}</td>
+</tr>`, {key: 'query', asc: true});
+
+document.querySelectorAll('#metricChips .chip').forEach(btn => btn.addEventListener('click', () => {
+  document.querySelectorAll('#metricChips .chip').forEach(b => b.classList.remove('on'));
+  btn.classList.add('on'); metric = btn.dataset.m; drawChart();
+}));
+runA.addEventListener('change', () => { populateCfgs(runA, cfgA, false); render(); });
+runB.addEventListener('change', () => { populateCfgs(runB, cfgB, runA.value === runB.value); render(); });
+cfgA.addEventListener('change', render);
+cfgB.addEventListener('change', render);
+[qFilter, onlyChanged, onlyPlanDiff].forEach(el => el.addEventListener('input', drawTable));
+
+populateRuns();
+if (RUNS.length) {
+  const qp = new URLSearchParams(location.search);
+  populateCfgs(runA, cfgA, false);
+  populateCfgs(runB, cfgB, runA.value === runB.value);
+  if (qp.get('ca')) cfgA.value = qp.get('ca');
+  if (qp.get('cb')) cfgB.value = qp.get('cb');
+  render();
+}
+</script>
+{% endblock %}

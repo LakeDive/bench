@@ -8,3 +8,9 @@ dataset-state.tar
 .playwright-mcp/
 .ruff_cache/
 .pytest_cache/
+web/bench/node_modules/
+web/bench/dist/
+web/bench/public/data/
+web/bench/public/runs/
+mcp/node_modules/
+.claude/

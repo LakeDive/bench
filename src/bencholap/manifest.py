@@ -60,6 +60,32 @@ def _github_get(path: str) -> dict:
     return get(path)
 
 
+def _pr_ci_status(repo: str, sha: str) -> str:
+    """Summarize GitHub check-runs / commit status on a PR head SHA: passed, failed, pending, or unknown."""
+    try:
+        checks = _github_get(f"repos/{repo}/commits/{sha}/check-runs")
+        runs = checks.get("check_runs") or []
+        if runs:
+            conclusions = [r.get("conclusion") for r in runs if r.get("status") == "completed"]
+            if any(c in ("failure", "timed_out", "cancelled", "action_required") for c in conclusions):
+                return "failed"
+            if any(r.get("status") != "completed" for r in runs):
+                return "pending"
+            if conclusions:
+                return "passed"
+        status = _github_get(f"repos/{repo}/commits/{sha}/status")
+        state = status.get("state")
+        if state == "success":
+            return "passed"
+        if state in ("failure", "error"):
+            return "failed"
+        if state == "pending":
+            return "pending"
+    except Exception as e:  # noqa: BLE001
+        log.debug("could not read CI status for %s@%s: %s", repo, sha[:8], e)
+    return "unknown"
+
+
 def _locate(spec: str) -> dict | None:
     """GitHub repository and ref of a target spec, or None (images, tarballs, other hosts)."""
     from .engines.trino import target as tt
@@ -71,10 +97,18 @@ def _locate(spec: str) -> dict | None:
     if s.startswith(("pr:", "pr-base:")):
         repo, num = tt._pull_request(s)
         pr = _github_get(f"repos/{repo}/pulls/{num}")
-        loc = {"pull_request": f"{repo}#{num}", "pr_title": pr.get("title")}
+        head_sha = pr["head"]["sha"]
+        loc = {
+            "pull_request": f"{repo}#{num}",
+            "pr_title": pr.get("title"),
+            "pr_url": pr.get("html_url") or f"https://github.com/{repo}/pull/{num}",
+            "pr_state": "merged" if pr.get("merged") else (pr.get("state") or "open"),
+            "pr_author": (pr.get("user") or {}).get("login"),
+        }
         if s.startswith("pr:"):
-            return {**loc, "repo": pr["head"]["repo"]["full_name"], "ref": pr["head"]["sha"]}
-        cmp = _github_get(f"repos/{repo}/compare/{pr['base']['sha']}...{pr['head']['sha']}")
+            return {**loc, "ci_status": _pr_ci_status(repo, head_sha),
+                    "repo": pr["head"]["repo"]["full_name"], "ref": head_sha}
+        cmp = _github_get(f"repos/{repo}/compare/{pr['base']['sha']}...{head_sha}")
         return {**loc, "repo": pr["base"]["repo"]["full_name"], "ref": cmp["merge_base_commit"]["sha"]}
     git = tt._parse_git(s)
     if git and git[2] and _REPO_RX.match(git[2]):

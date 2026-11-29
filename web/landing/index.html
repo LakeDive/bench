@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LakeDive · Open-Source Analytical Engine Performance</title>
+<meta name="description" content="LakeDive is an open-source organization making analytical query engines faster and more resource-efficient through reproducible benchmarking and upstream-first optimization.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Cdefs%3E%3ClinearGradient id=%22g%22 x1=%220%22 y1=%220%22 x2=%221%22 y2=%221%22%3E%3Cstop offset=%220%25%22 stop-color=%22%2338bdf8%22/%3E%3Cstop offset=%22100%25%22 stop-color=%22%232dd4bf%22/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width=%2232%22 height=%2232%22 rx=%228%22 fill=%22%2307101f%22/%3E%3Cpath d=%22M7 19c2-6 7-10 14-10 2.5 0 4 1.5 4 3.5 0 2.5-2.5 4-6 4.5 1.8 1.5 2.5 3.5 1.5 5.5-2.8-1-5.2-2.2-7-2.2-2.5 0-4.2 1-6.5 2.2-.8-1.2-.5-2.3 0-3.5z%22 fill=%22url(%23g)%22/%3E%3Ccircle cx=%2220.5%22 cy=%2212.5%22 r=%221.3%22 fill=%22%2307101f%22/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #07101f; --surface: #0d1a2e; --border: rgba(56, 189, 248, .16);
+    --fg: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --accent2: #2dd4bf;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.6 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: var(--fg); background: radial-gradient(circle at 20% 0%, #0f2942 0%, var(--bg) 55%); min-height: 100vh; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 24px 80px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding-bottom: 48px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 20px; color: #fff; letter-spacing: -.3px; }
+  .brand:hover { text-decoration: none; }
+  nav { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; font-size: 14px; font-weight: 500; }
+  nav a { color: #cbd5e1; }
+  nav a:hover { color: #fff; text-decoration: none; }
+  .hero { padding: 32px 0 52px; max-width: 780px; }
+  .badge { display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px; border-radius: 999px; background: rgba(56, 189, 248, .12); border: 1px solid var(--border); color: #7dd3fc; font-size: 12px; font-weight: 600; margin-bottom: 18px; }
+  h1 { font-size: clamp(34px, 5vw, 52px); line-height: 1.1; margin: 0 0 18px; letter-spacing: -1.2px; }
+  .grad { background: linear-gradient(120deg, var(--accent), var(--accent2)); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .lead { font-size: 18px; color: var(--muted); margin: 0 0 28px; }
+  .actions { display: flex; gap: 12px; flex-wrap: wrap; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 10px; font-weight: 700; font-size: 15px; transition: transform .15s, filter .15s; }
+  .btn:hover { text-decoration: none; transform: translateY(-1px); }
+  .btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #051320; box-shadow: 0 8px 24px rgba(56, 189, 248, .25); }
+  .btn.secondary { background: var(--surface); color: #e2e8f0; border: 1px solid var(--border); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; margin-top: 24px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 22px; }
+  .card h3 { margin: 0 0 8px; font-size: 17px; color: #fff; }
+  .card p { margin: 0; font-size: 14px; color: var(--muted); }
+  .tag { display: inline-block; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px; color: var(--accent2); margin-bottom: 8px; }
+  footer { margin-top: 72px; padding-top: 22px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="brand" href="/">
+      <svg viewBox="0 0 64 64" width="38" height="38" aria-label="LakeDive diving seal logo">
+        <defs>
+          <linearGradient id="ld-sky" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#0b1f3a"/><stop offset="100%" stop-color="#071222"/></linearGradient>
+          <linearGradient id="ld-water" x1="0" y1="34" x2="64" y2="64" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.45"/><stop offset="100%" stop-color="#0d9488" stop-opacity="0.75"/></linearGradient>
+          <linearGradient id="ld-seal" x1="14" y1="12" x2="48" y2="48" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#e0f2fe"/><stop offset="55%" stop-color="#7dd3fc"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+        </defs>
+        <rect width="64" height="64" rx="16" fill="url(#ld-sky)" stroke="#38bdf8" stroke-opacity="0.3" stroke-width="1.5"/>
+        <path d="M4 39 C15 34, 24 43, 35 38 C46 33, 54 40, 60 37 L60 56 C60 58.2 58.2 60 56 60 L8 60 C5.8 60 4 58.2 4 56 Z" fill="url(#ld-water)"/>
+        <path d="M15 21 C18 13, 31 11, 39 18 C45 23, 49 32, 46 41 C44 46, 37 48, 33 44 C30 41, 29 36, 25 32 C22 29, 17 28, 13 28 C11 28, 11 24, 15 21 Z" fill="url(#ld-seal)"/>
+        <path d="M14 23 C9 20, 8 15, 12 14 C15 13, 17 17, 17 20 Z" fill="#bae6fd"/>
+        <path d="M29 30 C24 34, 23 39, 26 40 C29 40, 32 36, 33 33 Z" fill="#38bdf8"/>
+        <circle cx="40.5" cy="36.5" r="2.2" fill="#071527"/>
+        <circle cx="41.2" cy="35.8" r="0.7" fill="#fff"/>
+        <circle cx="37.5" cy="39.2" r="1.5" fill="#fb7185" fill-opacity="0.45"/>
+        <ellipse cx="44.2" cy="40.8" rx="2.1" ry="1.5" fill="#071527"/>
+        <circle cx="23" cy="48" r="2.6" fill="#7dd3fc" fill-opacity="0.85"/>
+        <circle cx="17" cy="53" r="1.7" fill="#2dd4bf" fill-opacity="0.85"/>
+      </svg>
+      LakeDive
+    </a>
+    <nav>
+      <a href="https://bench.lakedive.org">Benchmarks</a>
+      <a href="https://bench.lakedive.org/compare.html">Compare</a>
+      <a href="https://github.com/LakeDive">GitHub</a>
+      <a href="mailto:hello@lakedive.org">Contact</a>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <div class="badge">Open-Source Analytical Engine Performance</div>
+    <h1>Dive deep into <span class="grad">query engine speed &amp; efficiency</span>.</h1>
+    <p class="lead">LakeDive is an open-source organization helping analytical engines — starting with Trino on Apache Iceberg, expanding to DuckDB and Spark — measure true resource impact before merge and accelerate upstream performance improvements.</p>
+    <div class="actions">
+      <a class="btn primary" href="https://bench.lakedive.org">Open LakeDive Benchmarks →</a>
+      <a class="btn secondary" href="https://github.com/LakeDive">View on GitHub</a>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <div class="tag">Pillar 1 · Live Now</div>
+      <h3>Pre-Merge &amp; Release Benchmarking</h3>
+      <p>Measure wall time, CPU seconds, peak memory, spill, Iceberg pruning, storage I/O, and query plans on shared tables — with official answer validation and side-by-side diffs at <a href="https://bench.lakedive.org">bench.lakedive.org</a>.</p>
+    </div>
+    <div class="card">
+      <div class="tag">AI-Native Workflows</div>
+      <h3>MCP Tooling with GitHub SSO</h3>
+      <p>Let coding agents query verified benchmark history and open validated benchmark request issues under your own GitHub identity.</p>
+    </div>
+    <div class="card">
+      <div class="tag">Pillar 2 · Roadmap</div>
+      <h3>Upstream-First Fast-Track Releases</h3>
+      <p>Non-breaking, benchmark-proven performance PRs rebuilt cleanly on top of upstream — automatically graduating once merged upstream, never a competing fork.</p>
+    </div>
+  </section>
+
+  <footer>
+    <div>© LakeDive · Apache-2.0 Open Source · <a href="mailto:maintainers@lakedive.org">maintainers@lakedive.org</a></div>
+    <div><a href="https://bench.lakedive.org">bench.lakedive.org</a> · <a href="https://github.com/LakeDive">github.com/LakeDive</a></div>
+  </footer>
+</div>
+</body>
+</html>

@@ -422,19 +422,34 @@ def publish(run_dir: Path, results_repo: Path) -> None:
     click.echo(f"published {run_dir.name} to {dest}")
 
 
+@main.group("data")
+def data_cmd() -> None:
+    """Build structured JSON data indexes from published results (no HTML)."""
+
+
+@data_cmd.command("build")
+@click.option("--results", "results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
+              required=True, help="Directory containing runs/<run_id>/result.json.")
+@click.option("--out", type=click.Path(path_type=Path), default=Path("web/bench/public"), show_default=True)
+@click.option("--repo", default=None, help="owner/name for links (default: $GITHUB_REPOSITORY).")
+def data_build(results_dir: Path, out: Path, repo: str | None) -> None:
+    site.build_data(results_dir, out, repo)
+    click.echo(f"JSON data written to {out}/data/index.json")
+
+
 @main.group("site")
 def site_cmd() -> None:
-    """Static results site."""
+    """Results site data (JSON only; rendered by web/bench)."""
 
 
 @site_cmd.command("build")
 @click.option("--results", "results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
               required=True, help="Directory containing runs/<run_id>/result.json.")
-@click.option("--out", type=click.Path(path_type=Path), default=Path("_site"), show_default=True)
-@click.option("--repo", default=None, help="owner/name for links to the issue form (default: $GITHUB_REPOSITORY).")
+@click.option("--out", type=click.Path(path_type=Path), default=Path("web/bench/public"), show_default=True)
+@click.option("--repo", default=None, help="owner/name for links (default: $GITHUB_REPOSITORY).")
 def site_build(results_dir: Path, out: Path, repo: str | None) -> None:
-    site.build(results_dir, out, repo)
-    click.echo(f"site written to {out}/index.html")
+    site.build_data(results_dir, out, repo)
+    click.echo(f"JSON data written to {out}/data/index.json")
 
 
 # ---------------------------------------------------------------- requests (GitHub form / issues)
@@ -503,7 +518,7 @@ def request_from_inputs(out: Path) -> None:
         layouts=e.get("REQ_LAYOUTS", ""), loaders=e.get("REQ_LOADERS", ""), labels=e.get("REQ_LABELS", ""),
         match=e.get("REQ_MATCH") or None,
         variants=None if e.get("REQ_VARIANTS", "none") in ("", "none") else e["REQ_VARIANTS"],
-        publish=e.get("REQ_PUBLISH", "true") == "true", profile_mode=e.get("REQ_PROFILE_MODE") == "true",
+        publish=e.get("REQ_PUBLISH", "false") == "true", profile_mode=e.get("REQ_PROFILE_MODE") == "true",
         access_control=e.get("REQ_ACCESS_CONTROL") or None,
         title=(e.get("REQ_TITLE") or e.get("REQ_DESCRIPTION") or "")[:150] or None,
         description=(e.get("REQ_DESCRIPTION") or "")[:2000] or None,
@@ -529,26 +544,29 @@ def request_from_json(out: Path) -> None:
 @click.option("--every", default=10, show_default=True)
 @click.option("--from", "from_", type=int, default=None)
 @click.option("--to", default="latest", show_default=True)
+@click.option("--include", default="", help="Comma-separated extra release versions to include, e.g. 476.")
 @click.option("--benchmark", "-b", default="tpch")
 @click.option("--sf", default="1")
 @click.option("--profile", default="gh-standard")
 @click.option("--preset", default="standard")
 @click.option("--layouts", default="", help="Comma-separated layouts (default: the benchmark's default).")
 @click.option("--kind", default="sweep")
+@click.option("--publish", is_flag=True, default=False, help="Publish results to the public site.")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("request"), show_default=True)
-def request_sweep(every, from_, to, benchmark, sf, profile, preset, layouts, kind, out) -> None:
+def request_sweep(every, from_, to, include, benchmark, sf, profile, preset, layouts, kind, publish, out) -> None:
     """Request for a release sweep (newest, newest-N, ...), oldest version as baseline.
     With --every 1 --kind release it compares the newest release with the previous one."""
     from . import request as rq
 
-    versions = sorted(sweep_versions(every, from_, to))
+    extra = [int(x.strip()) for x in include.split(",") if x.strip().isdigit()]
+    versions = sorted(set(sweep_versions(every, from_, to)) | set(extra))
     if kind == "release":
         versions = versions[-2:]
     title = (f"Trino {versions[-1]} vs {versions[0]} (new release)" if kind == "release"
              else f"Trino releases every {every}: {versions[0]}..{versions[-1]}")
     req = rq.validate(rq.Request(targets=[str(v) for v in versions], benchmark=benchmark, scale_factor=sf,
                                  profile=profile, preset=preset, kind=kind, title=title, layouts=layouts,
-                                 requested_by=os.environ.get("GITHUB_ACTOR")))
+                                 publish=publish, requested_by=os.environ.get("GITHUB_ACTOR")))
     _finish_request(req, out)
 
 
@@ -559,7 +577,8 @@ def request_sweep(every, from_, to, benchmark, sf, profile, preset, layouts, kin
 @click.option("--preset", default="standard", show_default=True)
 @click.option("--access-control", default="none", show_default=True)
 @click.option("--sf", default="1", show_default=True)
-def request_by_tag(targets, tags, profile, preset, access_control, sf) -> None:
+@click.option("--publish", is_flag=True, default=False, help="Publish results to the public site.")
+def request_by_tag(targets, tags, profile, preset, access_control, sf, publish) -> None:
     """One request per benchmark that has queries with the tags (GitHub output `requests`, a JSON list for a
     matrix), so one kind of query runs from every benchmark."""
     from . import request as rq
@@ -570,6 +589,7 @@ def request_by_tag(targets, tags, profile, preset, access_control, sf) -> None:
     for name in benchmarks.available():
         req = rq.validate(rq.Request(targets=list(targets), benchmark=name, scale_factor=sf, profile=profile,
                                      preset=preset, queries=selection, access_control=access_control,
+                                     publish=publish,
                                      title=f"{' / '.join(names)} queries of {name}: {' vs '.join(targets)}",
                                      kind="manual", requested_by=os.environ.get("GITHUB_ACTOR")))
         if req.errors:

@@ -14,6 +14,9 @@ on:
       to:
         description: Newest version
         default: latest
+      include:
+        description: Optional extra release versions to include, comma separated (e.g. 476)
+        default: ""
       benchmark:
         type: choice
         options: [tpch, tpcds, clickbench, hierarchy, logistics]
@@ -21,14 +24,22 @@ on:
       layouts:
         description: Table layouts, comma separated (empty = benchmark default)
         default: ""
+      scale_factor:
+        type: choice
+        options: ["1", "10"]
+        default: "1"
       profile:
         type: choice
-        options: [gh-standard, gh-distributed]
+        options: [colab-highmem, gh-distributed, gh-standard]
         default: gh-standard
       preset:
         type: choice
         options: [quick, standard, thorough]
         default: quick
+      publish:
+        description: Publish sweep results to the public site (opt-in only)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -51,12 +62,17 @@ jobs:
           EVERY: ${{ inputs.every }}
           FROM: ${{ inputs.from }}
           TO: ${{ inputs.to }}
+          INCLUDE: ${{ inputs.include }}
           BENCH: ${{ inputs.benchmark }}
+          SF: ${{ inputs.scale_factor }}
           PROFILE: ${{ inputs.profile }}
           PRESET: ${{ inputs.preset }}
           LAYOUTS: ${{ inputs.layouts }}
-        run: uv run bencholap request sweep --every "$EVERY" ${FROM:+--from "$FROM"} --to "$TO" -b "$BENCH" --profile "$PROFILE" --preset "$PRESET" --layouts "$LAYOUTS"
+          PUBLISH: ${{ inputs.publish }}
+        run: uv run bencholap request sweep --every "$EVERY" ${FROM:+--from "$FROM"} --to "$TO" ${INCLUDE:+--include "$INCLUDE"} -b "$BENCH" --sf "$SF" --profile "$PROFILE" --preset "$PRESET" --layouts "$LAYOUTS" $([ "$PUBLISH" = "true" ] && echo --publish)
   run:
     needs: plan
     uses: ./.github/workflows/benchmark.yml
     with: {request: "${{ needs.plan.outputs.request }}"}
+    secrets:
+      COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}

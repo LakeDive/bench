@@ -30,6 +30,10 @@ on:
         type: choice
         options: [none, opa, opa-batched]
         default: none
+      publish:
+        description: Publish results to the public site (opt-in only)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -55,7 +59,8 @@ jobs:
           PROFILE: ${{ inputs.profile }}
           PRESET: ${{ inputs.preset }}
           ACCESS: ${{ inputs.access_control }}
-        run: uv run bencholap request by-tag -t "$BASELINE" -t "$CHANGE" --tags "$TAGS" --profile "$PROFILE" --preset "$PRESET" --access-control "$ACCESS" >> "$GITHUB_STEP_SUMMARY"
+          PUBLISH: ${{ inputs.publish }}
+        run: uv run bencholap request by-tag -t "$BASELINE" -t "$CHANGE" --tags "$TAGS" --profile "$PROFILE" --preset "$PRESET" --access-control "$ACCESS" $([ "$PUBLISH" = "true" ] && echo --publish) >> "$GITHUB_STEP_SUMMARY"
   run:
     needs: plan
     strategy:

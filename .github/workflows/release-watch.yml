@@ -35,7 +35,7 @@ jobs:
       - id: r
         run: |
           for b in tpch tpcds; do
-            uv run bencholap request sweep --every 1 --kind release -b "$b" --out "req-$b" > /dev/null
+            uv run bencholap request sweep --every 1 --kind release -b "$b" --publish --out "req-$b" > /dev/null
             echo "$b=$(cat req-$b/request.json)" >> "$GITHUB_OUTPUT"
           done
           latest=$(jq -r '.targets[-1]' req-tpch/request.json)

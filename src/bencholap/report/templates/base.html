@@ -3,28 +3,46 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect width=%2216%22 height=%2216%22 rx=%224%22 fill=%22%234c6ef5%22/%3E%3C/svg%3E">
-<title>{% block title %}bencholap{% endblock %}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Cdefs%3E%3ClinearGradient id=%22g%22 x1=%220%22 y1=%220%22 x2=%221%22 y2=%221%22%3E%3Cstop offset=%220%25%22 stop-color=%22%2338bdf8%22/%3E%3Cstop offset=%22100%25%22 stop-color=%22%230284c7%22/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width=%2232%22 height=%2232%22 rx=%228%22 fill=%22%230b1220%22/%3E%3Cpath d=%22M7 19c2-6 7-10 14-10 2.5 0 4 1.5 4 3.5 0 2.5-2.5 4-6 4.5 1.8 1.5 2.5 3.5 1.5 5.5-2.8-1-5.2-2.2-7-2.2-2.5 0-4.2 1-6.5 2.2-.8-1.2-.5-2.3 0-3.5z%22 fill=%22url(%23g)%22/%3E%3Ccircle cx=%2220.5%22 cy=%2212.5%22 r=%221.3%22 fill=%22%230b1220%22/%3E%3C/svg%3E">
+<title>{% block title %}LakeDive · Benchmarks{% endblock %}</title>
 <style>{% include "_style.css" %}</style>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.6/dist/chart.umd.min.js"></script>
 </head>
 <body>
 {% set r_ = root if root else '.' %}
 <header class="top"><div class="in">
-  <a class="brand" href="{{ r_ }}/index.html"><span class="logo"></span>bencholap</a>
+  <a class="brand" href="{{ r_ }}/index.html">
+    <span class="logo" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="24" height="24"><defs><linearGradient id="ld-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#2dd4bf"/></linearGradient></defs><path d="M5 19c2.2-6.5 7.5-10.5 15-10.5 2.8 0 4.5 1.6 4.5 3.8 0 2.6-2.8 4.2-6.5 4.8 2 1.6 2.8 3.8 1.7 5.9-3-1.1-5.6-2.4-7.6-2.4-2.7 0-4.5 1.1-7.1 2.4-.9-1.3-.6-2.6 0-4z" fill="url(#ld-g)"/><circle cx="20.5" cy="12.5" r="1.4" fill="#0b1220"/></svg>
+    </span>
+    <span>LakeDive <span class="brand-sub">Bench</span></span>
+  </a>
   <nav>
     <a href="{{ r_ }}/index.html" class="{{ 'on' if page == 'index' }}">Overview</a>
     <a href="{{ r_ }}/runs.html" class="{{ 'on' if page == 'runs' }}">Runs</a>
+    <a href="{{ r_ }}/compare.html" class="{{ 'on' if page == 'compare' }}">Compare</a>
     <a href="{{ r_ }}/explore.html" class="{{ 'on' if page == 'explore' }}">Explore queries</a>
+    <a href="{{ r_ }}/data/index.json" target="_blank" rel="noopener">JSON API</a>
+    <a href="https://lakedive.org">lakedive.org ↗</a>
     {% if repo %}<a href="https://github.com/{{ repo }}">GitHub</a>{% endif %}
   </nav>
   {% if repo %}<a class="cta" href="https://github.com/{{ repo }}/issues/new?template=benchmark.yml">Request a benchmark</a>{% endif %}
 </div></header>
 <main>
 {% block content %}{% endblock %}
-<footer>Results derived from TPC-H, TPC-DS and ClickBench are not comparable to their published results; the
-  bencholap benchmarks (hierarchy, logistics) are only comparable between configurations of a run.
-  Timings are only comparable between runs on the same machine class (cluster profile and hardware).</footer>
+<footer>
+  <div class="row" style="justify-content:space-between;align-items:flex-start">
+    <div>
+      <b>LakeDive</b> (<a href="https://lakedive.org">lakedive.org</a>) · Open-source analytical engine benchmarks.
+      Results derived from TPC-H, TPC-DS and ClickBench are not comparable to published results; LakeDive benchmarks
+      (hierarchy, logistics) are only comparable between configurations of a run.
+      Timings are only comparable between runs on the same machine class (cluster profile and hardware).
+    </div>
+    <div class="small" style="white-space:nowrap">
+      <a href="{{ r_ }}/data/runs.json">runs.json</a> · <a href="{{ r_ }}/data/queries.json">queries.json</a> · <a href="{{ r_ }}/data/series.json">series.json</a>
+    </div>
+  </div>
+</footer>
 </main>
 <script>{% include "_common.js" %}</script>
 {% block scripts %}{% endblock %}

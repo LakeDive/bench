@@ -67,9 +67,9 @@ on:
         options: [none, opa, opa-batched]
         default: none
       publish:
-        description: Publish to the public results site
+        description: Publish to the public results site (opt-in only)
         type: boolean
-        default: true
+        default: false
       profile_mode:
         description: "After the measurements, profile one more pass per configuration (operators, GC, S3, async-profiler)"
         type: boolean
@@ -330,7 +330,7 @@ jobs:
         run: |
           issue=$(jq -r '.issue // empty' <<< "$REQUEST")
           owner=${GITHUB_REPOSITORY%%/*}; name=${GITHUB_REPOSITORY#*/}
-          site="https://${owner}.github.io/${name}"
+          site="${{ vars.BENCH_SITE_URL || format('https://{0}.github.io/{1}', github.repository_owner, github.event.repository.name) }}"
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           {
             echo "<!-- bencholap-result -->"
