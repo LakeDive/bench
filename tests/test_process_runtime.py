@@ -186,3 +186,18 @@ def test_colab_needs_the_secret_in_ci(tmp_path, monkeypatch):
     req.write_text('{"targets": ["483", "484"]}')
     with pytest.raises(RuntimeError, match="COLAB_ADC_JSON"):
         colab.run_request(req, tmp_path / "out", profiles.cluster("colab-highmem"))
+
+
+def test_colab_never_builds_next_to_the_credential(tmp_path, monkeypatch):
+    monkeypatch.setenv("COLAB_ADC_JSON", "{}")
+    monkeypatch.delenv("BENCHOLAP_COLAB_RESOLVED", raising=False)
+    monkeypatch.setattr(colab, "prepare", lambda req: pytest.fail("built while the credential was present"))
+    req = tmp_path / "request.json"
+    req.write_text('{"targets": ["483", "pr:123"]}')
+    with pytest.raises(RuntimeError, match="colab prepare"):
+        colab.run_request(req, tmp_path / "out", profiles.cluster("colab-highmem"))
+    prepared = tmp_path / "resolved.json"
+    prepared.write_text("{}")
+    monkeypatch.setenv("BENCHOLAP_COLAB_RESOLVED", str(prepared))
+    with pytest.raises(RuntimeError, match="not prepared.*pr:123"):
+        colab.run_request(req, tmp_path / "out", profiles.cluster("colab-highmem"))

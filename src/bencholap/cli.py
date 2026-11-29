@@ -623,6 +623,25 @@ def request_run(request_file: Path, output: Path) -> None:
     _execute(rq.to_run_config(req), output, build_dataset=True)
 
 
+@main.group("colab")
+def colab_cmd() -> None:
+    """Runs on Google Colab runtimes (cluster profiles with `remote: {kind: colab}`)."""
+
+
+@colab_cmd.command("prepare")
+@click.argument("request_file", type=click.Path(exists=True, path_type=Path))
+@click.option("--out", type=click.Path(path_type=Path), required=True, help="JSON file for BENCHOLAP_COLAB_RESOLVED.")
+def colab_prepare(request_file: Path, out: Path) -> None:
+    """Build the request's pull-request and branch targets and push them to the image cache (needs docker), so the
+    Colab run only pulls them. The workflow runs this in a step without the Colab credential."""
+    from . import colab
+
+    resolved = colab.prepare(request_file)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(resolved, default=str))
+    click.echo(f"prepared {len(resolved)} source target(s): {', '.join(resolved) or 'none'}")
+
+
 @main.group("profiles")
 def profiles_cmd() -> None:
     """Cluster profiles, presets, variants and access control profiles that requests can choose from."""

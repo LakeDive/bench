@@ -129,6 +129,25 @@ def _source_targets(request_file: Path) -> list[str]:
     return [t for t in req.get("targets", []) if not pull.fullmatch(t.strip())]
 
 
+def prepare(request_file: Path) -> dict:
+    """Build the request's source targets (pull requests, branches) with docker and push them to the image cache;
+    returns spec -> ResolvedTarget fields with the cache image, for the VM (BENCHOLAP_RESOLVED there)."""
+    from .engines import get as get_engine
+
+    resolved = {}
+    os.environ["BENCHOLAP_PUSH_LOCAL_BUILDS"] = "1"   # a build that exists only in local docker is pushed too
+    for spec in _source_targets(request_file):
+        if not os.environ.get("BENCHOLAP_IMAGE_CACHE"):
+            raise RuntimeError(f"{spec} must be built before the Colab run and BENCHOLAP_IMAGE_CACHE is not set")
+        log.info("building %s for the Colab run", spec)
+        t = get_engine("trino").resolve(spec)
+        image = t.source.get("cached_image")
+        if not image:
+            raise RuntimeError(f"{spec}: the build was not pushed to the image cache, so Colab cannot pull it")
+        resolved[spec] = {**t.__dict__, "image": image}
+    return resolved
+
+
 def _bundle(dest: Path) -> None:
     """The repository as checked out (tracked and new files, without ignored ones such as .bencholap)."""
     files = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard"], check=True,
@@ -150,8 +169,6 @@ def _deadline() -> float:
 
 def run_request(request_file: Path, output: Path, profile: dict, poll_seconds: int = 60) -> Path | None:
     """Run the request on a fresh Colab runtime; returns the downloaded run directory."""
-    from .engines import get as get_engine
-
     remote = remote_of(profile)
     if remote is None:
         raise ValueError(f"profile {profile['name']} does not run on Colab")
@@ -160,18 +177,21 @@ def run_request(request_file: Path, output: Path, profile: dict, poll_seconds: i
                            "see docs/how-to.md, \"Running on Google Colab\"")
     deadline = _deadline()
     work = Path(tempfile.mkdtemp(prefix="bencholap-colab-"))
-    # 1. builds need docker: do them here; the VM pulls the images from the cache
-    resolved = {}
-    os.environ["BENCHOLAP_PUSH_LOCAL_BUILDS"] = "1"   # a build that exists only in local docker is pushed too
-    for spec in _source_targets(request_file):
-        if not os.environ.get("BENCHOLAP_IMAGE_CACHE"):
-            raise RuntimeError(f"{spec} must be built before the Colab run and BENCHOLAP_IMAGE_CACHE is not set")
-        log.info("building %s on this runner for the Colab run", spec)
-        t = get_engine("trino").resolve(spec)
-        image = t.source.get("cached_image")
-        if not image:
-            raise RuntimeError(f"{spec}: the build was not pushed to the image cache, so Colab cannot pull it")
-        resolved[spec] = {**t.__dict__, "image": image}
+    # 1. builds need docker, so they happen on this machine and the VM pulls the images from the cache. In the
+    # workflow they run in an earlier step without the Colab credential (`bencholap colab prepare`), so code under
+    # test never runs next to it; this step only reads their result. Locally, without a prepared file, build here.
+    sources = _source_targets(request_file)
+    prepared = os.environ.get("BENCHOLAP_COLAB_RESOLVED")
+    if prepared:
+        resolved = json.loads(Path(prepared).read_text())
+        missing = [s for s in sources if s not in resolved]
+        if missing:
+            raise RuntimeError(f"targets not prepared by `bencholap colab prepare`: {', '.join(missing)}")
+    elif sources and os.environ.get("COLAB_ADC_JSON"):
+        raise RuntimeError("source targets must be built before the Colab credential is present: run "
+                           "`bencholap colab prepare` in a step without COLAB_ADC_JSON and set BENCHOLAP_COLAB_RESOLVED")
+    else:
+        resolved = prepare(request_file)
     (work / "resolved.json").write_text(json.dumps(resolved, default=str))
 
     creds = None

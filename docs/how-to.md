@@ -196,7 +196,9 @@ runner: twice the cores and three times the memory of a free runner, so SF10 fit
 it in the issue form like any other profile. After approval the GitHub job:
 
 1. builds pull-request and branch targets on the GitHub runner (Colab cannot run docker) and pushes
-   them to the image cache `ghcr.io/<owner>/bencholap-trino`;
+   them to the image cache `ghcr.io/<owner>/bencholap-trino`, in a step of its own
+   (`bencholap colab prepare`) that does not have the Colab credential, so code under test never runs
+   next to it;
 2. allocates a runtime with the official [Colab CLI](https://github.com/googlecolab/google-colab-cli)
    (`colab new --high-mem`), uploads this repository and the request;
 3. runs the request there with the **process runtime**: Colab has no container support (no

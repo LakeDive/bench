@@ -208,11 +208,17 @@ jobs:
             .bencholap/cache/trino/mvnd
           key: m2-${{ github.run_id }}
           restore-keys: m2-
+      # Colab cannot build: pull-request and branch targets are built here and pushed to the image cache, in a
+      # step of their own so the code under test never runs while the Colab credential is present.
+      - name: Build targets for the Colab run
+        if: needs.plan.outputs.remote == 'colab'
+        run: uv run bencholap colab prepare request/request.json --out request/resolved.json
       - name: Run
         id: run
         env:
           # Colab profiles only: the owner's Google credentials for the Colab CLI (allocate, run, release)
           COLAB_ADC_JSON: ${{ needs.plan.outputs.remote == 'colab' && secrets.COLAB_ADC_JSON || '' }}
+          BENCHOLAP_COLAB_RESOLVED: ${{ needs.plan.outputs.remote == 'colab' && 'request/resolved.json' || '' }}
         run: uv run bencholap request run request/request.json -o results
       # The driver releases the Colab runtime itself; this covers a cancelled or timed-out job, where the
       # driver is killed before it can (a runtime that was already released makes this a no-op).
