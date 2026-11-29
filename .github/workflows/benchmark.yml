@@ -72,6 +72,9 @@ on:
       loaders:
         description: "Who writes the datasets, comma separated: default (pinned release), baseline, change, target2. Each writes its own copy of every layout"
         default: ""
+      labels:
+        description: "Optional names of the targets in order (baseline,change,more), comma separated, e.g. ,perf/my-branch: shown in the feature manifest when a target is given as a commit"
+        default: ""
   workflow_call:
     inputs:
       request:
@@ -119,6 +122,9 @@ jobs:
           REQ_PUBLISH: ${{ inputs.publish }}
           REQ_PROFILE_MODE: ${{ inputs.profile_mode }}
           REQ_LOADERS: ${{ inputs.loaders }}
+          REQ_LABELS: ${{ inputs.labels }}
+          # read-only GitHub API calls: commits of each target on top of the baseline (feature manifest)
+          GITHUB_TOKEN: ${{ github.token }}
           REQ_DESCRIPTION: ${{ inputs.description }}
           REQ_KIND: manual
         run: |

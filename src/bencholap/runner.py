@@ -229,6 +229,8 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                      "timeout": cfg.timeout, "resources": cfg.resources, "cluster": cfg.cluster,
                      "queries": cfg.queries, "match": cfg.raw.get("match")},
         "run_config": cfg.raw,
+        # commits of each target on top of the baseline, resolved when the request was validated
+        "manifest": cfg.raw.get("manifest"),
         "configurations": list(configurations.values()),
         "queries": [r.as_dict() for r in records.values()],
     }

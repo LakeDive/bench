@@ -101,6 +101,17 @@ own copy of every layout (schema suffix `_w<commit>`), and every target reads ev
 `loaders: baseline,change` compares files written by both builds. These copies are rebuilt in
 every run and are not saved to the shared dataset cache.
 
+## Feature manifest
+
+Every run records what each target adds on top of the baseline. For targets in a GitHub
+repository (`github:owner/repo@ref`, tree/commit URLs, `pr:N`, release numbers) the commits between
+the baseline commit and the target commit are listed (GitHub compare API across forks, a treeless
+fetch as fallback), with the branch name: the ref named in the target, or the optional **labels**
+input (target names in order, comma separated, e.g. `labels: ,perf/my-branch` when the change is
+given as a commit). The manifest appears in the request summary, `summary.md`, the HTML report
+(section Features) and `result.json` (`manifest`). Commits of the baseline that a target lacks are
+flagged. It never fails a run; problems are noted per target.
+
 ## What is measured
 
 Per query and configuration, over the measured runs:

@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import benchmarks, profiles, runconfig
+from . import manifest as feature_manifest
 
 # Targets allowed in shared runs: releases, published images, GitHub forks/branches/commits
 # and pull requests. Local paths and arbitrary URLs are not accepted.
@@ -53,6 +54,10 @@ class Request:
     # which engines write the datasets: "default" (the pinned loader) and/or target roles
     # ("baseline", "change", "target2", ...); each one writes its own copy of every layout
     loaders: list[str] = field(default_factory=list)
+    # optional names of the targets in order (e.g. the branch a commit was taken from)
+    labels: list[str | None] = field(default_factory=list)
+    # commits of each target on top of the baseline (manifest.build); computed, never user input
+    manifest: dict | None = None
     title: str | None = None
     description: str | None = None
     kind: str = "request"
@@ -135,6 +140,8 @@ def validate(req: Request) -> Request:
         errs.append("at most 3 loaders per request")
     if len(req.layouts or []) * max(1, len(req.loaders)) > 6:
         errs.append("at most 6 datasets (layouts x loaders) per request")
+    req.labels = feature_manifest.parse_labels(req.labels)
+    errs += feature_manifest.label_errors(req.labels, len(req.targets))
     if not errs:
         try:
             bench = benchmarks.load(req.benchmark)
@@ -173,6 +180,9 @@ def to_run_config(req: Request) -> dict:
             name = f"{_role(i)}-{short}"
         targets.append({"name": name, "source": t})
     names_by_role = {_role(i): t["name"] for i, t in enumerate(targets)}
+    for i, t in enumerate(targets):
+        if i < len(req.labels) and req.labels[i]:
+            t["label"] = req.labels[i]
     d = {
         "name": req.title or " vs ".join(req.targets),
         "kind": req.kind,
@@ -185,6 +195,7 @@ def to_run_config(req: Request) -> dict:
         "profile": prof["name"], "preset": req.preset,
         "profile_mode": bool(req.profile_mode),
         "loaders": [names_by_role.get(x, "default") for x in req.loaders] if req.loaders else ["default"],
+        "manifest": feature_manifest.with_names(req.manifest, names_by_role),
         "request": {"issue": req.issue, "requested_by": req.requested_by, "variants": req.variants,
                     "repo": os.environ.get("GITHUB_REPOSITORY")},
     }
@@ -244,9 +255,11 @@ def describe(req: Request) -> str:
     if req.description:
         lines.append(f"| testing | {' '.join(req.description.split())[:300].replace('|', chr(92) + '|')} |")
     roles = ["baseline", "change"] + [f"target {i}" for i in range(3, 10)]
-    for role, t in zip(roles, req.targets):
+    for i, (role, t) in enumerate(zip(roles, req.targets)):
         shown = t[:120].replace("|", "\\|")  # keep the Markdown table intact
-        lines.append(f"| {role} | `{shown}` |")
+        label = req.labels[i] if i < len(req.labels) else None
+        label = label if label and feature_manifest.LABEL_RX.match(label) else None
+        lines.append(f"| {role} | `{shown}`{f' (`{label}`)' if label else ''} |")
     lines.append(f"| benchmark | {req.benchmark} SF{req.scale_factor} |")
     if not req.errors and req.benchmark in benchmarks.available():
         bench = benchmarks.load(req.benchmark)
@@ -271,6 +284,9 @@ def describe(req: Request) -> str:
     if req.profile_mode:
         lines.append("| profile mode | yes: after the measurements, one more profiled pass per configuration |")
     lines.append(f"| publish | {'yes' if req.publish else 'no (results only in the workflow artifact)'} |")
+    features = feature_manifest.markdown(req.manifest)
+    if features:
+        lines += ["", features.rstrip()]
     return "\n".join(lines)
 
 

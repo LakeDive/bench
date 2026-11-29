@@ -17,6 +17,7 @@
 
   <h2>Configurations</h2>
   <div class="grid g4" id="configs"></div>
+  <div id="features"></div>
 
   <h2>Totals <span class="hint">sum of per-query medians over the queries that succeeded in every configuration</span></h2>
   <div class="grid" style="grid-template-columns:minmax(0,1fr) minmax(0,1.3fr)">
@@ -112,6 +113,7 @@ if (D.failed_configs.length) document.getElementById('warnings').innerHTML += D.
 })();
 
 // ---------- configuration cards
+const featureLabel = c => ((D.manifest || {}).targets || []).find(e => e.name && e.name === c.target)?.label;
 document.getElementById('configs').innerHTML = D.configs.map(c => {
   const t = D.totals[c.id];
   const gh = c.commit && (c.spec || '').match(/github[:.]/) ? ` · <code>${esc(c.commit.slice(0, 10))}</code>` : '';
@@ -119,9 +121,29 @@ document.getElementById('configs').innerHTML = D.configs.map(c => {
     <div class="stat"><div class="v">${fmt(t.metrics.wall_ms, 'time')}</div><div class="l">total wall time</div></div>
     <div class="small" style="margin-top:6px">CPU ${fmt(t.metrics.total_cpu_ms, 'time')} · input ${fmt(t.metrics.physical_input_bytes, 'bytes')}</div>
     <div class="small" style="margin:6px 0"><span class="pill ok">${t.ok} ok</span> ${t.error ? `<span class="pill err">${t.error} errors</span>` : ''} ${t.wrong_result ? `<span class="pill err">${t.wrong_result} wrong</span>` : ''} <span class="pill">${t.validated} validated</span></div>
-    <div class="tiny muted">target <code>${esc(c.spec)}</code>${gh}${c.pr ? ` · PR ${esc(c.pr)}` : ''}</div>
+    <div class="tiny muted">target <code>${esc(c.spec)}</code>${gh}${c.pr ? ` · PR ${esc(c.pr)}` : ''}${featureLabel(c) ? ` · <b>${esc(featureLabel(c))}</b>` : ''}</div>
     ${c.variant !== 'default' ? `<div class="tiny">variant <b>${esc(c.variant)}</b> ${esc(c.variant_description || '')}</div>` : ''}</div>`;
 }).join('');
+
+// ---------- feature manifest: commits of each target on top of the baseline
+(function features() {
+  const fm = D.manifest, el = document.getElementById('features');
+  if (!fm || !(fm.targets || []).length) return;
+  const where = e => e.repo && e.commit ? `${e.repo}@${e.commit.slice(0, 11)}` : (e.spec || '');
+  const head = e => (e.label ? `<code>${esc(e.label)}</code> ` : '') + `<span class="tiny muted"><code>${esc(where(e))}</code></span>`
+    + (e.pull_request ? ` <span class="tiny">PR ${esc(e.pull_request)}: ${esc(e.pr_title || '')}</span>` : '');
+  const base = fm.targets[0];
+  el.innerHTML = `<h2>Features <span class="hint">commits of each target on top of the baseline ${head(base)}</span></h2><div class="grid g4">`
+    + fm.targets.slice(1).map(e => {
+      const n = e.total_commits ?? (e.commits || []).length;
+      const cs = e.commits || [];
+      const body = e.error ? `<div class="small muted">${esc(e.error)}</div>`
+        : `<div class="small">${n} commit(s)${e.behind_by ? ` · <span class="bad">${e.behind_by} baseline commit(s) missing</span>` : ''}</div>`
+          + `<ol class="small" style="margin:6px 0 0 0;padding-left:20px">${cs.map(c => `<li>${esc(c.title)} <span class="tiny muted"><code>${esc(c.sha.slice(0, 11))}</code></span></li>`).join('')}`
+          + `${n > cs.length ? `<li class="muted">… ${n - cs.length} more</li>` : ''}</ol>`;
+      return `<div class="card"><h3>${esc(e.role)}${e.name ? ` <span class="tiny muted">${esc(e.name)}</span>` : ''}</h3><div>${head(e)}</div>${body}</div>`;
+    }).join('') + '</div>';
+})();
 
 // ---------- totals
 function drawTotals() {

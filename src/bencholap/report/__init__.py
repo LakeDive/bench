@@ -10,6 +10,7 @@ from typing import Any
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from .. import benchmarks, stats
+from .. import manifest as feature_manifest
 from ..plans import query_plan_hash
 from ..util import read_json
 
@@ -226,6 +227,9 @@ def markdown(result: dict, a: dict) -> str:
     for c in a["failed_configs"]:
         lines.append(f"| {c['id']} | – | failed to start | | | | | | |")
     lines.append("")
+    features = feature_manifest.markdown(result.get("manifest"))
+    if features:
+        lines += [features]
     if a["changes"]:
         lines += [f"**Significant changes** (≥{SIGNIFICANT_CHANGE:.0%}, 95% CI excludes no change; negative = faster):", "",
                   "| query | configuration | change [95% CI] | plan changed |", "|---|---|---|---|"]
@@ -379,6 +383,7 @@ def payload(result: dict, a: dict) -> dict:
                  "kind": (result.get("run_config") or {}).get("kind", "manual"),
                  "profile": (result.get("run_config") or {}).get("profile")},
         "baseline": base,
+        "manifest": result.get("manifest"),
         "configs": [{"id": c["id"], "target": c["target"], "variant": c["variant"], "version": c.get("version"),
                      "spec": c.get("target_spec"), "image": c.get("image"),
                      "commit": (c.get("source") or {}).get("commit"),

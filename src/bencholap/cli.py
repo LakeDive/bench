@@ -386,6 +386,14 @@ def _finish_request(req, out: Path) -> None:
     from . import request as rq
 
     out.mkdir(parents=True, exist_ok=True)
+    if not req.errors and req.manifest is None and req.kind != "sweep":
+        from . import manifest
+
+        # what each target adds on top of the baseline; informational, never fails the request
+        try:
+            req.manifest = manifest.build(req.targets, req.labels)
+        except Exception as e:  # noqa: BLE001
+            req.manifest = {"version": 1, "error": str(e)[:300], "targets": []}
     (out / "request.json").write_text(req.to_json())
     status = "valid" if not req.errors else "invalid"
     comment = rq.describe(req)
@@ -419,7 +427,7 @@ def request_from_inputs(out: Path) -> None:
         targets=[t for t in targets if t.strip()], benchmark=e.get("REQ_BENCHMARK", "tpch"),
         scale_factor=e.get("REQ_SCALE_FACTOR", "1"), profile=e.get("REQ_PROFILE", "gh-standard"),
         preset=e.get("REQ_PRESET", "standard"), queries=e.get("REQ_QUERIES") or "all",
-        layouts=e.get("REQ_LAYOUTS", ""), loaders=e.get("REQ_LOADERS", ""),
+        layouts=e.get("REQ_LAYOUTS", ""), loaders=e.get("REQ_LOADERS", ""), labels=e.get("REQ_LABELS", ""),
         match=e.get("REQ_MATCH") or None,
         variants=None if e.get("REQ_VARIANTS", "none") in ("", "none") else e["REQ_VARIANTS"],
         publish=e.get("REQ_PUBLISH", "true") == "true", profile_mode=e.get("REQ_PROFILE_MODE") == "true",
@@ -439,6 +447,7 @@ def request_from_json(out: Path) -> None:
 
     d = json.loads(os.environ["REQ_JSON"])
     d.pop("errors", None)
+    d.pop("manifest", None)  # always resolved here, never taken from the caller
     _finish_request(rq.validate(rq.Request(**d)), out)
 
 
