@@ -90,6 +90,10 @@ on:
       COLAB_ADC_JSON:
         description: Google credentials for Colab profiles (see docs/how-to.md, "Running on Google Colab")
         required: false
+      CLOUDFLARE_API_TOKEN:
+        required: false
+      CLOUDFLARE_ACCOUNT_ID:
+        required: false
 
 permissions:
   contents: write
@@ -302,7 +306,9 @@ jobs:
   site:
     needs: publish
     uses: ./.github/workflows/site.yml
-    secrets: inherit
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     permissions:
       contents: read
       pages: write
