@@ -204,7 +204,7 @@ and the same benchmark code then measures both builds' main code. Results:
 | workflow | trigger | what |
 |---|---|---|
 | `issue-benchmark.yml` | issue opened / edited / labeled | parse and validate the form, comment, run after approval |
-| `benchmark.yml` | form (maintainers) / called | validate, prepare, run on the profile's runner, publish, report back |
+| `benchmark.yml` | form (maintainers) / called | validate, prepare, run on the profile's runner (or a Google Colab runtime for `colab-highmem`), publish, report back |
 | `release-watch.yml` | daily | new Trino release vs previous, TPC-H + TPC-DS |
 | `sweep.yml` | form (maintainers) | releases every N versions in one job, so they are comparable |
 | `by-tag.yml` | form (maintainers) | the queries with given tags from every benchmark that has them, one run each |

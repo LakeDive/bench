@@ -43,7 +43,7 @@ on:
       profile:
         description: Cluster profile (see src/bencholap/profiles/clusters)
         type: choice
-        options: [gh-distributed, gh-standard]
+        options: [colab-highmem, gh-distributed, gh-standard]
         default: gh-standard
       preset:
         description: "Repetitions: quick, standard, thorough"
@@ -86,6 +86,10 @@ on:
         description: Request JSON (see src/bencholap/request.py)
         type: string
         required: true
+    secrets:
+      COLAB_ADC_JSON:
+        description: Google credentials for Colab profiles (see docs/how-to.md, "Running on Google Colab")
+        required: false
 
 permissions:
   contents: write
@@ -101,6 +105,7 @@ jobs:
     outputs:
       status: ${{ steps.req.outputs.status }}
       runner: ${{ steps.req.outputs.runner }}
+      remote: ${{ steps.req.outputs.remote }}
       request: ${{ steps.req.outputs.request }}
       dataset_key: ${{ steps.req.outputs.dataset_key }}
       dataset_prefix: ${{ steps.req.outputs.dataset_prefix }}
@@ -146,7 +151,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.status == 'valid'
     runs-on: ${{ needs.plan.outputs.runner }}
-    timeout-minutes: 350
+    timeout-minutes: 350   # keep BENCHOLAP_JOB_MINUTES below in sync
     outputs:
       run_id: ${{ steps.run.outputs.run_id }}
     env:
@@ -155,7 +160,9 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
       # Source builds are pushed here by commit and pulled by later runs (src/bencholap/engines/trino/target.py)
       BENCHOLAP_IMAGE_CACHE: ghcr.io/${{ github.repository_owner }}/bencholap-trino
+      BENCHOLAP_JOB_MINUTES: 350   # a remote (Colab) run is given the time left in the job
     steps:
+      - run: echo "BENCHOLAP_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - name: Free disk space
@@ -177,15 +184,17 @@ jobs:
       # Exact key: same benchmark, scale factor, layouts and definitions. Otherwise the newest
       # dataset of the same benchmark and scale factor is restored and only missing or
       # changed layouts are rebuilt (dataset manifests record the layout they were built with).
+      # A remote (Colab) run builds its dataset on the remote machine; the caches below are for this runner.
       - name: Restore dataset
         id: cache
+        if: needs.plan.outputs.remote == ''
         uses: actions/cache/restore@v4
         with:
           path: dataset-state.tar
           key: ${{ needs.plan.outputs.dataset_key }}-${{ hashFiles('src/bencholap/benchmarks/**/benchmark.yaml', 'src/bencholap/dataset.py', 'src/bencholap/stack.py') }}
           restore-keys: ${{ needs.plan.outputs.dataset_prefix }}
       - name: Import dataset
-        if: steps.cache.outputs.cache-matched-key != ''
+        if: needs.plan.outputs.remote == '' && steps.cache.outputs.cache-matched-key != ''
         run: uv run bencholap stack import dataset-state.tar
       # Restored always, saved only when this run built something from source (a run that
       # pulls every image from GHCR leaves the repository unchanged), so ~1 GB Maven caches do
@@ -201,7 +210,21 @@ jobs:
           restore-keys: m2-
       - name: Run
         id: run
+        env:
+          # Colab profiles only: the owner's Google credentials for the Colab CLI (allocate, run, release)
+          COLAB_ADC_JSON: ${{ needs.plan.outputs.remote == 'colab' && secrets.COLAB_ADC_JSON || '' }}
         run: uv run bencholap request run request/request.json -o results
+      # The driver releases the Colab runtime itself; this covers a cancelled or timed-out job, where the
+      # driver is killed before it can (a runtime that was already released makes this a no-op).
+      - name: Release the Colab runtime
+        if: always() && needs.plan.outputs.remote == 'colab'
+        env:
+          COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}
+        run: |
+          umask 077; printf '%s' "$COLAB_ADC_JSON" > "$RUNNER_TEMP/adc.json"
+          GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/adc.json" uvx --from google-colab-cli==0.8.0 colab --auth adc \
+            stop -s "bencholap-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" || true
+          rm -f "$RUNNER_TEMP/adc.json"
       - name: Profile summary
         if: always() && steps.run.outputs.run_id != ''
         env:
@@ -210,10 +233,10 @@ jobs:
           f="results/$RUN_ID/profile.md"
           if [ -f "$f" ]; then head -c 500000 "$f" >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Save dataset
-        if: steps.cache.outputs.cache-hit != 'true' && needs.plan.outputs.dataset_save != 'false' && success()
+        if: needs.plan.outputs.remote == '' && steps.cache.outputs.cache-hit != 'true' && needs.plan.outputs.dataset_save != 'false' && success()
         run: uv run bencholap stack export dataset-state.tar
       - uses: actions/cache/save@v4
-        if: steps.cache.outputs.cache-hit != 'true' && needs.plan.outputs.dataset_save != 'false' && success()
+        if: needs.plan.outputs.remote == '' && steps.cache.outputs.cache-hit != 'true' && needs.plan.outputs.dataset_save != 'false' && success()
         with:
           path: dataset-state.tar
           key: ${{ needs.plan.outputs.dataset_key }}-${{ hashFiles('src/bencholap/benchmarks/**/benchmark.yaml', 'src/bencholap/dataset.py', 'src/bencholap/stack.py') }}
@@ -241,6 +264,7 @@ jobs:
           name: results
           path: |
             results/
+            colab-logs/
             .bencholap/engines/*/*.log
           if-no-files-found: ignore
 

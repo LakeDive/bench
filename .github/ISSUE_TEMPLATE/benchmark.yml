@@ -97,11 +97,14 @@ body:
       description: >
         Where Trino runs. gh-standard = free GitHub runner, single node.
         gh-distributed = same runner, coordinator + 2 workers (distributed plans, not scaling).
+        colab-highmem = Google Colab High-RAM CPU runtime (8 vCPU, 50 GB) paid with the maintainer's
+        Colab compute units; started for the run and released afterwards.
         Need another setup? Propose a profile in src/bencholap/profiles/clusters with a pull request.
       options:
+        - colab-highmem
         - gh-distributed
         - gh-standard
-      default: 1
+      default: 2
     validations:
       required: true
   - type: dropdown

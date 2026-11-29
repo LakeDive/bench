@@ -164,6 +164,7 @@ properties in a request. Profiles live in `src/bencholap/profiles/clusters/`:
 
 | profile | status | what it is |
 |---|---|---|
+| `colab-highmem` | available | Google Colab High-RAM CPU runtime (8 vCPU, 50 GB), paid with the owner's Colab compute units |
 | `gh-standard` | available | free GitHub runner, single node, 10 GB |
 | `gh-distributed` | available | same runner, coordinator + 2 workers (distributed plans, not scaling) |
 | `oci-a1-arm` | planned | Oracle Cloud Always Free Ampere A1 VM, dedicated |
@@ -187,6 +188,72 @@ hardware.
   chart (`deploy/kubernetes/deploy.sh`), using the catalog files rendered for that version,
   and tears it down afterwards. Data lives in S3 with an Iceberg REST catalog
   (`BENCHOLAP_STACK=external`). Not exercised yet.
+
+## Running on Google Colab
+
+The `colab-highmem` profile runs the measurements on a Google Colab runtime instead of the GitHub
+runner: twice the cores and three times the memory of a free runner, so SF10 fits comfortably. Pick
+it in the issue form like any other profile. After approval the GitHub job:
+
+1. builds pull-request and branch targets on the GitHub runner (Colab cannot run docker) and pushes
+   them to the image cache `ghcr.io/<owner>/bencholap-trino`;
+2. allocates a runtime with the official [Colab CLI](https://github.com/googlecolab/google-colab-cli)
+   (`colab new --high-mem`), uploads this repository and the request;
+3. runs the request there with the **process runtime**: Colab has no container support (no
+   namespaces, bridges or overlay mounts), so the stack, OPA and Trino run as ordinary processes from
+   the same published images, unpacked by `src/bencholap/images.py`. Trino gets the image's JDK,
+   launcher and configuration; `resources.memory` becomes `-XX:MaxRAM` so the heap is sized as in a
+   container of that size;
+4. streams the run log into the job log, downloads the results (and the logs as `colab-logs/`), and
+   releases the runtime with `colab stop`, also when the job fails, times out or is cancelled.
+
+What it costs and what it does not cover:
+
+- Compute units of the account behind the credential, for the whole run (dataset build included:
+  Colab runs build their dataset on the VM, the GitHub dataset cache is not used). `colab usage`
+  shows the balance and the rate.
+- The machine can change between sessions. Targets in one run are always comparable; across runs,
+  results are grouped by CPU model like any other machine.
+- Single node only; no profile mode flame graphs (async-profiler attaches to containers); no JMH.
+- Pull-request and branch targets need the image cache package to be **public** (Package settings
+  -> Change visibility), because the VM pulls them without credentials: no GitHub token is ever sent
+  to the VM, which runs the code under test.
+
+Automated use of a Colab runtime is subject to Colab's
+[terms of service](https://research.google.com/colaboratory/tos_v6.html), which the Colab CLI points to;
+read them before enabling the profile.
+
+### Setting it up (repository owner, once)
+
+1. Install the Google Cloud CLI and create application default credentials with the Colab scope
+   (the account whose compute units are used):
+
+   ```bash
+   gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
+   ```
+
+2. Store the file as the repository secret `COLAB_ADC_JSON`:
+
+   ```bash
+   gh secret set COLAB_ADC_JSON < ~/.config/gcloud/application_default_credentials.json
+   ```
+
+3. Make the `bencholap-trino` package public (only needed for pull-request and branch targets).
+
+The credential is a refresh token for that Google account with the `cloud-platform` scope: anyone who
+can change workflows in the repository can use it. Only the benchmark job's Run and release steps
+receive it, and only for Colab profiles. Revoke it with `gcloud auth application-default revoke`.
+
+To try the Colab path from your machine: `BENCHOLAP_COLAB_AUTH=adc uv run bencholap request run
+request.json -o results` with a `colab-highmem` request (the Colab CLI's own login works too: leave
+`BENCHOLAP_COLAB_AUTH` unset and run `uvx --from google-colab-cli colab sessions` once to sign in).
+
+### The process runtime elsewhere
+
+`BENCHOLAP_RUNTIME=process` (or no `docker` on the PATH) runs everything the same way on any Linux
+machine without containers. Processes, pids and logs are under `$BENCHOLAP_HOME/procs/`, unpacked
+images under `$BENCHOLAP_HOME/images/`. `BENCHOLAP_REGISTRY_MIRROR=mirror.gcr.io` reads Docker Hub
+images through Google's mirror (the Colab driver sets it: Docker Hub limits anonymous pulls per IP).
 
 ## Running locally (optional, for development)
 

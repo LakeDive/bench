@@ -33,6 +33,10 @@ def run(cmd: list[str], *, check: bool = True, capture: bool = False, cwd: Path 
                           stderr=subprocess.PIPE if capture else None)
 
 
+class StopWaiting(RuntimeError):
+    """Raised by a wait_until condition when waiting longer cannot help (the process exited)."""
+
+
 def wait_until(fn: Callable[[], bool], timeout: float, interval: float = 1.0, what: str = "condition") -> None:
     deadline = time.monotonic() + timeout
     last_err: Exception | None = None
@@ -40,6 +44,8 @@ def wait_until(fn: Callable[[], bool], timeout: float, interval: float = 1.0, wh
         try:
             if fn():
                 return
+        except StopWaiting:
+            raise
         except Exception as e:  # noqa: BLE001 - retried until timeout
             last_err = e
         time.sleep(interval)
@@ -63,3 +69,17 @@ def write_json(path: Path, obj: Any) -> None:
 
 def read_json(path: Path) -> Any:
     return json.loads(path.read_text())
+
+
+def runtime() -> str:
+    """How the stack and engines run: "docker" (containers) or "process" (images unpacked by images.py and run
+    as plain processes, for machines that cannot run containers, e.g. Google Colab). BENCHOLAP_RUNTIME picks one;
+    without it, docker when the docker CLI is installed."""
+    import shutil
+
+    rt = os.environ.get("BENCHOLAP_RUNTIME", "").strip().lower()
+    if rt in ("docker", "process"):
+        return rt
+    if rt:
+        raise ValueError(f"BENCHOLAP_RUNTIME must be docker or process, not {rt!r}")
+    return "docker" if shutil.which("docker") else "process"

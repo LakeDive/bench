@@ -100,6 +100,8 @@ jobs:
     uses: ./.github/workflows/benchmark.yml
     with:
       request: ${{ needs.parse.outputs.request }}
+    secrets:
+      COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}   # only used by Colab profiles
     permissions:
       contents: write
       issues: write

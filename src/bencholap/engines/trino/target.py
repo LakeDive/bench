@@ -19,6 +19,7 @@ and in the image registry BENCHOLAP_IMAGE_CACHE when set, so other runs pull it)
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -31,7 +32,8 @@ from pathlib import Path
 
 import requests
 
-from ...util import home, log, run
+from ... import images
+from ...util import home, log, run, runtime
 from ..base import ResolvedTarget
 
 OFFICIAL_IMAGE = os.environ.get("BENCHOLAP_TRINO_IMAGE_REPO", "trinodb/trino")
@@ -61,17 +63,28 @@ def latest_release() -> int:
     return release_tags()[-1]
 
 
+def _process() -> bool:
+    return runtime() == "process"
+
+
 def _image_exists_locally(image: str) -> bool:
+    if _process():
+        return False   # tags of local builds exist only in docker
     return run(["docker", "image", "inspect", image], check=False, capture=True).returncode == 0
 
 
 def ensure_image(image: str) -> None:
+    if _process():
+        images.pull(image)
+        return
     if not _image_exists_locally(image):
         log.info("pulling %s", image)
         run(["docker", "pull", "-q", image], capture=True)
 
 
 def image_digest(image: str) -> str | None:
+    if _process():
+        return images.pull(image).repo_digest
     out = run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}} {{.Id}}", image],
               capture=True, check=False)
     return out.stdout.strip() if out.returncode == 0 else None
@@ -81,6 +94,12 @@ def image_trino_version(image: str) -> str | None:
     """The version recorded by _overlay as an image label, else read from the server jar name inside the
     image: [io.trino_]trino-main-<v>.jar or trino-server-main-<v>.jar. Images have no grep, so the
     listing is filtered here."""
+    if _process():
+        img = images.pull(image)
+        label = img.labels.get("io.bencholap.trino.version")
+        names = "\n".join(sorted(p.name for p in img.path("/usr/lib/trino/lib").glob("*.jar")))
+        m = re.search(r"^(?:io\.trino_)?trino-(?:server-)?main-(.+)\.jar$", names, re.MULTILINE)
+        return label or (m.group(1) if m else None)
     out = run(["docker", "image", "inspect", "-f", '{{index .Config.Labels "io.bencholap.trino.version"}}', image],
               capture=True, check=False)
     label = (out.stdout or "").strip()
@@ -132,8 +151,24 @@ def _pull_request(spec: str) -> tuple[str, int]:
     return (repo or "trinodb/trino"), int(num)
 
 
+def _preresolved(spec: str) -> ResolvedTarget | None:
+    """Resolutions made on another machine (BENCHOLAP_RESOLVED, a JSON map spec -> ResolvedTarget fields): the
+    Colab driver builds source targets on the GitHub runner and the VM only pulls their images."""
+    path = os.environ.get("BENCHOLAP_RESOLVED")
+    if not path or not os.path.exists(path):
+        return None
+    d = json.loads(Path(path).read_text()).get(spec)
+    if not d:
+        return None
+    ensure_image(d["image"])
+    return ResolvedTarget(**d)
+
+
 def resolve(spec: str) -> ResolvedTarget:
     s = spec.strip()
+    pre = _preresolved(s)
+    if pre:
+        return pre
     if s.startswith(("pr:", "pr-base:")):
         repo, num = _pull_request(s)
         pr = _github_get(f"repos/{repo}/pulls/{num}")
@@ -255,6 +290,8 @@ def _mvnd() -> Path | None:
 
 
 def _from_tarball(location: str, spec: str, base_image: str | None = None) -> ResolvedTarget:
+    if _process():
+        raise RuntimeError("tarball targets are built into a docker image; the process runtime cannot do that")
     work = _cache() / "tarball" / re.sub(r"[^A-Za-z0-9._-]", "_", location)[-80:]
     work.mkdir(parents=True, exist_ok=True)
     local = work / "trino-server.tar.gz"
@@ -348,10 +385,10 @@ def _pull_cached(commit: str, tag: str) -> bool:
         return False
 
 
-def _push_cached(commit: str, tag: str) -> None:
+def _push_cached(commit: str, tag: str) -> bool:
     ref = _cache_ref(commit)
     if not ref:
-        return
+        return False
     try:
         _registry_login(ref)
         t0 = time.monotonic()
@@ -359,13 +396,16 @@ def _push_cached(commit: str, tag: str) -> None:
         out = run(["docker", "push", "-q", ref], capture=True, check=False, timeout=1800)
         if out.returncode == 0:
             log.info("pushed %s to the image cache in %.0f s", ref, time.monotonic() - t0)
-        else:
-            log.warning("pushing %s failed: %s", ref, (out.stderr or "").strip()[:300])
+            return True
+        log.warning("pushing %s failed: %s", ref, (out.stderr or "").strip()[:300])
     except Exception as e:  # noqa: BLE001 - the cache is optional
         log.warning("pushing %s failed: %s", ref, e)
+    return False
 
 
 def _image_label(image: str, label: str) -> str | None:
+    if _process():
+        return images.pull(image).labels.get(label)
     out = run(["docker", "image", "inspect", "-f", f'{{{{index .Config.Labels "{label}"}}}}', image],
               capture=True, check=False)
     value = (out.stdout or "").strip()
@@ -443,7 +483,25 @@ def _from_source(url: str, ref: str, spec: str) -> ResolvedTarget:
     commit = _commit_of(url, ref)
     tag = f"bencholap/trino:git-{commit[:12]}"
     source = {"kind": "git", "repo": url, "ref": ref, "commit": commit, "image": tag}
-    if _image_exists_locally(tag) or _pull_cached(commit, tag):
+    if _process():
+        # no docker to build with: use the build another machine pushed to the image cache (the benchmark workflow
+        # resolves source targets on the GitHub runner before it hands a request to a Colab runtime)
+        ref_ = _cache_ref(commit)
+        if not ref_ or not images.try_pull(ref_):
+            raise RuntimeError(f"{spec}: commit {commit[:12]} has no image in the build cache "
+                               f"({ref_ or 'BENCHOLAP_IMAGE_CACHE is not set'}) and the process runtime cannot build; "
+                               "resolve it first where docker runs (`bencholap targets resolve`)")
+        source["image"] = ref_
+        version = image_trino_version(ref_)
+        base = _image_label(ref_, "io.bencholap.trino.base-image")
+        if base:
+            source["base_image"] = base
+        return ResolvedTarget("trino", spec, ref_, version or "unknown", version_number(version), source)
+    local = _image_exists_locally(tag)
+    if local or _pull_cached(commit, tag):
+        # machines without docker (Colab) pull the build from the cache: say where it is
+        if not local or (os.environ.get("BENCHOLAP_PUSH_LOCAL_BUILDS") and _push_cached(commit, tag)):
+            source["cached_image"] = _cache_ref(commit)
         version = image_trino_version(tag)
         base = _image_label(tag, "io.bencholap.trino.base-image")
         if base:
@@ -470,5 +528,6 @@ def _from_source(url: str, ref: str, spec: str) -> ResolvedTarget:
         raise RuntimeError("source build finished but no trino-server tarball was produced")
     server_dir, version = _extract_server(tarballs[0], _cache() / "overlay" / commit[:12])
     source["base_image"] = _overlay(server_dir, version, tag, base)
-    _push_cached(commit, tag)
+    if _push_cached(commit, tag):
+        source["cached_image"] = _cache_ref(commit)
     return ResolvedTarget("trino", spec, tag, version, version_number(version), source)

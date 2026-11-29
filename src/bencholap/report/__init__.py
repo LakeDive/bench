@@ -66,7 +66,8 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
     configs = [c for c in result["configurations"] if "start_error" not in c]
     failed_configs = [c for c in result["configurations"] if "start_error" in c]
     if not configs:
-        return {"configs": [], "failed_configs": failed_configs, "queries": [], "totals": {}, "changes": []}
+        return {"configs": [], "failed_configs": failed_configs, "baseline": None, "queries": [], "totals": {},
+                "changes": [], "cpu_changes": [], "input_changes": [], "common_queries": 0, "config_diff": []}
     base = baseline or configs[0]["id"]
     by = {(q["config_id"], q["query"]): q for q in result["queries"]}
     qids = list(dict.fromkeys(q["query"] for q in result["queries"]))

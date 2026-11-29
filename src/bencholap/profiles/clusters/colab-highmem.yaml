@@ -1,0 +1,19 @@
+name: colab-highmem
+title: Google Colab High-RAM CPU runtime, single node
+description: >
+  A Colab CPU runtime with High-RAM, paid with the repository owner's Colab compute units
+  (probed 2026-11-29: 8 vCPU = 4 cores x 2 threads of an AMD EPYC 7B12, 50 GB, 226 GB disk).
+  The GitHub job allocates the runtime with the Colab CLI, runs the request there and releases it.
+  Colab cannot run containers, so the stack and Trino run as processes from the same published
+  images (process runtime). Pull requests and branches are built on the GitHub runner first.
+  The hardware can change between sessions: compare targets within one run; results are grouped
+  by CPU model across runs.
+status: available
+runner: ubuntu-24.04             # the GitHub job that drives the Colab runtime
+remote: {kind: colab, high_mem: true}   # colab new --high-mem (CPU); gpu / tpu would pick other machines
+cluster: {type: process, workers: 0}
+access_control: [opa, opa-batched]
+resources: {memory: 40g}         # JVM sized as for a 40 GB container (-XX:MaxRAM); the rest for stack and OS
+scale_factors: {tpch: [1, 10], tpcds: [1, 10], clickbench: [1, 10], hierarchy: [1], logistics: [1, 10]}
+max_targets: 3
+hardware: {vcpus: 8, memory_gb: 50, kind: shared cloud VM (Google Colab)}

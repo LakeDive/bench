@@ -13,13 +13,15 @@ from urllib.parse import urlparse
 import requests
 import trino
 
+from ... import images, procs
 from ...stack import NETWORK
-from ...util import home, log, run, wait_until
+from ...util import StopWaiting, home, log, run, runtime, wait_until
 from ..base import ResolvedTarget, StatementResult
 from . import config as cfg
 from . import target as tgt
 
 HOST_PORT = 18080
+OPA_PROCESS_PORT = 18182   # OPA of the process runtime (18181 is the catalog)
 CONTAINER = "bencholap-trino"
 USER = "bencholap"
 OPA_CONTAINER = "bencholap-opa"
@@ -191,6 +193,7 @@ class RunningTrino:
         self.env = env or {}
         self.side_containers: list[str] = []   # e.g. the OPA server, removed with the cluster
         self.opa_metrics_url: str | None = None  # OPA's Prometheus endpoint on the host, set with access control
+        self.processes: list[str] = []   # process runtime: names of procs.start() processes, stopped with the cluster
 
     def opa_request_count(self) -> int | None:
         """Policy queries OPA has answered so far (its v1/data requests), None without OPA or when unreadable.
@@ -210,6 +213,10 @@ class RunningTrino:
         for c in self.containers + self.side_containers:
             (self.workdir / f"{c}.log").write_text(run(["docker", "logs", c], capture=True, check=False).stdout or "")
             run(["docker", "rm", "-f", c], capture=True, check=False)
+        for name in self.processes:
+            procs.stop(name)
+            if procs.log_path(name).exists():
+                shutil.copy(procs.log_path(name), self.workdir / f"{name}.log")
         if self.teardown:
             log.info("cluster teardown: %s", self.teardown)
             run(["bash", "-c", self.teardown], env=self.env, check=False)
@@ -256,15 +263,23 @@ class TrinoEngine:
     def resolve(self, spec: str) -> ResolvedTarget:
         return tgt.resolve(spec)
 
-    def _render(self, target: ResolvedTarget, overrides: dict, catalogs, workdir: Path, workers: int):
-        image_cfg = run(["docker", "run", "--rm", "--entrypoint", "cat", target.image,
-                         "/etc/trino/config.properties"], capture=True).stdout
-        image_jvm = run(["docker", "run", "--rm", "--entrypoint", "cat", target.image,
-                         "/etc/trino/jvm.config"], capture=True, check=False).stdout or ""
+    def _render(self, target: ResolvedTarget, overrides: dict, catalogs, workdir: Path, workers: int,
+                process: bool = False):
+        if process:
+            img = images.pull(target.image)
+            image_cfg = img.read("/etc/trino/config.properties") or ""
+            image_jvm = img.read("/etc/trino/jvm.config") or ""
+        else:
+            image_cfg = run(["docker", "run", "--rm", "--entrypoint", "cat", target.image,
+                             "/etc/trino/config.properties"], capture=True).stdout
+            image_jvm = run(["docker", "run", "--rm", "--entrypoint", "cat", target.image,
+                             "/etc/trino/jvm.config"], capture=True, check=False).stdout or ""
         base_cfg = cfg.parse_properties(image_cfg)
         if workers > 0:
             base_cfg.update({"node-scheduler.include-coordinator": "false",
                              "discovery.uri": f"http://{CONTAINER}:8080"})
+        if process:   # no port mapping: the coordinator listens on the host port itself
+            base_cfg.update({"http-server.http.port": str(HOST_PORT), "discovery.uri": f"http://127.0.0.1:{HOST_PORT}"})
         config_props = cfg.render_config(target.version_number, base_cfg, overrides.get("config"))
         catalog_props, applied = cfg.render_catalogs(target.version_number, list(catalogs), overrides.get("catalog"))
         (workdir / "catalog").mkdir(parents=True, exist_ok=True)
@@ -280,6 +295,66 @@ class TrinoEngine:
             (workdir / "jvm.config").write_text(jvm)
             image_jvm = jvm
         return config_props, catalog_props, applied, image_jvm
+
+    def _start_opa_process(self, access: dict, workdir: Path) -> tuple[str, str | None]:
+        """OPA of the process runtime: the binary of OPA_IMAGE on a loopback port."""
+        policy_dir = workdir / "opa"
+        shutil.rmtree(policy_dir, ignore_errors=True)
+        policy_dir.mkdir(parents=True)
+        shutil.copy(access.get("policy") or DEFAULT_POLICY, policy_dir / "policy.rego")
+        opa = images.pull(OPA_IMAGE)
+        url = f"http://127.0.0.1:{OPA_PROCESS_PORT}"
+        procs.start(OPA_CONTAINER, [str(opa.path("/opa")), "run", "--server", f"--addr=127.0.0.1:{OPA_PROCESS_PORT}",
+                                    "--log-level=error", str(policy_dir / "policy.rego")], cwd=policy_dir)
+
+        def opa_ready() -> bool:
+            if not procs.running(OPA_CONTAINER):
+                raise StopWaiting("OPA exited:\n" + procs.tail(OPA_CONTAINER))
+            return requests.get(f"{url}/health", timeout=2).ok
+
+        wait_until(opa_ready, 60, interval=1, what="OPA server")
+        log.info("access control %s: OPA %s with %s", access["name"], OPA_IMAGE,
+                 Path(access.get("policy") or DEFAULT_POLICY).name)
+        return url, f"{url}/metrics"
+
+    def _start_process(self, target: ResolvedTarget, workdir: Path, resources: dict[str, Any],
+                       access: bool) -> list[str]:
+        """Trino of the process runtime: the image's launcher and JDK, run on this host with the rendered
+        configuration. resources.memory plays the container limit: the JVM sizes its heap from MaxRAM as it would
+        from a cgroup limit; resources.cpus sets the processors the JVM sees (not enforced)."""
+        img = images.pull(target.image)
+        trino_home = "/usr/lib/trino"
+        etc = workdir / "etc"
+        shutil.rmtree(etc, ignore_errors=True)
+        etc.mkdir()
+        # the image's other files (e.g. cache-manager-memory.properties, named relative to etc/ in its config)
+        for f in img.path("/etc/trino").iterdir():
+            if f.is_file() and f.name not in ("config.properties", "jvm.config", "node.properties"):
+                shutil.copy(f, etc / f.name)
+        shutil.copy(workdir / "config.properties", etc / "config.properties")
+        (etc / "catalog").symlink_to(workdir / "catalog")
+        node = cfg.parse_properties(img.read("/etc/trino/node.properties") or "")
+        node.update({"node.id": CONTAINER, "node.data-dir": str(workdir / "data")})
+        (etc / "node.properties").write_text(cfg.format_properties(node))
+        jvm = (workdir / "jvm.config").read_text() if (workdir / "jvm.config").exists() else \
+            (img.read("/etc/trino/jvm.config") or "")
+        extra = []
+        if resources.get("memory"):
+            extra.append(f"-XX:MaxRAM={str(resources['memory']).lower().removesuffix('b')}")
+        if resources.get("cpus"):
+            extra.append(f"-XX:ActiveProcessorCount={max(1, round(float(resources['cpus'])))}")
+        # paths inside the image point into the unpacked image
+        (etc / "jvm.config").write_text(jvm.replace(f"{trino_home}/", f"{img.path(trino_home)}/").rstrip("\n")
+                                        + "\n" + "".join(f"{x}\n" for x in extra))
+        if access:
+            shutil.copy(workdir / "access-control.properties", etc / "access-control.properties")
+        java_home = img.path(img.env.get("JAVA_HOME", ""))
+        env = {**img.env, "JAVA_HOME": str(java_home),
+               "PATH": f"{java_home}/bin:/usr/local/bin:/usr/bin:/bin", "CATALOG_MANAGEMENT": "static"}
+        (workdir / "data").mkdir(exist_ok=True)
+        procs.start(CONTAINER, [str(img.path(f"{trino_home}/bin/launcher")), "run", f"--etc-dir={etc}",
+                                f"--data-dir={workdir / 'data'}"], env=env, cwd=workdir)
+        return extra
 
     def _start_opa(self, access: dict, workdir: Path) -> tuple[str, str | None]:
         """Start the OPA server with the policy; returns its URL inside the docker network and the URL of its
@@ -315,7 +390,14 @@ class TrinoEngine:
         cfg.check_supported(target.version_number)
         cluster = dict(cluster or {"type": "docker"})
         ctype = cluster.get("type", "docker")
+        if ctype == "docker" and runtime() == "process":
+            ctype = "process"   # same cluster, run without containers (e.g. on Google Colab)
+        if ctype == "process" and runtime() != "process":
+            raise ValueError("cluster type process needs the process runtime (BENCHOLAP_RUNTIME=process): the "
+                             "stack must listen on the host too")
         workers = int(cluster.get("workers", 0))
+        if ctype == "process" and workers:
+            raise ValueError("the process runtime runs a single node (workers: 0)")
         workdir = home() / "engines" / re.sub(r"[^A-Za-z0-9._-]", "_", label)
         workdir.mkdir(parents=True, exist_ok=True)
 
@@ -329,22 +411,33 @@ class TrinoEngine:
             return RunningTrino(target, {"cluster": {**cluster, **info}, "resources": "managed externally"},
                                 workdir, base_url, [])
 
-        config_props, catalog_props, applied, image_jvm = self._render(target, overrides, catalogs, workdir, workers)
+        config_props, catalog_props, applied, image_jvm = self._render(target, overrides, catalogs, workdir, workers,
+                                                                        process=ctype == "process")
         access_props: dict[str, str] = {}
         (workdir / "access-control.properties").unlink(missing_ok=True)
         if access_control:
-            if ctype != "docker":
-                raise ValueError(f"access control {access_control['name']} needs a docker cluster (the OPA server "
-                                 "runs on the same docker network)")
-            if run(["docker", "network", "inspect", NETWORK], capture=True, check=False).returncode != 0:
-                run(["docker", "network", "create", NETWORK], capture=True)
-            opa_url, opa_metrics_url = self._start_opa(access_control, workdir)
+            if ctype not in ("docker", "process"):
+                raise ValueError(f"access control {access_control['name']} needs a docker or process cluster (the OPA "
+                                 "server runs next to Trino)")
+            if ctype == "process":
+                opa_url, opa_metrics_url = self._start_opa_process(access_control, workdir)
+            else:
+                if run(["docker", "network", "inspect", NETWORK], capture=True, check=False).returncode != 0:
+                    run(["docker", "network", "create", NETWORK], capture=True)
+                opa_url, opa_metrics_url = self._start_opa(access_control, workdir)
             access_props = {k: str(v).format(opa_url=opa_url)
                             for k, v in access_control["trino"]["access-control.properties"].items()}
             (workdir / "access-control.properties").write_text(cfg.format_properties(access_props))
         containers: list[str] = []
+        processes: list[str] = []
+        jvm_extra: list[str] = []
         teardown, env = None, {}
-        if ctype == "docker":
+        if ctype == "process":
+            base_url = f"http://127.0.0.1:{HOST_PORT}"
+            jvm_extra = self._start_process(target, workdir, resources, bool(access_props))
+            processes.append(CONTAINER)
+            log.info("starting Trino %s (%s) as a process", target.version, target.image)
+        elif ctype == "docker":
             base_url = f"http://127.0.0.1:{HOST_PORT}"
             if run(["docker", "network", "inspect", NETWORK], capture=True, check=False).returncode != 0:
                 run(["docker", "network", "create", NETWORK], capture=True)
@@ -384,6 +477,8 @@ class TrinoEngine:
             raise ValueError(f"unknown cluster type {ctype!r}")
 
         def ready() -> bool:
+            if processes and not procs.running(CONTAINER):
+                raise StopWaiting(f"Trino exited:\n{procs.tail(CONTAINER, 80)}")
             for c in containers:
                 if run(["docker", "inspect", "-f", "{{.State.Running}}", c], capture=True,
                        check=False).stdout.strip() == "false":
@@ -399,20 +494,23 @@ class TrinoEngine:
             for c in containers:
                 log.error("%s last log lines:\n%s", c, run(["docker", "logs", "--tail", "40", c], capture=True,
                                                              check=False).stdout)
+            if processes:
+                log.error("Trino last log lines:\n%s", procs.tail(CONTAINER, 40))
             failed = RunningTrino(target, {}, workdir, base_url, containers, teardown, env)
-            failed.side_containers = [OPA_CONTAINER] if access_props else []
+            failed.side_containers = [OPA_CONTAINER] if access_props and ctype == "docker" else []
+            failed.processes = processes + ([OPA_CONTAINER] if access_props and ctype == "process" else [])
             failed.stop()
             raise
         info = _cluster_info(base_url)
         effective = {
             "config.properties": config_props,
-            "jvm.config": [ln for ln in image_jvm.splitlines() if ln.strip()],
+            "jvm.config": [ln for ln in image_jvm.splitlines() if ln.strip()] + jvm_extra,
             "catalogs": {n: _mask(p) for n, p in catalog_props.items()},
             "profiles_applied": applied,
             "resources": resources,
             "cluster": {"type": ctype, "workers": info["workers"], "nodes": info["nodes"],
                         "node_versions": info["node_versions"],
-                        **({"url": base_url} if ctype != "docker" else {})},
+                        **({"url": base_url} if ctype not in ("docker", "process") else {})},
         }
         if access_props:
             effective["access-control.properties"] = access_props
@@ -425,8 +523,10 @@ class TrinoEngine:
                 # what the deploy script actually applied (e.g. Helm values: heap, resources)
                 effective["deployment"] = deployed.read_text()
         running = RunningTrino(target, effective, workdir, base_url, containers, teardown, env)
-        if access_props:
+        running.processes = processes + ([OPA_CONTAINER] if access_props and ctype == "process" else [])
+        if access_props and ctype == "docker":
             running.side_containers = [OPA_CONTAINER]
+        if access_props:
             running.opa_metrics_url = opa_metrics_url
         return running
 

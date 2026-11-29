@@ -46,7 +46,9 @@ src/bencholap/
   validate.py stats.py   answer checks, fingerprints, bootstrap ratios
   report/ site.py        Markdown + HTML reports, results site
   sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
-  stack.py               SeaweedFS + Iceberg REST catalog (docker compose) or an external stack
+  stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack
+  images.py procs.py     process runtime: images unpacked without docker, run as processes (no-container hosts)
+  colab.py               run a request on a Google Colab runtime (Colab CLI) and fetch the results
   engines/base.py        engine plugin protocol
   engines/trino/         target resolution and source builds (target.py), version profiles (profiles.yaml,
                          config.py), engine start incl. OPA (__init__.py), profiler, opa/default.rego
@@ -125,7 +127,8 @@ its join count), `descriptions.yaml` (from the comments), `schema.yaml` (columns
 
 ### Profiles (reviewed choices)
 
-- `profiles/clusters/<name>.yaml`: runner label, cluster (`docker` / `command` / `external`, workers), resources,
+- `profiles/clusters/<name>.yaml`: runner label, cluster (`docker` / `process` / `command` / `external`, workers),
+  `remote` (`{kind: colab, high_mem}`: run on a Colab runtime, see colab.py), resources,
   `scale_factors` per benchmark, `access_control` (which access control profiles it can run), `max_targets`.
 - `profiles/variants/<name>.yaml`: a list of variants with `config` / `session` / `catalog` / `jvm` overrides and
   optionally `access_control` (`none` or a profile), e.g. `access-control.yaml`.
@@ -182,6 +185,16 @@ small wall-time differences; a change counts only when its 95% interval excludes
   generated timestamps as milliseconds (Iceberg stores them as `timestamp(6)`).
 - **JMH and JDK 23+.** javac no longer runs annotation processors found on the classpath, so JMH generates no
   benchmarks (no `META-INF/BenchmarkList`) unless the build passes `-Dmaven.compiler.proc=full` (jmh.py does).
+- **Google Colab cannot run containers.** dockerd starts only without a bridge, then overlay mounts fail and
+  even `--network host` with vfs storage fails ("failed to create default sandbox: operation not permitted").
+  Colab profiles therefore use the process runtime (`BENCHOLAP_RUNTIME=process`, `images.py`): same images,
+  run as processes on loopback ports. Source builds happen on the GitHub runner; the VM gets the resolved
+  targets (`BENCHOLAP_RESOLVED`) and never a GitHub token. Under the hierarchy benchmark (about 10,000 threads)
+  the VM keeps running the queries, but starting any new process, including a notebook kernel or a `!` shell
+  cell, can stall for minutes. That is why the driver polls with plain Python in the existing kernel. If the VM
+  stops answering, the driver gives up and fetches the logs through the Jupyter contents API.
+  mirror.gcr.io sometimes answers 429 for layers it does not have cached; images.py then fetches them from
+  Docker Hub.
 - **Image pulls** can hang on slow networks; `BENCHOLAP_TRINO_BASE_IMAGE` makes source and JMH builds use an image
   that is already local (only its JDK is used).
 

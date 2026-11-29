@@ -12,7 +12,7 @@ from pathlib import Path
 import click
 import yaml
 
-from . import benchmarks, dataset, report, runconfig, site, stack
+from . import benchmarks, dataset, profiles, report, runconfig, site, stack
 from .engines import get as get_engine
 from .engines.trino import target as trino_target
 
@@ -474,12 +474,11 @@ def _finish_request(req, out: Path) -> None:
     if req.errors:
         comment += "\n\n**Problems:**\n" + "\n".join(f"- {e}" for e in req.errors)
     (out / "request.md").write_text(comment + "\n")
-    runner = None
+    runner, remote = None, ""
     if not req.errors:
-        from . import profiles
-
         runner = profiles.cluster(req.profile)["runner"]
-    _gh_output(status=status, runner=runner or "", request=req.to_json(),
+        remote = (profiles.cluster(req.profile).get("remote") or {}).get("kind", "")
+    _gh_output(status=status, runner=runner or "", remote=remote, request=req.to_json(),
                dataset_key=f"dataset-{req.benchmark}-sf{req.scale_factor}-{'+'.join(sorted(req.layouts))}",
                dataset_prefix=f"dataset-{req.benchmark}-sf{req.scale_factor}-",
                # copies written by targets under test are rebuilt every run and stay out of the shared cache
@@ -606,6 +605,21 @@ def request_run(request_file: Path, output: Path) -> None:
     req = rq.load(request_file)
     if req.errors:
         raise click.ClickException("; ".join(req.errors))
+    prof = profiles.cluster(req.profile)
+    if prof.get("remote") and not os.environ.get("BENCHOLAP_ON_REMOTE"):
+        # the profile's machine is elsewhere (a Colab runtime): run the request there and fetch the results
+        from . import colab
+
+        run_dir = colab.run_request(request_file, output, prof)
+        if run_dir is None:
+            raise click.ClickException("the remote run produced no results")
+        summary = (run_dir / "summary.md").read_text()
+        click.echo(summary)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                f.write(summary + "\n")
+        _gh_output(run_dir=run_dir, run_id=run_dir.name)
+        return
     _execute(rq.to_run_config(req), output, build_dataset=True)
 
 
