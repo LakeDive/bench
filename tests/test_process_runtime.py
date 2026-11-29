@@ -103,7 +103,7 @@ class FakeColab:
         self.session, self.vm, self.bin_dir = session, vm, bin_dir
         FakeColab.calls = []
 
-    def new(self, remote):
+    def new(self, remote, wait_until=None):
         FakeColab.calls.append(("new", remote))
 
     def python(self, code, timeout=600):
@@ -201,3 +201,43 @@ def test_colab_never_builds_next_to_the_credential(tmp_path, monkeypatch):
     monkeypatch.setenv("BENCHOLAP_COLAB_RESOLVED", str(prepared))
     with pytest.raises(RuntimeError, match="not prepared.*pr:123"):
         colab.run_request(req, tmp_path / "out", profiles.cluster("colab-highmem"))
+
+
+REFUSAL = ("[colab] Allocation refused (precondition failed). This can mean too many active sessions, or a "
+           "temporary usage or capacity limit for the requested runtime.")
+
+
+def _fake_cli(answers):
+    import subprocess
+    calls = []
+
+    def cli(self, *args, check=True, **kw):
+        calls.append(args)
+        rc, text = answers[min(len(calls), len(answers)) - 1]
+        return subprocess.CompletedProcess(args, rc, stdout="", stderr=text)
+    return cli, calls
+
+
+def test_colab_new_waits_for_a_free_runtime(monkeypatch):
+    cli, calls = _fake_cli([(1, REFUSAL), (1, REFUSAL), (0, "[colab] Session READY.")])
+    monkeypatch.setattr(colab.Colab, "cli", cli)
+    c = colab.Colab("s", None)
+    c.new({"kind": "colab", "high_mem": True}, wait_until=time.time() + 60, retry_seconds=0)
+    assert len(calls) == 3 and calls[0] == ("new", "-s", "s", "--high-mem")
+    assert c.env["COLAB_CLI_ASSIGN_RETRIES"] == "1"
+
+
+def test_colab_new_gives_up_after_the_wait(monkeypatch):
+    cli, calls = _fake_cli([(1, REFUSAL)])
+    monkeypatch.setattr(colab.Colab, "cli", cli)
+    with pytest.raises(RuntimeError, match="no Colab runtime became free"):
+        colab.Colab("s", None).new({"kind": "colab"}, wait_until=time.time() + 0.5, retry_seconds=0.2)
+    assert len(calls) >= 2
+
+
+def test_colab_new_fails_fast_on_other_errors(monkeypatch):
+    cli, calls = _fake_cli([(1, "invalid_grant: Token has been expired or revoked.")])
+    monkeypatch.setattr(colab.Colab, "cli", cli)
+    with pytest.raises(RuntimeError, match="invalid_grant"):
+        colab.Colab("s", None).new({"kind": "colab"}, wait_until=time.time() + 600, retry_seconds=0)
+    assert len(calls) == 1

@@ -193,6 +193,8 @@ small wall-time differences; a change counts only when its 95% interval excludes
   the VM keeps running the queries, but starting any new process, including a notebook kernel or a `!` shell
   cell, can stall for minutes. That is why the driver polls with plain Python in the existing kernel. If the VM
   stops answering, the driver gives up and fetches the logs through the Jupyter contents API.
+  Colab Pro allows three High-RAM CPU runtimes at once; `colab new` then answers "Allocation refused
+  (precondition failed)" and the driver waits for a free one (Colab.new).
   mirror.gcr.io sometimes answers 429 for layers it does not have cached; images.py then fetches them from
   Docker Hub.
 - **Image pulls** can hang on slow networks; `BENCHOLAP_TRINO_BASE_IMAGE` makes source and JMH builds use an image

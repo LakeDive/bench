@@ -42,6 +42,10 @@ ROOT = "/content"
 REMOTE_DIR = "$UP/bencholap"        # repository checkout
 REMOTE_HOME = "$UP/bencholap-home"  # BENCHOLAP_HOME
 MARK = "@@bencholap"
+# `colab new` output when the account has no free runtime slot or Colab is short of capacity: worth waiting for
+REFUSED = re.compile(r"allocation refused|precondition failed|too many active sessions|capacity", re.IGNORECASE)
+WAIT_MINUTES = float(os.environ.get("BENCHOLAP_COLAB_WAIT_MINUTES", "90"))   # longest wait for a free runtime
+MIN_RUN_MINUTES = 60   # waiting stops when less than this would be left for the run itself
 STALL_NO_ANSWER = 15 * 60     # seconds without an answer from the runtime before the run is given up
 STALL_NO_PROGRESS = 60 * 60   # seconds without a new line in the run log (one query may take long)
 
@@ -83,7 +87,10 @@ class Colab:
                                f"{(out.stderr or '')[-2000:]}{(out.stdout or '')[-2000:]}")
         return out
 
-    def new(self, remote: dict) -> None:
+    def new(self, remote: dict, wait_until: float | None = None, retry_seconds: float = 60) -> None:
+        """Allocate the runtime. When Colab refuses because the account has no free slot (Colab Pro allows three
+        High-RAM CPU runtimes at once) or capacity is short, wait and retry until `wait_until` (epoch seconds):
+        requests queue for a free runtime instead of failing."""
         args = ["new", "-s", self.session]
         if remote.get("gpu"):
             args += ["--gpu", str(remote["gpu"]).upper()]
@@ -91,7 +98,25 @@ class Colab:
             args += ["--tpu", str(remote["tpu"]).lower()]
         if remote.get("high_mem"):
             args.append("--high-mem")
-        self.cli(*args, timeout=1200, capture=False)
+        self.env["COLAB_CLI_ASSIGN_RETRIES"] = "1"   # this loop does the retrying
+        started, attempt = time.time(), 0
+        while True:
+            attempt += 1
+            out = self.cli(*args, timeout=1200, check=False)
+            text = f"{out.stdout or ''}{out.stderr or ''}"
+            if out.returncode == 0:
+                if attempt > 1:
+                    log.info("Colab runtime allocated after waiting %.0f min", (time.time() - started) / 60)
+                return
+            if not REFUSED.search(text):
+                raise RuntimeError(f"colab new failed ({out.returncode}): {text[-2000:]}")
+            if wait_until is None or time.time() + retry_seconds > wait_until:
+                raise RuntimeError(f"no Colab runtime became free (waited {(time.time() - started) / 60:.0f} min): "
+                                   f"{text.strip()[-500:]}")
+            if attempt == 1 or attempt % 10 == 0:
+                log.info("no free Colab runtime (other runs use the account's slots); waiting and retrying "
+                         "every %.0f s", retry_seconds)
+            time.sleep(retry_seconds)
 
     def python(self, code: str, timeout: float = 600) -> str:
         """Run Python on the runtime's kernel and return what it printed."""
@@ -207,7 +232,7 @@ def run_request(request_file: Path, output: Path, profile: dict, poll_seconds: i
         bundle = work / "bundle.tar.gz"
         _bundle(bundle)
         log.info("allocating Colab runtime %s (%s)", session, remote)
-        colab.new(remote)
+        colab.new(remote, wait_until=min(time.time() + WAIT_MINUTES * 60, deadline - MIN_RUN_MINUTES * 60))
         colab.upload(bundle, f"{ROOT}/bundle.tar.gz")
         colab.upload(request_file, f"{ROOT}/request.json")
         colab.upload(work / "resolved.json", f"{ROOT}/resolved.json")

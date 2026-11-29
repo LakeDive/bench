@@ -7,7 +7,8 @@ description: >
   Colab cannot run containers, so the stack and Trino run as processes from the same published
   images (process runtime). Pull requests and branches are built on the GitHub runner first.
   The hardware can change between sessions: compare targets within one run; results are grouped
-  by CPU model across runs.
+  by CPU model across runs. Colab Pro allows three such runtimes at once (measured 2026-11-29);
+  further runs wait for a free one (up to 90 min). About 0.26 compute units per runtime hour.
 status: available
 runner: ubuntu-24.04             # the GitHub job that drives the Colab runtime
 remote: {kind: colab, high_mem: true}   # colab new --high-mem (CPU); gpu / tpu would pick other machines

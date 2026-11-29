@@ -209,11 +209,18 @@ it in the issue form like any other profile. After approval the GitHub job:
 4. streams the run log into the job log, downloads the results (and the logs as `colab-logs/`), and
    releases the runtime with `colab stop`, also when the job fails, times out or is cancelled.
 
+Several requests run at the same time, each on its own runtime. Colab Pro allows three High-RAM
+CPU runtimes at once (measured 2026-11-29); a fourth request waits for one to be released,
+retrying every minute for up to 90 minutes (`BENCHOLAP_COLAB_WAIT_MINUTES`), and stops waiting
+earlier when less than an hour of the job would be left. Waiting costs no compute units, only a
+GitHub runner.
+
 What it costs and what it does not cover:
 
 - Compute units of the account behind the credential, for the whole run (dataset build included:
-  Colab runs build their dataset on the VM, the GitHub dataset cache is not used). `colab usage`
-  shows the balance and the rate.
+  Colab runs build their dataset on the VM, the GitHub dataset cache is not used): about 0.26 units
+  per runtime hour for High-RAM CPU (measured 2026-11-29), so a quick TPC-H SF1 comparison costs
+  a few hundredths of a unit. `colab usage` shows the balance and the rate.
 - The machine can change between sessions. Targets in one run are always comparable; across runs,
   results are grouped by CPU model like any other machine.
 - Single node only; no profile mode flame graphs (async-profiler attaches to containers); no JMH.
