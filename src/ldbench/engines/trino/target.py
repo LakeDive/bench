@@ -469,8 +469,14 @@ def maven_in_docker(src: Path, base_image: str, goals: str | list[str], extra_mo
     m2 = _cache() / "m2"
     m2.mkdir(exist_ok=True)
     mvnd = _mvnd()
-    maven = "/mvnd/bin/mvnd -Dmvnd.noBuffering=true" if mvnd else "./mvnw -T 1C"
-    build = " && ".join(f"{maven} {g}" for g in ([goals] if isinstance(goals, str) else goals))
+    goals = [goals] if isinstance(goals, str) else goals
+    if mvnd:
+        # the mvnd client sometimes dies at startup on GitHub runners (java.lang.ExceptionInInitializerError,
+        # about one build in eight on 2026-11-30); fall back to ./mvnw for that goal instead of failing the run
+        build = " && ".join(f"(/mvnd/bin/mvnd -Dmvnd.noBuffering=true {g} || "
+                            f"(echo 'mvnd failed; retrying with ./mvnw' >&2 && ./mvnw -T 1C {g}))" for g in goals)
+    else:
+        build = " && ".join(f"./mvnw -T 1C {g}" for g in goals)
     mounts = ["-v", f"{mvnd}:/mvnd:ro"] if mvnd else []
     log.info("building with %s", "mvnd" if mvnd else "./mvnw")
     run(["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
