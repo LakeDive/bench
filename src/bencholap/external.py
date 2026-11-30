@@ -262,21 +262,26 @@ def run_external(
     match: str | None = None,
     warmup: int = 1,
     repetitions: int = 3,
+    rounds: int = 1,
     variants: list[dict[str, Any]] | None = None,
     no_load: bool = False,
     name: str | None = None,
     description: str | None = None,
+    profile_name: str | None = None,
     output: Path = Path("results"),
     results_repo: str | None = None,
     publish: bool = False,
 ) -> Path:
-    """Discover an existing Trino cluster, load data if needed, run benchmark variants, and save/publish."""
+    """Discover an existing Trino cluster, load data if needed, run benchmark variants sequentially
+    (strictly one query at a time, alternating variants across rounds), and save/publish."""
     bench = benchmarks.load(benchmark_name)
     layout_name = layout or bench.default_layout
     if layout_name not in bench.layouts:
         raise ValueError(f"unknown layout {layout_name!r} for {benchmark_name}")
 
     discovery = discover_cluster(host, catalog, user, password, verify=verify)
+    if profile_name:
+        discovery["machine"]["profile"] = profile_name
     log.info("discovered: %s (Trino %s)", discovery["machine"]["display"], discovery["version"])
     if discovery["cluster_busy"]:
         log.warning("cluster reports %s running queries; wall timings may be noisy", discovery["running_queries_at_start"])
@@ -308,7 +313,8 @@ def run_external(
     run_dir.mkdir(parents=True, exist_ok=True)
 
     configs_out: list[dict[str, Any]] = []
-    records: list[runner.QueryRecord] = []
+    records_by_key: dict[tuple[str, str], runner.QueryRecord] = {}
+    variant_sessions: list[tuple[str, dict[str, Any]]] = []
 
     for v in variant_list:
         vname = v.get("name", "default")
@@ -326,36 +332,49 @@ def run_external(
             "source": {"kind": "external", "host": discovery["host"], "catalog": catalog},
             "effective_config": {"session": session_props, "cluster": discovery["machine"]["discovered_cluster"]},
         })
+        variant_sessions.append((cid, session_props))
+        for q in selected:
+            records_by_key[(cid, q.id)] = runner.QueryRecord(cid, q.id, q.sql, q.override)
 
-        sess = TrinoSession(discovery["host"], target_schema, session_props, user=user,
-                            catalog=catalog, password=password, verify=verify)
-        try:
-            for q in selected:
-                rec = runner.QueryRecord(cid, q.id, q.sql, q.override)
-                try:
-                    plan_txt = "\n\n".join(sess.explain(s) or "" for s in q.statements if re.match(r"^\s*(with|select|\()", s, re.IGNORECASE))
-                    if plan_txt:
-                        rec.plan = {"hash": plan_hash(plan_txt), "joins": runner.plan_joins(plan_txt), "text": plan_txt}
-                except Exception as e:  # noqa: BLE001
-                    log.debug("plan capture skipped for %s: %s", q.id, e)
-                for i in range(warmup + repetitions):
-                    is_warmup = i < warmup
-                    try:
-                        wall_ms, stats, rsets, qids = runner._execute_query(sess, q)
-                        rec.executions.append({"round": 1, "iteration": i + 1, "warmup": is_warmup, "ok": True,
-                                               "wall_ms": wall_ms, "query_ids": qids, "stats": stats})
-                        if not is_warmup and rec.validation is None and rsets:
-                            rec.validation = validate.check_answer(bench, sf, q.id, rsets[-1])
-                            if rec.validation.get("status") == "wrong":
-                                rec.status = "wrong_result"
-                    except Exception as e:  # noqa: BLE001
-                        rec.status = "error"
-                        rec.error = str(e)[:500]
-                        rec.executions.append({"round": 1, "iteration": i + 1, "warmup": is_warmup, "ok": False, "error": rec.error})
-                        break
-                records.append(rec)
-        finally:
-            sess.close()
+    # Strictly sequential: one query at a time, alternating variants across rounds for fair comparison.
+    for rnd in range(1, max(1, rounds) + 1):
+        for cid, session_props in variant_sessions:
+            sess = TrinoSession(discovery["host"], target_schema, session_props, user=user,
+                                catalog=catalog, password=password, verify=verify)
+            try:
+                for q in selected:
+                    rec = records_by_key[(cid, q.id)]
+                    if rec.status == "error":
+                        continue
+                    if rnd == 1 and rec.plan is None:
+                        try:
+                            plan_txt = "\n\n".join(
+                                sess.explain(s) or "" for s in q.statements
+                                if re.match(r"^\s*(with|select|\()", s, re.IGNORECASE)
+                            )
+                            if plan_txt:
+                                rec.plan = {"hash": plan_hash(plan_txt), "joins": runner.plan_joins(plan_txt), "text": plan_txt}
+                        except Exception as e:  # noqa: BLE001
+                            log.debug("plan capture skipped for %s: %s", q.id, e)
+                    for i in range(warmup + repetitions):
+                        is_warmup = i < warmup
+                        try:
+                            wall_ms, stats, rsets, qids = runner._execute_query(sess, q)
+                            rec.executions.append({"round": rnd, "iteration": i + 1, "warmup": is_warmup, "ok": True,
+                                                   "wall_ms": wall_ms, "query_ids": qids, "stats": stats})
+                            if not is_warmup and rec.validation is None and rsets:
+                                rec.validation = validate.check_answer(bench, sf, q.id, rsets[-1])
+                                if rec.validation.get("status") == "wrong":
+                                    rec.status = "wrong_result"
+                        except Exception as e:  # noqa: BLE001
+                            rec.status = "error"
+                            rec.error = str(e)[:500]
+                            rec.executions.append({"round": rnd, "iteration": i + 1, "warmup": is_warmup, "ok": False, "error": rec.error})
+                            break
+            finally:
+                sess.close()
+
+    records = list(records_by_key.values())
 
     result_obj = {
         "schema_version": runner.RESULTS_SCHEMA_VERSION,

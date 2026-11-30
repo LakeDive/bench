@@ -23,6 +23,7 @@ _NAME = r"[A-Za-z0-9_.-]+"
 _REF = r"[A-Za-z0-9_./-]+"
 TARGET_PATTERNS = [
     r"latest",
+    r"external",
     r"(?:release:|trino:)?\d{3,4}",
     rf"image:[a-z0-9.-]+(?::\d+)?(?:/{_NAME})+(?::{_NAME}|@sha256:[0-9a-f]{{64}})?",
     rf"github:{_NAME}/{_NAME}@{_REF}",

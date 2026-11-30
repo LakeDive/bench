@@ -685,6 +685,29 @@ def request_run(request_file: Path, output: Path) -> None:
     if req.errors:
         raise click.ClickException("; ".join(req.errors))
     prof = profiles.cluster(req.profile)
+    if (prof.get("cluster") or {}).get("type") == "external":
+        from . import external
+
+        cl = prof["cluster"]
+        host = cl.get("url") or os.environ.get(cl.get("url_env", "TRINO_HOST"), "")
+        if not host:
+            raise click.ClickException(f"profile `{req.profile}` needs cluster.url or ${cl.get('url_env', 'TRINO_HOST')}")
+        catalog = cl.get("catalog") or os.environ.get(cl.get("catalog_env", "TRINO_CATALOG"), "iceberg")
+        user = cl.get("user") or os.environ.get(cl.get("user_env", "TRINO_USER"), "bencholap")
+        pw = os.environ.get(cl.get("password_env", "TRINO_PASSWORD")) or None
+        preset = profiles.presets()[req.preset]
+        vlist = profiles.variants()[req.variants]["variants"] if req.variants else None
+        result_path = external.run_external(
+            host=host, catalog=catalog, benchmark_name=req.benchmark, sf=req.scale_factor,
+            layout=req.layouts[0] if req.layouts else None, schema=cl.get("schema"),
+            user=user, password=pw, verify=not bool(cl.get("insecure", False)),
+            queries_spec=req.queries or "all", match=req.match,
+            warmup=preset["warmup"], repetitions=preset["repetitions"], rounds=preset["rounds"],
+            variants=vlist, no_load=bool(cl.get("no_load", False)),
+            name=req.title, description=req.description, profile_name=req.profile, output=output,
+        )
+        _finish(result_path)
+        return
     if prof.get("remote") and not os.environ.get("BENCHOLAP_ON_REMOTE"):
         # the profile's machine is elsewhere (a Colab runtime): run the request there and fetch the results
         from . import colab
