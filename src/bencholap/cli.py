@@ -362,6 +362,65 @@ for _opt in reversed(_compare_options):
     sweep_cmd = _opt(sweep_cmd)
 
 
+@main.command("discover")
+@click.option("--host", required=True, help="Remote Trino coordinator URL, e.g. https://trino.internal:8443.")
+@click.option("--catalog", required=True, help="Target writable Trino catalog (Iceberg, Delta, Hive, etc.).")
+@click.option("--user", default="bencholap", show_default=True)
+@click.option("--password-env", default="TRINO_PASSWORD", show_default=True,
+              help="Environment variable holding Basic Auth password (if set).")
+@click.option("--insecure", is_flag=True, default=False, help="Skip TLS certificate verification.")
+def discover_cmd(host, catalog, user, password_env, insecure) -> None:
+    """Auto-discover a remote Trino cluster's version, nodes, workers, connector, and hardware."""
+    from . import external
+
+    pw = os.environ.get(password_env) or None
+    info = external.discover_cluster(host, catalog, user, password=pw, verify=not insecure)
+    click.echo(json.dumps(info, indent=2))
+
+
+@main.command("external")
+@click.option("--host", required=True, help="Remote Trino coordinator URL, e.g. https://trino.internal:8443.")
+@click.option("--catalog", required=True, help="Target writable Trino catalog (Iceberg, Delta, Hive, etc.).")
+@click.option("--schema", default=None, help="Target schema (default: lakedive_<bench>_sf<sf>_<layout>).")
+@click.option("--user", default="bencholap", show_default=True)
+@click.option("--password-env", default="TRINO_PASSWORD", show_default=True,
+              help="Environment variable holding Basic Auth password (if set).")
+@click.option("--insecure", is_flag=True, default=False, help="Skip TLS certificate verification.")
+@click.option("--benchmark", "-b", default="tpch", show_default=True)
+@click.option("--sf", default="1", show_default=True)
+@click.option("--layout", "-l", default=None)
+@click.option("--queries", "-q", default="all", show_default=True)
+@click.option("--match", "-m", default=None, help="Regex filter over canonical SQL.")
+@click.option("--warmup", type=int, default=1, show_default=True)
+@click.option("--repetitions", "-n", type=int, default=3, show_default=True)
+@click.option("--variants", type=click.Path(exists=True), default=None,
+              help="YAML file of session variants to compare on this cluster.")
+@click.option("--no-load", is_flag=True, default=False, help="Reuse existing tables in <catalog>.<schema>.")
+@click.option("--name", default=None, help="Optional run name.")
+@click.option("--description", default=None, help="Short description of what is being tested.")
+@click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
+@click.option("--results-repo", default=None, help="Remote GitHub or GitLab repo URL to push results to.")
+@click.option("--publish", is_flag=True, default=False, help="Opt-in: push result.json to --results-repo (results branch).")
+def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark, sf, layout, queries, match,
+                 warmup, repetitions, variants, no_load, name, description, output, results_repo, publish) -> None:
+    """Benchmark an existing remote/on-prem Trino cluster with auto-discovery and optional Git publish."""
+    from . import external
+
+    pw = os.environ.get(password_env) or None
+    vlist = None
+    if variants:
+        extra = yaml.safe_load(Path(variants).read_text())
+        vlist = extra["variants"] if isinstance(extra, dict) else extra
+    result_path = external.run_external(
+        host=host, catalog=catalog, benchmark_name=benchmark, sf=sf, layout=layout, schema=schema,
+        user=user, password=pw, verify=not insecure, queries_spec=queries, match=match,
+        warmup=warmup, repetitions=repetitions, variants=vlist, no_load=no_load,
+        name=name, description=description, output=output, results_repo=results_repo, publish=publish,
+    )
+    click.echo((result_path.parent / "summary.md").read_text())
+    click.echo(f"result: {result_path}")
+
+
 @main.command("jmh")
 @click.argument("baseline")
 @click.argument("change")

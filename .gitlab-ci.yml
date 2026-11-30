@@ -1,0 +1,81 @@
+# On-Prem GitLab CI for LakeDive Bench:
+#   1. `benchmark` (manual): runs against your internal Trino cluster on a GitLab Runner,
+#      auto-discovers cluster topology, and optionally pushes result.json to the `results` branch.
+#   2. `pages`: builds pure JSON indexes + the LakeDive React UI and serves it via GitLab Pages
+#      (inheriting your organization's GitLab SSO automatically).
+#
+# Configure these masked CI/CD variables in GitLab -> Settings -> CI/CD -> Variables:
+#   TRINO_HOST, TRINO_CATALOG, TRINO_USER, TRINO_PASSWORD, RESULTS_REPO_URL (with deploy/project token)
+
+stages:
+  - benchmark
+  - pages
+
+variables:
+  BENCHMARK:
+    value: "tpch"
+    description: "Benchmark to run (tpch, tpcds, clickbench, hierarchy, logistics)"
+  SCALE_FACTOR:
+    value: "1"
+    description: "Scale factor (e.g. 1, 10, 100)"
+  QUERIES:
+    value: "all"
+    description: "Queries: all, quick, or comma-separated ids"
+  VARIANTS:
+    value: ""
+    description: "Optional path to a variants YAML (e.g. src/bencholap/profiles/variants/dynamic-filtering.yaml)"
+  DESCRIPTION:
+    value: ""
+    description: "Short description of what you are testing (shown on the site)"
+  PUBLISH:
+    value: "false"
+    description: "Set to 'true' (maintainers) to commit result.json to the results branch"
+
+benchmark:
+  stage: benchmark
+  image: ghcr.io/astral-sh/uv:python3.12-bookworm
+  when: manual
+  script:
+    - uv sync
+    - |
+      ARGS=(
+        --host "$TRINO_HOST"
+        --catalog "$TRINO_CATALOG"
+        --user "${TRINO_USER:-bencholap}"
+        -b "$BENCHMARK"
+        --sf "$SCALE_FACTOR"
+        -q "$QUERIES"
+        -o results
+      )
+      if [ -n "$VARIANTS" ]; then ARGS+=(--variants "$VARIANTS"); fi
+      if [ -n "$DESCRIPTION" ]; then ARGS+=(--description "$DESCRIPTION"); fi
+      if [ "${TRINO_INSECURE:-false}" = "true" ]; then ARGS+=(--insecure); fi
+      if [ "$PUBLISH" = "true" ] && [ -n "$RESULTS_REPO_URL" ]; then
+        ARGS+=(--results-repo "$RESULTS_REPO_URL" --publish)
+      fi
+      uv run bencholap external "${ARGS[@]}"
+  artifacts:
+    when: always
+    paths:
+      - results/
+    expire_in: 30 days
+
+pages:
+  stage: pages
+  image: node:22-bookworm
+  rules:
+    - if: $CI_COMMIT_BRANCH == "results" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - curl -LsSf https://astral.sh/uv/install.sh | sh
+    - export PATH="$HOME/.local/bin:$PATH"
+    - git fetch origin results:results || true
+    - git worktree add results-branch results || mkdir -p results-branch/runs
+    - uv sync
+    - uv run bencholap data build --results results-branch --out web/bench/public --repo "$CI_PROJECT_PATH"
+    - cd web/bench && npm ci && npm run build
+    - cd ../..
+    - rm -rf public && mv web/bench/dist public
+    - cp public/index.html public/404.html
+  artifacts:
+    paths:
+      - public

@@ -120,14 +120,19 @@ def _scan_metrics(qs: dict) -> dict[str, Any]:
 
 
 class TrinoSession:
-    def __init__(self, base_url: str, schema: str, session_properties: dict[str, Any], user: str = USER):
+    def __init__(self, base_url: str, schema: str, session_properties: dict[str, Any], user: str = USER,
+                 catalog: str = "iceberg", password: str | None = None, verify: bool | str = True):
         u = urlparse(base_url)
         self.base_url = base_url.rstrip("/")
         self.user = user
+        self.catalog = catalog
+        self.password = password
+        self.verify = verify
         self.last_info: dict = {}
+        auth = trino.auth.BasicAuthentication(user, password) if password else None
         self.conn = trino.dbapi.connect(
             host=u.hostname, port=u.port or (443 if u.scheme == "https" else 80), http_scheme=u.scheme,
-            user=user, catalog="iceberg", schema=schema,
+            user=user, catalog=catalog, schema=schema, auth=auth, verify=verify,
             session_properties={k: str(v) for k, v in session_properties.items()},
             request_timeout=3600,
         )
@@ -136,8 +141,9 @@ class TrinoSession:
         if not query_id:
             return {}
         try:
+            auth = (self.user, self.password) if self.password else None
             r = requests.get(f"{self.base_url}/v1/query/{query_id}", headers={"X-Trino-User": self.user},
-                             timeout=30)
+                             auth=auth, verify=self.verify, timeout=30)
             return r.json() if r.ok else {}
         except (requests.RequestException, ValueError):
             return {}
