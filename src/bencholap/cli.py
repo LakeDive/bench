@@ -374,7 +374,7 @@ def discover_cmd(host, catalog, user, password_env, insecure) -> None:
     from . import external
 
     pw = os.environ.get(password_env) or None
-    info = external.discover_cluster(host, catalog, user, password=pw, verify=not insecure)
+    info = external.discover_cluster(host, catalog, user, password=pw, verify=external.resolve_verify(insecure))
     click.echo(json.dumps(info, indent=2))
 
 
@@ -416,7 +416,7 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
         vlist = extra["variants"] if isinstance(extra, dict) else extra
     result_path = external.run_external(
         host=host, catalog=catalog, benchmark_name=benchmark, sf=sf, layout=layout, schema=schema,
-        user=user, password=pw, verify=not insecure, queries_spec=queries, match=match,
+        user=user, password=pw, verify=external.resolve_verify(insecure), queries_spec=queries, match=match,
         warmup=warmup, repetitions=repetitions, variants=vlist, no_load=no_load,
         staging_uri=staging_uri, staging_catalog=staging_catalog,
         name=name, description=description, output=output, results_repo=results_repo, publish=publish,
@@ -440,9 +440,9 @@ def gitlab_issue_cmd() -> None:
 @click.option("--insecure", is_flag=True, default=False)
 def gitlab_issue_poll(gitlab_url, project_id, token, results_repo, site_url, output, insecure) -> None:
     """Poll open `benchmark` issues in GitLab, validate forms, and run `benchmark: approved` ones."""
-    from . import gitlab_bot
+    from . import external, gitlab_bot
 
-    gl = gitlab_bot.GitLabClient(gitlab_url, project_id, token, verify=not insecure)
+    gl = gitlab_bot.GitLabClient(gitlab_url, project_id, token, verify=external.resolve_verify(insecure))
     for issue in gl.list_open_benchmark_issues():
         gitlab_bot.handle_issue(gl, issue, output, results_repo=results_repo, site_url=site_url)
 
@@ -726,7 +726,7 @@ def request_run(request_file: Path, output: Path) -> None:
         result_path = external.run_external(
             host=host, catalog=catalog, benchmark_name=req.benchmark, sf=req.scale_factor,
             layout=req.layouts[0] if req.layouts else None, schema=cl.get("schema"),
-            user=user, password=pw, verify=not bool(cl.get("insecure", False)),
+            user=user, password=pw, verify=external.resolve_verify(bool(cl.get("insecure", False))),
             queries_spec=req.queries or "all", match=req.match,
             warmup=preset["warmup"], repetitions=preset["repetitions"], rounds=preset["rounds"],
             variants=vlist, no_load=bool(cl.get("no_load", False)),

@@ -26,6 +26,17 @@ from .plans import plan_hash
 from .util import log, run, write_json
 
 
+def resolve_verify(insecure: bool = False) -> bool | str:
+    """Resolve TLS verification: False if --insecure, else custom CA bundle env var if set, else True."""
+    if insecure:
+        return False
+    for var in ("BENCHOLAP_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            return val
+    return True
+
+
 def _trino_connect(host: str, user: str, password: str | None = None, catalog: str | None = None,
                    schema: str | None = None, verify: bool | str = True):
     u = urlparse(host)

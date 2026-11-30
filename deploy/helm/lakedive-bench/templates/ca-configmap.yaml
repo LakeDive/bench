@@ -1,0 +1,12 @@
+{{- if .Values.caBundle.openshiftInject }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-trusted-ca
+  labels:
+    app.kubernetes.io/name: lakedive-bench
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    # OpenShift Cluster Network Operator automatically injects the cluster + proxy CA bundle
+    # into key `ca-bundle.crt` of any ConfigMap carrying this label.
+    config.openshift.io/inject-trusted-cabundle: "true"
+{{- end }}

@@ -31,15 +31,26 @@ flowchart LR
 
 ## Step 1: Mirror Images to Your Internal Registry (One-Time, Connected Machine)
 
+Everything (Python, `uv`, locked dependencies, `tpcgen-cli`) is baked into the image so **runtime requires zero internet and zero PyPI/npm access** (`UV_OFFLINE=1`). If you build behind a corporate proxy/Nexus/Artifactory, pass the optional registry build args:
+
 ```bash
 # 1. Offline runner (Python + uv + bencholap + tpcgen-cli baked in, UV_OFFLINE=1)
-docker build -f Dockerfile.runner -t registry.internal/lakedive/runner:v0.1.0 .
+docker build -f Dockerfile.runner \
+  --build-arg UV_DEFAULT_INDEX=https://nexus.internal/repository/pypi-group/simple \
+  -t registry.internal/lakedive/runner:v0.1.0 .
 docker push registry.internal/lakedive/runner:v0.1.0
 
 # 2. (Optional) On-prem MCP server with GitLab SSO
-docker build -t registry.internal/lakedive/mcp:v0.1.0 mcp/
+docker build \
+  --build-arg NPM_REGISTRY=https://nexus.internal/repository/npm-group/ \
+  -t registry.internal/lakedive/mcp:v0.1.0 mcp/
 docker push registry.internal/lakedive/mcp:v0.1.0
 ```
+
+### Custom Internal CA Certificates (OpenShift, Kubernetes, CLI)
+- **CLI / GitLab Runner env vars:** Set `BENCHOLAP_CA_BUNDLE=/path/to/ca.crt` (or standard `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE` / `GIT_SSL_CAINFO`). Both `bencholap external`, `bencholap discover`, and `bencholap gitlab-issue` automatically trust it for Trino and GitLab HTTPS.
+- **OpenShift (zero manual cert copying):** Pass `--set caBundle.openshiftInject=true` to Helm — creates a ConfigMap labeled `config.openshift.io/inject-trusted-cabundle: "true"` so OpenShift automatically injects the cluster CA bundle.
+- **Kubernetes (regular ConfigMap or `cert-manager/trust-manager`):** Pass `--set caBundle.existingConfigMap=my-ca-configmap --set caBundle.key=ca.crt` to mount any existing ConfigMap into `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE`.
 
 ---
 

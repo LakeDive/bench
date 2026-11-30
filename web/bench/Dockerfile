@@ -5,9 +5,11 @@
 #   docker run -p 8080:8080 lakedive-bench-site
 
 FROM node:22-alpine AS build
+ARG NPM_REGISTRY=""
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi \
+    && npm ci
 COPY . .
 RUN npm run build
 

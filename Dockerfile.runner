@@ -1,12 +1,18 @@
 # Offline / Air-Gapped LakeDive Bench Runner Image
-# Build once on a connected machine and push to your internal container registry:
-#   docker build -f Dockerfile.runner -t registry.internal/lakedive/runner:v0.1.0 .
-#   docker push registry.internal/lakedive/runner:v0.1.0
+# Everything (Python, uv, locked bencholap deps, tpcgen-cli) is baked into the image so
+# runtime needs ZERO internet access (UV_OFFLINE=1).
 #
-# Includes Python, uv, locked bencholap deps, and tpcgen-cli so dataset generation
-# is 100% identical to hosted bench.lakedive.org with zero internet access (UV_OFFLINE=1).
+# Optional custom PyPI / Nexus / Artifactory mirror at build time:
+#   docker build -f Dockerfile.runner \
+#     --build-arg UV_DEFAULT_INDEX=https://nexus.internal/repository/pypi-group/simple \
+#     -t registry.internal/lakedive/runner:v0.1.0 .
 
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+
+ARG UV_DEFAULT_INDEX=""
+ARG UV_INSECURE_HOST=""
+ENV UV_DEFAULT_INDEX=${UV_DEFAULT_INDEX}
+ENV UV_INSECURE_HOST=${UV_INSECURE_HOST}
 
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl && rm -rf /var/lib/apt/lists/*
 

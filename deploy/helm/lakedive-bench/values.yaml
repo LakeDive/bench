@@ -23,6 +23,32 @@ ingress:
           pathType: Prefix
   tls: []
 
+# Custom CA certificate injection for internal/air-gapped TLS (Trino, GitLab, Nexus).
+# Choose ONE of:
+#   1. OpenShift automatic cluster CA injection: set `openshiftInject: true`
+#      (creates a ConfigMap labeled `config.openshift.io/inject-trusted-cabundle: "true"`).
+#   2. Kubernetes (trust-manager Bundle or any pre-created ConfigMap): set `existingConfigMap: "<name>"`
+#      (e.g. `kube-root-ca.crt` with key `ca.crt`, or your trust-manager / custom ConfigMap).
+caBundle:
+  openshiftInject: false
+  existingConfigMap: ""
+  key: "ca-bundle.crt"
+  mountPath: "/etc/ssl/certs/lakedive-ca.crt"
+
+# Optional: deploy the LakeDive MCP Server (GitLab/GitHub SSO) alongside the UI with the same CA bundle.
+mcp:
+  enabled: false
+  image:
+    repository: registry.internal/lakedive/mcp
+    tag: "latest"
+    pullPolicy: IfNotPresent
+  port: 8787
+  provider: "gitlab"
+  gitlabUrl: "https://gitlab.internal"
+  gitlabProject: "data/lakedive-onprem"
+  benchSiteUrl: "https://bench.internal.example.com"
+  existingSecret: "lakedive-mcp-secrets" # keys: OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, TOKEN_SECRET
+
 resources:
   requests:
     cpu: 50m
