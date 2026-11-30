@@ -64,8 +64,12 @@ jobs:
           echo "TARGET=$target" >> "$GITHUB_ENV"
           uv run ldbench targets resolve "$target" | tee resolve.log
           # Maven output shares stdout; the resolved target is the trailing JSON object.
-          n=$(tac resolve.log | grep -n -m1 '^{$' | cut -d: -f1)
-          tail -n "$n" resolve.log > target.json
+          python3 -c '
+          import pathlib
+          lines = pathlib.Path("resolve.log").read_text().splitlines()
+          start = max(i for i, l in enumerate(lines) if l == "{")
+          pathlib.Path("target.json").write_text("\n".join(lines[start:]) + "\n")
+          '
           jq . target.json
       - name: Image starts and answers a query
         run: |
