@@ -425,6 +425,73 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
     click.echo(f"result: {result_path}")
 
 
+@main.command("init-onprem")
+@click.option("--provider", type=click.Choice(["gitlab", "github"]), required=True,
+              help="Git platform for your private on-prem repo.")
+@click.option("--profile", default="my-trino", show_default=True, help="Cluster profile name.")
+@click.option("--host", required=True, help="Internal Trino coordinator URL, e.g. https://trino.internal:8443.")
+@click.option("--catalog", default="iceberg", show_default=True, help="Target writable Trino catalog.")
+@click.option("--user", default="bencholap", show_default=True, help="Trino Basic Auth username.")
+@click.option("--image", default="ghcr.io/lakedive/runner:latest", show_default=True,
+              help="Runner image (use your internal registry mirror for air-gapped networks).")
+@click.option("--out", type=click.Path(path_type=Path), default=Path("."), show_default=True,
+              help="Directory to initialize.")
+def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> None:
+    """Scaffold a tiny, zero-conflict on-prem benchmark repo for GitLab or GitHub (never fork LakeDive/bench)."""
+    out.mkdir(parents=True, exist_ok=True)
+    prof_dir = out / "profiles" / "clusters"
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    (prof_dir / f"{profile}.yaml").write_text(
+        f"name: {profile}\n"
+        f"title: On-prem Trino ({profile})\n"
+        f"status: available\n"
+        f"runner: onprem-runner\n"
+        f"cluster:\n"
+        f"  type: external\n"
+        f"  url: {host}\n"
+        f"  catalog: {catalog}\n"
+        f"  user: {user}\n"
+        f"  password_env: TRINO_PASSWORD\n"
+        f"resources: {{}}\n"
+        f"scale_factors: {{tpch: [1, 10, 100], tpcds: [1, 10, 100]}}\n"
+        f"max_targets: 1\n"
+    )
+    if provider == "gitlab":
+        (out / ".gitlab" / "issue_templates").mkdir(parents=True, exist_ok=True)
+        (out / ".gitlab" / "issue_templates" / "benchmark.md").write_text(
+            "### What are you testing?\n\n<!-- Short description -->\n\n"
+            f"### Baseline\n\nexternal\n\n### Change\n\nexternal\n\n### Benchmark\n\ntpch\n\n"
+            f"### Scale factor\n\n10\n\n### Cluster profile\n\n{profile}\n\n"
+            "### Repetitions\n\nstandard\n\n### Queries\n\nall\n\n/label ~benchmark\n"
+        )
+        (out / ".gitlab-ci.yml").write_text(
+            f"variables:\n  LAKEDIVE_RUNNER_IMAGE: \"{image}\"\n  BENCHOLAP_PROFILES_DIR: \"$CI_PROJECT_DIR/profiles\"\n\n"
+            "issue-bot:\n  image: $LAKEDIVE_RUNNER_IMAGE\n"
+            "  rules:\n    - if: $CI_PIPELINE_SOURCE == \"schedule\" || $CI_PIPELINE_SOURCE == \"web\"\n"
+            "  script:\n    - bencholap gitlab-issue poll --gitlab-url \"$CI_SERVER_URL\" "
+            "--project-id \"$CI_PROJECT_ID\" --token \"$GITLAB_TOKEN\" "
+            "--results-repo \"$RESULTS_REPO_URL\" --site-url \"$BENCH_SITE_URL\" -o results\n"
+        )
+    else:
+        (out / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (out / ".github" / "workflows" / "benchmark.yml").write_text(
+            "name: onprem-benchmark\non:\n  workflow_dispatch:\n    inputs:\n"
+            "      benchmark: {type: choice, options: [tpch, tpcds], default: tpch}\n"
+            "      scale_factor: {type: choice, options: ['1', '10', '100'], default: '10'}\n"
+            "      description: {type: string, required: true}\n"
+            "      publish: {type: boolean, default: false}\n"
+            "jobs:\n  run:\n    runs-on: onprem-runner\n"
+            f"    container: {image}\n"
+            "    env:\n      BENCHOLAP_PROFILES_DIR: ${{ github.workspace }}/profiles\n"
+            "      TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n"
+            "    steps:\n      - uses: actions/checkout@v4\n"
+            f"      - run: bencholap external --host {host} --catalog {catalog} --user {user} "
+            "-b \"${{ inputs.benchmark }}\" --sf \"${{ inputs.scale_factor }}\" "
+            "--description \"${{ inputs.description }}\"\n"
+        )
+    click.echo(f"Initialized on-prem {provider} repo in {out.resolve()} (profile: {profile}, image: {image})")
+
+
 @main.group("gitlab-issue")
 def gitlab_issue_cmd() -> None:
     """Issue-driven benchmark bot for on-prem GitLab (mirrors GitHub issue-benchmark.yml)."""

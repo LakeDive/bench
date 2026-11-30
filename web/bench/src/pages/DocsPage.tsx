@@ -239,59 +239,55 @@ docker run -p 8787:8787 \\
             </div>
           </section>
 
-          {/* Step 1: Mirror image */}
+          {/* Step 1: Mirror pre-built images */}
           <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white">1. Mirror the Runner Image Once</h2>
+            <h2 className="text-base font-bold text-white">1. Pull (or Mirror) Pre-Built Images — No Build Needed</h2>
             <p className="text-xs text-slate-400">
-              Everything (Python, <code>bencholap</code>, <code>tpcgen-cli</code>) is baked in — zero internet at runtime.
-              (Add <code>--build-arg UV_DEFAULT_INDEX=...</code> if building behind Nexus/Artifactory.)
+              All LakeDive images are pre-built on GHCR (with Python, <code>bencholap</code>, and <code>tpcgen-cli</code>{' '}
+              baked in). For air-gapped networks, just mirror them once to your internal registry:
             </p>
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`git clone https://github.com/LakeDive/bench.git && cd bench
-docker build -f Dockerfile.runner -t registry.internal/lakedive/runner:v0.1.0 .
-docker push registry.internal/lakedive/runner:v0.1.0`}</pre>
+            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`for img in runner bench-site mcp; do
+  docker pull ghcr.io/lakedive/$img:latest
+  docker tag  ghcr.io/lakedive/$img:latest registry.internal/lakedive/$img:latest
+  docker push registry.internal/lakedive/$img:latest
+done`}</pre>
           </section>
 
-          {/* Step 2: Tiny GitLab repo */}
+          {/* Step 2: Auto-init GitLab or GitHub repo */}
           <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white">2. Create One Tiny GitLab Project (3 Files, Never Fork!)</h2>
+            <h2 className="text-base font-bold text-white">2. Auto-Init Your Private GitLab or GitHub Repo (1 Command)</h2>
             <p className="text-xs text-slate-400">
-              In a fresh internal GitLab project, add only 3 files: <code>profiles/clusters/my-trino.yaml</code> (your
-              Trino URL, catalog, Basic Auth env), <code>.gitlab-ci.yml</code>, and{' '}
-              <code>.gitlab/issue_templates/benchmark.md</code>. Set <code>GITLAB_TOKEN</code> +{' '}
-              <code>TRINO_PASSWORD</code> in CI Variables and add a 2-minute Pipeline Schedule.
+              Never fork <code>LakeDive/bench</code>. Run <code>init-onprem</code> to scaffold your cluster profile, CI
+              workflow, and issue template automatically for <b>GitLab</b> or <b>GitHub</b>:
             </p>
+            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`docker run --rm -v "$PWD":/work -w /work ghcr.io/lakedive/runner:latest init-onprem \\
+  --provider gitlab \\   # or: --provider github
+  --profile my-trino --host https://trino.internal:8443 --catalog my_iceberg --user bench`}</pre>
             <p className="text-xs text-slate-300">
-              <b>Done!</b> Users just open a GitLab Issue → maintainer adds <code>benchmark: approved</code> → it
-              automatically discovers your Trino cluster, runs <b>1 query at a time</b>, and posts results back.
-              Upgrading later is a <b>1-line image tag bump</b>.
+              Push to your internal repo and set CI secrets (<code>TRINO_PASSWORD</code>, <code>GITLAB_TOKEN</code>).
+              Users just open an issue → maintainer adds <code>benchmark: approved</code> → auto-discovers Trino &amp;
+              runs <b>1 query at a time</b>. Upgrading later is a <b>1-line image tag bump</b>.
             </p>
           </section>
 
-          {/* Step 3: Deploy UI via Helm or GitLab Pages */}
+          {/* Step 3: Deploy UI + MCP via Helm */}
           <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
             <h2 className="text-base font-bold text-white flex items-center gap-2">
-              <GitBranch className="w-4 h-4 text-teal-300" /> 3. Deploy the UI On-Prem (Helm Chart or GitLab Pages)
+              <GitBranch className="w-4 h-4 text-teal-300" /> 3. Deploy UI + MCP Together on Kubernetes (1 Helm Command)
             </h2>
             <p className="text-xs text-slate-400">
-              <b>GitLab Pages:</b> Just mirror the repo — <code>.gitlab-ci.yml</code> already includes both the{' '}
-              <code>benchmark</code> runner job and the <code>pages</code> deploy job.
+              One Helm release deploys <b>both</b> the Bench UI (<code>https://bench.internal.company.com</code>) and
+              the GitLab/GitHub-SSO MCP server (<code>https://bench.internal.company.com/mcp</code>) sharing the same
+              Ingress and OpenShift/K8s CA bundle:
             </p>
-            <p className="text-xs text-slate-400">
-              <b>Kubernetes / OpenShift (Helm Chart):</b>
-            </p>
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`# Build pure JSON indexes + ~20 MB Nginx UI container
-bencholap data build --results ./results-branch --out web/bench/public
-docker build -t registry.internal/lakedive/bench-site:latest web/bench
-docker push registry.internal/lakedive/bench-site:latest
-
-# Deploy with the included Helm chart
-helm upgrade --install lakedive-bench deploy/helm/lakedive-bench \\
+            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`helm upgrade --install lakedive-bench deploy/helm/lakedive-bench \\
   --namespace lakedive --create-namespace \\
   --set image.repository=registry.internal/lakedive/bench-site \\
-  --set ingress.enabled=true \\
-  --set ingress.hosts[0].host=bench.internal.company.com`}</pre>
+  --set ingress.enabled=true --set ingress.hosts[0].host=bench.internal.company.com \\
+  --set mcp.enabled=true --set mcp.image.repository=registry.internal/lakedive/mcp \\
+  --set caBundle.openshiftInject=true   # OpenShift auto CA (or caBundle.existingConfigMap=<name> on K8s)`}</pre>
             <div className="pt-1 text-xs text-slate-400 flex items-center gap-1.5">
-              Full guides in the repo:
+              Full guide in the repo:
               <a
                 href="https://github.com/LakeDive/bench/blob/main/docs/onprem-airgapped.md"
                 target="_blank"
