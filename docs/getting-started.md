@@ -49,10 +49,11 @@ Requirements: Docker and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync
-uv run bencholap stack up                              # SeaweedFS (S3) + Iceberg REST catalog
-uv run bencholap dataset build -b tpch --sf 1          # generate + load once
-uv run bencholap compare 483 484 -b tpch -q quick -n 3 # compare two releases locally
+uv run ldbench stack up                              # SeaweedFS (S3) + Iceberg REST catalog
+uv run ldbench dataset build -b tpch --sf 1          # generate + load once
+uv run ldbench compare 483 484 -b tpch -q quick -n 3 # compare two releases locally
 ```
+*(Both `lakedive-bench` and the short alias `ldbench` work identically.)*
 
 Results are written locally to `results/<run_id>/{result.json,summary.md,report.html}`.
 

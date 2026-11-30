@@ -30,7 +30,7 @@ issue-bot:
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "web"
   script:
-    - bencholap gitlab-issue poll
+    - ldbench gitlab-issue poll
         --gitlab-url "$CI_SERVER_URL"
         --project-id "$CI_PROJECT_ID"
         --token "$GITLAB_TOKEN"
@@ -50,7 +50,7 @@ pages:
   rules:
     - if: $CI_COMMIT_BRANCH == "results"
   script:
-    - bencholap data build --results . --out /app/web/bench/public --repo "$CI_PROJECT_PATH"
+    - ldbench data build --results . --out /app/web/bench/public --repo "$CI_PROJECT_PATH"
     - cd /app/web/bench && npm run build
     - rm -rf "$CI_PROJECT_DIR/public" && cp -r dist "$CI_PROJECT_DIR/public"
     - cp "$CI_PROJECT_DIR/public/index.html" "$CI_PROJECT_DIR/public/404.html"

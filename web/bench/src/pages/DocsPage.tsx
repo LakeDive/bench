@@ -121,9 +121,9 @@ export function DocsPage() {
             </h2>
             <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`git clone https://github.com/LakeDive/bench.git && cd bench
 uv sync
-uv run bencholap stack up                              # SeaweedFS (S3) + Iceberg REST catalog
-uv run bencholap dataset build -b tpch --sf 1          # generate + load once
-uv run bencholap compare 483 484 -b tpch -q quick -n 3 # compare two releases locally`}</pre>
+uv run ldbench stack up                              # SeaweedFS (S3) + Iceberg REST catalog
+uv run ldbench dataset build -b tpch --sf 1          # generate + load once
+uv run ldbench compare 483 484 -b tpch -q quick -n 3 # compare two releases locally`}</pre>
           </section>
         </div>
       ) : tab === 'mcp' ? (
@@ -243,7 +243,7 @@ docker run -p 8787:8787 \\
           <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
             <h2 className="text-base font-bold text-white">1. Pull (or Mirror) Pre-Built Images — No Build Needed</h2>
             <p className="text-xs text-slate-400">
-              All LakeDive images are pre-built on GHCR (with Python, <code>bencholap</code>, and <code>tpcgen-cli</code>{' '}
+              All LakeDive images are pre-built on GHCR (with Python, <code>lakedive-bench</code> / <code>ldbench</code>, and <code>tpcgen-cli</code>{' '}
               baked in). For air-gapped networks, just mirror them once to your internal registry:
             </p>
             <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`for img in runner bench-site mcp; do

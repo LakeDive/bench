@@ -468,7 +468,7 @@ def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> Non
             f"variables:\n  LAKEDIVE_RUNNER_IMAGE: \"{image}\"\n  BENCHOLAP_PROFILES_DIR: \"$CI_PROJECT_DIR/profiles\"\n\n"
             "issue-bot:\n  image: $LAKEDIVE_RUNNER_IMAGE\n"
             "  rules:\n    - if: $CI_PIPELINE_SOURCE == \"schedule\" || $CI_PIPELINE_SOURCE == \"web\"\n"
-            "  script:\n    - bencholap gitlab-issue poll --gitlab-url \"$CI_SERVER_URL\" "
+            "  script:\n    - ldbench gitlab-issue poll --gitlab-url \"$CI_SERVER_URL\" "
             "--project-id \"$CI_PROJECT_ID\" --token \"$GITLAB_TOKEN\" "
             "--results-repo \"$RESULTS_REPO_URL\" --site-url \"$BENCH_SITE_URL\" -o results\n"
         )
@@ -485,7 +485,7 @@ def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> Non
             "    env:\n      BENCHOLAP_PROFILES_DIR: ${{ github.workspace }}/profiles\n"
             "      TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n"
             "    steps:\n      - uses: actions/checkout@v4\n"
-            f"      - run: bencholap external --host {host} --catalog {catalog} --user {user} "
+            f"      - run: ldbench external --host {host} --catalog {catalog} --user {user} "
             "-b \"${{ inputs.benchmark }}\" --sf \"${{ inputs.scale_factor }}\" "
             "--description \"${{ inputs.description }}\"\n"
         )

@@ -24,4 +24,4 @@ RUN uv sync --frozen --no-dev \
 
 ENV UV_OFFLINE=1
 ENV PATH="/root/.local/bin:/app/.venv/bin:$PATH"
-ENTRYPOINT ["bencholap"]
+ENTRYPOINT ["lakedive-bench"]

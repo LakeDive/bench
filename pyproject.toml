@@ -1,7 +1,7 @@
 [project]
-name = "bencholap"
+name = "lakedive-bench"
 version = "0.1.0"
-description = "Engine-agnostic benchmark harness for analytical query engines and table formats (TPC-H / TPC-DS derived)"
+description = "LakeDive Bench: open-source analytical query engine benchmarking harness on shared Apache Iceberg and lakehouse tables"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
@@ -21,6 +21,8 @@ dependencies = [
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
+lakedive-bench = "bencholap.cli:main"
+ldbench = "bencholap.cli:main"
 bencholap = "bencholap.cli:main"
 
 [build-system]

@@ -1,14 +1,15 @@
-# bencholap
+# LakeDive Bench (`lakedive-bench` / `ldbench`)
 
-Benchmarks for analytical query engines on **Apache Iceberg tables**: standard TPC-H, TPC-DS and
-ClickBench workloads plus bencholap's own recursive-query and access-control benchmarks, run against
-any Trino build (releases, forks, branches, pull requests), with results checked against official
-answers, much more measured than wall time, and every run published as an interactive report. JMH
-micro-benchmarks from Trino's test sources can be compared between two builds the same way.
+Open-source benchmarks for analytical query engines on **Apache Iceberg** and lakehouse tables: standard TPC-H, TPC-DS and
+ClickBench workloads plus LakeDive's own recursive-query and access-control benchmarks, run against
+any Trino build (releases, custom registry images, forks, branches, pull requests, or existing on-prem clusters),
+with results checked against official answers, full resource telemetry, and an interactive React dashboard.
+JMH micro-benchmarks from Trino's test sources can be compared between two builds the same way.
 
-**Results site:** https://shohamyamin.github.io/bencholap/ ·
-**Benchmark your change:** [open a benchmark request](https://github.com/shohamyamin/bencholap/issues/new?template=benchmark.yml) ·
-**Guides:** [how to benchmark a change](docs/how-to.md) · [benchmarks, data and queries](docs/benchmarks.md) · [hardware and funding](docs/funding.md) · [working on this repository (AGENTS.md)](AGENTS.md)
+**Organization:** https://lakedive.org ·
+**Results site:** https://bench.lakedive.org ·
+**Benchmark your change:** [open a benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml) ·
+**Guides:** [getting started](docs/getting-started.md) · [on-prem & air-gapped](docs/onprem-airgapped.md) · [benchmarks, data and queries](docs/benchmarks.md) · [hardware and funding](docs/funding.md) · [governance](GOVERNANCE.md) · [AGENTS.md](AGENTS.md)
 
 > Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results.
 
@@ -35,14 +36,14 @@ micro-benchmarks from Trino's test sources can be compared between two builds th
 
 ### 1. From an issue (recommended, no setup)
 
-1. Open [a benchmark request](https://github.com/shohamyamin/bencholap/issues/new?template=benchmark.yml):
-   baseline and change (release, image, fork branch or pull request), benchmark, scale factor,
+1. Open [a benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml):
+   description, baseline and change (release, image, fork branch or pull request), benchmark, scale factor,
    table layouts, cluster profile, repetitions, queries (`all`, `quick`, tags like `tag:window` or a
    list), an optional query filter (regular expression, e.g. `avg\s*\(`), settings variants and
    access control (`opa`, `opa-batched`).
 2. A bot checks the request and comments what will run.
-3. A maintainer adds the label `benchmark: approved`.
-4. The run happens on GitHub; the bot posts the summary and a link to the report, and closes the issue.
+3. A maintainer adds the label `benchmark: approved` (and optionally `benchmark: publish` to publish to `bench.lakedive.org`).
+4. The run happens on GitHub / Colab; the bot posts the summary and a link to the report, and closes the issue.
 
 ### 2. From the Actions tab (maintainers)
 
