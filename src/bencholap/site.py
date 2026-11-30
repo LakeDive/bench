@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -295,6 +294,43 @@ def _query_rows(r: dict, a: dict) -> list[dict]:
     return rows
 
 
+def _compact_result(r: dict) -> dict:
+    """Compact web-friendly result.json for Cloudflare Pages (< 25 MiB limit & fast browser loads).
+
+    Preserves all run metadata, configuration summaries, feature manifest, and per-query
+    summary metrics/status/validation/plan_hash; drops huge raw per-iteration arrays and
+    repeated multi-MB plan texts (the full untouched result.json remains on the `results` branch).
+    """
+    seen_sql: set[str] = set()
+    compact_queries = []
+    for q in r.get("queries") or []:
+        qid = q.get("query") or ""
+        entry = {
+            "config_id": q.get("config_id"),
+            "query": qid,
+            "status": q.get("status"),
+            "validation": q.get("validation"),
+            "plan_hash": q.get("plan_hash"),
+            "error": q.get("error"),
+            "summary": q.get("summary"),
+        }
+        if q.get("sql") and qid not in seen_sql:
+            entry["sql"] = q["sql"]
+            seen_sql.add(qid)
+        compact_queries.append(entry)
+    return {
+        "run_id": r.get("run_id"),
+        "name": r.get("name"),
+        "started_at": r.get("started_at"),
+        "duration_seconds": r.get("duration_seconds"),
+        "benchmark": r.get("benchmark"),
+        "machine": r.get("machine"),
+        "configurations": r.get("configurations"),
+        "run_config": r.get("run_config"),
+        "queries": compact_queries,
+    }
+
+
 def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
     """Build pure JSON data files (no HTML) for the LakeDive web frontend."""
     repo = repo or os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
@@ -302,12 +338,12 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
     out.mkdir(parents=True, exist_ok=True)
     (out / "data").mkdir(exist_ok=True)
     summaries, qrows = [], []
-    for path, r in runs:
+    for _path, r in runs:
         r = {**r, "comparable": True}
         a = report.analyze(r)
         run_dir = out / "runs" / r["run_id"]
         run_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy(path, run_dir / "result.json")
+        (run_dir / "result.json").write_text(json.dumps(_compact_result(r), separators=(",", ":")))
         summaries.append(_summary(r, a))
         qrows += _query_rows(r, a)
     series = _series(runs)
