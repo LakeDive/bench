@@ -5,6 +5,21 @@ import { ArrowLeft, ExternalLink, FileJson } from 'lucide-react';
 import { RawQueryEntry, RawResult } from '../types';
 import { fmtBytes, fmtDelta, fmtTime, ratio, useJson } from '../utils';
 
+const fmtValidation = (
+  v: RawQueryEntry['validation'],
+  fallback?: string,
+): string => {
+  if (!v) return fallback || '–';
+  if (typeof v === 'string') return v;
+  return v.status || fallback || '–';
+};
+
+const peakMem = (q: RawQueryEntry | undefined): number | null =>
+  q?.summary?.peak_total_memory_reservation_bytes?.median ??
+  q?.summary?.peak_user_memory_reservation_bytes?.median ??
+  q?.summary?.peak_memory_bytes?.median ??
+  null;
+
 export function RunDetailPage() {
   const { runId } = useParams();
   const { data: res, loading, error } = useJson<RawResult | null>(
@@ -72,7 +87,7 @@ export function RunDetailPage() {
           )}
           <div className="text-xs text-slate-400 mt-1">
             {res.benchmark.title} SF{res.benchmark.scale_factor} · {res.benchmark.layout} · {res.machine.display} ·{' '}
-            {res.started_at.replace('T', ' ').slice(0, 19)}
+            {(res.started_at || '').replace('T', ' ').slice(0, 19)}
           </div>
         </div>
 
@@ -190,7 +205,7 @@ export function RunDetailPage() {
                   <td className={`px-3 py-2 text-right font-mono ${cd.tone === 'good' ? 'text-teal-300' : cd.tone === 'bad' ? 'text-rose-400' : 'text-slate-400'}`}>{cd.text}</td>
                   <td className={`px-3 py-2 text-right font-mono ${id.tone === 'good' ? 'text-teal-300' : id.tone === 'bad' ? 'text-rose-400' : 'text-slate-400'}`}>{id.text}</td>
                   <td className="px-3 py-2">{r.plan_changed ? <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300">changed</span> : <span className="text-slate-500">same</span>}</td>
-                  <td className="px-3 py-2 text-slate-300">{r.target?.validation || r.target?.status}</td>
+                  <td className="px-3 py-2 text-slate-300">{fmtValidation(r.target?.validation, r.target?.status)}</td>
                 </tr>
               );
             })}
@@ -218,11 +233,11 @@ export function RunDetailPage() {
             </div>
             <div className="bg-slate-950 rounded-lg p-3 border border-slate-800">
               <div className="text-slate-400">Baseline Peak Mem</div>
-              <div className="font-mono font-bold text-white mt-0.5">{fmtBytes(detailRow.base?.summary?.peak_memory_bytes?.median)}</div>
+              <div className="font-mono font-bold text-white mt-0.5">{fmtBytes(peakMem(detailRow.base))}</div>
             </div>
             <div className="bg-slate-950 rounded-lg p-3 border border-slate-800">
               <div className="text-slate-400">Target Peak Mem</div>
-              <div className="font-mono font-bold text-white mt-0.5">{fmtBytes(detailRow.target?.summary?.peak_memory_bytes?.median)}</div>
+              <div className="font-mono font-bold text-white mt-0.5">{fmtBytes(peakMem(detailRow.target))}</div>
             </div>
           </div>
           {detailRow.target?.sql && (

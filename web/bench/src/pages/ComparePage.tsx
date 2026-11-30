@@ -36,9 +36,11 @@ export function ComparePage() {
     const initB =
       pb && runs.some((r) => r.run_id === pb)
         ? pb
-        : runs.length > 1 && runs[0].run_id === initA
-          ? runs[1].run_id
-          : initA;
+        : (runs.find((r) => r.run_id === initA)?.configs.length || 0) > 1
+          ? initA
+          : runs.length > 1 && runs[0].run_id === initA
+            ? runs[1].run_id
+            : initA;
     setRunA((prev) => prev || initA);
     setRunB((prev) => prev || initB);
   }, [runs, params]);
@@ -94,8 +96,14 @@ export function ComparePage() {
       const bc = med(qb, 'total_cpu_ms');
       const ai = med(qa, 'physical_input_bytes');
       const bi = med(qb, 'physical_input_bytes');
-      const am = med(qa, 'peak_memory_bytes');
-      const bm = med(qb, 'peak_memory_bytes');
+      const am =
+        med(qa, 'peak_total_memory_reservation_bytes') ??
+        med(qa, 'peak_user_memory_reservation_bytes') ??
+        med(qa, 'peak_memory_bytes');
+      const bm =
+        med(qb, 'peak_total_memory_reservation_bytes') ??
+        med(qb, 'peak_user_memory_reservation_bytes') ??
+        med(qb, 'peak_memory_bytes');
       return {
         query: q,
         a_wall: aw,
@@ -171,62 +179,74 @@ export function ComparePage() {
       </div>
 
       {/* Selectors */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-2.5">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="min-w-0 rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-3">
           <div className="text-xs font-bold uppercase tracking-wider text-slate-400">Baseline (Side A)</div>
-          <div className="flex flex-col sm:flex-row gap-2">
-            <select
-              value={runA}
-              onChange={(e) => setRunA(e.target.value)}
-              className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100"
-            >
-              {runs.map((r) => (
-                <option key={r.run_id} value={r.run_id}>
-                  {r.verified ? '✓ ' : '⚠ '}
-                  {r.name} · {r.benchmark} SF{r.scale_factor} ({r.profile})
-                </option>
-              ))}
-            </select>
-            <select
-              value={cfgA}
-              onChange={(e) => setCfgA(e.target.value)}
-              className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-sky-300 font-semibold"
-            >
-              {(sumA?.configs || []).map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.id}
-                </option>
-              ))}
-            </select>
+          <div className="space-y-2">
+            <label className="block space-y-1">
+              <span className="text-[11px] text-slate-500">Benchmark Run</span>
+              <select
+                value={runA}
+                onChange={(e) => setRunA(e.target.value)}
+                className="w-full min-w-0 truncate px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100"
+              >
+                {runs.map((r) => (
+                  <option key={r.run_id} value={r.run_id}>
+                    {r.verified ? '✓ ' : '⚠ '}
+                    {r.name} · {r.benchmark} SF{r.scale_factor} ({r.profile})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11px] text-slate-500">Configuration</span>
+              <select
+                value={cfgA}
+                onChange={(e) => setCfgA(e.target.value)}
+                className="w-full min-w-0 truncate px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-sky-300 font-semibold"
+              >
+                {(sumA?.configs || []).map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.id}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-2.5">
+        <div className="min-w-0 rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-3">
           <div className="text-xs font-bold uppercase tracking-wider text-sky-400">Target (Side B)</div>
-          <div className="flex flex-col sm:flex-row gap-2">
-            <select
-              value={runB}
-              onChange={(e) => setRunB(e.target.value)}
-              className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100"
-            >
-              {runs.map((r) => (
-                <option key={r.run_id} value={r.run_id}>
-                  {r.verified ? '✓ ' : '⚠ '}
-                  {r.name} · {r.benchmark} SF{r.scale_factor} ({r.profile})
-                </option>
-              ))}
-            </select>
-            <select
-              value={cfgB}
-              onChange={(e) => setCfgB(e.target.value)}
-              className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-teal-300 font-semibold"
-            >
-              {(sumB?.configs || []).map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.id}
-                </option>
-              ))}
-            </select>
+          <div className="space-y-2">
+            <label className="block space-y-1">
+              <span className="text-[11px] text-slate-500">Benchmark Run</span>
+              <select
+                value={runB}
+                onChange={(e) => setRunB(e.target.value)}
+                className="w-full min-w-0 truncate px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100"
+              >
+                {runs.map((r) => (
+                  <option key={r.run_id} value={r.run_id}>
+                    {r.verified ? '✓ ' : '⚠ '}
+                    {r.name} · {r.benchmark} SF{r.scale_factor} ({r.profile})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11px] text-slate-500">Configuration</span>
+              <select
+                value={cfgB}
+                onChange={(e) => setCfgB(e.target.value)}
+                className="w-full min-w-0 truncate px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-teal-300 font-semibold"
+              >
+                {(sumB?.configs || []).map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.id}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
         </div>
       </div>

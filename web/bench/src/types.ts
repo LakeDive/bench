@@ -107,7 +107,7 @@ export interface QueryRow {
   cpu_ratio?: number | null;
   input_ratio?: number | null;
   plan_changed: boolean;
-  validation?: string | null;
+  validation?: string | { status?: string; [k: string]: unknown } | null;
 }
 
 export interface SiteIndex {
@@ -135,7 +135,7 @@ export interface RawQueryEntry {
   config_id: string;
   query: string;
   status: string;
-  validation?: string | null;
+  validation?: string | { status?: string; [k: string]: unknown } | null;
   plan_hash?: string | null;
   plan?: string | null;
   sql?: string | null;
