@@ -57,6 +57,7 @@ jobs:
           INPUT_TARGET: ${{ inputs.target }}
           EVENT: ${{ github.event_name }}
         run: |
+          set -o pipefail
           target="$PINNED"
           if [ -n "$INPUT_TARGET" ]; then target="$INPUT_TARGET"; elif [ "$EVENT" = schedule ]; then target=github:trinodb/trino@master; fi
           echo "building $target"

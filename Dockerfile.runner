@@ -17,7 +17,7 @@ ENV UV_INSECURE_HOST=${UV_INSECURE_HOST}
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 RUN uv sync --frozen --no-dev \
     && uv tool install tpcgen-cli
