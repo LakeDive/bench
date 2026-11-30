@@ -1,0 +1,19 @@
+# Offline / Air-Gapped LakeDive Bench Runner Image
+# Build once on a connected machine and push to your internal container registry:
+#   docker build -f Dockerfile.runner -t registry.internal/lakedive/runner:latest .
+#   docker push registry.internal/lakedive/runner:latest
+#
+# Inside your air-gapped network, run with UV_OFFLINE=1 (no internet required).
+
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+COPY src ./src
+RUN uv sync --frozen --no-dev
+
+ENV UV_OFFLINE=1
+ENV PATH="/app/.venv/bin:$PATH"
+ENTRYPOINT ["bencholap"]

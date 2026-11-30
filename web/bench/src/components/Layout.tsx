@@ -1,6 +1,6 @@
 import { ReactNode } from 'react';
 import { NavLink, Link } from 'react-router-dom';
-import { BarChart3, GitPullRequest, Columns2, List, Search, ExternalLink, Sparkles } from 'lucide-react';
+import { BarChart3, GitPullRequest, Columns2, List, Search, BookOpen, ExternalLink, Sparkles } from 'lucide-react';
 import { SealLogo } from './SealLogo';
 
 const REPO = 'LakeDive/bench';
@@ -11,6 +11,7 @@ const NAV = [
   { to: '/compare', label: 'Side-by-Side', icon: Columns2 },
   { to: '/runs', label: 'All Runs', icon: List },
   { to: '/explore', label: 'Explore Queries', icon: Search },
+  { to: '/docs', label: 'Docs', icon: BookOpen },
 ];
 
 export function Layout({ children }: { children: ReactNode }) {

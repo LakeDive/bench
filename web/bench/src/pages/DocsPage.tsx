@@ -1,0 +1,215 @@
+import { useState } from 'react';
+import { BookOpen, Cloud, ShieldCheck, Terminal, GitBranch, Layers, ArrowRight } from 'lucide-react';
+
+export function DocsPage() {
+  const [tab, setTab] = useState<'hosted' | 'onprem'>('hosted');
+
+  return (
+    <div className="space-y-8 max-w-5xl">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-extrabold text-white flex items-center gap-2.5">
+            <BookOpen className="w-6 h-6 text-sky-400" />
+            Documentation
+          </h1>
+          <p className="text-sm text-slate-400 mt-1">
+            Everything you need to benchmark on <code className="text-sky-300">bench.lakedive.org</code> or deploy
+            LakeDive Bench inside an on-prem / air-gapped network.
+          </p>
+        </div>
+
+        <div className="inline-flex rounded-xl bg-slate-900 border border-slate-800 p-1 shrink-0">
+          <button
+            onClick={() => setTab('hosted')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+              tab === 'hosted' ? 'bg-sky-500 text-slate-950' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Cloud className="w-3.5 h-3.5" /> Hosted (bench.lakedive.org)
+          </button>
+          <button
+            onClick={() => setTab('onprem')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+              tab === 'onprem' ? 'bg-teal-400 text-slate-950' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" /> On-Prem &amp; Air-Gapped
+          </button>
+        </div>
+      </div>
+
+      {tab === 'hosted' ? (
+        <div className="space-y-6">
+          {/* Hosted flow */}
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+            <h2 className="text-base font-bold text-white">How Hosted Benchmarking Works</h2>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+              {[
+                { step: '1. Open Request', desc: 'Fill the GitHub Issue form (or use our GitHub-SSO MCP tool at mcp.lakedive.org).' },
+                { step: '2. Bot Validates', desc: 'Checks targets, benchmark, SF, profile, and posts exact run plan to the issue.' },
+                { step: '3. Maintainer Approves', desc: 'Adding `benchmark: approved` runs the benchmark and posts results back to the issue.' },
+                { step: '4. Opt-In Publish', desc: 'Only runs with `benchmark: publish` (added by maintainers) appear on bench.lakedive.org.' },
+              ].map((s) => (
+                <div key={s.step} className="rounded-xl bg-slate-950/80 border border-slate-800 p-3.5">
+                  <div className="font-bold text-sky-300 mb-1">{s.step}</div>
+                  <div className="text-slate-400 leading-relaxed">{s.desc}</div>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          {/* Options reference */}
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+            <h2 className="text-base font-bold text-white">Benchmark Options Reference</h2>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="py-2 pr-4">Option</th>
+                    <th className="py-2 pr-4">Accepted Values</th>
+                    <th className="py-2">Guidance</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 text-slate-300">
+                  <tr>
+                    <td className="py-2.5 pr-4 font-semibold text-white">Targets</td>
+                    <td className="py-2.5 pr-4 font-mono text-sky-300">484, latest, pr:N, pr-base:N, github:owner/repo@ref, image:host/repo:tag</td>
+                    <td className="py-2.5 text-slate-400">Compare PRs against <code>pr-base:N</code>. Custom registry images work with zero build time.</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 pr-4 font-semibold text-white">Benchmarks</td>
+                    <td className="py-2.5 pr-4 font-mono text-sky-300">tpch, tpcds, clickbench, hierarchy, logistics</td>
+                    <td className="py-2.5 text-slate-400">Standard analytical suites plus recursive planning (<code>hierarchy</code>) and OPA auth (<code>logistics</code>).</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 pr-4 font-semibold text-white">Profiles</td>
+                    <td className="py-2.5 pr-4 font-mono text-sky-300">gh-standard, gh-distributed, colab-highmem</td>
+                    <td className="py-2.5 text-slate-400">Use <code>colab-highmem</code> (50 GB RAM) for SF10 and memory-intensive suites.</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 pr-4 font-semibold text-white">Repetitions</td>
+                    <td className="py-2.5 pr-4 font-mono text-sky-300">quick, standard, thorough</td>
+                    <td className="py-2.5 text-slate-400"><code>quick</code> (1w/3r) for fast iteration; <code>standard</code> / <code>thorough</code> for publication.</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 pr-4 font-semibold text-white">Queries / Filter</td>
+                    <td className="py-2.5 pr-4 font-mono text-sky-300">all, quick, tag:window, q01,q06, -m &apos;avg\s*\(&apos;</td>
+                    <td className="py-2.5 text-slate-400">Target only the queries exercising your change.</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 pr-4 font-semibold text-white">Publishing</td>
+                    <td className="py-2.5 pr-4 font-mono text-sky-300">Maintainer label: benchmark: publish</td>
+                    <td className="py-2.5 text-slate-400">Opt-in only. Remove any published run anytime via Actions → <code>unpublish</code>.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Local CLI */}
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+            <h2 className="text-base font-bold text-white flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-sky-400" /> Run Locally via CLI
+            </h2>
+            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`git clone https://github.com/LakeDive/bench.git && cd bench
+uv sync
+uv run bencholap stack up                              # SeaweedFS (S3) + Iceberg REST catalog
+uv run bencholap dataset build -b tpch --sf 1          # generate + load once
+uv run bencholap compare 483 484 -b tpch -q quick -n 3 # compare two releases locally`}</pre>
+          </section>
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {/* Air-gapped architecture diagram */}
+          <section className="rounded-2xl border border-teal-500/25 bg-slate-900/75 p-5 space-y-4">
+            <h2 className="text-base font-bold text-white flex items-center gap-2">
+              <Layers className="w-4 h-4 text-teal-300" /> On-Prem &amp; Air-Gapped Architecture
+            </h2>
+            <p className="text-xs text-slate-400">
+              Runs 100% inside your private network against any existing Trino cluster &amp; writable catalog (Iceberg,
+              Delta, Hive, Hudi). Zero internet access and zero S3 required for TPC-H / TPC-DS.
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-center text-xs">
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5">
+                <div className="font-bold text-sky-300">1. Internal Registry</div>
+                <div className="text-slate-400 mt-1"><code>lakedive/runner</code> + <code>lakedive/bench-site</code> + your Trino images</div>
+              </div>
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5">
+                <div className="font-bold text-teal-300">2. GitLab / Self-Hosted Runner</div>
+                <div className="text-slate-400 mt-1">Auto-discovers Trino topology &amp; runs 1 query at a time (Basic Auth)</div>
+              </div>
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5">
+                <div className="font-bold text-amber-300">3. Internal Git Repo</div>
+                <div className="text-slate-400 mt-1">Stores pure JSON in <code>results</code> branch (GitLab or GitHub)</div>
+              </div>
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5">
+                <div className="font-bold text-purple-300">4. On-Prem Bench UI</div>
+                <div className="text-slate-400 mt-1">Served via <b>GitLab Pages</b> (SSO) or our <b>Helm Chart</b> (~20 MB Nginx)</div>
+              </div>
+            </div>
+          </section>
+
+          {/* Step 1: Offline images */}
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+            <h2 className="text-base font-bold text-white">1. Build &amp; Mirror Offline Runner Image</h2>
+            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`# Run once on a connected machine, then push to your internal registry
+docker build -f Dockerfile.runner -t registry.internal/lakedive/runner:latest .
+docker push registry.internal/lakedive/runner:latest`}</pre>
+          </section>
+
+          {/* Step 2: Discover & Run */}
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+            <h2 className="text-base font-bold text-white">2. Auto-Discover Cluster &amp; Run Benchmarks</h2>
+            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`export TRINO_PASSWORD="your-basic-auth-password"
+
+# Auto-discover version, workers, connector type, and optional JMX cores/heap
+bencholap discover --host https://trino.internal:8443 --catalog my_iceberg --user bench
+
+# Run strictly 1 query at a time & publish JSON to your internal GitLab/GitHub repo
+bencholap external \\
+  --host https://trino.internal:8443 --catalog my_iceberg --user bench \\
+  -b tpch --sf 10 --variants src/bencholap/profiles/variants/dynamic-filtering.yaml \\
+  --description "Compare dynamic filtering on staging cluster" \\
+  --results-repo git@gitlab.internal:data/lakedive-bench.git --publish`}</pre>
+          </section>
+
+          {/* Step 3: Deploy UI via Helm or GitLab Pages */}
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+            <h2 className="text-base font-bold text-white flex items-center gap-2">
+              <GitBranch className="w-4 h-4 text-teal-300" /> 3. Deploy the UI On-Prem (Helm Chart or GitLab Pages)
+            </h2>
+            <p className="text-xs text-slate-400">
+              <b>GitLab Pages:</b> Just mirror the repo — <code>.gitlab-ci.yml</code> already includes both the{' '}
+              <code>benchmark</code> runner job and the <code>pages</code> deploy job.
+            </p>
+            <p className="text-xs text-slate-400">
+              <b>Kubernetes / OpenShift (Helm Chart):</b>
+            </p>
+            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`# Build pure JSON indexes + ~20 MB Nginx UI container
+bencholap data build --results ./results-branch --out web/bench/public
+docker build -t registry.internal/lakedive/bench-site:latest web/bench
+docker push registry.internal/lakedive/bench-site:latest
+
+# Deploy with the included Helm chart
+helm upgrade --install lakedive-bench deploy/helm/lakedive-bench \\
+  --namespace lakedive --create-namespace \\
+  --set image.repository=registry.internal/lakedive/bench-site \\
+  --set ingress.enabled=true \\
+  --set ingress.hosts[0].host=bench.internal.company.com`}</pre>
+            <div className="pt-1 text-xs text-slate-400 flex items-center gap-1.5">
+              Full guides in the repo:
+              <a
+                href="https://github.com/LakeDive/bench/blob/main/docs/onprem-airgapped.md"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-sky-400 hover:underline font-medium"
+              >
+                docs/onprem-airgapped.md <ArrowRight className="w-3 h-3" />
+              </a>
+            </div>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}

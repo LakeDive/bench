@@ -1,0 +1,6 @@
+apiVersion: v2
+name: lakedive-bench
+description: On-prem static Nginx deployment for the LakeDive Bench React UI and JSON results
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
