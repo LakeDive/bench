@@ -1,19 +1,53 @@
 ### What are you testing?
 
-<!-- Briefly describe your cluster change, Trino upgrade, or session config test -->
+<!-- Briefly describe your change, PR, Trino upgrade, or session config test (required) -->
 
-### Trino Cluster / Environment
+### Baseline
 
-- **Host:** `https://trino.internal:8443`
-- **Catalog:** `iceberg`
-- **Schema (optional, leave blank to auto-create):**
+external
 
-### Benchmark Configuration
+### Change
 
-- **Benchmark:** `tpch` *(tpch, tpcds, clickbench, hierarchy, logistics)*
-- **Scale factor:** `10`
-- **Queries:** `all` *(all, quick, or comma-separated ids)*
-- **Variants YAML (optional):**
+external
 
----
-*Maintainers: trigger the `benchmark` pipeline with these parameters, and set `PUBLISH=true` only if this run should appear on the LakeDive Bench site.*
+### More targets
+
+_No response_
+
+### Benchmark
+
+tpch
+
+### Table layouts
+
+_No response_
+
+### Scale factor
+
+10
+
+### Cluster profile
+
+prod-staging
+
+### Repetitions
+
+standard
+
+### Queries
+
+all
+
+### Query filter
+
+_No response_
+
+### Settings variants
+
+defaults
+
+### Access control
+
+defaults
+
+/label ~benchmark

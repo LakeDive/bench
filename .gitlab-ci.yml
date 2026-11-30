@@ -1,81 +1,59 @@
-# On-Prem GitLab CI for LakeDive Bench:
-#   1. `benchmark` (manual): runs against your internal Trino cluster on a GitLab Runner,
-#      auto-discovers cluster topology, and optionally pushes result.json to the `results` branch.
-#   2. `pages`: builds pure JSON indexes + the LakeDive React UI and serves it via GitLab Pages
-#      (inheriting your organization's GitLab SSO automatically).
+# On-Prem / Air-Gapped GitLab CI for LakeDive Bench (Zero-Conflict Upstream Architecture).
 #
-# Configure these masked CI/CD variables in GitLab -> Settings -> CI/CD -> Variables:
-#   TRINO_HOST, TRINO_CATALOG, TRINO_USER, TRINO_PASSWORD, RESULTS_REPO_URL (with deploy/project token)
+# Your private on-prem GitLab repo only needs 4 things:
+#   1. This `.gitlab-ci.yml` (bump LAKEDIVE_RUNNER_IMAGE tag to upgrade from upstream!)
+#   2. `profiles/clusters/*.yaml` (your internal Trino clusters, loaded via BENCHOLAP_PROFILES_DIR)
+#   3. `.gitlab/issue_templates/benchmark.md` (same form as GitHub)
+#   4. `results` branch (pure JSON)
+#
+# Required GitLab CI/CD Variables (Settings -> CI/CD -> Variables, masked):
+#   GITLAB_TOKEN       Project/Bot access token (api scope) to comment on issues & push results
+#   TRINO_PASSWORD     Basic Auth password for your remote Trino cluster(s)
+#   RESULTS_REPO_URL   e.g. https://oauth2:${GITLAB_TOKEN}@gitlab.internal/data/lakedive-onprem.git
+#   BENCH_SITE_URL     e.g. https://bench.internal.company.com
 
 stages:
-  - benchmark
+  - issues
   - pages
 
 variables:
-  BENCHMARK:
-    value: "tpch"
-    description: "Benchmark to run (tpch, tpcds, clickbench, hierarchy, logistics)"
-  SCALE_FACTOR:
-    value: "1"
-    description: "Scale factor (e.g. 1, 10, 100)"
-  QUERIES:
-    value: "all"
-    description: "Queries: all, quick, or comma-separated ids"
-  VARIANTS:
-    value: ""
-    description: "Optional path to a variants YAML (e.g. src/bencholap/profiles/variants/dynamic-filtering.yaml)"
-  DESCRIPTION:
-    value: ""
-    description: "Short description of what you are testing (shown on the site)"
-  PUBLISH:
-    value: "false"
-    description: "Set to 'true' (maintainers) to commit result.json to the results branch"
+  # Bump this single image tag whenever LakeDive/bench releases an update (zero git merge conflicts!):
+  LAKEDIVE_RUNNER_IMAGE: "registry.internal/lakedive/runner:v0.1.0"
+  BENCHOLAP_PROFILES_DIR: "$CI_PROJECT_DIR/profiles"
 
-benchmark:
-  stage: benchmark
-  image: ghcr.io/astral-sh/uv:python3.12-bookworm
-  when: manual
+# Create a 1-minute GitLab CI Schedule (Build -> Pipeline schedules) targeting `main`.
+# Anyone opens an issue labeled `benchmark` -> bot validates -> maintainer adds `benchmark: approved`
+# (and optionally `benchmark: publish`) -> runs automatically on your GitLab Runner!
+issue-bot:
+  stage: issues
+  image: $LAKEDIVE_RUNNER_IMAGE
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "web"
   script:
-    - uv sync
-    - |
-      ARGS=(
-        --host "$TRINO_HOST"
-        --catalog "$TRINO_CATALOG"
-        --user "${TRINO_USER:-bencholap}"
-        -b "$BENCHMARK"
-        --sf "$SCALE_FACTOR"
-        -q "$QUERIES"
+    - bencholap gitlab-issue poll
+        --gitlab-url "$CI_SERVER_URL"
+        --project-id "$CI_PROJECT_ID"
+        --token "$GITLAB_TOKEN"
+        --results-repo "$RESULTS_REPO_URL"
+        --site-url "$BENCH_SITE_URL"
         -o results
-      )
-      if [ -n "$VARIANTS" ]; then ARGS+=(--variants "$VARIANTS"); fi
-      if [ -n "$DESCRIPTION" ]; then ARGS+=(--description "$DESCRIPTION"); fi
-      if [ "${TRINO_INSECURE:-false}" = "true" ]; then ARGS+=(--insecure); fi
-      if [ "$PUBLISH" = "true" ] && [ -n "$RESULTS_REPO_URL" ]; then
-        ARGS+=(--results-repo "$RESULTS_REPO_URL" --publish)
-      fi
-      uv run bencholap external "${ARGS[@]}"
   artifacts:
     when: always
     paths:
       - results/
     expire_in: 30 days
 
+# Optional: serve the LakeDive Bench UI on GitLab Pages (or build & deploy via deploy/helm/lakedive-bench on K8s).
 pages:
   stage: pages
-  image: node:22-bookworm
+  image: registry.internal/lakedive/bench-builder:v0.1.0
   rules:
-    - if: $CI_COMMIT_BRANCH == "results" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == "results"
   script:
-    - curl -LsSf https://astral.sh/uv/install.sh | sh
-    - export PATH="$HOME/.local/bin:$PATH"
-    - git fetch origin results:results || true
-    - git worktree add results-branch results || mkdir -p results-branch/runs
-    - uv sync
-    - uv run bencholap data build --results results-branch --out web/bench/public --repo "$CI_PROJECT_PATH"
-    - cd web/bench && npm ci && npm run build
-    - cd ../..
-    - rm -rf public && mv web/bench/dist public
-    - cp public/index.html public/404.html
+    - bencholap data build --results . --out /app/web/bench/public --repo "$CI_PROJECT_PATH"
+    - cd /app/web/bench && npm run build
+    - rm -rf "$CI_PROJECT_DIR/public" && cp -r dist "$CI_PROJECT_DIR/public"
+    - cp "$CI_PROJECT_DIR/public/index.html" "$CI_PROJECT_DIR/public/404.html"
   artifacts:
     paths:
       - public

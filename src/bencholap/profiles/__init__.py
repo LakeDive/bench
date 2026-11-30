@@ -1,18 +1,19 @@
 """Reviewed, named choices for shared runs.
 
-Requests from the GitHub form or an issue can only pick names defined here:
+Requests from the GitHub/GitLab form or an issue can only pick names defined here:
 
 * ``clusters/<name>.yaml``  where and how Trino runs (runner, nodes, memory, scale factors)
 * ``presets.yaml``          how many warmups / repetitions / rounds
 * ``variants/<name>.yaml``  sets of settings to run every target with
 * ``access/<name>.yaml``    access control the engines run with (e.g. OPA with or without batch endpoints)
 
-Nobody sets worker counts or Trino properties in a request. New choices are added by
-pull request, so maintainers review them.
+Set ``BENCHOLAP_PROFILES_DIR`` to overlay private on-prem profiles on top of the built-in ones
+without forking or modifying this repository (zero-conflict upstream upgrades).
 """
 
 from __future__ import annotations
 
+import os
 from functools import cache
 from pathlib import Path
 
@@ -21,36 +22,66 @@ import yaml
 DIR = Path(__file__).resolve().parent
 
 
-@cache
-def clusters() -> dict[str, dict]:
-    out = {}
-    for p in sorted((DIR / "clusters").glob("*.yaml")):
-        d = yaml.safe_load(p.read_text())
-        if d["name"] != p.stem:
-            raise ValueError(f"{p}: name must match the file name")
-        out[d["name"]] = d
+def _dirs() -> list[Path]:
+    out = [DIR]
+    extra = os.environ.get("BENCHOLAP_PROFILES_DIR")
+    if extra:
+        p = Path(extra).expanduser().resolve()
+        if p.is_dir() and p != DIR:
+            out.append(p)
     return out
 
 
 @cache
+def clusters() -> dict[str, dict]:
+    out = {}
+    for base in _dirs():
+        sub = base / "clusters"
+        if not sub.is_dir():
+            continue
+        for p in sorted(sub.glob("*.yaml")):
+            d = yaml.safe_load(p.read_text())
+            if d["name"] != p.stem:
+                raise ValueError(f"{p}: name must match the file name")
+            out[d["name"]] = d
+    return dict(sorted(out.items()))
+
+
+@cache
 def presets() -> dict[str, dict]:
-    return yaml.safe_load((DIR / "presets.yaml").read_text())
+    out: dict[str, dict] = {}
+    for base in _dirs():
+        f = base / "presets.yaml"
+        if f.is_file():
+            out.update(yaml.safe_load(f.read_text()) or {})
+    return out
 
 
 @cache
 def variants() -> dict[str, dict]:
-    return {p.stem: yaml.safe_load(p.read_text()) for p in sorted((DIR / "variants").glob("*.yaml"))}
+    out: dict[str, dict] = {}
+    for base in _dirs():
+        sub = base / "variants"
+        if not sub.is_dir():
+            continue
+        for p in sorted(sub.glob("*.yaml")):
+            out[p.stem] = yaml.safe_load(p.read_text())
+    return dict(sorted(out.items()))
 
 
 @cache
 def access_controls() -> dict[str, dict]:
     out = {}
-    for p in sorted((DIR / "access").glob("*.yaml"), key=lambda p: p.stem):
-        d = yaml.safe_load(p.read_text())
-        if d["name"] != p.stem:
-            raise ValueError(f"{p}: name must match the file name")
-        out[d["name"]] = d
-    return out
+    for base in _dirs():
+        sub = base / "access"
+        if not sub.is_dir():
+            continue
+        for p in sorted(sub.glob("*.yaml"), key=lambda x: x.stem):
+            d = yaml.safe_load(p.read_text())
+            if d["name"] != p.stem:
+                raise ValueError(f"{p}: name must match the file name")
+            out[d["name"]] = d
+    return dict(sorted(out.items()))
 
 
 def access_control(name: str) -> dict:

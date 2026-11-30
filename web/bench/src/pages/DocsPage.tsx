@@ -241,26 +241,31 @@ docker run -p 8787:8787 \\
 
           {/* Step 1: Offline images */}
           <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white">1. Build &amp; Mirror Offline Runner Image</h2>
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`# Run once on a connected machine, then push to your internal registry
-docker build -f Dockerfile.runner -t registry.internal/lakedive/runner:latest .
-docker push registry.internal/lakedive/runner:latest`}</pre>
+            <h2 className="text-base font-bold text-white">1. Mirror Offline Runner Image (Zero-Conflict Upgrades)</h2>
+            <p className="text-xs text-slate-400">
+              Never fork <code>LakeDive/bench</code>. Keep your private on-prem GitLab repo tiny (only{' '}
+              <code>profiles/clusters/*.yaml</code>, <code>.gitlab-ci.yml</code>, issue template, and{' '}
+              <code>results</code> branch) and load profiles via <code>BENCHOLAP_PROFILES_DIR=./profiles</code>.
+              Upgrading from upstream is just a 1-line image tag bump.
+            </p>
+            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`# Run once on a connected machine (includes tpcgen-cli, hiergen, loggen, UV_OFFLINE=1)
+docker build -f Dockerfile.runner -t registry.internal/lakedive/runner:v0.1.0 .
+docker push registry.internal/lakedive/runner:v0.1.0`}</pre>
           </section>
 
-          {/* Step 2: Discover & Run */}
+          {/* Step 2: Issue-driven on GitLab */}
           <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white">2. Auto-Discover Cluster &amp; Run Benchmarks</h2>
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`export TRINO_PASSWORD="your-basic-auth-password"
-
-# Auto-discover version, workers, connector type, and optional JMX cores/heap
-bencholap discover --host https://trino.internal:8443 --catalog my_iceberg --user bench
-
-# Run strictly 1 query at a time & publish JSON to your internal GitLab/GitHub repo
-bencholap external \\
-  --host https://trino.internal:8443 --catalog my_iceberg --user bench \\
-  -b tpch --sf 10 --variants src/bencholap/profiles/variants/dynamic-filtering.yaml \\
-  --description "Compare dynamic filtering on staging cluster" \\
-  --results-repo git@gitlab.internal:data/lakedive-bench.git --publish`}</pre>
+            <h2 className="text-base font-bold text-white">2. Identical Issue-Driven UX on GitLab</h2>
+            <p className="text-xs text-slate-400">
+              Add a 2-minute GitLab CI Schedule running <code>bencholap gitlab-issue poll</code>. Anyone opens a GitLab
+              Issue → bot validates &amp; comments → maintainer adds <code>benchmark: approved</code> (and optionally{' '}
+              <code>benchmark: publish</code>) → runs <b>strictly 1 query at a time</b> on your K8s GitLab Runner with
+              hosted-identical Parquet datasets (<code>staging_uri</code> + <code>staging_catalog</code>) and auto-discovered
+              Trino cluster topology.
+            </p>
+            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`# Or test connectivity & cluster discovery manually from CLI:
+export TRINO_PASSWORD="your-basic-auth-password"
+bencholap discover --host https://trino.internal:8443 --catalog my_iceberg --user bench`}</pre>
           </section>
 
           {/* Step 3: Deploy UI via Helm or GitLab Pages */}

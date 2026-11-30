@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 import requests
 import trino
 
-from . import benchmarks, report, runner, validate
+from . import benchmarks, dataset, report, runner, validate
 from .engines.trino import TrinoSession
 from .plans import plan_hash
 from .util import log, run, write_json
@@ -175,11 +175,41 @@ def _layout_with_clause(layout_obj: benchmarks.Layout, table: str, connector: st
     return f" WITH ({', '.join(props)})" if props else ""
 
 
+def _upload_parquet_to_s3(raw_dir: Path, staging_uri: str) -> None:
+    """Upload generated Parquet files from raw_dir/<table>/*.parquet to s3://bucket/prefix/<table>/."""
+    import pyarrow.fs as pafs
+
+    u = urlparse(staging_uri)
+    bucket = u.netloc
+    prefix = u.path.strip("/")
+    fs = pafs.S3FileSystem(
+        endpoint_override=os.environ.get("BENCHOLAP_S3_ENDPOINT") or None,
+        access_key=os.environ.get("AWS_ACCESS_KEY_ID") or None,
+        secret_key=os.environ.get("AWS_SECRET_ACCESS_KEY") or None,
+        region=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
+    )
+    for pq_file in sorted(raw_dir.rglob("*.parquet")):
+        rel = pq_file.relative_to(raw_dir).as_posix()
+        dest = f"{bucket}/{prefix}/{rel}" if prefix else f"{bucket}/{rel}"
+        with pq_file.open("rb") as src, fs.open_output_stream(dest) as dst:
+            shutil.copyfileobj(src, dst)
+
+
 def ensure_external_dataset(host: str, catalog: str, schema: str, bench: benchmarks.Benchmark, sf: str,
                             layout_name: str, discovery: dict[str, Any], user: str,
                             password: str | None = None, verify: bool | str = True,
-                            no_load: bool = False) -> None:
-    """Load benchmark tables into <catalog>.<schema> inside Trino (zero S3 needed for TPC-H / TPC-DS)."""
+                            no_load: bool = False, staging_uri: str | None = None,
+                            staging_catalog: str | None = None) -> None:
+    """Load benchmark tables into <catalog>.<schema>.
+
+    Priority for 100% hosted-identical data fidelity:
+    1. `--no-load`: reuse already-loaded `<catalog>.<schema>`.
+    2. `--staging-uri s3://...` + `--staging-catalog <hive_raw_cat>`: generates the exact same
+       Parquet files as hosted (`tpcgen-cli` / `hiergen` / `loggen` / `clickbench`), uploads to
+       `staging_uri`, and CTAS into `<catalog>.<schema>` with layout properties + optional ANALYZE.
+    3. Fallback for TPC-H / TPC-DS when no staging URI is given: in-Trino CTAS from built-in
+       `tpch` / `tpcds` catalogs (zero external storage required).
+    """
     conn = _trino_connect(host, user, password, catalog=catalog, verify=verify)
     cur = conn.cursor()
     cur.execute(f"SHOW SCHEMAS FROM {catalog}")
@@ -192,31 +222,70 @@ def ensure_external_dataset(host: str, catalog: str, schema: str, bench: benchma
         conn.close()
         return
 
-    src_catalog = bench.name if bench.name in ("tpch", "tpcds") else None
-    if not src_catalog or not discovery.get(f"has_{src_catalog}_catalog"):
-        if schema.lower() in existing_schemas:
-            log.info("reusing existing schema %s.%s", catalog, schema)
-            conn.close()
-            return
-        raise ValueError(
-            f"Automatic in-Trino loading supports TPC-H/TPC-DS when the cluster has `{bench.name}` catalog enabled. "
-            f"For {bench.name}, pre-load {catalog}.{schema} and pass --no-load."
-        )
-
     layout_obj = bench.layouts[layout_name]
     cur.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{schema}")
     cur.execute(f"SHOW TABLES FROM {catalog}.{schema}")
     existing_tables = {str(r[0]).lower() for r in cur.fetchall()}
+    missing = [t for t in bench.tables if t.lower() not in existing_tables]
+    if not missing:
+        log.info("all %d tables already exist in %s.%s", len(bench.tables), catalog, schema)
+        conn.close()
+        return
+
+    if staging_uri and staging_catalog:
+        raw_dir = Path(tempfile.mkdtemp(prefix=f"lakedive-raw-{bench.name}-sf{sf}-"))
+        try:
+            dataset.generate(bench, sf, raw_dir)
+            stage_prefix = f"{staging_uri.rstrip('/')}/{bench.name}_sf{sf}"
+            log.info("uploading generated Parquet to %s", stage_prefix)
+            _upload_parquet_to_s3(raw_dir, stage_prefix)
+            stage_schema = f"lakedive_raw_{bench.name}_sf{sf}".replace("-", "_").replace(".", "_")
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {staging_catalog}.{stage_schema}")
+            import pyarrow.parquet as pq
+
+            for table in missing:
+                first_pq = next((raw_dir / table).rglob("*.parquet"), None)
+                if not first_pq:
+                    raise ValueError(f"no generated Parquet found for {table} in {raw_dir}")
+                pq_schema = pq.read_schema(first_pq)
+                cols = ", ".join(f'"{f.name}" {dataset._trino_type(f.type)}' for f in pq_schema)
+                cur.execute(f"DROP TABLE IF EXISTS {staging_catalog}.{stage_schema}.{table}")
+                cur.execute(
+                    f"CREATE TABLE {staging_catalog}.{stage_schema}.{table} ({cols}) "
+                    f"WITH (external_location = '{stage_prefix}/{table}/', format = 'PARQUET')"
+                )
+                with_clause = _layout_with_clause(layout_obj, table, discovery["connector"])
+                cur.execute(
+                    f"CREATE TABLE {catalog}.{schema}.{table}{with_clause} AS "
+                    f"SELECT * FROM {staging_catalog}.{stage_schema}.{table}"
+                )
+                cur.fetchall()
+                if layout_obj.analyze:
+                    cur.execute(f"ANALYZE {catalog}.{schema}.{table}")
+                    cur.fetchall()
+        finally:
+            shutil.rmtree(raw_dir, ignore_errors=True)
+        conn.close()
+        return
+
+    src_catalog = bench.name if bench.name in ("tpch", "tpcds") else None
+    if not src_catalog or not discovery.get(f"has_{src_catalog}_catalog"):
+        raise ValueError(
+            f"To load {bench.name} identically to hosted bench.lakedive.org, pass --staging-uri s3://... "
+            f"and --staging-catalog <hive-catalog>, or pre-load {catalog}.{schema} and pass --no-load."
+        )
+
     src_schema = f"sf{sf}"
-    for table in bench.tables:
-        if table.lower() in existing_tables:
-            continue
+    for table in missing:
         with_clause = _layout_with_clause(layout_obj, table, discovery["connector"])
         sql = (f"CREATE TABLE {catalog}.{schema}.{table}{with_clause} AS "
                f"SELECT * FROM {src_catalog}.{src_schema}.{table}")
         log.info("loading %s.%s.%s from %s.%s.%s", catalog, schema, table, src_catalog, src_schema, table)
         cur.execute(sql)
         cur.fetchall()
+        if layout_obj.analyze:
+            cur.execute(f"ANALYZE {catalog}.{schema}.{table}")
+            cur.fetchall()
     conn.close()
 
 
@@ -265,6 +334,8 @@ def run_external(
     rounds: int = 1,
     variants: list[dict[str, Any]] | None = None,
     no_load: bool = False,
+    staging_uri: str | None = None,
+    staging_catalog: str | None = None,
     name: str | None = None,
     description: str | None = None,
     profile_name: str | None = None,
@@ -288,7 +359,8 @@ def run_external(
 
     target_schema = schema or f"lakedive_{benchmark_name}_sf{sf}_{layout_name}".replace("-", "_").replace(".", "_")
     ensure_external_dataset(host, catalog, target_schema, bench, sf, layout_name, discovery, user,
-                            password=password, verify=verify, no_load=no_load)
+                            password=password, verify=verify, no_load=no_load,
+                            staging_uri=staging_uri, staging_catalog=staging_catalog)
 
     all_queries = bench.queries(sf, "trino")
     if queries_spec == "all":

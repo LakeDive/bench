@@ -396,13 +396,16 @@ def discover_cmd(host, catalog, user, password_env, insecure) -> None:
 @click.option("--variants", type=click.Path(exists=True), default=None,
               help="YAML file of session variants to compare on this cluster.")
 @click.option("--no-load", is_flag=True, default=False, help="Reuse existing tables in <catalog>.<schema>.")
+@click.option("--staging-uri", default=None, help="S3/MinIO prefix for hosted-identical Parquet staging (e.g. s3://bucket/lakedive).")
+@click.option("--staging-catalog", default=None, help="Trino Hive/raw catalog used to CTAS from --staging-uri into --catalog.")
 @click.option("--name", default=None, help="Optional run name.")
 @click.option("--description", default=None, help="Short description of what is being tested.")
 @click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
 @click.option("--results-repo", default=None, help="Remote GitHub or GitLab repo URL to push results to.")
 @click.option("--publish", is_flag=True, default=False, help="Opt-in: push result.json to --results-repo (results branch).")
 def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark, sf, layout, queries, match,
-                 warmup, repetitions, variants, no_load, name, description, output, results_repo, publish) -> None:
+                 warmup, repetitions, variants, no_load, staging_uri, staging_catalog, name, description,
+                 output, results_repo, publish) -> None:
     """Benchmark an existing remote/on-prem Trino cluster with auto-discovery and optional Git publish."""
     from . import external
 
@@ -415,10 +418,33 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
         host=host, catalog=catalog, benchmark_name=benchmark, sf=sf, layout=layout, schema=schema,
         user=user, password=pw, verify=not insecure, queries_spec=queries, match=match,
         warmup=warmup, repetitions=repetitions, variants=vlist, no_load=no_load,
+        staging_uri=staging_uri, staging_catalog=staging_catalog,
         name=name, description=description, output=output, results_repo=results_repo, publish=publish,
     )
     click.echo((result_path.parent / "summary.md").read_text())
     click.echo(f"result: {result_path}")
+
+
+@main.group("gitlab-issue")
+def gitlab_issue_cmd() -> None:
+    """Issue-driven benchmark bot for on-prem GitLab (mirrors GitHub issue-benchmark.yml)."""
+
+
+@gitlab_issue_cmd.command("poll")
+@click.option("--gitlab-url", envvar="GITLAB_URL", required=True, help="GitLab base URL, e.g. https://gitlab.internal.")
+@click.option("--project-id", envvar="GITLAB_PROJECT_ID", required=True, help="GitLab numeric project ID or path.")
+@click.option("--token", envvar="GITLAB_TOKEN", required=True, help="GitLab project/bot access token.")
+@click.option("--results-repo", envvar="RESULTS_REPO_URL", default=None, help="Remote Git URL for published results.")
+@click.option("--site-url", envvar="BENCH_SITE_URL", default=None, help="On-prem LakeDive Bench UI URL.")
+@click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
+@click.option("--insecure", is_flag=True, default=False)
+def gitlab_issue_poll(gitlab_url, project_id, token, results_repo, site_url, output, insecure) -> None:
+    """Poll open `benchmark` issues in GitLab, validate forms, and run `benchmark: approved` ones."""
+    from . import gitlab_bot
+
+    gl = gitlab_bot.GitLabClient(gitlab_url, project_id, token, verify=not insecure)
+    for issue in gl.list_open_benchmark_issues():
+        gitlab_bot.handle_issue(gl, issue, output, results_repo=results_repo, site_url=site_url)
 
 
 @main.command("jmh")

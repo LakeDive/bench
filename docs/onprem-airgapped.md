@@ -1,113 +1,115 @@
-# On-Prem & Air-Gapped Deployment Guide
+# On-Prem & Air-Gapped Guide (Kubernetes + GitLab)
 
-LakeDive Bench runs **100% inside private or air-gapped networks** against your existing Trino clusters (using **any writable catalog**: Iceberg, Delta Lake, Hive, Hudi, etc.), stores results as pure JSON in your internal GitLab or GitHub repository, and serves the exact same React UI on-prem.
+This guide shows how to run **LakeDive Bench** 100% inside a private/air-gapped Kubernetes + GitLab environment with:
+- **Exact same Issue-driven UX** as GitHub (`open issue` → bot validates → maintainer adds `benchmark: approved` + optional `benchmark: publish`).
+- **Zero-conflict upstream updates** — you never fork `LakeDive/bench`; your private GitLab repo only holds 4 config files + your `results` branch, and upgrading is a **1-line image tag bump**.
+- **100% identical benchmark datasets** (`tpcgen-cli`, `hiergen`, `loggen`, `clickbench`) against your existing Trino cluster & any writable catalog.
 
 ```mermaid
 flowchart LR
-  subgraph AirGap["Your Private / Air-Gapped Network"]
-    Reg[("Internal Container Registry\n- lakedive-runner:latest\n- lakedive-bench-site:latest\n- custom trino images")]
-    Trino[("Existing Trino Cluster\n(Basic Auth · Any Writable Catalog)")]
-    Runner["GitLab Runner / Self-Hosted Runner\n1. bencholap discover\n2. bencholap external (1 query at a time)\n3. push result.json"]
-    Git[("Internal GitLab / GitHub\n(results branch · JSON only)")]
-    UI["On-Prem LakeDive Bench UI\n(GitLab Pages OR Helm Chart / Nginx)"]
-
-    Reg --> Runner
-    Reg --> UI
-    Runner <--> Trino
-    Runner --> Git
-    Git -->|"data build + vite build"| UI
+  subgraph K8s["On-Prem Kubernetes Cluster (Air-Gapped)"]
+    Trino[("Existing Trino Cluster\n(Basic Auth · Any Catalog)")]
+    Runner["GitLab K8s Runner\n(lakedive/runner:vX.Y)\nBENCHOLAP_PROFILES_DIR=./profiles"]
+    UI["LakeDive Bench UI\n(Helm Chart · ~20 MB Nginx)"]
+    MCP["LakeDive MCP Server\n(GitLab SSO · Optional)"]
   end
+
+  GitLab[("Internal GitLab\n- 4 config files\n- Issues (benchmark)\n- results branch (JSON)")]
+  Reg[("Internal Registry\nlakedive/runner:vX.Y\nlakedive/bench-site:vX.Y\nlakedive/mcp:vX.Y")]
+
+  Reg --> Runner
+  Reg --> UI
+  Reg --> MCP
+  GitLab <-->|"1-min schedule:\nbencholap gitlab-issue poll"| Runner
+  Runner <-->|"1 query at a time"| Trino
+  Runner -->|"if benchmark: publish"| GitLab
+  GitLab -->|"data build + Helm"| UI
+  MCP <-->|"GitLab OAuth SSO"| GitLab
 ```
 
 ---
 
-## Step 1: Prepare Offline Images (One-Time, On a Connected Machine)
-
-Build the two self-contained images and push them to your internal registry (`registry.internal`):
+## Step 1: Mirror Images to Your Internal Registry (One-Time, Connected Machine)
 
 ```bash
-# 1. Offline benchmark runner (Python + uv + all locked dependencies baked in)
-docker build -f Dockerfile.runner -t registry.internal/lakedive/runner:latest .
-docker push registry.internal/lakedive/runner:latest
+# 1. Offline runner (Python + uv + bencholap + tpcgen-cli baked in, UV_OFFLINE=1)
+docker build -f Dockerfile.runner -t registry.internal/lakedive/runner:v0.1.0 .
+docker push registry.internal/lakedive/runner:v0.1.0
 
-# 2. (Optional) Custom Trino images you want to benchmark
-# Push them to registry.internal/trino/trino:<tag> and reference them as:
-#   image:registry.internal/trino/trino:<tag>
+# 2. (Optional) On-prem MCP server with GitLab SSO
+docker build -t registry.internal/lakedive/mcp:v0.1.0 mcp/
+docker push registry.internal/lakedive/mcp:v0.1.0
 ```
-
-> **Zero S3 required for TPC-H / TPC-DS:** As long as your Trino cluster has Trino's built-in `tpch` / `tpcds` catalogs enabled, `bencholap external` loads data directly inside Trino via `CREATE TABLE <catalog>.<schema>.<table> AS SELECT * FROM tpch.sf10.<table>`. For pre-loaded schemas (or non-TPC suites), pass `--no-load --schema <name>`.
 
 ---
 
-## Step 2: Test Connectivity & Auto-Discover Your Cluster
+## Step 2: Create Your Tiny On-Prem GitLab Repo (Never Fork!)
 
-`bencholap discover` automatically detects Trino version, active workers, connector type, optional JMX vCPUs/JVM heap, and whether other queries are running:
+Create a private GitLab project (e.g. `data/lakedive-onprem`) with **only 4 files** + an empty `results` branch:
 
-```bash
-export TRINO_PASSWORD="your-basic-auth-password"
-
-uv run bencholap discover \
-  --host https://trino.internal:8443 \
-  --catalog my_iceberg \
-  --user bench_user
-```
-*(Add `--insecure` only if using an internal self-signed TLS certificate.)*
-
----
-
-## Step 3: Run Benchmarks (CLI, GitLab CI, or Reviewed Profile)
-
-### Option A — Direct CLI (with Remote Git Publish)
-```bash
-export TRINO_PASSWORD="your-basic-auth-password"
-
-uv run bencholap external \
-  --host https://trino.internal:8443 \
-  --catalog my_iceberg \
-  --user bench_user \
-  -b tpch --sf 10 \
-  --variants src/bencholap/profiles/variants/dynamic-filtering.yaml \
-  --description "Compare dynamic filtering on staging cluster" \
-  --results-repo git@gitlab.internal:data/lakedive-bench.git \
-  --publish
-```
-Queries always run **strictly one at a time** (alternating variants across rounds).
-
-### Option B — On-Prem GitLab CI + GitLab Pages (Zero Extra Infra)
-1. Mirror this repository to your internal GitLab instance.
-2. In **GitLab → Settings → CI/CD → Variables**, set (masked):
-   - `TRINO_HOST` (e.g. `https://trino.internal:8443`)
-   - `TRINO_CATALOG` (e.g. `my_iceberg`)
-   - `TRINO_USER` and `TRINO_PASSWORD`
-   - `RESULTS_REPO_URL` (e.g. `https://oauth2:<project-token>@gitlab.internal/data/lakedive-bench.git`)
-3. For air-gapped runners, update the `image:` in `.gitlab-ci.yml` to `registry.internal/lakedive/runner:latest`.
-4. Trigger **Build → Pipelines → Run pipeline** (or use `.gitlab/issue_templates/benchmark.md`).
-5. The included `pages` job in `.gitlab-ci.yml` automatically builds pure JSON + the React app and publishes the site on **GitLab Pages** (inheriting your company's GitLab SSO!).
-
-### Option C — Named Cluster Profile (For Issue / Workflow Dropdowns)
-Copy [src/bencholap/profiles/clusters/external-example.yaml](../src/bencholap/profiles/clusters/external-example.yaml) to e.g. `prod-staging.yaml`, set `status: available`, fill in `runner`, `url`, `catalog`, `user`, and `password_env: TRINO_PASSWORD`, and run `uv run bencholap profiles check`.
+1. **`profiles/clusters/prod-staging.yaml`** (loaded automatically via `BENCHOLAP_PROFILES_DIR=./profiles`):
+   ```yaml
+   name: prod-staging
+   title: On-prem Trino staging cluster
+   status: available
+   runner: k8s-runner
+   cluster:
+     type: external
+     url: https://trino.internal:8443
+     catalog: my_iceberg                 # any writable catalog (iceberg, delta, hive, etc.)
+     user: bench_user
+     password_env: TRINO_PASSWORD
+     staging_uri: s3://bench-bucket/raw  # enables 100% hosted-identical Parquet loading
+     staging_catalog: hive_raw           # catalog used to CTAS Parquet -> my_iceberg
+   resources: {}
+   scale_factors: {tpch: [1, 10, 100], tpcds: [1, 10, 100], hierarchy: [1], logistics: [1, 10]}
+   max_targets: 1
+   ```
+   *(If you don't set `staging_uri`, TPC-H/TPC-DS fall back to Trino's built-in `tpch`/`tpcds` catalogs, or set `no_load: true` for pre-loaded schemas.)*
+2. **`.gitlab/issue_templates/benchmark.md`** — copy from this repo.
+3. **`.gitlab-ci.yml`** — copy from this repo and set `LAKEDIVE_RUNNER_IMAGE: registry.internal/lakedive/runner:v0.1.0`.
+4. **Orphan `results` branch** (`runs/.gitkeep`).
 
 ---
 
-## Step 4: Deploy the Bench UI on Kubernetes / OpenShift (Helm Chart)
+## Step 3: Enable Issue-Driven Benchmarking in GitLab (2 Minutes)
 
-If you don't use GitLab Pages, deploy the included Helm chart (`deploy/helm/lakedive-bench/`):
+1. In **GitLab → Settings → CI/CD → Variables** (masked):
+   - `GITLAB_TOKEN` (Project Access Token with `api` + `write_repository` scopes)
+   - `TRINO_PASSWORD` (Basic Auth password for your Trino user)
+   - `RESULTS_REPO_URL` (`https://oauth2:${GITLAB_TOKEN}@gitlab.internal/data/lakedive-onprem.git`)
+   - `BENCH_SITE_URL` (`https://bench.internal.company.com`)
+2. Create labels in GitLab: `benchmark`, `benchmark: approved`, `benchmark: publish`, `benchmark: running`, `benchmark: done`, `benchmark: failed`, `benchmark: invalid`.
+3. Create a **GitLab Pipeline Schedule** (**Build → Pipeline schedules → New schedule**, cron `*/2 * * * *`, branch `main`).
+
+Now anyone on your team simply **opens a GitLab Issue** using the `benchmark` template — the bot validates it, comments the exact plan, runs it strictly **one query at a time** once a maintainer adds **`benchmark: approved`**, posts the results back to the issue, and publishes to the site **only** if a maintainer also adds **`benchmark: publish`**.
+
+---
+
+## Step 4: Deploy the LakeDive Bench UI on Kubernetes (Helm Chart)
 
 ```bash
-# 1. Build pure JSON indexes from your results branch into web/bench/public
-uv run bencholap data build --results ./results-branch --out web/bench/public --repo myorg/lakedive-bench
+# Build JSON indexes from your `results` branch + build the ~20 MB Nginx UI container
+bencholap data build --results ./results-branch --out web/bench/public --repo data/lakedive-onprem
+docker build -t registry.internal/lakedive/bench-site:v0.1.0 web/bench
+docker push registry.internal/lakedive/bench-site:v0.1.0
 
-# 2. Build & push the ~20 MB Nginx static UI container
-docker build -t registry.internal/lakedive/bench-site:latest web/bench
-docker push registry.internal/lakedive/bench-site:latest
-
-# 3. Deploy with Helm
+# Deploy to Kubernetes with our included Helm chart
 helm upgrade --install lakedive-bench deploy/helm/lakedive-bench \
   --namespace lakedive --create-namespace \
   --set image.repository=registry.internal/lakedive/bench-site \
-  --set image.tag=latest \
+  --set image.tag=v0.1.0 \
   --set ingress.enabled=true \
   --set ingress.hosts[0].host=bench.internal.company.com
 ```
+*(Or use GitLab Pages directly via the `pages` job in `.gitlab-ci.yml` for built-in GitLab SSO!)*
 
-Everything is static HTML/JS/CSS + JSON — ~20 MB RAM, zero database, zero external internet calls.
+---
+
+## Step 5: Upgrading from Upstream (`LakeDive/bench`) — Zero Conflicts!
+
+Whenever `LakeDive/bench` ships new benchmarks, queries, or UI improvements:
+1. Build/mirror the new image tag (`registry.internal/lakedive/runner:v0.2.0`).
+2. Bump the **single line** `LAKEDIVE_RUNNER_IMAGE` in your on-prem `.gitlab-ci.yml`.
+
+Your private cluster profiles (`profiles/`), issue templates, and `results` branch are untouched — **zero merge conflicts, ever**.
