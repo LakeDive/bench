@@ -10,10 +10,12 @@
     }
   },
   "routes": [
-    {
-      "pattern": "mcp.lakedive.org",
-      "custom_domain": true
-    }
+    { "pattern": "bench.lakedive.org/mcp*", "zone_name": "lakedive.org" },
+    { "pattern": "bench.lakedive.org/.well-known/*", "zone_name": "lakedive.org" },
+    { "pattern": "bench.lakedive.org/register", "zone_name": "lakedive.org" },
+    { "pattern": "bench.lakedive.org/authorize", "zone_name": "lakedive.org" },
+    { "pattern": "bench.lakedive.org/callback", "zone_name": "lakedive.org" },
+    { "pattern": "bench.lakedive.org/token", "zone_name": "lakedive.org" }
   ],
   "vars": {
     "GITHUB_REPO": "LakeDive/bench",

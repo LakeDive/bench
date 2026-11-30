@@ -1,21 +1,18 @@
-# LakeDive MCP Server (`mcp.lakedive.org`)
+# LakeDive MCP Server (`https://bench.lakedive.org/mcp`)
 
-A stateless Cloudflare Worker implementing **Streamable HTTP MCP** with **GitHub OAuth (SSO) + PKCE** so AI coding agents can:
-- Browse verified published runs (`list_published_runs`, `get_run_summary`) from `https://bench.lakedive.org`.
-- Open validated benchmark request issues on `LakeDive/bench` (`open_benchmark_issue`) **under the authenticated user's own GitHub account**, with `publish` defaulting to `no` (strictly opt-in).
+Stateless MCP server with **GitHub or GitLab OAuth (SSO) + PKCE**. Lets AI coding agents browse verified runs and open validated benchmark issues under the user's real account.
 
-## Deploy (2 minutes)
+## Hosted Deploy (Cloudflare Workers on `bench.lakedive.org/mcp`)
 
 1. Create a **GitHub OAuth App** under **LakeDive → Settings → Developer settings → OAuth Apps**:
-   - **Homepage URL:** `https://lakedive.org`
-   - **Authorization callback URL:** `https://mcp.lakedive.org/callback`
-2. Set the Worker secrets and deploy:
+   - **Homepage URL:** `https://bench.lakedive.org`
+   - **Authorization callback URL:** `https://bench.lakedive.org/callback`
+2. Deploy:
    ```bash
-   cd mcp
-   npm install
+   cd mcp && npm install
    npx wrangler secret put GITHUB_CLIENT_ID
    npx wrangler secret put GITHUB_CLIENT_SECRET
-   npx wrangler secret put TOKEN_SECRET   # any 32+ char random string
+   npx wrangler secret put TOKEN_SECRET
    npm run deploy
    ```
-3. Point your MCP client (Claude, Codex, Antigravity, Cursor) to `https://mcp.lakedive.org/mcp` — it will automatically discover OAuth metadata and sign you in via GitHub SSO.
+3. Point your AI agent to **`https://bench.lakedive.org/mcp`**.

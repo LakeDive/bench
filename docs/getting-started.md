@@ -24,7 +24,7 @@ flowchart LR
    - Maintainers can remove any published run anytime via **Actions → `unpublish`**.
 
 ### Using an AI Agent (MCP with GitHub SSO)
-Connect Claude, Codex, Antigravity, or Cursor to `https://mcp.lakedive.org/mcp` (see [mcp/README.md](../mcp/README.md)). It authenticates via GitHub OAuth (SSO) so issues are opened under your own GitHub account.
+Connect Claude, Codex, Antigravity, or Cursor to `https://bench.lakedive.org/mcp` (see [mcp/README.md](../mcp/README.md)). It authenticates via GitHub OAuth (SSO) so issues are opened under your own GitHub account.
 
 ---
 

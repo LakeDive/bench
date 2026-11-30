@@ -53,7 +53,7 @@ export function DocsPage() {
             <h2 className="text-base font-bold text-white">How Hosted Benchmarking Works</h2>
             <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
               {[
-                { step: '1. Open Request', desc: 'Fill the GitHub Issue form (or use our GitHub-SSO MCP tool at mcp.lakedive.org).' },
+                { step: '1. Open Request', desc: 'Fill the GitHub Issue form (or use our GitHub-SSO MCP tool at bench.lakedive.org/mcp).' },
                 { step: '2. Bot Validates', desc: 'Checks targets, benchmark, SF, profile, and posts exact run plan to the issue.' },
                 { step: '3. Maintainer Approves', desc: 'Adding `benchmark: approved` runs the benchmark and posts results back to the issue.' },
                 { step: '4. Opt-In Publish', desc: 'Only runs with `benchmark: publish` (added by maintainers) appear on bench.lakedive.org.' },
@@ -133,7 +133,7 @@ uv run bencholap compare 483 484 -b tpch -q quick -n 3 # compare two releases lo
               <Bot className="w-4 h-4 text-violet-300" /> LakeDive MCP Server (GitHub &amp; GitLab SSO)
             </h2>
             <p className="text-xs text-slate-300 leading-relaxed">
-              Connect your AI coding agent to <code className="text-violet-300">https://mcp.lakedive.org/mcp</code> (or
+              Connect your AI coding agent to <code className="text-violet-300">https://bench.lakedive.org/mcp</code> (or
               your own on-prem MCP container for GitLab). It uses standard <b>OAuth 2.0 + PKCE</b> so you sign in with
               your own GitHub/GitLab account — every benchmark issue opened by your agent is authored under your real
               identity, and publishing to the site stays maintainer-only.
@@ -158,7 +158,7 @@ uv run bencholap compare 483 484 -b tpch -q quick -n 3 # compare two releases lo
             <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2.5">
               <h3 className="text-sm font-bold text-white">Claude Code</h3>
               <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`claude mcp add --transport http lakedive \\
-  https://mcp.lakedive.org/mcp`}</pre>
+  https://bench.lakedive.org/mcp`}</pre>
             </section>
 
             <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2.5">
@@ -167,7 +167,7 @@ uv run bencholap compare 483 484 -b tpch -q quick -n 3 # compare two releases lo
   "servers": {
     "lakedive": {
       "type": "http",
-      "url": "https://mcp.lakedive.org/mcp"
+      "url": "https://bench.lakedive.org/mcp"
     }
   }
 }`}</pre>
@@ -178,7 +178,7 @@ uv run bencholap compare 483 484 -b tpch -q quick -n 3 # compare two releases lo
               <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`{
   "mcpServers": {
     "lakedive": {
-      "url": "https://mcp.lakedive.org/mcp"
+      "url": "https://bench.lakedive.org/mcp"
     }
   }
 }`}</pre>
@@ -187,7 +187,7 @@ uv run bencholap compare 483 484 -b tpch -q quick -n 3 # compare two releases lo
             <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2.5">
               <h3 className="text-sm font-bold text-white">OpenAI Codex CLI (<code className="text-sky-300">~/.codex/config.toml</code>)</h3>
               <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`[mcp_servers.lakedive]
-url = "https://mcp.lakedive.org/mcp"`}</pre>
+url = "https://bench.lakedive.org/mcp"`}</pre>
             </section>
           </div>
 
@@ -239,33 +239,32 @@ docker run -p 8787:8787 \\
             </div>
           </section>
 
-          {/* Step 1: Offline images */}
+          {/* Step 1: Mirror image */}
           <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white">1. Mirror Offline Runner Image (Zero-Conflict Upgrades)</h2>
+            <h2 className="text-base font-bold text-white">1. Mirror the Runner Image Once</h2>
             <p className="text-xs text-slate-400">
-              Never fork <code>LakeDive/bench</code>. Keep your private on-prem GitLab repo tiny (only{' '}
-              <code>profiles/clusters/*.yaml</code>, <code>.gitlab-ci.yml</code>, issue template, and{' '}
-              <code>results</code> branch) and load profiles via <code>BENCHOLAP_PROFILES_DIR=./profiles</code>.
-              Upgrading from upstream is just a 1-line image tag bump.
+              Everything (Python, <code>bencholap</code>, <code>tpcgen-cli</code>) is baked in — zero internet at runtime.
+              (Add <code>--build-arg UV_DEFAULT_INDEX=...</code> if building behind Nexus/Artifactory.)
             </p>
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`# Run once on a connected machine (includes tpcgen-cli, hiergen, loggen, UV_OFFLINE=1)
+            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`git clone https://github.com/LakeDive/bench.git && cd bench
 docker build -f Dockerfile.runner -t registry.internal/lakedive/runner:v0.1.0 .
 docker push registry.internal/lakedive/runner:v0.1.0`}</pre>
           </section>
 
-          {/* Step 2: Issue-driven on GitLab */}
+          {/* Step 2: Tiny GitLab repo */}
           <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white">2. Identical Issue-Driven UX on GitLab</h2>
+            <h2 className="text-base font-bold text-white">2. Create One Tiny GitLab Project (3 Files, Never Fork!)</h2>
             <p className="text-xs text-slate-400">
-              Add a 2-minute GitLab CI Schedule running <code>bencholap gitlab-issue poll</code>. Anyone opens a GitLab
-              Issue → bot validates &amp; comments → maintainer adds <code>benchmark: approved</code> (and optionally{' '}
-              <code>benchmark: publish</code>) → runs <b>strictly 1 query at a time</b> on your K8s GitLab Runner with
-              hosted-identical Parquet datasets (<code>staging_uri</code> + <code>staging_catalog</code>) and auto-discovered
-              Trino cluster topology.
+              In a fresh internal GitLab project, add only 3 files: <code>profiles/clusters/my-trino.yaml</code> (your
+              Trino URL, catalog, Basic Auth env), <code>.gitlab-ci.yml</code>, and{' '}
+              <code>.gitlab/issue_templates/benchmark.md</code>. Set <code>GITLAB_TOKEN</code> +{' '}
+              <code>TRINO_PASSWORD</code> in CI Variables and add a 2-minute Pipeline Schedule.
             </p>
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`# Or test connectivity & cluster discovery manually from CLI:
-export TRINO_PASSWORD="your-basic-auth-password"
-bencholap discover --host https://trino.internal:8443 --catalog my_iceberg --user bench`}</pre>
+            <p className="text-xs text-slate-300">
+              <b>Done!</b> Users just open a GitLab Issue → maintainer adds <code>benchmark: approved</code> → it
+              automatically discovers your Trino cluster, runs <b>1 query at a time</b>, and posts results back.
+              Upgrading later is a <b>1-line image tag bump</b>.
+            </p>
           </section>
 
           {/* Step 3: Deploy UI via Helm or GitLab Pages */}
