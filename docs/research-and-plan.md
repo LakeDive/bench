@@ -1,4 +1,4 @@
-# bencholap: research and plan
+# ldbench: research and plan
 
 Goal: an open-source, engine-agnostic benchmark harness that runs standard analytical
 benchmarks (TPC-H, TPC-DS, later ClickBench and others) against query engines and
@@ -67,7 +67,7 @@ new project, possibly offering engine adapters upstream later.
 ## 3. Architecture
 
 ```
-            ┌───────────────────────────── bencholap CLI (Python) ─────────────────────────────┐
+            ┌───────────────────────────── ldbench CLI (Python) ─────────────────────────────┐
             │                                                                                  │
  config ──► │  Planner ──► Environment ──► Loader ──► Runner ──► Collectors ──► Validator ──► Results store
  (YAML)     │  (matrix)    (docker        (create    (warmup,   (engine,      (answers,       (JSON/Parquet)
@@ -252,10 +252,10 @@ artifact.
 ## 7. Proposed repository layout
 
 ```
-bencholap/
+ldbench/
   pyproject.toml
-  src/bencholap/
-    cli.py                 # bencholap run / compare / report / datagen
+  src/ldbench/
+    cli.py                 # ldbench run / compare / report / datagen
     config.py              # run matrix, YAML schema
     planner.py
     runner.py              # warmup, repetitions, A/B interleaving, timeouts
@@ -305,7 +305,7 @@ Confirm the open questions in section 9, choose the license (Apache-2.0 matches 
 - Runner: warmup + N reps, wall time + Trino query stats.
 - Validation against TPC-H SF1 answers.
 - Output: JSON results + one static HTML report.
-- `bencholap compare --engine trino --version 47x --version 48x` works locally and in a `workflow_dispatch` GitHub workflow.
+- `ldbench compare --engine trino --version 47x --version 48x` works locally and in a `workflow_dispatch` GitHub workflow.
 
 **Phase 2: release tracking + TPC-DS (2 weeks)**
 - Scheduled release detection, results branch, GitHub Pages site with history over the last N Trino releases (backfill by running old images).
@@ -392,13 +392,13 @@ Findings that shaped the implementation:
   `hive.s3.*` before 440, `fs.native-s3.enabled` 440-480, `fs.s3.enabled` from 481 (legacy
   removed). The 484 image also enables a 2 GB file system memory cache in its default
   `config.properties`; reports list such differences per configuration.
-- **Sweeps.** `bencholap sweep --every 10` currently resolves to 484, 474, ..., 414. All
+- **Sweeps.** `ldbench sweep --every 10` currently resolves to 484, 474, ..., 414. All
   versions run in one job on one machine, so they are comparable with each other.
 
 Shared runs (first GitHub runs, November 2026): benchmark requests come from an issue form
 (approved by a maintainer with a label) or the workflow form; they can only choose reviewed
 cluster profiles, presets and variants. Results go to the `results` branch and the site at
-https://shohamyamin.github.io/bencholap/. A sweep of every 10th release (414..484) on one
+https://bench.lakedive.org/. A sweep of every 10th release (414..484) on one
 GitHub runner showed TPC-H SF1 getting about 29% faster (geomean) from 414 to 484.
 
 Not done yet (next steps): storage-level request logging and pruning analysis (section

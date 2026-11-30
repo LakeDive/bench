@@ -34,7 +34,7 @@ docker run --rm -v "$PWD":/work -w /work ghcr.io/lakedive/runner:latest init-onp
   --image registry.internal/lakedive/runner:latest
 ```
 
-Push `main` (and an empty `results` branch) to your internal GitLab or GitHub project, add your masked CI secrets (`TRINO_PASSWORD`, `GITLAB_TOKEN`, `RESULTS_REPO_URL`, and optional `BENCHOLAP_CA_BUNDLE`), and enable a 2-minute CI schedule (GitLab) or runner label (GitHub).
+Push `main` (and an empty `results` branch) to your internal GitLab or GitHub project, add your masked CI secrets (`TRINO_PASSWORD`, `GITLAB_TOKEN`, `RESULTS_REPO_URL`, and optional `LDBENCH_CA_BUNDLE`), and enable a 2-minute CI schedule (GitLab) or runner label (GitHub).
 
 Now users just **open an issue** → maintainer adds `benchmark: approved` → runs strictly **1 query at a time** → adds `benchmark: publish` if it should appear on the site.
 

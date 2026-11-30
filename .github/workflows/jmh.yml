@@ -1,6 +1,6 @@
 # Compare a JMH benchmark from Trino's test sources between two builds on one runner (what most Trino performance
 # pull requests report by hand). Inputs reach Python through environment variables and are validated there
-# (src/bencholap/jmh.py) before anything is built or run. Maintainers only (workflow_dispatch).
+# (src/ldbench/jmh.py) before anything is built or run. Maintainers only (workflow_dispatch).
 name: jmh
 
 on:
@@ -48,14 +48,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     env:
-      BENCHOLAP_HOME: ${{ github.workspace }}/.bencholap
+      LDBENCH_HOME: ${{ github.workspace }}/.ldbench
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
       - uses: actions/cache@v4
         with:
-          path: .bencholap/cache/trino/m2
+          path: .ldbench/cache/trino/m2
           key: jmh-m2-${{ inputs.module }}-${{ github.run_id }}
           restore-keys: jmh-m2-
       - id: run
@@ -73,7 +73,7 @@ jobs:
         run: |
           args=()
           for p in $PARAMS; do args+=(-p "$p"); done
-          uv run bencholap jmh "$BASELINE" "$CHANGE" -m "$MODULE" -b "$BENCH" "${args[@]}" \
+          uv run ldbench jmh "$BASELINE" "$CHANGE" -m "$MODULE" -b "$BENCH" "${args[@]}" \
             --warmup "$WARMUP" -i "$ITERATIONS" --rounds "$ROUNDS" --benchmark-source "$SOURCE" -o results
       - uses: actions/upload-artifact@v4
         if: always()

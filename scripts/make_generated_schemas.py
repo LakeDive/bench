@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Write benchmarks/<name>/schema.yaml for the benchmarks whose data bencholap generates itself:
+"""Write benchmarks/<name>/schema.yaml for the benchmarks whose data ldbench generates itself:
 
 * hierarchy: the TPC-DS tables it reuses (tpcds/schema.yaml) plus the hierarchy tables (hiergen.TABLES)
 * logistics: the tables of loggen.TABLES (the empty meta_ tables are created by check-sql from the generator spec)
 
-`bencholap check-sql` creates empty tables from schema.yaml. Re-run after changing a generator:
+`ldbench check-sql` creates empty tables from schema.yaml. Re-run after changing a generator:
 
     uv run python scripts/make_generated_schemas.py
 """
 
 import yaml
 
-from bencholap import benchmarks, hiergen, loggen
+from ldbench import benchmarks, hiergen, loggen
 
 HEADER = ("# Column names and types of the tables after load. Written by scripts/make_generated_schemas.py from\n"
           "# {source}; used to create empty tables for SQL checks.\n")

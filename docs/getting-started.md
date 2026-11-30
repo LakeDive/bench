@@ -35,7 +35,7 @@ Connect Claude, Codex, Antigravity, or Cursor to `https://bench.lakedive.org/mcp
 | **Targets (`baseline`, `change`)** | `484`, `latest`, `pr:N`, `pr-base:N`, `github:owner/repo@branch`, `image:registry/repo:tag` | Always compare a PR against `pr-base:N` (its merge base), not an unrelated release. Custom private registry images (`image:host:port/repo:tag`) work directly with no build. |
 | **Benchmarks** | `tpch` (22q), `tpcds` (99q), `clickbench` (43q), `hierarchy`, `logistics` | Standard TPC-H/TPC-DS/ClickBench plus LakeDive's recursive/many-join (`hierarchy`) and OPA authorization (`logistics`) suites. |
 | **Scale Factor** | `1`, `10`, `100` (depends on cluster profile) | Use SF1 for fast feedback, SF10+ on `colab-highmem` or dedicated clusters. |
-| **Cluster Profiles** | `gh-standard`, `gh-distributed`, `colab-highmem`, or custom `external` profiles | Reviewed profiles live in `src/bencholap/profiles/clusters/`. |
+| **Cluster Profiles** | `gh-standard`, `gh-distributed`, `colab-highmem`, or custom `external` profiles | Reviewed profiles live in `src/ldbench/profiles/clusters/`. |
 | **Repetitions (`preset`)** | `quick` (1w/3r), `standard` (2w/5r), `thorough` (2w/9r, 2 rounds) | Use `quick` while iterating; `standard` or `thorough` before publishing. |
 | **Queries / Filter** | `all`, `quick`, `tag:window`, `q01,q06`, or SQL regex `-m 'avg\s*\('` | Run only the queries affected by your change for fast feedback. |
 | **Variants** | `defaults`, `access-control`, `dynamic-filtering`, `large-dynamic-filters` | Compare Trino config/session settings side-by-side in one run. |

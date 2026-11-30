@@ -2,7 +2,7 @@
 #
 # Your private on-prem GitLab repo only needs 4 things:
 #   1. This `.gitlab-ci.yml` (bump LAKEDIVE_RUNNER_IMAGE tag to upgrade from upstream!)
-#   2. `profiles/clusters/*.yaml` (your internal Trino clusters, loaded via BENCHOLAP_PROFILES_DIR)
+#   2. `profiles/clusters/*.yaml` (your internal Trino clusters, loaded via LDBENCH_PROFILES_DIR)
 #   3. `.gitlab/issue_templates/benchmark.md` (same form as GitHub)
 #   4. `results` branch (pure JSON)
 #
@@ -19,7 +19,7 @@ stages:
 variables:
   # Bump this single image tag whenever LakeDive/bench releases an update (zero git merge conflicts!):
   LAKEDIVE_RUNNER_IMAGE: "registry.internal/lakedive/runner:v0.1.0"
-  BENCHOLAP_PROFILES_DIR: "$CI_PROJECT_DIR/profiles"
+  LDBENCH_PROFILES_DIR: "$CI_PROJECT_DIR/profiles"
 
 # Create a 1-minute GitLab CI Schedule (Build -> Pipeline schedules) targeting `main`.
 # Anyone opens an issue labeled `benchmark` -> bot validates -> maintainer adds `benchmark: approved`

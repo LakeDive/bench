@@ -3,7 +3,7 @@ name: 483 vs my-branch
 kind: manual
 benchmark: tpcds
 scale_factor: 1
-layout: date-partitioned        # see `bencholap layouts`
+layout: date-partitioned        # see `ldbench layouts`
 queries: all
 warmup: 1
 repetitions: 5
@@ -17,7 +17,7 @@ targets:
   - name: head
     source: "github:my-user/trino@my-branch"     # or pr:12345, image:..., tarball:...
     # Extra catalog properties for this target only, applied on top of the version
-    # profile in src/bencholap/engines/trino/profiles.yaml. null removes a property.
+    # profile in src/ldbench/engines/trino/profiles.yaml. null removes a property.
     catalog:
       iceberg: {}
 

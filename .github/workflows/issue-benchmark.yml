@@ -44,7 +44,7 @@ jobs:
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
           GITHUB_TOKEN: ${{ github.token }}  # read-only GitHub API calls for the feature manifest
-        run: uv run bencholap request from-issue
+        run: uv run ldbench request from-issue
       - name: Comment the parsed request
         if: github.event.action != 'labeled'
         env:
@@ -53,7 +53,7 @@ jobs:
           STATUS: ${{ steps.req.outputs.status }}
         run: |
           {
-            echo "<!-- bencholap-request -->"
+            echo "<!-- ldbench-request -->"
             if [ "$STATUS" = "valid" ]; then
               echo "### Benchmark request"; echo; cat request/request.md; echo
               echo "A maintainer can start it by adding the label **\`benchmark: approved\`**. Results will be posted here."
@@ -62,7 +62,7 @@ jobs:
               echo "Edit the issue to fix the problems above; it is checked again on every edit."
             fi
           } > comment.md
-          existing=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" --jq '[.[] | select(.body | startswith("<!-- bencholap-request -->"))][0].id // empty')
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" --jq '[.[] | select(.body | startswith("<!-- ldbench-request -->"))][0].id // empty')
           if [ -n "$existing" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F body=@comment.md >/dev/null
           else

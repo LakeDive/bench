@@ -18,10 +18,10 @@ jobs:
         run: uv run python scripts/make_docs.py && git diff --exit-code docs/benchmarks.md
       - name: CLI loads and benchmark definitions parse
         run: |
-          uv run bencholap --help
-          uv run bencholap layouts
-          uv run bencholap profiles list
-          uv run bencholap profiles check
+          uv run ldbench --help
+          uv run ldbench layouts
+          uv run ldbench profiles list
+          uv run ldbench profiles check
 
   # Plans every canonical query (with overrides) on the newest Trino against empty tables.
   # Cheap (no data), catches queries that need an override after a Trino release.
@@ -31,12 +31,12 @@ jobs:
       matrix:
         benchmark: [tpch, tpcds, clickbench, hierarchy, logistics]
     env:
-      BENCHOLAP_HOME: ${{ github.workspace }}/.bencholap
+      LDBENCH_HOME: ${{ github.workspace }}/.ldbench
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
-      - run: uv run bencholap check-sql -b ${{ matrix.benchmark }} -t latest
+      - run: uv run ldbench check-sql -b ${{ matrix.benchmark }} -t latest
       # the queries with row filters and column masks only plan with access control
       - if: matrix.benchmark == 'logistics'
-        run: uv run bencholap check-sql -b logistics -t latest --access-control opa-batched
+        run: uv run ldbench check-sql -b logistics -t latest --access-control opa-batched

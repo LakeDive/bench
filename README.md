@@ -18,10 +18,10 @@ JMH micro-benchmarks from Trino's test sources can be compared between two build
 - **Table format: Iceberg only.** Every benchmark reads Iceberg tables (Parquet, format v2)
   through an Iceberg REST catalog on S3-compatible storage. Hive, Delta Lake or other
   connectors are not implemented yet.
-- **Engine: Trino only.** The engine plugin interface (`src/bencholap/engines/base.py`) is
+- **Engine: Trino only.** The engine plugin interface (`src/ldbench/engines/base.py`) is
   engine-agnostic and everything else (data, queries, validation, reports) is shared, but Trino is
   the only plugin so far.
-- **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two bencholap benchmarks:
+- **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two ldbench benchmarks:
   **hierarchy** (20 queries: `WITH RECURSIVE` over 30-level trees, 15 to 22 joins of every kind, CTEs
   read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (34 queries: Trino
   with Open Policy Agent row filters, column masks and metadata access checks, a 1,000-column table
@@ -29,8 +29,8 @@ JMH micro-benchmarks from Trino's test sources can be compared between two build
   [docs/benchmarks.md](docs/benchmarks.md).
 - **Query tags** say what kind of work each query does (`aggregation`, `window`, `point-lookup`,
   `many-joins`, `recursive`, `authorization`, `metadata`, ...), so the same kind of query can be
-  selected from every benchmark: `queries: tag:window`, `bencholap queries -b all -t point-lookup`,
-  the `by-tag` workflow. `bencholap tags` lists them with their counts.
+  selected from every benchmark: `queries: tag:window`, `ldbench queries -b all -t point-lookup`,
+  the `by-tag` workflow. `ldbench tags` lists them with their counts.
 
 ## How to run a benchmark
 
@@ -57,16 +57,16 @@ Requirements: Docker and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync
-uv run bencholap stack up                                   # SeaweedFS (S3) + Iceberg REST catalog
-uv run bencholap dataset build -b tpch --sf 1               # generate + load once (~2 min)
-uv run bencholap compare 483 484 -q quick -n 3              # quick subset, 483 is the baseline
-uv run bencholap compare 483 484 -b tpcds --rounds 2        # full TPC-DS
-uv run bencholap compare 484 github:me/trino@my-branch -m 'avg\s*\('   # queries using avg()
-uv run bencholap compare 484 pr:12345 -b tpcds -q tag:window             # only window-function queries
-uv run bencholap dataset build -b logistics --sf 1                      # access control benchmark
-uv run bencholap compare 484 -b logistics \
-    --variants src/bencholap/profiles/variants/access-control.yaml      # no access control vs OPA vs batched OPA
-uv run bencholap jmh pr-base:31502 pr:31502 -m trino-spi -b BenchmarkFloatingPointToDecimal
+uv run ldbench stack up                                   # SeaweedFS (S3) + Iceberg REST catalog
+uv run ldbench dataset build -b tpch --sf 1               # generate + load once (~2 min)
+uv run ldbench compare 483 484 -q quick -n 3              # quick subset, 483 is the baseline
+uv run ldbench compare 483 484 -b tpcds --rounds 2        # full TPC-DS
+uv run ldbench compare 484 github:me/trino@my-branch -m 'avg\s*\('   # queries using avg()
+uv run ldbench compare 484 pr:12345 -b tpcds -q tag:window             # only window-function queries
+uv run ldbench dataset build -b logistics --sf 1                      # access control benchmark
+uv run ldbench compare 484 -b logistics \
+    --variants src/ldbench/profiles/variants/access-control.yaml      # no access control vs OPA vs batched OPA
+uv run ldbench jmh pr-base:31502 pr:31502 -m trino-spi -b BenchmarkFloatingPointToDecimal
 ```
 
 Results go to `results/<run_id>/{result.json,report.html,summary.md}`; open `report.html`.
@@ -92,13 +92,13 @@ Results go to `results/<run_id>/{result.json,report.html,summary.md}`; open `rep
   that cannot run one uses an override file with a stated reason, shown in the report.
 - **Write once, read by everyone:** all targets read the same Iceberg snapshot.
 - **Version-aware configuration:** Trino renames catalog properties between releases; profiles in
-  `src/bencholap/engines/trino/profiles.yaml` pick the right ones per version, and the report lists
+  `src/ldbench/engines/trino/profiles.yaml` pick the right ones per version, and the report lists
   every effective setting that differs between configurations.
 
 ## Access control (OPA)
 
 Trino can run with [Open Policy Agent access control](https://trino.io/docs/current/security/opa-access-control.html).
-Access control is a reviewed profile in `src/bencholap/profiles/access/`, chosen per run (`access_control:` in a
+Access control is a reviewed profile in `src/ldbench/profiles/access/`, chosen per run (`access_control:` in a
 request or run config, `--access-control` on the CLI) or per variant, and every cluster profile lists which ones
 it allows:
 
@@ -107,7 +107,7 @@ it allows:
 | `opa` | `access-control.name=opa`: one OPA request per check, row filters and per-column masks |
 | `opa-batched` | the same with `opa.policy.batched-uri` and `opa.policy.batch-column-masking-uri` |
 
-bencholap starts an OPA server (`openpolicyagent/opa`, pinned) next to the coordinator with the benchmark's
+ldbench starts an OPA server (`openpolicyagent/opa`, pinned) next to the coordinator with the benchmark's
 policy (`benchmarks/<name>/opa/*.rego`) or a permissive default that only allows; Trino only gets
 `access-control.properties` when access control is on. Queries can run as a policy **user**, which picks the row
 filters and masks; queries that need access control (`requires: opa`) are skipped by configurations without it,
@@ -120,7 +120,7 @@ supports it today.
 ## Table layouts
 
 Each benchmark has published setups (unpartitioned, as in Trino's and ClickBench's own setups;
-date-partitioned TPC-DS facts as in LST-Bench and spark-sql-perf) and clearly marked **bencholap
+date-partitioned TPC-DS facts as in LST-Bench and spark-sql-perf) and clearly marked **ldbench
 layouts** to see how a Trino version deals with organized data:
 
 | kind | TPC-H | ClickBench | what it tests |
@@ -131,7 +131,7 @@ layouts** to see how a Trino version deals with organized data:
 | control | | `small-row-groups` | same row-group size as sorted / bloom, nothing else |
 
 One request can run several layouts; every target runs on each, and the report compares any two
-configurations (versions, variants or layouts). `bencholap layouts` lists them with their sources.
+configurations (versions, variants or layouts). `ldbench layouts` lists them with their sources.
 
 Datasets are normally written by a pinned Trino release, so every target reads the same files.
 To measure a change to the writer (for example Parquet page indexes or compression), a request can
@@ -172,7 +172,7 @@ noise).
 
 Most Trino performance pull requests are justified with a JMH benchmark from Trino's test sources
 (`BenchmarkBlockSerDe`, `BenchmarkFloatingPointToDecimal`, ...) run by hand on master and on the branch.
-`bencholap jmh BASELINE CHANGE -m <module> -b <regex> [-p name=values]` (and the `jmh` workflow) does it on one
+`ldbench jmh BASELINE CHANGE -m <module> -b <regex> [-p name=values]` (and the `jmh` workflow) does it on one
 machine: it builds the module with its test classes for both targets inside the JDK of the matching release
 image, runs JMH for both builds alternately (one fork per run, `--rounds` times) and compares every benchmark and
 parameter combination with a bootstrap 95% interval over all measurement iterations. By default both builds run
@@ -192,8 +192,8 @@ and the same benchmark code then measures both builds' main code. Results:
 - **Source builds use mvnd** (the Maven daemon, parallel builds) and a cached Maven repository;
   published images (`image:...`) avoid building at all.
 - **Every commit is built once**: GitHub runs push each source-built image to
-  `ghcr.io/<owner>/bencholap-trino:git-<commit>` and later runs pull it instead of building
-  (`BENCHOLAP_IMAGE_CACHE` locally; a failed pull just builds, a failed push never fails a run).
+  `ghcr.io/<owner>/ldbench-trino:git-<commit>` and later runs pull it instead of building
+  (`LDBENCH_IMAGE_CACHE` locally; a failed pull just builds, a failed push never fails a run).
 - **Profile mode** (optional): after the measurements, one profiled pass per configuration with
   operator summaries, GC / allocation / S3 counters and async-profiler CPU and allocation flame
   graphs, summarized in `profile.md` ([how-to](docs/how-to.md#profiling-a-change-profile-mode)).
@@ -213,7 +213,7 @@ and the same benchmark code then measures both builds' main code. Results:
 | `site.yml` | after publishing / template changes | build the site from the `results` branch and deploy Pages |
 | `ci.yml` | push / PR | lint, profile choices, plan every query on the latest Trino |
 
-Requests only choose from reviewed options in `src/bencholap/profiles/`: **cluster profiles**
+Requests only choose from reviewed options in `src/ldbench/profiles/`: **cluster profiles**
 (where Trino runs, nodes, memory, allowed scale factors), **presets** (warmup / repetitions /
 rounds), **variants** (sets of settings, including access control) and **access control** profiles. New ones
 are added by pull request. Results are
@@ -222,24 +222,24 @@ stored as `runs/<run_id>/result.json` on the `results` branch.
 ## Command reference
 
 ```
-bencholap stack up|down|export FILE|import FILE
-bencholap dataset build -b tpch|tpcds|clickbench|hierarchy|logistics --sf N [--layout NAME] [--loader 484]
-bencholap dataset list
-bencholap layouts [-b BENCHMARK]
-bencholap queries -b tpcds|all [-q quick|tag:window] [-t TAG] [-m REGEX] [--show]   # selection and tags
-bencholap tags                                      # query tags and their counts per benchmark
-bencholap check-sql -b tpcds -t latest [--access-control opa]   # plan all queries on empty tables
-bencholap targets resolve SPEC... | targets releases --every 10
-bencholap run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
-bencholap compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m REGEX]
+ldbench stack up|down|export FILE|import FILE
+ldbench dataset build -b tpch|tpcds|clickbench|hierarchy|logistics --sf N [--layout NAME] [--loader 484]
+ldbench dataset list
+ldbench layouts [-b BENCHMARK]
+ldbench queries -b tpcds|all [-q quick|tag:window] [-t TAG] [-m REGEX] [--show]   # selection and tags
+ldbench tags                                      # query tags and their counts per benchmark
+ldbench check-sql -b tpcds -t latest [--access-control opa]   # plan all queries on empty tables
+ldbench targets resolve SPEC... | targets releases --every 10
+ldbench run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
+ldbench compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m REGEX]
                   [--variants FILE] [--access-control opa|opa-batched] [--workers N | --cluster FILE]
-bencholap sweep --every 10 [--from 405] [--to latest]
-bencholap jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
-bencholap report RESULT.json [OTHER.json ...] [--markdown summary.md]
-bencholap request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by the workflows
-bencholap profiles list|check
-bencholap publish RUN_DIR --results-repo PATH
-bencholap site build --results PATH --out _site
+ldbench sweep --every 10 [--from 405] [--to latest]
+ldbench jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
+ldbench report RESULT.json [OTHER.json ...] [--markdown summary.md]
+ldbench request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by the workflows
+ldbench profiles list|check
+ldbench publish RUN_DIR --results-repo PATH
+ldbench site build --results PATH --out _site
 ```
 
 Targets: `484` / `latest` (release image), `image:<ref>`, `tarball:<url-or-path>`,
@@ -249,7 +249,7 @@ See `configs/example-compare.yaml` for a full run config.
 ## Repository layout
 
 ```
-src/bencholap/
+src/ldbench/
   benchmarks/<name>/      benchmark.yaml (tables, scale factors, layouts, subsets, overrides, user queries,
                           tags), queries/, answers/, overrides/<engine>/, descriptions.yaml, schema.yaml,
                           opa/ (access control policy)
@@ -268,11 +268,11 @@ docs/                     how-to, benchmarks, funding, research and plan
 
 ## Adding an engine or connector
 
-1. Add `src/bencholap/engines/<name>/` exposing `ENGINE` with `resolve()` and `start()`
+1. Add `src/ldbench/engines/<name>/` exposing `ENGINE` with `resolve()` and `start()`
    (see `engines/base.py`) and register it in `engines/__init__.py`.
 2. Point it at the shared Iceberg REST catalog (`stack.STACK`). Another table format needs a
    loader for it in `dataset.py` and a catalog section in the engine's profiles.
-3. Run `bencholap check-sql -b tpch -t <target> --engine <name>` and add overrides under
+3. Run `ldbench check-sql -b tpch -t <target> --engine <name>` and add overrides under
    `benchmarks/<b>/overrides/<name>/` only where needed, each with a `-- reason:` line.
 
 After changing benchmark definitions, regenerate `docs/benchmarks.md` with

@@ -2,7 +2,7 @@
 
 import json
 
-from bencholap import manifest, request
+from ldbench import manifest, request
 
 BASE = "github:trinodb/trino@" + "a" * 40
 HEAD = "github:me/trino@" + "b" * 40

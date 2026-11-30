@@ -1,5 +1,5 @@
 name: 🐞 Bug report
-description: Something in bencholap is broken (a workflow, the report, the site, validation, a dataset).
+description: Something in ldbench is broken (a workflow, the report, the site, validation, a dataset).
 title: "Bug: "
 labels: ["bug"]
 body:
@@ -18,7 +18,7 @@ body:
     id: link
     attributes:
       label: Link to the run, report or issue
-      placeholder: https://github.com/shohamyamin/bencholap/actions/runs/... or https://shohamyamin.github.io/bencholap/runs/...
+      placeholder: https://github.com/LakeDive/bench/actions/runs/... or https://bench.lakedive.org/runs/...
   - type: dropdown
     id: area
     attributes:

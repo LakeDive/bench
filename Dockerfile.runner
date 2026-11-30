@@ -1,5 +1,5 @@
 # Offline / Air-Gapped LakeDive Bench Runner Image
-# Everything (Python, uv, locked bencholap deps, tpcgen-cli) is baked into the image so
+# Everything (Python, uv, locked ldbench deps, tpcgen-cli) is baked into the image so
 # runtime needs ZERO internet access (UV_OFFLINE=1).
 #
 # Optional custom PyPI / Nexus / Artifactory mirror at build time:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Normalize raw qgen/dsqgen output into the canonical query files used by bencholap.
+"""Normalize raw qgen/dsqgen output into the canonical query files used by ldbench.
 
 Only mechanical, spec-permitted rewrites are applied, and each file records them in its
 header so every difference from the generator output is visible:

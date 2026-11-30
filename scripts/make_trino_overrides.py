@@ -10,7 +10,7 @@ Re-run after regenerating canonical queries:  python3 scripts/make_trino_overrid
 import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1] / "src" / "bencholap" / "benchmarks" / "tpcds"
+ROOT = Path(__file__).resolve().parents[1] / "src" / "ldbench" / "benchmarks" / "tpcds"
 SRC = ROOT / "queries" / "any"
 DST = ROOT / "overrides" / "trino"
 TRINO_REF = "trinodb/trino testing/trino-benchmark-queries/src/main/resources/sql/trino/tpcds/{q}.sql"

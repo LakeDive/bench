@@ -1,0 +1,13 @@
+name: large-vm
+title: Dedicated VM, single node (planned)
+description: >
+  A dedicated 32 vCPU / 128 GB VM registered as a self-hosted runner. Same machine for
+  every run, so results are comparable over time. Waiting for a sponsor.
+status: planned
+runner: ldbench-large-vm
+cluster: {type: docker, workers: 0}
+access_control: [opa, opa-batched]   # access control profiles (profiles/access/) runs may use
+resources: {memory: 100g}
+scale_factors: [1, 10, 100]
+max_targets: 4
+hardware: {vcpus: 32, memory_gb: 128, kind: dedicated VM}

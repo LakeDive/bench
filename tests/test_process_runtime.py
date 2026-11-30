@@ -8,7 +8,7 @@ import typing
 
 import pytest
 
-from bencholap import colab, images, procs, profiles
+from ldbench import colab, images, procs, profiles
 
 
 def _layer(entries: list[tuple[str, str, bytes | str | None]]) -> io.BytesIO:
@@ -33,7 +33,7 @@ def _layer(entries: list[tuple[str, str, bytes | str | None]]) -> io.BytesIO:
 @pytest.mark.parametrize("ref,expected", [
     ("trinodb/trino:484", ("docker.io", "trinodb/trino", "484")),
     ("alpine", ("docker.io", "library/alpine", "latest")),
-    ("ghcr.io/me/bencholap-trino:git-abc", ("ghcr.io", "me/bencholap-trino", "git-abc")),
+    ("ghcr.io/me/ldbench-trino:git-abc", ("ghcr.io", "me/ldbench-trino", "git-abc")),
     ("localhost:5000/x/y@sha256:" + "0" * 64, ("localhost:5000", "x/y", "sha256:" + "0" * 64)),
 ])
 def test_split(ref, expected):
@@ -67,7 +67,7 @@ def test_immutable_refs():
 
 
 def test_procs_start_stop(tmp_path, monkeypatch):
-    monkeypatch.setenv("BENCHOLAP_HOME", str(tmp_path))
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path))
     monkeypatch.setenv("GITHUB_TOKEN", "secret")
     procs.start("sleeper", ["bash", "-c", 'echo "token=${GITHUB_TOKEN:-none}"; sleep 60'])
     for _ in range(50):
@@ -89,7 +89,7 @@ def test_colab_profile_and_driver_helpers(tmp_path):
     req = tmp_path / "request.json"
     req.write_text('{"targets": ["483", "image:ghcr.io/a/b:1", "pr:123", "github:me/trino@x"]}')
     assert colab._source_targets(req) == ["pr:123", "github:me/trino@x"]
-    assert colab._rc("output\n@@bencholap rc=3\n") == 3
+    assert colab._rc("output\n@@ldbench rc=3\n") == 3
     assert colab._rc("no marker") == -1
 
 
@@ -132,16 +132,16 @@ class FakeColab:
 
 
 FAKE_UV = r'''#!/bin/bash
-# uv on the fake VM: `uv sync` does nothing, `uv run bencholap request run REQ -o OUT` writes a small result
+# uv on the fake VM: `uv sync` does nothing, `uv run ldbench request run REQ -o OUT` writes a small result
 [ "$1" = sync ] && exit 0
 out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
 echo "12:00:00 INFO round 1/1: baseline-483/default (trino 483)"
-echo "home=$BENCHOLAP_HOME runtime=$BENCHOLAP_RUNTIME remote=$BENCHOLAP_ON_REMOTE token=${GITHUB_TOKEN:-none}"
+echo "home=$LDBENCH_HOME runtime=$LDBENCH_RUNTIME remote=$LDBENCH_ON_REMOTE token=${GITHUB_TOKEN:-none}"
 sleep 2
 echo "12:00:02 INFO   q01 ok 1000 ms"
 mkdir -p "$out/20261129T120000Z-abc"
 echo '{"run_id": "20261129T120000Z-abc"}' > "$out/20261129T120000Z-abc/result.json"
-echo "## bencholap: 483 vs 484" > "$out/20261129T120000Z-abc/summary.md"
+echo "## ldbench: 483 vs 484" > "$out/20261129T120000Z-abc/summary.md"
 exit ${FAKE_EXIT:-0}
 '''
 
@@ -156,7 +156,7 @@ def test_colab_driver_end_to_end(tmp_path, monkeypatch, capsys, exit_code):
     monkeypatch.setenv("FAKE_EXIT", str(exit_code))
     monkeypatch.setenv("GITHUB_TOKEN", "must-not-reach-the-vm")
     monkeypatch.setenv("COLAB_ADC_JSON", "{}")   # as in CI; the fake CLI ignores it
-    monkeypatch.delenv("BENCHOLAP_JOB_STARTED", raising=False)
+    monkeypatch.delenv("LDBENCH_JOB_STARTED", raising=False)
     monkeypatch.setattr(colab, "Colab", lambda session, creds: FakeColab(session, creds, vm, bin_dir))
     monkeypatch.setattr(colab, "ROOT", str(vm))
     req = tmp_path / "request.json"
@@ -169,11 +169,11 @@ def test_colab_driver_end_to_end(tmp_path, monkeypatch, capsys, exit_code):
     else:
         run_dir = colab.run_request(req, out, prof, poll_seconds=1)
         assert run_dir == out / "20261129T120000Z-abc"
-        assert (run_dir / "summary.md").read_text().startswith("## bencholap")
+        assert (run_dir / "summary.md").read_text().startswith("## ldbench")
     printed = capsys.readouterr().out
     assert "q01 ok" in printed                                         # the run log is streamed into the job log
     assert "runtime=process remote=1" in printed and "token=none" in printed
-    assert f"home={vm}/bencholap-home" in printed
+    assert f"home={vm}/ldbench-home" in printed
     assert (tmp_path / "out" / "colab-logs" / "run.log").exists()     # logs come back on failure too
     assert FakeColab.calls[0] == ("new", {"kind": "colab", "high_mem": True})
     assert FakeColab.calls[-1][0] == "stop"                           # always released
@@ -190,7 +190,7 @@ def test_colab_needs_the_secret_in_ci(tmp_path, monkeypatch):
 
 def test_colab_never_builds_next_to_the_credential(tmp_path, monkeypatch):
     monkeypatch.setenv("COLAB_ADC_JSON", "{}")
-    monkeypatch.delenv("BENCHOLAP_COLAB_RESOLVED", raising=False)
+    monkeypatch.delenv("LDBENCH_COLAB_RESOLVED", raising=False)
     monkeypatch.setattr(colab, "prepare", lambda req: pytest.fail("built while the credential was present"))
     req = tmp_path / "request.json"
     req.write_text('{"targets": ["483", "pr:123"]}')
@@ -198,7 +198,7 @@ def test_colab_never_builds_next_to_the_credential(tmp_path, monkeypatch):
         colab.run_request(req, tmp_path / "out", profiles.cluster("colab-highmem"))
     prepared = tmp_path / "resolved.json"
     prepared.write_text("{}")
-    monkeypatch.setenv("BENCHOLAP_COLAB_RESOLVED", str(prepared))
+    monkeypatch.setenv("LDBENCH_COLAB_RESOLVED", str(prepared))
     with pytest.raises(RuntimeError, match="not prepared.*pr:123"):
         colab.run_request(req, tmp_path / "out", profiles.cluster("colab-highmem"))
 

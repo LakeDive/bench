@@ -1,4 +1,4 @@
-# Run one kind of query from every benchmark: the queries with the given tags (see `bencholap tags`), one
+# Run one kind of query from every benchmark: the queries with the given tags (see `ldbench tags`), one
 # benchmark run per benchmark that has such queries, with the usual reviewed profiles and presets. Maintainers only.
 name: by-tag
 
@@ -26,7 +26,7 @@ on:
         options: [quick, standard, thorough]
         default: standard
       access_control:
-        description: "Access control (src/bencholap/profiles/access); authorization queries need opa or opa-batched"
+        description: "Access control (src/ldbench/profiles/access); authorization queries need opa or opa-batched"
         type: choice
         options: [none, opa, opa-batched]
         default: none
@@ -60,7 +60,7 @@ jobs:
           PRESET: ${{ inputs.preset }}
           ACCESS: ${{ inputs.access_control }}
           PUBLISH: ${{ inputs.publish }}
-        run: uv run bencholap request by-tag -t "$BASELINE" -t "$CHANGE" --tags "$TAGS" --profile "$PROFILE" --preset "$PRESET" --access-control "$ACCESS" $([ "$PUBLISH" = "true" ] && echo --publish) >> "$GITHUB_STEP_SUMMARY"
+        run: uv run ldbench request by-tag -t "$BASELINE" -t "$CHANGE" --tags "$TAGS" --profile "$PROFILE" --preset "$PRESET" --access-control "$ACCESS" $([ "$PUBLISH" = "true" ] && echo --publish) >> "$GITHUB_STEP_SUMMARY"
   run:
     needs: plan
     strategy:

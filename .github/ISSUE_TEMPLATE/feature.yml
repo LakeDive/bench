@@ -7,7 +7,7 @@ body:
     id: problem
     attributes:
       label: What would you like to do?
-      description: The problem or question you want bencholap to answer.
+      description: The problem or question you want ldbench to answer.
     validations:
       required: true
   - type: textarea

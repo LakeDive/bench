@@ -1,10 +1,10 @@
 # Run a benchmark request. Started from the form (Actions -> benchmark -> Run workflow, needs
 # write access) or called by the issue, release and sweep workflows with an already parsed
 # request. Requests can only pick reviewed cluster profiles, presets and variants
-# (src/bencholap/profiles/); nobody sets worker counts or Trino properties directly.
+# (src/ldbench/profiles/); nobody sets worker counts or Trino properties directly.
 #
 # Untrusted text from inputs/issues reaches Python only through environment variables and
-# is validated there (src/bencholap/request.py) before anything runs.
+# is validated there (src/ldbench/request.py) before anything runs.
 name: benchmark
 # Shown in the Actions list instead of just "benchmark": what is being tested and against what.
 run-name: >-
@@ -34,14 +34,14 @@ on:
         options: [tpch, tpcds, clickbench, hierarchy, logistics]
         default: tpch
       layouts:
-        description: "Table layouts, comma separated (empty = benchmark default; see `bencholap layouts`), e.g. unpartitioned,sorted"
+        description: "Table layouts, comma separated (empty = benchmark default; see `ldbench layouts`), e.g. unpartitioned,sorted"
         default: ""
       scale_factor:
         type: choice
         options: ["1", "10", "100"]
         default: "1"
       profile:
-        description: Cluster profile (see src/bencholap/profiles/clusters)
+        description: Cluster profile (see src/ldbench/profiles/clusters)
         type: choice
         options: [colab-highmem, gh-distributed, gh-standard]
         default: gh-standard
@@ -57,12 +57,12 @@ on:
         description: "Only queries whose SQL matches this regex, e.g. avg\\s*\\("
         default: ""
       variants:
-        description: Settings variants (see src/bencholap/profiles/variants)
+        description: Settings variants (see src/ldbench/profiles/variants)
         type: choice
         options: [none, access-control, dynamic-filtering, large-dynamic-filters]
         default: none
       access_control:
-        description: "Access control (src/bencholap/profiles/access): Trino with OPA, one request per check or batched"
+        description: "Access control (src/ldbench/profiles/access): Trino with OPA, one request per check or batched"
         type: choice
         options: [none, opa, opa-batched]
         default: none
@@ -83,7 +83,7 @@ on:
   workflow_call:
     inputs:
       request:
-        description: Request JSON (see src/bencholap/request.py)
+        description: Request JSON (see src/ldbench/request.py)
         type: string
         required: true
     secrets:
@@ -143,7 +143,7 @@ jobs:
           REQ_DESCRIPTION: ${{ inputs.description }}
           REQ_KIND: manual
         run: |
-          if [ -n "$REQ_JSON" ]; then uv run bencholap request from-json; else uv run bencholap request from-inputs; fi
+          if [ -n "$REQ_JSON" ]; then uv run ldbench request from-json; else uv run ldbench request from-inputs; fi
           cat request/request.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -155,18 +155,18 @@ jobs:
     needs: plan
     if: needs.plan.outputs.status == 'valid'
     runs-on: ${{ needs.plan.outputs.runner }}
-    timeout-minutes: 350   # keep BENCHOLAP_JOB_MINUTES below in sync
+    timeout-minutes: 350   # keep LDBENCH_JOB_MINUTES below in sync
     outputs:
       run_id: ${{ steps.run.outputs.run_id }}
     env:
-      BENCHOLAP_HOME: ${{ github.workspace }}/.bencholap
-      BENCHOLAP_MACHINE_LABEL: ${{ needs.plan.outputs.runner }}
+      LDBENCH_HOME: ${{ github.workspace }}/.ldbench
+      LDBENCH_MACHINE_LABEL: ${{ needs.plan.outputs.runner }}
       GITHUB_TOKEN: ${{ github.token }}
-      # Source builds are pushed here by commit and pulled by later runs (src/bencholap/engines/trino/target.py)
-      BENCHOLAP_IMAGE_CACHE: ghcr.io/${{ github.repository_owner }}/bencholap-trino
-      BENCHOLAP_JOB_MINUTES: 350   # a remote (Colab) run is given the time left in the job
+      # Source builds are pushed here by commit and pulled by later runs (src/ldbench/engines/trino/target.py)
+      LDBENCH_IMAGE_CACHE: ghcr.io/${{ github.repository_owner }}/ldbench-trino
+      LDBENCH_JOB_MINUTES: 350   # a remote (Colab) run is given the time left in the job
     steps:
-      - run: echo "BENCHOLAP_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - run: echo "LDBENCH_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - name: Free disk space
@@ -195,11 +195,11 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: dataset-state.tar
-          key: ${{ needs.plan.outputs.dataset_key }}-${{ hashFiles('src/bencholap/benchmarks/**/benchmark.yaml', 'src/bencholap/dataset.py', 'src/bencholap/stack.py') }}
+          key: ${{ needs.plan.outputs.dataset_key }}-${{ hashFiles('src/ldbench/benchmarks/**/benchmark.yaml', 'src/ldbench/dataset.py', 'src/ldbench/stack.py') }}
           restore-keys: ${{ needs.plan.outputs.dataset_prefix }}
       - name: Import dataset
         if: needs.plan.outputs.remote == '' && steps.cache.outputs.cache-matched-key != ''
-        run: uv run bencholap stack import dataset-state.tar
+        run: uv run ldbench stack import dataset-state.tar
       # Restored always, saved only when this run built something from source (a run that
       # pulls every image from GHCR leaves the repository unchanged), so ~1 GB Maven caches do
       # not pile up and evict the dataset caches under the repository's 10 GB cache limit.
@@ -208,22 +208,22 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: |
-            .bencholap/cache/trino/m2
-            .bencholap/cache/trino/mvnd
+            .ldbench/cache/trino/m2
+            .ldbench/cache/trino/mvnd
           key: m2-${{ github.run_id }}
           restore-keys: m2-
       # Colab cannot build: pull-request and branch targets are built here and pushed to the image cache, in a
       # step of their own so the code under test never runs while the Colab credential is present.
       - name: Build targets for the Colab run
         if: needs.plan.outputs.remote == 'colab'
-        run: uv run bencholap colab prepare request/request.json --out request/resolved.json
+        run: uv run ldbench colab prepare request/request.json --out request/resolved.json
       - name: Run
         id: run
         env:
           # Colab profiles only: the owner's Google credentials for the Colab CLI (allocate, run, release)
           COLAB_ADC_JSON: ${{ needs.plan.outputs.remote == 'colab' && secrets.COLAB_ADC_JSON || '' }}
-          BENCHOLAP_COLAB_RESOLVED: ${{ needs.plan.outputs.remote == 'colab' && 'request/resolved.json' || '' }}
-        run: uv run bencholap request run request/request.json -o results
+          LDBENCH_COLAB_RESOLVED: ${{ needs.plan.outputs.remote == 'colab' && 'request/resolved.json' || '' }}
+        run: uv run ldbench request run request/request.json -o results
       # The driver releases the Colab runtime itself; this covers a cancelled or timed-out job, where the
       # driver is killed before it can (a runtime that was already released makes this a no-op).
       - name: Release the Colab runtime
@@ -233,7 +233,7 @@ jobs:
         run: |
           umask 077; printf '%s' "$COLAB_ADC_JSON" > "$RUNNER_TEMP/adc.json"
           GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/adc.json" uvx --from google-colab-cli==0.8.0 colab --auth adc \
-            stop -s "bencholap-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" || true
+            stop -s "ldbench-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" || true
           rm -f "$RUNNER_TEMP/adc.json"
       - name: Profile summary
         if: always() && steps.run.outputs.run_id != ''
@@ -244,22 +244,22 @@ jobs:
           if [ -f "$f" ]; then head -c 500000 "$f" >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Save dataset
         if: needs.plan.outputs.remote == '' && steps.cache.outputs.cache-hit != 'true' && needs.plan.outputs.dataset_save != 'false' && success()
-        run: uv run bencholap stack export dataset-state.tar
+        run: uv run ldbench stack export dataset-state.tar
       - uses: actions/cache/save@v4
         if: needs.plan.outputs.remote == '' && steps.cache.outputs.cache-hit != 'true' && needs.plan.outputs.dataset_save != 'false' && success()
         with:
           path: dataset-state.tar
-          key: ${{ needs.plan.outputs.dataset_key }}-${{ hashFiles('src/bencholap/benchmarks/**/benchmark.yaml', 'src/bencholap/dataset.py', 'src/bencholap/stack.py') }}
+          key: ${{ needs.plan.outputs.dataset_key }}-${{ hashFiles('src/ldbench/benchmarks/**/benchmark.yaml', 'src/ldbench/dataset.py', 'src/ldbench/stack.py') }}
       - name: Check for source builds
         id: built
         if: always()
-        run: if ls .bencholap/cache/trino/overlay/* >/dev/null 2>&1; then echo "built=true" >> "$GITHUB_OUTPUT"; fi
+        run: if ls .ldbench/cache/trino/overlay/* >/dev/null 2>&1; then echo "built=true" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/cache/save@v4
         if: always() && steps.built.outputs.built == 'true'
         with:
           path: |
-            .bencholap/cache/trino/m2
-            .bencholap/cache/trino/mvnd
+            .ldbench/cache/trino/m2
+            .ldbench/cache/trino/mvnd
           key: m2-${{ github.run_id }}
       - name: Drop older Maven caches
         if: always() && steps.built.outputs.built == 'true'
@@ -275,7 +275,7 @@ jobs:
           path: |
             results/
             colab-logs/
-            .bencholap/engines/*/*.log
+            .ldbench/engines/*/*.log
           if-no-files-found: ignore
 
   publish:
@@ -295,10 +295,10 @@ jobs:
         env:
           RUN_ID: ${{ needs.bench.outputs.run_id }}
         run: |
-          uv run bencholap publish "artifact/results/$RUN_ID" --results-repo results-branch
+          uv run ldbench publish "artifact/results/$RUN_ID" --results-repo results-branch
           cd results-branch
-          git config user.name "bencholap-bot"
-          git config user.email "bencholap-bot@users.noreply.github.com"
+          git config user.name "ldbench-bot"
+          git config user.email "ldbench-bot@users.noreply.github.com"
           git add runs
           git commit -m "Add run $RUN_ID"
           for i in 1 2 3 4 5; do git pull --rebase origin results && git push origin HEAD:results && break; sleep $((i * 5)); done
@@ -340,7 +340,7 @@ jobs:
           site="${{ vars.BENCH_SITE_URL || format('https://{0}.github.io/{1}', github.repository_owner, github.event.repository.name) }}"
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           {
-            echo "<!-- bencholap-result -->"
+            echo "<!-- ldbench-result -->"
             if [ "$STATUS" != "valid" ]; then
               echo "### ❌ Request is not valid"; echo; cat request/request.md 2>/dev/null || true
             elif [ "$BENCH" = "success" ]; then

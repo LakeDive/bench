@@ -1,5 +1,5 @@
 # Prepares the official TPC inputs for the canonical query texts committed under
-# src/bencholap/benchmarks/*/{queries,answers}. Not needed at benchmark run time.
+# src/ldbench/benchmarks/*/{queries,answers}. Not needed at benchmark run time.
 FROM gcc:13
 
 RUN apt-get update && apt-get install -y --no-install-recommends git poppler-utils && rm -rf /var/lib/apt/lists/*

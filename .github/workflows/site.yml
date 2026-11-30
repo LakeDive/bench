@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["src/bencholap/site.py", "web/**", ".github/workflows/site.yml"]
+    paths: ["src/ldbench/site.py", "web/**", ".github/workflows/site.yml"]
 
 permissions:
   contents: read
@@ -33,7 +33,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
       - name: Build JSON data indexes (no HTML)
-        run: uv run bencholap data build --results results-branch --out web/bench/public --repo "$GITHUB_REPOSITORY"
+        run: uv run ldbench data build --results results-branch --out web/bench/public --repo "$GITHUB_REPOSITORY"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

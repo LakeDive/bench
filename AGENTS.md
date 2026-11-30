@@ -1,4 +1,4 @@
-# AGENTS.md: working on and with bencholap
+# AGENTS.md: working on and with ldbench
 
 This file is for anyone (people and coding agents) who changes this repository or uses it to benchmark Trino.
 Read it before editing; the README is the user-facing overview, `docs/how-to.md` the user guide and
@@ -6,17 +6,17 @@ Read it before editing; the README is the user-facing overview, `docs/how-to.md`
 
 ## What the project is
 
-bencholap runs analytical benchmarks against any Trino build (release, image, fork branch, pull request) on
+ldbench runs analytical benchmarks against any Trino build (release, image, fork branch, pull request) on
 Apache Iceberg tables in a local or external S3 + Iceberg REST catalog stack, and reports per-query wall time,
 CPU, planning time, input bytes, memory, plans and result correctness with bootstrap confidence intervals.
 
 Principles every change must keep:
 
 1. **Canonical queries are the source of truth.** Benchmark queries are the official generator output (TPC-H,
-   TPC-DS, ClickBench) or, for bencholap's own benchmarks, the checked-in SQL files. An engine that cannot run a
+   TPC-DS, ClickBench) or, for ldbench's own benchmarks, the checked-in SQL files. An engine that cannot run a
    query gets an override file with a `-- reason:` line; never edit canonical files to make an engine pass.
 2. **Requests only pick reviewed names.** Cluster profiles, presets, variants and access control profiles live in
-   `src/bencholap/profiles/` and are added by pull request. Nobody passes Trino properties, worker counts or
+   `src/ldbench/profiles/` and are added by pull request. Nobody passes Trino properties, worker counts or
    shell text through a request.
 3. **Untrusted input never reaches a shell.** Workflow inputs and issue text go to Python through environment
    variables and are validated (`request.py`, `jmh.py`) before anything is built or run. In workflows, never
@@ -33,8 +33,8 @@ Principles every change must keep:
 ## Repository map
 
 ```
-src/bencholap/
-  cli.py                 click commands (bencholap ...)
+src/ldbench/
+  cli.py                 click commands (ldbench ...)
   request.py             request model + validation (issue form, workflow form, JSON)
   runconfig.py           run config model: targets, variants, overrides, access control, query selection
   runner.py              measurement loop, per-user sessions, plan capture (plan_joins), result.json
@@ -65,10 +65,10 @@ docs/                    how-to.md, benchmarks.md (generated), funding.md, resea
 ```bash
 uv sync --extra dev                          # Python deps + ruff/pytest
 uv run ruff check src scripts                # lint (line length 110); must pass
-uv run bencholap profiles check              # workflow and issue form choices match the profiles
+uv run ldbench profiles check              # workflow and issue form choices match the profiles
 uv run python scripts/make_docs.py           # regenerate docs/benchmarks.md after benchmark changes
 uv run python scripts/make_generated_schemas.py   # after changing hiergen.py / loggen.py tables
-uv run bencholap check-sql -b <benchmark> -t latest [--access-control opa-batched]
+uv run ldbench check-sql -b <benchmark> -t latest [--access-control opa-batched]
 ```
 
 There is no unit test suite; CI runs lint, `profiles check` and `check-sql` for every benchmark (and logistics
@@ -77,17 +77,17 @@ reading `summary.md` and `result.json`.
 
 ### Running locally without touching shared state
 
-Docker and uv are required. `BENCHOLAP_HOME` (default `./.bencholap`) holds the stack state, datasets, engine
+Docker and uv are required. `LDBENCH_HOME` (default `./.ldbench`) holds the stack state, datasets, engine
 work directories and caches; point it elsewhere for experiments:
 
 ```bash
-export BENCHOLAP_HOME=/tmp/bhome
-uv run bencholap stack up
-uv run bencholap dataset build -b hierarchy --sf 1      # ~1 min; logistics ~2 min; TPC-DS SF1 ~2 min
-uv run bencholap compare 484 -b hierarchy -q quick --warmup 0 -n 1 -o /tmp/bhome/results
+export LDBENCH_HOME=/tmp/bhome
+uv run ldbench stack up
+uv run ldbench dataset build -b hierarchy --sf 1      # ~1 min; logistics ~2 min; TPC-DS SF1 ~2 min
+uv run ldbench compare 484 -b hierarchy -q quick --warmup 0 -n 1 -o /tmp/bhome/results
 ```
 
-Fixed names and ports: one Trino at a time (`bencholap-trino`, host port 18080), OPA `bencholap-opa`, storage on
+Fixed names and ports: one Trino at a time (`ldbench-trino`, host port 18080), OPA `ldbench-opa`, storage on
 18333, catalog on 18181. A second run, `check-sql` or dataset build while a run is going kills the first
 cluster. Long commands (dataset builds, runs, source builds) belong in the background with their output in a
 log file.
@@ -98,7 +98,7 @@ log file.
 
 Keys: `name`, `title`, `disclaimer` (report footer), `spec`, `tables`, `queries`, `scale_factors`, `answers`
 (official answer sets), `generator` (`tool: tpcgen-cli` with `base`/`base_tables`/`hierarchies`, `tool:
-download`, or `tool: bencholap` with `module` and `empty_tables`), `staging` (custom raw DDL / load SELECT),
+download`, or `tool: ldbench` with `module` and `empty_tables`), `staging` (custom raw DDL / load SELECT),
 `subsets` (named query lists such as `quick`), `default_layout` + `layouts` (per-table partitioning, sorting,
 bloom filters, row group size, `analyze`), `overrides` (engine settings the benchmark needs: `config`,
 `session`, `catalog`, `jvm`), `user_queries` (run a query as other users: ids `<query>_<user without bench_>`,
@@ -123,7 +123,7 @@ its join count), `descriptions.yaml` (from the comments), `schema.yaml` (columns
 
 `tags.py` derives tags from the SQL; benchmark.yaml `tags:` adds what the SQL cannot show (`point-lookup`,
 `wide-table`, `many-tables`); user queries that need access control get `authorization`. A new tag goes into
-`TAGS` with its meaning. Check with `bencholap tags` and `bencholap queries -b all -t <tag>`.
+`TAGS` with its meaning. Check with `ldbench tags` and `ldbench queries -b all -t <tag>`.
 
 ### Profiles (reviewed choices)
 
@@ -136,7 +136,7 @@ its join count), `descriptions.yaml` (from the comments), `schema.yaml` (columns
   `access-control.properties` with `{opa_url}`.
 
 After adding one, update the choices in `.github/workflows/benchmark.yml` and the issue form and run
-`bencholap profiles check`.
+`ldbench profiles check`.
 
 ### Settings precedence
 
@@ -154,16 +154,16 @@ access control and JMH are Trino-only.
 
 | goal | how |
 |---|---|
-| compare a change to its base | `bencholap compare pr-base:N pr:N -b tpcds` or an issue request |
+| compare a change to its base | `ldbench compare pr-base:N pr:N -b tpcds` or an issue request |
 | fast feedback | `-q quick` and preset `quick`; or a regex `-m 'avg\s*\('`; or tags `-q tag:window` |
-| one kind of query everywhere | `bencholap queries -b all -t point-lookup`; workflow `by-tag` |
+| one kind of query everywhere | `ldbench queries -b all -t point-lookup`; workflow `by-tag` |
 | data layout effects | `--layout date-partitioned` (several layouts in one request) |
 | settings effects | `--variants profiles/variants/<x>.yaml` |
-| access control cost | `-b logistics --variants src/bencholap/profiles/variants/access-control.yaml` |
+| access control cost | `-b logistics --variants src/ldbench/profiles/variants/access-control.yaml` |
 | recursive / many-join planning | `-b hierarchy` |
-| a function or operator | `bencholap jmh BASE HEAD -m <module> -b <JMH regex>` (workflow `jmh`) |
+| a function or operator | `ldbench jmh BASE HEAD -m <module> -b <JMH regex>` (workflow `jmh`) |
 | where time goes | `profile_mode: true` (flame graphs, operator summaries) |
-| many releases | `bencholap sweep --every 10` |
+| many releases | `ldbench sweep --every 10` |
 
 Reading results: on shared runners trust CPU time, input bytes, plan changes and the CPU-change list more than
 small wall-time differences; a change counts only when its 95% interval excludes no change and it is at least
@@ -187,9 +187,9 @@ small wall-time differences; a change counts only when its 95% interval excludes
   benchmarks (no `META-INF/BenchmarkList`) unless the build passes `-Dmaven.compiler.proc=full` (jmh.py does).
 - **Google Colab cannot run containers.** dockerd starts only without a bridge, then overlay mounts fail and
   even `--network host` with vfs storage fails ("failed to create default sandbox: operation not permitted").
-  Colab profiles therefore use the process runtime (`BENCHOLAP_RUNTIME=process`, `images.py`): same images,
+  Colab profiles therefore use the process runtime (`LDBENCH_RUNTIME=process`, `images.py`): same images,
   run as processes on loopback ports. Source builds happen on the GitHub runner; the VM gets the resolved
-  targets (`BENCHOLAP_RESOLVED`) and never a GitHub token. Under the hierarchy benchmark (about 10,000 threads)
+  targets (`LDBENCH_RESOLVED`) and never a GitHub token. Under the hierarchy benchmark (about 10,000 threads)
   the VM keeps running the queries, but starting any new process, including a notebook kernel or a `!` shell
   cell, can stall for minutes. That is why the driver polls with plain Python in the existing kernel. If the VM
   stops answering, the driver gives up and fetches the logs through the Jupyter contents API.
@@ -197,7 +197,7 @@ small wall-time differences; a change counts only when its 95% interval excludes
   (precondition failed)" and the driver waits for a free one (Colab.new).
   mirror.gcr.io sometimes answers 429 for layers it does not have cached; images.py then fetches them from
   Docker Hub.
-- **Image pulls** can hang on slow networks; `BENCHOLAP_TRINO_BASE_IMAGE` makes source and JMH builds use an image
+- **Image pulls** can hang on slow networks; `LDBENCH_TRINO_BASE_IMAGE` makes source and JMH builds use an image
   that is already local (only its JDK is used).
 
 ## Changing documentation

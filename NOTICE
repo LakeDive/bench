@@ -1,4 +1,4 @@
-bencholap
+ldbench
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This repository contains query texts and answer sets derived from the TPC-H and TPC-DS

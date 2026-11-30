@@ -1,0 +1,329 @@
+{% extends "base.html" %}
+{% set page = 'run' %}
+{% block title %}{{ r.name }} · ldbench{% endblock %}
+{% block content %}
+<div id="app">
+  <div class="row" style="justify-content:space-between;align-items:flex-start">
+    <div>
+      <h1 id="title"></h1>
+      <div class="muted" id="meta"></div>
+      <div class="muted small" id="machine"></div>
+      <div id="description" class="small" style="margin-top:6px"></div>
+    </div>
+    <div class="row small"><a href="result.json" id="rawlink">result.json</a></div>
+  </div>
+  <div id="warnings"></div>
+  <div id="verdict"></div>
+
+  <h2>Configurations</h2>
+  <div class="grid g4" id="configs"></div>
+  <div id="features"></div>
+
+  <h2>Totals <span class="hint">sum of per-query medians over the queries that succeeded in every configuration</span></h2>
+  <div class="grid" style="grid-template-columns:minmax(0,1fr) minmax(0,1.3fr)">
+    <div class="card"><div class="chips" id="totalChips"></div><div class="chart" style="height:300px;margin-top:12px" id="totalChart"></div></div>
+    <div class="tablewrap" style="max-height:420px"><table class="t" id="totalsTable"><thead></thead><tbody></tbody></table></div>
+  </div>
+
+  <h2>Per query <span class="hint">pick a metric, a reference and a configuration to compare (any two: versions, variants or layouts)</span></h2>
+  <div class="card">
+    <div class="controls">
+      <select id="metricSel"></select>
+      <select id="refSel" title="reference configuration"></select>
+      <select id="cmpSel"></select>
+      <div class="chips" id="viewChips"></div>
+    </div>
+    <div class="chart" id="queryChart" style="height:420px"></div>
+    <div class="legend small muted" id="chartLegend" style="margin-top:6px"></div>
+  </div>
+
+  <div class="controls" style="margin-top:16px">
+    <input type="search" id="qFilter" placeholder="filter queries (e.g. q1, override, error)" size="34">
+    <label class="chk"><input type="checkbox" id="onlySig"> significant changes only</label>
+    <label class="chk"><input type="checkbox" id="onlyProblems"> problems only</label>
+    <span class="small muted" id="qCount"></span>
+  </div>
+  <div class="tablewrap"><table class="t" id="queryTable"><thead></thead><tbody></tbody></table></div>
+
+  <div id="settingsSection"></div>
+  <h2>Datasets <span class="hint">written once; every configuration reads the same Iceberg snapshot</span></h2>
+  {% set dss = r.datasets if r.datasets else {r.dataset.layout.name: r.dataset} %}
+  <div class="grid">
+  {% for lname, ds in dss.items() %}
+  <div class="card">
+    <div class="row"><b>{{ ds.id }}</b> <span>layout <b>{{ ds.layout.name }}</b></span>
+      {% if ds.layout.validated %}<span class="pill ok">published setup</span>{% else %}<span class="pill warn">ldbench layout, not a published setup</span>{% endif %}</div>
+    <div class="small" style="margin:6px 0">{{ ds.layout.description }}</div>
+    {% if ds.layout.basis %}<div class="small muted">{{ ds.layout.basis }}</div>{% endif %}
+    {% if ds.layout.sources %}<div class="small">Sources: {% for s in ds.layout.sources %}<a href="{{ s.url }}">{{ s.name }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</div>{% endif %}
+    <div class="small muted">data from {{ ds.generator.tool }} {{ ds.generator.version }}, written by Trino {{ ds.loader.version }} on {{ ds.built_at }}</div>
+    <table class="t" style="margin-top:10px"><thead><tr><th>table</th><th class="num">rows</th><th class="num">data files</th><th class="num">size</th><th>layout</th></tr></thead><tbody>
+    {% for t, d in ds.tables.items() %}{% set tl = ds.layout.tables.get(t) %}<tr><td>{{ t }}</td><td class="num">{{ '{:,}'.format(d.rows) }}</td><td class="num">{{ d.data_files }}</td><td class="num">{{ d.data_bytes|bytes }}</td>
+      <td class="small">{% if tl %}{% for k, v in tl.items() %}{{ k }}: {{ v|join(", ") if v is iterable and v is not string else v }} {% endfor %}{% else %}–{% endif %}</td></tr>{% endfor %}
+    </tbody></table>
+  </div>
+  {% endfor %}
+  </div>
+  <h2>Markdown summary <span class="hint">paste into a PR or issue</span></h2>
+  <details class="card"><summary>show</summary><pre id="md">{{ markdown }}</pre></details>
+</div>
+
+<div class="drawer" id="drawer"><div class="head"><h2 style="margin:0" id="dTitle"></h2><button class="close" onclick="closeDrawer()">Close ✕</button></div><div class="body" id="dBody"></div></div>
+<script id="data" type="application/json">{{ data_json|safe }}</script>
+{% endblock %}
+{% block scripts %}
+<script>
+const D = JSON.parse(document.getElementById('data').textContent);
+const {esc, fmt, delta, COLORS} = BL;
+const M = Object.fromEntries(D.metrics.map(m => [m.key, m]));
+const color = Object.fromEntries(D.configs.map((c, i) => [c.id, COLORS[i % COLORS.length]]));
+const others = D.configs.filter(c => c.id !== D.baseline);
+const label = c => c.id + (c.version ? ` (${c.version})` : '');
+// sweeps compare the newest version with the oldest; other runs the first change with the baseline
+const mainCfg = D.meta.kind === 'sweep' ? others[others.length - 1] : others[0];
+const state = {metric: 'wall_ms', cmp: mainCfg?.id, ref: D.baseline, view: 'change', totalMetric: 'wall_ms'};
+
+// ---------- header
+const m = D.meta;
+document.getElementById('title').textContent = m.name;
+document.getElementById('meta').innerHTML = `${esc(m.benchmark)} · SF${esc(m.scale_factor)} · layout <code>${esc(m.layout)}</code> · `
+  + `${m.settings.repetitions} measured runs/query, ${m.settings.warmup} warmup, ${m.settings.rounds} round(s) · `
+  + `${esc(m.started_at)} · ${(m.duration_seconds / 60).toFixed(1)} min · <span class="pill">${esc(m.kind)}</span>`
+  + (m.profile ? ` <span class="pill info">${esc(m.profile)}</span>` : '');
+document.getElementById('machine').innerHTML = `Machine: ${esc(m.machine)} · class <code>${esc(m.fingerprint)}</code> · run <code>${esc(m.run_id)}</code>`;
+if (m.description) document.getElementById('description').textContent = m.description;
+if (m.request && m.request.issue && m.request.repo) document.getElementById('description').innerHTML += ` · requested in <a href="https://github.com/${esc(m.request.repo)}/issues/${m.request.issue}">#${m.request.issue}</a>`;
+if (!m.comparable) document.getElementById('warnings').innerHTML = '<div class="banner">These results come from different machines or datasets. Timings are shown but are not comparable.</div>';
+if (D.failed_configs.length) document.getElementById('warnings').innerHTML += D.failed_configs.map(f => `<div class="banner"><b>${esc(f.id)}</b> failed to start: <code>${esc((f.error || '').slice(0, 400))}</code></div>`).join('');
+
+// ---------- verdict (first non-baseline configuration)
+(function verdict() {
+  const el = document.getElementById('verdict');
+  if (!others.length) { el.innerHTML = ''; return; }
+  const c = mainCfg, t = D.totals[c.id];
+  const g = t.geomean_ratio;
+  const sig = D.changes.filter(x => x.config === c.id);
+  const better = sig.filter(x => x.ratio < 1).length, worse = sig.filter(x => x.ratio > 1).length;
+  const bad = Object.values(D.totals).reduce((s, x) => s + x.error + x.wrong_result, 0);
+  const cls = g && g < 0.98 ? 'good' : g && g > 1.02 ? 'bad' : '';
+  const word = !g ? 'no comparison' : g < 0.98 ? 'faster' : g > 1.02 ? 'slower' : 'about the same';
+  el.innerHTML = `<div class="verdict ${cls}"><div class="big">${g ? ((g - 1) * 100 > 0 ? '+' : '') + ((g - 1) * 100).toFixed(1) + '%' : '–'}</div>
+    <div><div><b>${esc(label(c))}</b> is <b>${word}</b> than <b>${esc(D.baseline)}</b> (geometric mean of per-query wall-time ratios over ${D.common_queries.length} queries).</div>
+    <div class="small">${better} significant improvement(s), ${worse} significant regression(s) · ${bad ? `<span class="bad">${bad} failed or wrong query result(s)</span>` : '<span class="good">all queries succeeded</span>'} · ${Object.values(D.totals).reduce((s, x) => s + x.validated, 0)} results checked against the official TPC answers</div></div></div>`;
+})();
+
+// ---------- configuration cards
+const featureLabel = c => ((D.manifest || {}).targets || []).find(e => e.name && e.name === c.target)?.label;
+document.getElementById('configs').innerHTML = D.configs.map(c => {
+  const t = D.totals[c.id];
+  const gh = c.commit && (c.spec || '').match(/github[:.]/) ? ` · <code>${esc(c.commit.slice(0, 10))}</code>` : '';
+  return `<div class="card"><h3><span class="dot" style="background:${color[c.id]}"></span>${esc(label(c))} ${c.id === D.baseline ? '<span class="pill info">baseline</span>' : ''}</h3>
+    <div class="stat"><div class="v">${fmt(t.metrics.wall_ms, 'time')}</div><div class="l">total wall time</div></div>
+    <div class="small" style="margin-top:6px">CPU ${fmt(t.metrics.total_cpu_ms, 'time')} · input ${fmt(t.metrics.physical_input_bytes, 'bytes')}</div>
+    <div class="small" style="margin:6px 0"><span class="pill ok">${t.ok} ok</span> ${t.error ? `<span class="pill err">${t.error} errors</span>` : ''} ${t.wrong_result ? `<span class="pill err">${t.wrong_result} wrong</span>` : ''} <span class="pill">${t.validated} validated</span></div>
+    <div class="tiny muted">target <code>${esc(c.spec)}</code>${gh}${c.pr ? ` · PR ${esc(c.pr)}` : ''}${featureLabel(c) ? ` · <b>${esc(featureLabel(c))}</b>` : ''}</div>
+    ${c.variant !== 'default' ? `<div class="tiny">variant <b>${esc(c.variant)}</b> ${esc(c.variant_description || '')}</div>` : ''}</div>`;
+}).join('');
+
+// ---------- feature manifest: commits of each target on top of the baseline
+(function features() {
+  const fm = D.manifest, el = document.getElementById('features');
+  if (!fm || !(fm.targets || []).length) return;
+  const where = e => e.repo && e.commit ? `${e.repo}@${e.commit.slice(0, 11)}` : (e.spec || '');
+  const head = e => (e.label ? `<code>${esc(e.label)}</code> ` : '') + `<span class="tiny muted"><code>${esc(where(e))}</code></span>`
+    + (e.pull_request ? ` <span class="tiny">PR ${esc(e.pull_request)}: ${esc(e.pr_title || '')}</span>` : '');
+  const base = fm.targets[0];
+  el.innerHTML = `<h2>Features <span class="hint">commits of each target on top of the baseline ${head(base)}</span></h2><div class="grid g4">`
+    + fm.targets.slice(1).map(e => {
+      const n = e.total_commits ?? (e.commits || []).length;
+      const cs = e.commits || [];
+      const body = e.error ? `<div class="small muted">${esc(e.error)}</div>`
+        : `<div class="small">${n} commit(s)${e.behind_by ? ` · <span class="bad">${e.behind_by} baseline commit(s) missing</span>` : ''}</div>`
+          + `<ol class="small" style="margin:6px 0 0 0;padding-left:20px">${cs.map(c => `<li>${esc(c.title)} <span class="tiny muted"><code>${esc(c.sha.slice(0, 11))}</code></span></li>`).join('')}`
+          + `${n > cs.length ? `<li class="muted">… ${n - cs.length} more</li>` : ''}</ol>`;
+      return `<div class="card"><h3>${esc(e.role)}${e.name ? ` <span class="tiny muted">${esc(e.name)}</span>` : ''}</h3><div>${head(e)}</div>${body}</div>`;
+    }).join('') + '</div>';
+})();
+
+// ---------- totals
+function drawTotals() {
+  const chips = document.getElementById('totalChips');
+  const keys = D.metrics.filter(x => D.configs.some(c => D.totals[c.id].metrics[x.key] !== undefined));
+  chips.innerHTML = keys.map(x => `<span class="chip ${x.key === state.totalMetric ? 'on' : ''}" data-k="${x.key}">${esc(x.label)}</span>`).join('');
+  chips.querySelectorAll('.chip').forEach(ch => ch.onclick = () => { state.totalMetric = ch.dataset.k; drawTotals(); });
+  const mk = M[state.totalMetric];
+  BL.chart(document.getElementById('totalChart'), {type: 'bar', data: {labels: D.configs.map(label),
+      datasets: [{data: D.configs.map(c => D.totals[c.id].metrics[mk.key]), backgroundColor: D.configs.map(c => color[c.id]), borderRadius: 6}]},
+    options: {maintainAspectRatio: false, plugins: {legend: {display: false}, tooltip: {callbacks: {label: ctx => fmt(ctx.raw, mk.kind)}}},
+      scales: {y: {beginAtZero: true, ticks: {callback: v => fmt(v, mk.kind)}}}}});
+  const tbl = document.getElementById('totalsTable');
+  tbl.querySelector('thead').innerHTML = `<tr><th>metric</th>${D.configs.map(c => `<th class="num"><span class="dot" style="background:${color[c.id]}"></span>${esc(c.id)}</th>`).join('')}</tr>`;
+  tbl.querySelector('tbody').innerHTML = keys.map(x => {
+    const b = D.totals[state.ref].metrics[x.key];
+    return `<tr><td>${esc(x.label)}</td>${D.configs.map(c => { const v = D.totals[c.id].metrics[x.key];
+      return `<td class="num">${fmt(v, x.kind)}${c.id !== state.ref && b ? '<br>' + delta(v / b, true) : ''}</td>`; }).join('')}</tr>`;
+  }).join('');
+}
+drawTotals();
+
+// ---------- per-query chart
+const metricSel = document.getElementById('metricSel'), cmpSel = document.getElementById('cmpSel'), refSel = document.getElementById('refSel');
+refSel.innerHTML = D.configs.map(c => `<option value="${esc(c.id)}" ${c.id === state.ref ? 'selected' : ''}>reference: ${esc(label(c))}</option>`).join('');
+function fillCmp() {
+  const opts = D.configs.filter(c => c.id !== state.ref);
+  if (!opts.some(c => c.id === state.cmp)) state.cmp = opts[0]?.id;
+  cmpSel.innerHTML = opts.map(c => `<option value="${esc(c.id)}" ${c.id === state.cmp ? 'selected' : ''}>compared: ${esc(label(c))}</option>`).join('') || '<option>(single configuration)</option>';
+}
+metricSel.innerHTML = D.metrics.map(x => `<option value="${x.key}">${esc(x.label)}</option>`).join('');
+fillCmp();
+const views = [['change', '% change vs reference'], ['absolute', 'absolute values']];
+function drawViewChips() {
+  const el = document.getElementById('viewChips');
+  el.innerHTML = views.map(([k, l]) => `<span class="chip ${state.view === k ? 'on' : ''}" data-k="${k}">${l}</span>`).join('');
+  el.querySelectorAll('.chip').forEach(ch => ch.onclick = () => { state.view = ch.dataset.k; drawViewChips(); drawQueryChart(); });
+}
+if (!others.length) state.view = 'absolute';
+drawViewChips();
+metricSel.onchange = () => { state.metric = metricSel.value; drawQueryChart(); redrawTable(); };
+cmpSel.onchange = () => { state.cmp = cmpSel.value; drawQueryChart(); redrawTable(); };
+refSel.onchange = () => { state.ref = refSel.value; fillCmp(); header(); drawTotals(); drawQueryChart(); redrawTable(); };
+const val = (q, cid, k) => q.cells[cid]?.values?.[k]?.median;
+// Ratios against the chosen reference, computed here so any two configurations can be compared:
+// median ratio with a 95% percentile-bootstrap interval for the timing metrics.
+const BOOT = new Set(['wall_ms', 'total_cpu_ms', 'total_scheduled_ms', 'elapsed_ms']);
+const med = a => { const s = [...a].sort((x, y) => x - y), n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : null; };
+const _rc = {};
+function ratio(q, cid, k) {
+  const key = `${q.q}|${state.ref}|${cid}|${k}`;
+  if (key in _rc) return _rc[key];
+  const ra = q.cells[state.ref], rb = q.cells[cid];
+  const a = ra?.values?.[k]?.runs, b = rb?.values?.[k]?.runs;
+  let out = null;
+  if (cid !== state.ref && a?.length && b?.length && ra.status === 'ok' && rb.status === 'ok' && med(a)) {
+    out = {ratio: med(b) / med(a), low: null, high: null, significant: false};
+    if (BOOT.has(k) && a.length >= 3 && b.length >= 3) {
+      let seed = 1234; const rnd = () => (seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296;
+      const smp = [];
+      for (let i = 0; i < 1000; i++) {
+        const x = med(a.map(() => a[Math.floor(rnd() * a.length)])), y = med(b.map(() => b[Math.floor(rnd() * b.length)]));
+        if (x > 0) smp.push(y / x);
+      }
+      smp.sort((x, y) => x - y);
+      out.low = smp[Math.floor(0.025 * smp.length)]; out.high = smp[Math.min(smp.length - 1, Math.floor(0.975 * smp.length))];
+      out.significant = out.high < 1 || out.low > 1;
+    }
+  }
+  return (_rc[key] = out);
+}
+
+function drawQueryChart() {
+  const mk = M[state.metric], el = document.getElementById('queryChart'), leg = document.getElementById('chartLegend');
+  if (state.view === 'change' && state.cmp) {
+    const rows = D.queries.map(q => ({q: q.q, r: ratio(q, state.cmp, mk.key)})).filter(x => x.r).sort((a, b) => a.r.ratio - b.r.ratio);
+    el.style.height = Math.max(260, rows.length * 18 + 60) + 'px';
+    BL.chart(el, {type: 'bar', data: {labels: rows.map(x => x.q), datasets: [
+        {label: '95% interval', data: rows.map(x => x.r.low !== null ? [(x.r.low - 1) * 100, (x.r.high - 1) * 100] : null), backgroundColor: 'rgba(134,142,150,.25)', barPercentage: .9, grouped: false, order: 2},
+        {label: '% change', data: rows.map(x => (x.r.ratio - 1) * 100), backgroundColor: rows.map(x => x.r.significant ? (x.r.ratio < 1 ? '#2f9e44' : '#e03131') : '#adb5bd'), barPercentage: .45, grouped: false, order: 1}]},
+      options: {indexAxis: 'y', maintainAspectRatio: false, onClick: (e, els) => els.length && openQuery(rows[els[0].index].q),
+        plugins: {legend: {display: false}, tooltip: {callbacks: {label: ctx => { const r = rows[ctx.dataIndex].r; return ctx.datasetIndex === 1 ? `${((r.ratio - 1) * 100).toFixed(1)}%` + (r.low !== null ? ` [${((r.low - 1) * 100).toFixed(1)}%, ${((r.high - 1) * 100).toFixed(1)}%]` : '') + (r.significant ? ' significant' : '') : null; }}}},
+        scales: {x: {title: {display: true, text: `${mk.label}: % change of ${state.cmp} vs ${state.ref} (negative is better)`}, ticks: {callback: v => v + '%'}}}}});
+    leg.innerHTML = '<span><span class="dot" style="background:#2f9e44"></span>significant improvement</span><span><span class="dot" style="background:#e03131"></span>significant regression</span><span><span class="dot" style="background:#adb5bd"></span>not significant</span><span><span class="dot" style="background:rgba(134,142,150,.35)"></span>95% bootstrap interval</span><span>click a bar for details</span>';
+  } else {
+    const qs = D.queries.filter(q => D.configs.some(c => val(q, c.id, mk.key) !== undefined));
+    el.style.height = '420px';
+    BL.chart(el, {type: 'bar', data: {labels: qs.map(q => q.q), datasets: D.configs.map(c => ({label: label(c), data: qs.map(q => val(q, c.id, mk.key) ?? null), backgroundColor: color[c.id], borderRadius: 3}))},
+      options: {maintainAspectRatio: false, onClick: (e, els) => els.length && openQuery(qs[els[0].index].q),
+        plugins: {tooltip: {callbacks: {label: ctx => `${ctx.dataset.label}: ${fmt(ctx.raw, mk.kind)}`}}},
+        scales: {y: {beginAtZero: true, ticks: {callback: v => fmt(v, mk.kind)}}}}});
+    leg.innerHTML = 'Median of the measured runs per query. Click a bar for details.';
+  }
+}
+drawQueryChart();
+
+// ---------- query table
+const qFilter = document.getElementById('qFilter'), onlySig = document.getElementById('onlySig'), onlyProblems = document.getElementById('onlyProblems');
+function problems(q) { return Object.values(q.cells).some(c => c.status !== 'ok') || q.results_differ; }
+function rowsForTable() {
+  const f = qFilter.value.toLowerCase(), mk = state.metric;
+  return D.queries.filter(q => {
+    if (onlySig.checked && !others.some(c => ratio(q, c.id, mk)?.significant)) return false;
+    if (onlyProblems.checked && !problems(q)) return false;
+    if (!f) return true;
+    const hay = [q.q, ...Object.values(q.cells).map(c => `${c.status} ${c.validation} ${c.override ? 'override' : ''} ${c.plan_changed ? 'plan changed' : ''}`)].join(' ').toLowerCase();
+    return hay.includes(f);
+  }).map(q => {
+    const s = {q: q.q};
+    D.configs.forEach(c => { s['v:' + c.id] = val(q, c.id, mk); const r = ratio(q, c.id, mk); s['r:' + c.id] = r ? r.ratio : null; });
+    return {...q, _sort: s};
+  });
+}
+function cellHtml(q, c) {
+  const cell = q.cells[c.id]; const mk = M[state.metric];
+  if (!cell) return '<td class="num">–</td>';
+  if (cell.status !== 'ok') return `<td class="num"><span class="pill err" title="${esc(cell.error || '')}">${esc(cell.status)}</span></td>`;
+  const v = cell.values[mk.key], r = ratio(q, c.id, mk.key);
+  const badges = [cell.validation === 'match' ? '<span class="pill ok" title="matches the official TPC answer">✓ answer</span>' : cell.validation === 'mismatch' ? '<span class="pill err">✗ answer</span>' : '',
+    cell.plan_changed ? '<span class="pill warn">plan changed</span>' : '', cell.override ? `<span class="pill" title="${esc(cell.override)}">override</span>` : ''].join(' ');
+  return `<td class="num">${fmt(v?.median, mk.kind)}${v && v.cv ? ` <span class="ci">±${(v.cv * 100).toFixed(0)}%</span>` : ''}`
+    + (c.id !== state.ref ? `<br>${delta(r?.ratio, r?.significant)}${r && r.low !== null ? ` <span class="ci">[${((r.low - 1) * 100).toFixed(0)}, ${((r.high - 1) * 100).toFixed(0)}]</span>` : ''}` : '')
+    + `<div class="tiny">${badges}</div></td>`;
+}
+const qt = document.getElementById('queryTable');
+function header() {
+  qt.querySelector('thead').innerHTML = `<tr><th class="sortable" data-key="q">query</th>${D.configs.map(c =>
+    `<th class="num sortable" data-type="num" data-asc="1" data-key="${c.id === state.ref ? 'v:' : 'r:'}${esc(c.id)}"><span class="dot" style="background:${color[c.id]}"></span>${esc(label(c))}${c.id === state.ref ? ' (reference)' : ' (Δ)'}</th>`).join('')}</tr>`;
+}
+header();
+const drawTable = BL.sortable(qt, rowsForTable, q => `<tr class="click" onclick="openQuery('${q.q}')"><td><b>${q.q}</b>${q.about ? `<div class="tiny muted" style="max-width:240px">${esc(q.about.length > 80 ? q.about.slice(0, 80) + '…' : q.about)}</div>` : ''}${q.results_differ ? '<span class="pill warn">results differ</span>' : ''}</td>${D.configs.map(c => cellHtml(q, c)).join('')}</tr>`, {key: 'q'});
+function redrawTable() { drawTable(); document.getElementById('qCount').textContent = `${qt.querySelectorAll('tbody tr.click').length} of ${D.queries.length} queries`; }
+[qFilter, onlySig, onlyProblems].forEach(e => e.addEventListener('input', redrawTable));
+redrawTable();
+
+// ---------- drawer with query details
+function diffLines(a, b) {
+  const sa = new Set(a.split('\n')), sb = new Set(b.split('\n'));
+  return [a.split('\n').map(l => sb.has(l) ? esc(l) : `<span class="del">${esc(l)}</span>`).join('\n'),
+          b.split('\n').map(l => sa.has(l) ? esc(l) : `<span class="add">${esc(l)}</span>`).join('\n')];
+}
+function openQuery(qid) {
+  const q = D.queries.find(x => x.q === qid); if (!q) return;
+  document.getElementById('dTitle').textContent = `${qid} · ${D.meta.benchmark}`;
+  const metricsRows = D.metrics.filter(x => D.configs.some(c => q.cells[c.id]?.values?.[x.key])).map(x => {
+    const b = q.cells[state.ref]?.values?.[x.key]?.median;
+    return `<tr><td>${esc(x.label)}</td>${D.configs.map(c => { const v = q.cells[c.id]?.values?.[x.key]; const r = ratio(q, c.id, x.key);
+      return `<td class="num">${fmt(v?.median, x.kind)}${c.id !== state.ref ? '<br>' + delta(r?.ratio, r?.significant) : ''}<div class="ci">${v ? fmt(v.min, x.kind) + ' – ' + fmt(v.max, x.kind) : ''}</div></td>`; }).join('')}</tr>`;
+  }).join('');
+  const status = D.configs.map(c => { const s = q.cells[c.id]; if (!s) return '';
+    return `<div class="small"><span class="dot" style="background:${color[c.id]}"></span><b>${esc(c.id)}</b>: ${esc(s.status)}${s.validation ? ` · answer ${esc(s.validation)}` : ''}${s.validation_detail ? ` (${esc(s.validation_detail)})` : ''} · ${s.rows ?? '–'} rows · plan <code>${esc(s.plan_hash || '–')}</code>${s.override ? ` · override: ${esc(s.override)}` : ''}${s.error ? `<pre>${esc(s.error)}</pre>` : ''}</div>`; }).join('');
+  const cmp = state.cmp || state.ref;
+  const pa = D.plans[qid]?.[state.ref] || '', pb = D.plans[qid]?.[cmp] || '';
+  let planHtml = '<div class="muted small">no plan captured</div>';
+  if (pa && cmp !== state.ref) { const [x, y] = diffLines(pa, pb);
+    planHtml = `<div class="grid g2"><div><div class="small"><b>${esc(state.ref)}</b></div><pre>${x}</pre></div><div><div class="small"><b>${esc(cmp)}</b></div><pre>${y}</pre></div></div>`;
+  } else if (pa) planHtml = `<pre>${esc(pa)}</pre>`;
+  document.getElementById('dBody').innerHTML = `
+    ${q.about ? `<div class="card flat" style="margin-bottom:10px"><b>What it does:</b> ${esc(q.about)}</div>` : ''}
+    <div class="card flat">${status}</div>
+    <h2>Runs <span class="hint">every measured execution (${esc(M[state.metric].label)})</span></h2><div class="card"><div class="chart" id="runsChart" style="height:240px"></div></div>
+    <h2>All metrics <span class="hint">median, change vs baseline, min – max</span></h2>
+    <table class="t"><thead><tr><th>metric</th>${D.configs.map(c => `<th class="num"><span class="dot" style="background:${color[c.id]}"></span>${esc(c.id)}</th>`).join('')}</tr></thead><tbody>${metricsRows}</tbody></table>
+    <h2>Plan <span class="hint">${cmp !== state.ref ? 'lines only in one plan are highlighted' : ''}</span></h2>${planHtml}
+    <h2>SQL</h2><pre>${esc(q.sql || '')}</pre>`;
+  const mk = M[state.metric];
+  BL.chart(document.getElementById('runsChart'), {type: 'scatter', data: {datasets: D.configs.map((c, i) => ({label: label(c),
+      data: (q.cells[c.id]?.values?.[mk.key]?.runs || []).map((v, j) => ({x: i + 1 + (j - 2) * 0.05, y: v})), backgroundColor: color[c.id], pointRadius: 5}))},
+    options: {maintainAspectRatio: false, plugins: {tooltip: {callbacks: {label: ctx => `${ctx.dataset.label}: ${fmt(ctx.raw.y, mk.kind)}`}}},
+      scales: {x: {min: 0.5, max: D.configs.length + 0.5, afterBuildTicks: ax => { ax.ticks = D.configs.map((c, i) => ({value: i + 1})); }, ticks: {callback: v => D.configs[v - 1]?.id ?? ''}, grid: {display: false}}, y: {beginAtZero: true, ticks: {callback: v => fmt(v, mk.kind)}}}}});
+  document.getElementById('drawer').classList.add('open');
+}
+function closeDrawer() { document.getElementById('drawer').classList.remove('open'); }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+
+// ---------- settings + dataset
+if (D.config_diff.length) {
+  document.getElementById('settingsSection').innerHTML = `<h2>Settings that differ <span class="hint">effective catalog properties, config.properties, JVM options and session properties</span></h2>
+  <table class="t"><thead><tr><th>setting</th>${D.configs.map(c => `<th>${esc(c.id)}</th>`).join('')}</tr></thead><tbody>${D.config_diff.map(r =>
+    `<tr><td><code>${esc(r.key)}</code></td>${D.configs.map(c => `<td><code>${esc(r.values[c.id] ?? '–')}</code></td>`).join('')}</tr>`).join('')}</tbody></table>`;
+}
+</script>
+{% endblock %}

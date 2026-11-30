@@ -19,7 +19,7 @@ Go to **Issues → New issue → Benchmark request** and fill in the form:
 
 **Table layouts** (pick one or more; every target runs on each): `unpartitioned` is the
 published setup for every benchmark; TPC-DS also has the published `date-partitioned`. To see how
-a Trino version deals with organized data, add bencholap layouts:
+a Trino version deals with organized data, add ldbench layouts:
 
 | benchmark | layout | what it tests |
 |---|---|---|
@@ -39,7 +39,7 @@ Queries `all` and Repetitions `standard` or `thorough` before drawing conclusion
 **To test one kind of work** set Queries to tags, e.g. `tag:window` or `tag:point-lookup,tag:filter`
 (any of them). Every query is tagged with what it does (aggregation, group-by, distinct, window, filter,
 point-lookup, top-n, join, many-joins, outer / semi / anti joins, sub-queries, CTEs, recursion, set operations,
-string matching, metadata, authorization, wide tables, many tables); `bencholap tags` and
+string matching, metadata, authorization, wide tables, many tables); `ldbench tags` and
 [benchmarks.md](benchmarks.md) list them. Maintainers can run the tagged queries of *every* benchmark at once
 with **Actions → by-tag**.
 
@@ -63,7 +63,7 @@ the approval.
 
 The bot comments when the run starts (with a link to the workflow) and when it finishes:
 the summary table, significant per-query changes, failures, and a link to the full report on
-the results site, for example `https://<owner>.github.io/bencholap/runs/<run_id>/index.html`,
+the results site, for example `https://<owner>.github.io/ldbench/runs/<run_id>/index.html`,
 and closes the issue. A failed run leaves the issue open (label `benchmark: failed`); fix the
 request and re-approve it.
 
@@ -117,7 +117,7 @@ listed in `profile.md` and never fails the run.
 
 Use the `logistics` benchmark (or any other one) with **Access control** `opa` or `opa-batched`, or with the
 settings variants `access-control`, which run every target three times in one run: without access control, with
-OPA (one request per check) and with batched OPA. bencholap starts an OPA server next to Trino with the
+OPA (one request per check) and with batched OPA. ldbench starts an OPA server next to Trino with the
 benchmark's policy; the policy answers immediately, so the run measures what Trino does with the answers. Each query also records how many policy queries it sent
 to OPA (`opa_requests`, read from OPA's `/metrics` before and after the execution; a metric in the report and a
 table in `summary.md`), which shows whether a change saves round trips even when wall time does not move.
@@ -142,7 +142,7 @@ table with itself and filters nothing, so `access_manifest` calls its key `manif
 ## Comparing a JMH micro-benchmark
 
 For a change to a function, an operator or a reader, Trino's own JMH benchmarks are often more precise than
-whole queries. **Actions → jmh** (or `bencholap jmh` locally) takes a baseline and a change (release,
+whole queries. **Actions → jmh** (or `ldbench jmh` locally) takes a baseline and a change (release,
 `github:...@ref`, `pr:N`, `pr-base:N`), the Maven module and a JMH include regex, for example module
 `trino-main` and `BenchmarkBlockSerDe.deserialize`, plus optional parameters (`type=BIGINT,VARCHAR`). Both
 builds run on the same runner, alternately, and the summary shows every benchmark and parameter combination with
@@ -160,7 +160,7 @@ pull requests often add the benchmark they report; choose `own` to run each buil
 ## Cluster profiles
 
 Requests choose a reviewed cluster profile; nobody sets worker counts, memory or Trino
-properties in a request. Profiles live in `src/bencholap/profiles/clusters/`:
+properties in a request. Profiles live in `src/ldbench/profiles/clusters/`:
 
 | profile | status | what it is |
 |---|---|---|
@@ -172,9 +172,9 @@ properties in a request. Profiles live in `src/bencholap/profiles/clusters/`:
 | `k8s-4-workers` | planned | Kubernetes, coordinator + 4 workers, S3 + REST catalog |
 
 To add a profile, open a pull request with a new file; maintainers review it. Settings
-variants (`src/bencholap/profiles/variants/`) and repetition presets
-(`src/bencholap/profiles/presets.yaml`) work the same way. CI checks that the workflow form
-and the issue form list exactly the available choices (`bencholap profiles check`).
+variants (`src/ldbench/profiles/variants/`) and repetition presets
+(`src/ldbench/profiles/presets.yaml`) work the same way. CI checks that the workflow form
+and the issue form list exactly the available choices (`ldbench profiles check`).
 
 The machine class shown in reports includes the profile, so results from different profiles
 are never compared or charted together. See [funding.md](funding.md) for getting the planned
@@ -187,7 +187,7 @@ hardware.
 - `k8s-4-workers`: a runner inside the cluster deploys each build with the official Trino Helm
   chart (`deploy/kubernetes/deploy.sh`), using the catalog files rendered for that version,
   and tears it down afterwards. Data lives in S3 with an Iceberg REST catalog
-  (`BENCHOLAP_STACK=external`). Not exercised yet.
+  (`LDBENCH_STACK=external`). Not exercised yet.
 
 ## Running on Google Colab
 
@@ -196,14 +196,14 @@ runner: twice the cores and three times the memory of a free runner, so SF10 fit
 it in the issue form like any other profile. After approval the GitHub job:
 
 1. builds pull-request and branch targets on the GitHub runner (Colab cannot run docker) and pushes
-   them to the image cache `ghcr.io/<owner>/bencholap-trino`, in a step of its own
-   (`bencholap colab prepare`) that does not have the Colab credential, so code under test never runs
+   them to the image cache `ghcr.io/<owner>/ldbench-trino`, in a step of its own
+   (`ldbench colab prepare`) that does not have the Colab credential, so code under test never runs
    next to it;
 2. allocates a runtime with the official [Colab CLI](https://github.com/googlecolab/google-colab-cli)
    (`colab new --high-mem`), uploads this repository and the request;
 3. runs the request there with the **process runtime**: Colab has no container support (no
    namespaces, bridges or overlay mounts), so the stack, OPA and Trino run as ordinary processes from
-   the same published images, unpacked by `src/bencholap/images.py`. Trino gets the image's JDK,
+   the same published images, unpacked by `src/ldbench/images.py`. Trino gets the image's JDK,
    launcher and configuration; `resources.memory` becomes `-XX:MaxRAM` so the heap is sized as in a
    container of that size;
 4. streams the run log into the job log, downloads the results (and the logs as `colab-logs/`), and
@@ -211,7 +211,7 @@ it in the issue form like any other profile. After approval the GitHub job:
 
 Several requests run at the same time, each on its own runtime. Colab Pro allows three High-RAM
 CPU runtimes at once (measured 2026-11-29); a fourth request waits for one to be released,
-retrying every minute for up to 90 minutes (`BENCHOLAP_COLAB_WAIT_MINUTES`), and stops waiting
+retrying every minute for up to 90 minutes (`LDBENCH_COLAB_WAIT_MINUTES`), and stops waiting
 earlier when less than an hour of the job would be left. Waiting costs no compute units, only a
 GitHub runner.
 
@@ -247,29 +247,29 @@ read them before enabling the profile.
    gh secret set COLAB_ADC_JSON < ~/.config/gcloud/application_default_credentials.json
    ```
 
-3. Make the `bencholap-trino` package public (only needed for pull-request and branch targets).
+3. Make the `ldbench-trino` package public (only needed for pull-request and branch targets).
 
 The credential is a refresh token for that Google account with the `cloud-platform` scope: anyone who
 can change workflows in the repository can use it. Only the benchmark job's Run and release steps
 receive it, and only for Colab profiles. Revoke it with `gcloud auth application-default revoke`.
 
-To try the Colab path from your machine: `BENCHOLAP_COLAB_AUTH=adc uv run bencholap request run
+To try the Colab path from your machine: `LDBENCH_COLAB_AUTH=adc uv run ldbench request run
 request.json -o results` with a `colab-highmem` request (the Colab CLI's own login works too: leave
-`BENCHOLAP_COLAB_AUTH` unset and run `uvx --from google-colab-cli colab sessions` once to sign in).
+`LDBENCH_COLAB_AUTH` unset and run `uvx --from google-colab-cli colab sessions` once to sign in).
 
 ### The process runtime elsewhere
 
-`BENCHOLAP_RUNTIME=process` (or no `docker` on the PATH) runs everything the same way on any Linux
-machine without containers. Processes, pids and logs are under `$BENCHOLAP_HOME/procs/`, unpacked
-images under `$BENCHOLAP_HOME/images/`. `BENCHOLAP_REGISTRY_MIRROR=mirror.gcr.io` reads Docker Hub
+`LDBENCH_RUNTIME=process` (or no `docker` on the PATH) runs everything the same way on any Linux
+machine without containers. Processes, pids and logs are under `$LDBENCH_HOME/procs/`, unpacked
+images under `$LDBENCH_HOME/images/`. `LDBENCH_REGISTRY_MIRROR=mirror.gcr.io` reads Docker Hub
 images through Google's mirror (the Colab driver sets it: Docker Hub limits anonymous pulls per IP).
 
 ## Running locally (optional, for development)
 
 ```bash
 uv sync
-uv run bencholap stack up
-uv run bencholap dataset build -b tpch --sf 1
-uv run bencholap queries -b tpcds -m 'avg\s*\('          # list a selection
-uv run bencholap compare 483 484 -q q01,q06 -n 2         # any targets, any options
+uv run ldbench stack up
+uv run ldbench dataset build -b tpch --sf 1
+uv run ldbench queries -b tpcds -m 'avg\s*\('          # list a selection
+uv run ldbench compare 483 484 -q q01,q06 -n 2         # any targets, any options
 ```

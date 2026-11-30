@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Import the ClickBench workload for Trino from the ClickBench repository (pinned commit).
 
-Writes into src/bencholap/benchmarks/clickbench/:
+Writes into src/ldbench/benchmarks/clickbench/:
   queries/any/qNN.sql   the 43 ClickBench queries in Trino SQL (trino-datalake-partitioned/queries.sql)
   staging.sql           the raw Hive table over the Parquet files (from create.sql)
   load.sql              the SELECT that turns raw rows into the benchmark table (from the hits view)
@@ -19,7 +19,7 @@ import yaml
 
 COMMIT = sys.argv[1] if len(sys.argv) > 1 else "1084693d5b5b90eba868260e70df699d32ebbe3b"
 SRC = "trino-datalake-partitioned"
-OUT = Path(__file__).resolve().parents[1] / "src" / "bencholap" / "benchmarks" / "clickbench"
+OUT = Path(__file__).resolve().parents[1] / "src" / "ldbench" / "benchmarks" / "clickbench"
 
 
 def fetch(path: str) -> str:

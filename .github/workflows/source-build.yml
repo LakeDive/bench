@@ -1,20 +1,20 @@
 name: source-build
 
 # Builds Trino from source with the exact code path benchmark requests use for fork / branch / PR
-# targets (bencholap targets resolve -> _from_source: mvnd, provisio module list, overlay image),
+# targets (ldbench targets resolve -> _from_source: mvnd, provisio module list, overlay image),
 # then starts the image and runs one query. Catches build-tooling breakage before a request hits it.
 
 on:
   pull_request:
     paths:
-      - src/bencholap/engines/trino/**
-      - src/bencholap/util.py
+      - src/ldbench/engines/trino/**
+      - src/ldbench/util.py
       - .github/workflows/source-build.yml
   push:
     branches: [main]
     paths:
-      - src/bencholap/engines/trino/**
-      - src/bencholap/util.py
+      - src/ldbench/engines/trino/**
+      - src/ldbench/util.py
       - .github/workflows/source-build.yml
   schedule:
     - cron: "17 4 * * 1"   # weekly, against Trino master: catches upstream build changes
@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      BENCHOLAP_HOME: ${{ github.workspace }}/.bencholap
+      LDBENCH_HOME: ${{ github.workspace }}/.ldbench
       # Pinned commit (the one that exposed the provisio module list bug); the weekly run uses master.
       PINNED: github:trinodb/trino@d546d85675b9fe322e6d40bb9a1e70ee0549fa43
     steps:
@@ -48,8 +48,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: |
-            .bencholap/cache/trino/m2
-            .bencholap/cache/trino/mvnd
+            .ldbench/cache/trino/m2
+            .ldbench/cache/trino/mvnd
           key: m2-${{ github.run_id }}
           restore-keys: m2-
       - name: Build
@@ -61,7 +61,7 @@ jobs:
           if [ -n "$INPUT_TARGET" ]; then target="$INPUT_TARGET"; elif [ "$EVENT" = schedule ]; then target=github:trinodb/trino@master; fi
           echo "building $target"
           echo "TARGET=$target" >> "$GITHUB_ENV"
-          uv run bencholap targets resolve "$target" | tee resolve.log
+          uv run ldbench targets resolve "$target" | tee resolve.log
           # Maven output shares stdout; the resolved target is the trailing JSON object.
           n=$(tac resolve.log | grep -n -m1 '^{$' | cut -d: -f1)
           tail -n "$n" resolve.log > target.json
@@ -82,6 +82,6 @@ jobs:
         # version-specific Trino config, so it must not degrade to "unknown".
         run: |
           built=$(jq -r .version target.json)
-          again=$(uv run bencholap targets resolve "$TARGET" | jq -r .version)
+          again=$(uv run ldbench targets resolve "$TARGET" | jq -r .version)
           echo "built: $built, resolved again: $again"
           [ "$built" = "$again" ] && [ "$again" != unknown ]

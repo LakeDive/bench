@@ -1,6 +1,6 @@
 # On-prem single-container LakeDive Bench UI (Kubernetes / OpenShift / Docker)
 # Build after running:
-#   uv run bencholap data build --results <results-dir> --out web/bench/public
+#   uv run ldbench data build --results <results-dir> --out web/bench/public
 #   docker build -t lakedive-bench-site web/bench
 #   docker run -p 8080:8080 lakedive-bench-site
 

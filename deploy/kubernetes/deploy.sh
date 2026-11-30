@@ -3,31 +3,31 @@
 # Helm chart (https://trinodb.github.io/charts). Not exercised in CI; adapt the values to
 # your cluster (node sizes, namespace, ingress) before relying on it.
 #
-# bencholap provides:
-#   BENCHOLAP_IMAGE        image to run (push custom builds to a registry the cluster can pull)
-#   BENCHOLAP_VERSION      Trino version
-#   BENCHOLAP_WORKERS      number of workers
-#   BENCHOLAP_CONFIG_DIR   rendered config: catalog/*.properties (version profile + overrides)
-#   BENCHOLAP_LABEL        configuration id (target/variant)
+# ldbench provides:
+#   LDBENCH_IMAGE        image to run (push custom builds to a registry the cluster can pull)
+#   LDBENCH_VERSION      Trino version
+#   LDBENCH_WORKERS      number of workers
+#   LDBENCH_CONFIG_DIR   rendered config: catalog/*.properties (version profile + overrides)
+#   LDBENCH_LABEL        configuration id (target/variant)
 # Settings here: NAMESPACE, RELEASE, WORKER_MEMORY, WORKER_CPUS, HEAP.
 #
-# The values actually deployed are written to $BENCHOLAP_CONFIG_DIR/deployment.yaml, which
-# bencholap stores in the results next to the rendered configuration.
+# The values actually deployed are written to $LDBENCH_CONFIG_DIR/deployment.yaml, which
+# ldbench stores in the results next to the rendered configuration.
 set -euo pipefail
 
-NAMESPACE=${NAMESPACE:-bencholap}
-RELEASE=${RELEASE:-bencholap}
+NAMESPACE=${NAMESPACE:-ldbench}
+RELEASE=${RELEASE:-ldbench}
 WORKER_MEMORY=${WORKER_MEMORY:-64Gi}
 WORKER_CPUS=${WORKER_CPUS:-16}
 HEAP=${HEAP:-48G}
 
-repo=${BENCHOLAP_IMAGE%:*}
-tag=${BENCHOLAP_IMAGE##*:}
-values="$BENCHOLAP_CONFIG_DIR/deployment.yaml"
+repo=${LDBENCH_IMAGE%:*}
+tag=${LDBENCH_IMAGE##*:}
+values="$LDBENCH_CONFIG_DIR/deployment.yaml"
 
 {
   echo "image: {repository: \"$repo\", tag: \"$tag\"}"
-  echo "server: {workers: $BENCHOLAP_WORKERS}"
+  echo "server: {workers: $LDBENCH_WORKERS}"
   echo "coordinator:"
   echo "  jvm: {maxHeapSize: \"$HEAP\"}"
   echo "  resources: {requests: {memory: \"$WORKER_MEMORY\", cpu: \"$WORKER_CPUS\"}, limits: {memory: \"$WORKER_MEMORY\", cpu: \"$WORKER_CPUS\"}}"
@@ -35,7 +35,7 @@ values="$BENCHOLAP_CONFIG_DIR/deployment.yaml"
   echo "  jvm: {maxHeapSize: \"$HEAP\"}"
   echo "  resources: {requests: {memory: \"$WORKER_MEMORY\", cpu: \"$WORKER_CPUS\"}, limits: {memory: \"$WORKER_MEMORY\", cpu: \"$WORKER_CPUS\"}}"
   echo "catalogs:"
-  for f in "$BENCHOLAP_CONFIG_DIR"/catalog/*.properties; do
+  for f in "$LDBENCH_CONFIG_DIR"/catalog/*.properties; do
     echo "  $(basename "$f" .properties): |"
     sed 's/^/    /' "$f"
   done

@@ -1,0 +1,23 @@
+# Example profile for an existing remote/on-prem Trino cluster.
+# Copy this file (e.g. prod-staging.yaml), set `status: available`, fill in your runner label
+# and Trino connection details (keep passwords in CI secrets via password_env), and run
+# `uv run ldbench profiles check` after adding the profile name to your workflow/issue forms.
+name: external-example
+title: Existing remote Trino cluster (template)
+description: >
+  Connects to an already-running Trino cluster (any writable catalog), auto-discovers
+  worker count / version / connector / JMX hardware at runtime, and executes queries strictly
+  one at a time.
+status: planned
+runner: onprem-runner
+cluster:
+  type: external
+  url: https://trino.internal:8443     # or omit and set url_env: TRINO_HOST
+  catalog: iceberg                     # any writable Trino catalog (iceberg, delta, hive, etc.)
+  user: ldbench
+  password_env: TRINO_PASSWORD         # Basic Auth password from GitHub/GitLab CI secret
+  insecure: false                      # set true only for self-signed internal TLS certs
+  no_load: false                       # set true to reuse pre-loaded tables in cluster.schema
+resources: {}
+scale_factors: {tpch: [1, 10, 100], tpcds: [1, 10, 100]}
+max_targets: 1

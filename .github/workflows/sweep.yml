@@ -70,7 +70,7 @@ jobs:
           PRESET: ${{ inputs.preset }}
           LAYOUTS: ${{ inputs.layouts }}
           PUBLISH: ${{ inputs.publish }}
-        run: uv run bencholap request sweep --every "$EVERY" ${FROM:+--from "$FROM"} --to "$TO" ${INCLUDE:+--include "$INCLUDE"} -b "$BENCH" --sf "$SF" --profile "$PROFILE" --preset "$PRESET" --layouts "$LAYOUTS" $([ "$PUBLISH" = "true" ] && echo --publish)
+        run: uv run ldbench request sweep --every "$EVERY" ${FROM:+--from "$FROM"} --to "$TO" ${INCLUDE:+--include "$INCLUDE"} -b "$BENCH" --sf "$SF" --profile "$PROFILE" --preset "$PRESET" --layouts "$LAYOUTS" $([ "$PUBLISH" = "true" ] && echo --publish)
   run:
     needs: plan
     uses: ./.github/workflows/benchmark.yml

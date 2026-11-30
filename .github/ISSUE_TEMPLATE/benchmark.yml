@@ -10,7 +10,7 @@ body:
         1. **Fill in the form** and submit. A bot checks the request and comments exactly what will run (or what to fix).
         2. **A maintainer approves** it by adding the `benchmark: approved` label.
         3. **It runs on GitHub.** The bot links the workflow run, then posts the results here with a link to the
-           interactive report on the [results site](https://shohamyamin.github.io/bencholap/), and closes the issue.
+           interactive report on the [results site](https://bench.lakedive.org/), and closes the issue.
 
         ### What can I compare?
         | target | example |
@@ -76,7 +76,7 @@ body:
         ClickBench: unpartitioned, small-row-groups, sorted, date-partitioned, bloom-filters.
         Hierarchy and logistics: unpartitioned.
         Only "unpartitioned" (and TPC-DS date-partitioned) follow published setups; the others are
-        bencholap layouts for testing partition, min/max and bloom-filter pruning.
+        ldbench layouts for testing partition, min/max and bloom-filter pruning.
       multiple: true
       options:
         - unpartitioned
@@ -107,7 +107,7 @@ body:
         gh-distributed = same runner, coordinator + 2 workers (distributed plans, not scaling).
         colab-highmem = Google Colab High-RAM CPU runtime (8 vCPU, 50 GB) paid with the maintainer's
         Colab compute units; started for the run and released afterwards.
-        Need another setup? Propose a profile in src/bencholap/profiles/clusters with a pull request.
+        Need another setup? Propose a profile in src/ldbench/profiles/clusters with a pull request.
       options:
         - colab-highmem
         - gh-distributed
@@ -133,7 +133,7 @@ body:
       description: >
         all, quick (a small subset with one query per main execution pattern, for fast feedback while
         developing a feature; see docs/benchmarks.md), query tags such as tag:window,tag:point-lookup (the kind of
-        work a query does; `bencholap tags` lists them), or a comma separated list such as q01,q06,q17
+        work a query does; `ldbench tags` lists them), or a comma separated list such as q01,q06,q17
       value: all
   - type: input
     id: match
@@ -144,7 +144,7 @@ body:
     id: variants
     attributes:
       label: Settings variants
-      description: Run every target with a reviewed set of settings (src/bencholap/profiles/variants).
+      description: Run every target with a reviewed set of settings (src/ldbench/profiles/variants).
       options:
         - defaults (no variants)
         - access-control
@@ -156,7 +156,7 @@ body:
     attributes:
       label: Access control
       description: >
-        Run Trino with Open Policy Agent access control (src/bencholap/profiles/access): `opa` sends one request
+        Run Trino with Open Policy Agent access control (src/ldbench/profiles/access): `opa` sends one request
         per check, `opa-batched` uses the batch endpoints. Queries that need it (row filters, column masks) only run
         with it; all other queries run in both modes.
       options:

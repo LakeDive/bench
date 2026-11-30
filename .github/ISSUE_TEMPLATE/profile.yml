@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Requests can only use reviewed **cluster profiles** (`src/bencholap/profiles/clusters/`) and
-        **settings variants** (`src/bencholap/profiles/variants/`). Describe what you need here, or open a pull
+        Requests can only use reviewed **cluster profiles** (`src/ldbench/profiles/clusters/`) and
+        **settings variants** (`src/ldbench/profiles/variants/`). Describe what you need here, or open a pull
         request with the new file directly; maintainers review both.
   - type: dropdown
     id: kind
@@ -33,7 +33,7 @@ body:
       render: yaml
       placeholder: |
         name: large-vm
-        runner: bencholap-large-vm
+        runner: ldbench-large-vm
         cluster: {type: docker, workers: 0}
         resources: {memory: 100g}
         scale_factors: [1, 10, 100]
