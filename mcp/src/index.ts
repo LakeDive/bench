@@ -7,12 +7,34 @@
  */
 
 export interface Env {
-  GITHUB_REPO: string;
+  /** "github" (default) or "gitlab" (for on-prem / self-hosted GitLab). */
+  PROVIDER?: string;
+  GITHUB_REPO?: string;
+  GITLAB_URL?: string;
+  GITLAB_PROJECT?: string;
   BENCH_SITE_URL: string;
-  GITHUB_CLIENT_ID: string;
-  GITHUB_CLIENT_SECRET: string;
+  OAUTH_CLIENT_ID?: string;
+  OAUTH_CLIENT_SECRET?: string;
+  GITHUB_CLIENT_ID?: string;
+  GITHUB_CLIENT_SECRET?: string;
   /** 32+ char random secret used to encrypt/sign stateless OAuth codes and bearer tokens. */
   TOKEN_SECRET: string;
+}
+
+function providerConfig(env: Env) {
+  const isGitLab = (env.PROVIDER || "github").toLowerCase() === "gitlab";
+  const gitlabBase = (env.GITLAB_URL || "https://gitlab.com").replace(/\/+$/, "");
+  return {
+    isGitLab,
+    clientId: env.OAUTH_CLIENT_ID || env.GITHUB_CLIENT_ID || "",
+    clientSecret: env.OAUTH_CLIENT_SECRET || env.GITHUB_CLIENT_SECRET || "",
+    authorizeUrl: isGitLab ? `${gitlabBase}/oauth/authorize` : "https://github.com/login/oauth/authorize",
+    tokenUrl: isGitLab ? `${gitlabBase}/oauth/token` : "https://github.com/login/oauth/access_token",
+    scope: isGitLab ? "api read_user" : "public_repo read:user",
+    gitlabBase,
+    gitlabProject: env.GITLAB_PROJECT || "",
+    githubRepo: env.GITHUB_REPO || "LakeDive/bench",
+  };
 }
 
 const BENCHMARKS = ["tpch", "tpcds", "clickbench", "hierarchy", "logistics"] as const;
@@ -249,11 +271,39 @@ async function handleToolCall(
 
   if (name === "open_benchmark_issue") {
     if (!githubToken) {
-      return { isError: true, content: [{ type: "text", text: "GitHub SSO authentication is required to open benchmark issues." }] };
+      return { isError: true, content: [{ type: "text", text: "SSO authentication (GitHub/GitLab) is required to open benchmark issues." }] };
     }
+    const cfg = providerConfig(env);
     const title = String(args.title || `Benchmark: ${args.change} vs ${args.baseline} (${args.benchmark || "tpch"})`).slice(0, 150);
     const body = renderIssueBody(args);
-    const ghRes = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/issues`, {
+
+    if (cfg.isGitLab) {
+      const glRes = await fetch(`${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${githubToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ title, description: body, labels: "benchmark" }),
+      });
+      const glData = (await glRes.json()) as Record<string, unknown>;
+      if (!glRes.ok) {
+        return { isError: true, content: [{ type: "text", text: `GitLab API error (${glRes.status}): ${JSON.stringify(glData)}` }] };
+      }
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            issue_number: glData.iid,
+            url: glData.web_url,
+            title: glData.title,
+            note: "Issue opened under your GitLab account. A maintainer can approve and run it.",
+          }, null, 2),
+        }],
+      };
+    }
+
+    const ghRes = await fetch(`https://api.github.com/repos/${cfg.githubRepo}/issues`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${githubToken}`,
@@ -274,7 +324,6 @@ async function handleToolCall(
           issue_number: ghData.number,
           url: ghData.html_url,
           title: ghData.title,
-          publish: args.publish === true,
           note: "Issue opened under your GitHub account. The LakeDive bot will validate it in a few seconds.",
         }, null, 2),
       }],
@@ -324,8 +373,9 @@ export default {
       }, 201);
     }
 
-    // 3. OAuth Authorize -> GitHub SSO
+    // 3. OAuth Authorize -> GitHub or GitLab SSO
     if (url.pathname === "/authorize" && request.method === "GET") {
+      const cfg = providerConfig(env);
       const redirectUri = url.searchParams.get("redirect_uri") || "";
       const clientState = url.searchParams.get("state") || "";
       const codeChallenge = url.searchParams.get("code_challenge") || "";
@@ -334,33 +384,36 @@ export default {
         { redirect_uri: redirectUri, client_state: clientState, code_challenge: codeChallenge, exp: Date.now() + 10 * 60_000 },
         env.TOKEN_SECRET,
       );
-      const ghAuth = new URL("https://github.com/login/oauth/authorize");
-      ghAuth.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
-      ghAuth.searchParams.set("redirect_uri", `${origin}/callback`);
-      ghAuth.searchParams.set("scope", "public_repo read:user");
-      ghAuth.searchParams.set("state", state);
-      return Response.redirect(ghAuth.toString(), 302);
+      const authUrl = new URL(cfg.authorizeUrl);
+      authUrl.searchParams.set("client_id", cfg.clientId);
+      authUrl.searchParams.set("redirect_uri", `${origin}/callback`);
+      authUrl.searchParams.set("scope", cfg.scope);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("state", state);
+      return Response.redirect(authUrl.toString(), 302);
     }
 
-    // 4. GitHub OAuth Callback -> mint encrypted authorization code
+    // 4. OAuth Callback -> mint encrypted authorization code
     if (url.pathname === "/callback" && request.method === "GET") {
-      const ghCode = url.searchParams.get("code") || "";
+      const cfg = providerConfig(env);
+      const providerCode = url.searchParams.get("code") || "";
       const stateRaw = url.searchParams.get("state") || "";
       const state = await unseal<{ redirect_uri: string; client_state: string; code_challenge: string }>(stateRaw, env.TOKEN_SECRET);
-      if (!ghCode || !state) return json({ error: "invalid_request", error_description: "invalid or expired state" }, 400);
+      if (!providerCode || !state) return json({ error: "invalid_request", error_description: "invalid or expired state" }, 400);
 
-      const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
+      const tokenRes = await fetch(cfg.tokenUrl, {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json" },
         body: JSON.stringify({
-          client_id: env.GITHUB_CLIENT_ID,
-          client_secret: env.GITHUB_CLIENT_SECRET,
-          code: ghCode,
+          client_id: cfg.clientId,
+          client_secret: cfg.clientSecret,
+          code: providerCode,
+          grant_type: "authorization_code",
           redirect_uri: `${origin}/callback`,
         }),
       });
       const tokenData = (await tokenRes.json()) as { access_token?: string; error?: string };
-      if (!tokenData.access_token) return json({ error: "access_denied", error_description: tokenData.error || "GitHub OAuth failed" }, 401);
+      if (!tokenData.access_token) return json({ error: "access_denied", error_description: tokenData.error || "OAuth failed" }, 401);
 
       const authCode = await seal(
         { gh_token: tokenData.access_token, code_challenge: state.code_challenge, exp: Date.now() + 5 * 60_000 },

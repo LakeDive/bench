@@ -6,11 +6,11 @@ import { SealLogo } from './SealLogo';
 const REPO = 'LakeDive/bench';
 
 const NAV = [
-  { to: '/', label: 'Official Releases', icon: BarChart3, end: true },
-  { to: '/community', label: 'Community PRs', icon: GitPullRequest },
-  { to: '/compare', label: 'Side-by-Side', icon: Columns2 },
-  { to: '/runs', label: 'All Runs', icon: List },
-  { to: '/explore', label: 'Explore Queries', icon: Search },
+  { to: '/', label: 'Releases', icon: BarChart3, end: true },
+  { to: '/community', label: 'Community', icon: GitPullRequest },
+  { to: '/compare', label: 'Compare', icon: Columns2 },
+  { to: '/runs', label: 'Runs', icon: List },
+  { to: '/explore', label: 'Explore', icon: Search },
   { to: '/docs', label: 'Docs', icon: BookOpen },
 ];
 
@@ -34,21 +34,21 @@ export function Layout({ children }: { children: ReactNode }) {
               </div>
             </Link>
 
-            <nav className="hidden md:flex items-center gap-1">
+            <nav className="hidden md:flex items-center gap-1 shrink-0">
               {NAV.map(({ to, label, icon: Icon, end }) => (
                 <NavLink
                   key={to}
                   to={to}
                   end={end}
                   className={({ isActive }) =>
-                    `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition ${
+                    `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap shrink-0 transition ${
                       isActive
                         ? 'bg-sky-500/20 text-sky-200 border border-sky-400/25'
                         : 'text-slate-300 hover:text-white hover:bg-white/5'
                     }`
                   }
                 >
-                  <Icon className="w-4 h-4 opacity-80" />
+                  <Icon className="w-4 h-4 opacity-80 shrink-0" />
                   {label}
                 </NavLink>
               ))}

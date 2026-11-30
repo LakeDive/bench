@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { BookOpen, Cloud, ShieldCheck, Terminal, GitBranch, Layers, ArrowRight } from 'lucide-react';
+import { BookOpen, Cloud, ShieldCheck, Terminal, GitBranch, Layers, ArrowRight, Bot } from 'lucide-react';
 
 export function DocsPage() {
-  const [tab, setTab] = useState<'hosted' | 'onprem'>('hosted');
+  const [tab, setTab] = useState<'hosted' | 'mcp' | 'onprem'>('hosted');
 
   return (
     <div className="space-y-8 max-w-5xl">
@@ -13,23 +13,31 @@ export function DocsPage() {
             Documentation
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Everything you need to benchmark on <code className="text-sky-300">bench.lakedive.org</code> or deploy
-            LakeDive Bench inside an on-prem / air-gapped network.
+            Everything you need to benchmark on <code className="text-sky-300">bench.lakedive.org</code>, connect AI
+            agents via MCP, or deploy LakeDive Bench inside an on-prem / air-gapped network.
           </p>
         </div>
 
-        <div className="inline-flex rounded-xl bg-slate-900 border border-slate-800 p-1 shrink-0">
+        <div className="inline-flex flex-wrap rounded-xl bg-slate-900 border border-slate-800 p-1 shrink-0 gap-1">
           <button
             onClick={() => setTab('hosted')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition ${
               tab === 'hosted' ? 'bg-sky-500 text-slate-950' : 'text-slate-300 hover:text-white'
             }`}
           >
-            <Cloud className="w-3.5 h-3.5" /> Hosted (bench.lakedive.org)
+            <Cloud className="w-3.5 h-3.5" /> Hosted
+          </button>
+          <button
+            onClick={() => setTab('mcp')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition ${
+              tab === 'mcp' ? 'bg-violet-400 text-slate-950' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Bot className="w-3.5 h-3.5" /> AI Agents (MCP)
           </button>
           <button
             onClick={() => setTab('onprem')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition ${
               tab === 'onprem' ? 'bg-teal-400 text-slate-950' : 'text-slate-300 hover:text-white'
             }`}
           >
@@ -116,6 +124,88 @@ uv sync
 uv run bencholap stack up                              # SeaweedFS (S3) + Iceberg REST catalog
 uv run bencholap dataset build -b tpch --sf 1          # generate + load once
 uv run bencholap compare 483 484 -b tpch -q quick -n 3 # compare two releases locally`}</pre>
+          </section>
+        </div>
+      ) : tab === 'mcp' ? (
+        <div className="space-y-6">
+          <section className="rounded-2xl border border-violet-500/25 bg-slate-900/75 p-5 space-y-3">
+            <h2 className="text-base font-bold text-white flex items-center gap-2">
+              <Bot className="w-4 h-4 text-violet-300" /> LakeDive MCP Server (GitHub &amp; GitLab SSO)
+            </h2>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Connect your AI coding agent to <code className="text-violet-300">https://mcp.lakedive.org/mcp</code> (or
+              your own on-prem MCP container for GitLab). It uses standard <b>OAuth 2.0 + PKCE</b> so you sign in with
+              your own GitHub/GitLab account — every benchmark issue opened by your agent is authored under your real
+              identity, and publishing to the site stays maintainer-only.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs pt-1">
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3">
+                <div className="font-mono font-bold text-sky-300">list_published_runs</div>
+                <div className="text-slate-400 mt-1">Query verified runs by benchmark &amp; profile.</div>
+              </div>
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3">
+                <div className="font-mono font-bold text-sky-300">get_run_summary</div>
+                <div className="text-slate-400 mt-1">Inspect config totals &amp; report links for any run.</div>
+              </div>
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3">
+                <div className="font-mono font-bold text-violet-300">open_benchmark_issue</div>
+                <div className="text-slate-400 mt-1">Open a validated benchmark request via GitHub/GitLab SSO.</div>
+              </div>
+            </div>
+          </section>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2.5">
+              <h3 className="text-sm font-bold text-white">Claude Code</h3>
+              <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`claude mcp add --transport http lakedive \\
+  https://mcp.lakedive.org/mcp`}</pre>
+            </section>
+
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2.5">
+              <h3 className="text-sm font-bold text-white">VS Code / GitHub Copilot (<code className="text-sky-300">.vscode/mcp.json</code>)</h3>
+              <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`{
+  "servers": {
+    "lakedive": {
+      "type": "http",
+      "url": "https://mcp.lakedive.org/mcp"
+    }
+  }
+}`}</pre>
+            </section>
+
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2.5">
+              <h3 className="text-sm font-bold text-white">Cursor (<code className="text-sky-300">.cursor/mcp.json</code>)</h3>
+              <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`{
+  "mcpServers": {
+    "lakedive": {
+      "url": "https://mcp.lakedive.org/mcp"
+    }
+  }
+}`}</pre>
+            </section>
+
+            <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2.5">
+              <h3 className="text-sm font-bold text-white">OpenAI Codex CLI (<code className="text-sky-300">~/.codex/config.toml</code>)</h3>
+              <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`[mcp_servers.lakedive]
+url = "https://mcp.lakedive.org/mcp"`}</pre>
+            </section>
+          </div>
+
+          <section className="rounded-2xl border border-teal-500/25 bg-slate-900/70 p-5 space-y-3">
+            <h2 className="text-base font-bold text-white">Running the MCP Server On-Prem with GitLab SSO</h2>
+            <p className="text-xs text-slate-400">
+              The same MCP server runs inside your private network on Node 22 / Docker (`mcp/Dockerfile`) with{' '}
+              <code>PROVIDER=gitlab</code>, authenticating users against your internal GitLab OAuth Application and
+              opening issues directly in your internal GitLab project.
+            </p>
+            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`docker build -t registry.internal/lakedive/mcp:latest mcp/
+docker run -p 8787:8787 \\
+  -e PROVIDER=gitlab \\
+  -e GITLAB_URL=https://gitlab.internal \\
+  -e GITLAB_PROJECT=data/lakedive-bench \\
+  -e BENCH_SITE_URL=https://bench.internal.company.com \\
+  -e OAUTH_CLIENT_ID=... -e OAUTH_CLIENT_SECRET=... -e TOKEN_SECRET=... \\
+  registry.internal/lakedive/mcp:latest`}</pre>
           </section>
         </div>
       ) : (
