@@ -1,9 +1,12 @@
 /**
- * LakeDive MCP Server (Cloudflare Worker) with GitHub OAuth (SSO).
+ * LakeDive MCP Server (Cloudflare Worker + Node 22 on-prem) with GitHub & GitLab SSO.
  *
- * Lets AI coding agents authenticate as the real GitHub user via OAuth 2.0 + PKCE,
- * browse verified published runs on bench.lakedive.org, and open validated
- * benchmark request issues on LakeDive/bench under the user's own GitHub identity.
+ * Gives AI coding agents full end-to-end access to LakeDive Bench:
+ *  - Understand every benchmark, Iceberg layout, SQL tag, and query (with canonical SQL & release history)
+ *  - Search & filter published runs, community PRs, and query performance changes
+ *  - Compare any two configurations, inspect lazy Trino EXPLAIN plan diffs & async-profiler summaries
+ *  - View the authenticated user's OWN unpublished benchmark requests & results (strictly user-scoped)
+ *  - Open validated benchmark request issues under the user's own GitHub / GitLab identity
  */
 
 export interface Env {
@@ -34,6 +37,7 @@ function providerConfig(env: Env) {
     gitlabBase,
     gitlabProject: env.GITLAB_PROJECT || "",
     githubRepo: env.GITHUB_REPO || "LakeDive/bench",
+    siteUrl: (env.BENCH_SITE_URL || "https://bench.lakedive.org").replace(/\/+$/, ""),
   };
 }
 
@@ -42,6 +46,12 @@ const PROFILES = ["gh-standard", "gh-distributed", "colab-highmem"] as const;
 const PRESETS = ["quick", "standard", "thorough"] as const;
 const VARIANTS = ["defaults", "access-control", "dynamic-filtering", "large-dynamic-filters"] as const;
 const ACCESS_CONTROLS = ["defaults", "opa", "opa-batched"] as const;
+
+const AUTH_REQUIRED_TOOLS = new Set([
+  "open_benchmark_issue",
+  "list_my_benchmark_requests",
+  "get_my_benchmark_request",
+]);
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -111,36 +121,449 @@ async function sha256B64u(input: string): Promise<string> {
   return b64uEncode(new Uint8Array(digest));
 }
 
-// --- MCP Tools ---
+// --- Helper types & utilities ---
+
+interface MetaPayload {
+  tags?: Record<string, string>;
+  benchmarks?: Record<
+    string,
+    {
+      title: string;
+      short?: string;
+      intro?: string;
+      validation?: string;
+      disclaimer?: string;
+      spec?: string | null;
+      tables?: string[];
+      scale_factors?: Array<number | string>;
+      layouts?: string[];
+      layout_details?: Record<string, { description: string; validated: boolean; basis: string }>;
+      subsets?: string[];
+      subset_details?: Record<string, { description: string; queries: string[] }>;
+      queries?: Record<string, { tags: string[]; about?: string }>;
+    }
+  >;
+  profiles?: Record<string, { description: string; scale_factors: Record<string, Array<number | string>> }>;
+  presets?: Record<string, { description: string; warmup?: number; repetitions?: number; rounds?: number }>;
+}
+
+interface RunSummaryItem {
+  run_id: string;
+  name: string;
+  description?: string | null;
+  started_at?: string;
+  kind?: string;
+  profile?: string | null;
+  benchmark?: string;
+  benchmark_id?: string;
+  scale_factor?: string | number;
+  layout?: string;
+  machine?: string;
+  fingerprint?: string;
+  queries?: number;
+  baseline?: string | null;
+  configs?: Array<{
+    id: string;
+    version?: string | null;
+    spec?: string | null;
+    layout?: string | null;
+    variant?: string | null;
+    total_ms?: number | null;
+    cpu_ms?: number | null;
+    peak_memory_bytes?: number | null;
+    physical_input_bytes?: number | null;
+    geomean?: number | null;
+    failed?: number;
+  }>;
+  geomean?: number | null;
+  cpu_ratio?: number | null;
+  input_ratio?: number | null;
+  mem_ratio?: number | null;
+  improvements?: number;
+  regressions?: number;
+  plan_changes?: number;
+  failed?: number;
+  verified?: boolean;
+  pr?: {
+    pull_request?: string | null;
+    pr_url?: string | null;
+    pr_title?: string | null;
+    pr_state?: string | null;
+    pr_author?: string | null;
+    ci_status?: string;
+    branch?: string | null;
+  } | null;
+  issue?: number | null;
+  requested_by?: string | null;
+  has_pr?: boolean;
+  ci_passed?: boolean;
+  interesting?: boolean;
+  rank_score?: number;
+}
+
+interface RawQueryEntry {
+  config_id: string;
+  query: string;
+  status: string;
+  validation?: string | { status?: string; detail?: string } | null;
+  plan_hash?: string | null;
+  has_plan?: boolean;
+  sql?: string | null;
+  error?: string | null;
+  summary?: Record<string, { median?: number | null; min?: number | null; max?: number | null; cv?: number | null; n?: number | null }>;
+}
+
+interface RawResult {
+  run_id: string;
+  name: string;
+  started_at?: string;
+  duration_seconds?: number | null;
+  settings?: { repetitions?: number; warmup?: number; rounds?: number } | null;
+  benchmark?: { name: string; title: string; scale_factor: string | number; layout: string };
+  machine?: { display: string; fingerprint: string; profile?: string | null };
+  dataset?: Record<string, unknown> | null;
+  datasets?: Record<string, unknown> | null;
+  configurations?: Array<{
+    id: string;
+    version?: string | null;
+    target_spec?: string | null;
+    layout?: string | null;
+    variant?: string | null;
+    start_error?: string | null;
+  }>;
+  config_diff?: Array<{ key: string; values: Record<string, string | null> }>;
+  has_profile?: boolean;
+  run_config?: Record<string, unknown>;
+  queries?: RawQueryEntry[];
+}
+
+function safeSegment(s: unknown): string {
+  return String(s || "").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+|\.+$/g, "");
+}
+
+function ok(data: unknown) {
+  return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
+}
+
+function err(message: string) {
+  return { isError: true, content: [{ type: "text" as const, text: message }] };
+}
+
+async function fetchSiteJson<T>(siteUrl: string, path: string): Promise<{ data?: T; status: number }> {
+  const res = await fetch(`${siteUrl}${path}`);
+  if (!res.ok) return { status: res.status };
+  return { data: (await res.json()) as T, status: res.status };
+}
+
+const METRIC_KEYS: Record<string, string[]> = {
+  wall: ["wall_ms"],
+  cpu: ["total_cpu_ms"],
+  input: ["physical_input_bytes"],
+  mem: ["peak_total_memory_reservation_bytes", "peak_user_memory_reservation_bytes", "peak_memory_bytes"],
+};
+
+function isPeakMetric(m: string): boolean {
+  return m === "mem" || m === "peak_user_memory_reservation_bytes" || m === "peak_total_memory_reservation_bytes";
+}
+
+function metricMedian(q: RawQueryEntry | undefined, metric: string): number | null {
+  if (!q?.summary) return null;
+  const keys = METRIC_KEYS[metric] || [metric];
+  for (const k of keys) {
+    const v = q.summary[k]?.median;
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+  }
+  return null;
+}
+
+function validationStatusOf(q: RawQueryEntry | undefined): string | null {
+  const v = q?.validation;
+  if (!v) return null;
+  if (typeof v === "string") return v;
+  return typeof v.status === "string" ? v.status : null;
+}
+
+function isQueryProblem(q: RawQueryEntry | undefined): boolean {
+  if (!q) return true;
+  return q.status !== "ok" || validationStatusOf(q) === "mismatch";
+}
+
+function geomean(ratios: number[]): number | null {
+  const xs = ratios.filter((r) => Number.isFinite(r) && r > 0);
+  if (!xs.length) return null;
+  return Math.exp(xs.reduce((s, r) => s + Math.log(r), 0) / xs.length);
+}
+
+function pctChange(ratio: number | null): string | null {
+  if (ratio == null || !Number.isFinite(ratio)) return null;
+  const p = (ratio - 1) * 100;
+  return `${p > 0 ? "+" : ""}${p.toFixed(1)}%`;
+}
+
+function compactPlanDiff(a: string, b: string, maxLines = 120): string[] {
+  const la = a.split("\n");
+  const lb = b.split("\n");
+  const setA = new Set(la);
+  const setB = new Set(lb);
+  const out: string[] = [];
+  for (const line of la) {
+    if (!setB.has(line)) out.push(`- ${line}`);
+  }
+  for (const line of lb) {
+    if (!setA.has(line)) out.push(`+ ${line}`);
+  }
+  if (out.length > maxLines) {
+    const extra = out.length - maxLines;
+    out.length = maxLines;
+    out.push(`... (${extra} more differing lines truncated)`);
+  }
+  return out;
+}
+
+async function getAuthenticatedUser(
+  cfg: ReturnType<typeof providerConfig>,
+  token: string,
+): Promise<{ login: string; name?: string } | { error: string }> {
+  if (cfg.isGitLab) {
+    const res = await fetch(`${cfg.gitlabBase}/api/v4/user`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return { error: `GitLab auth error (${res.status})` };
+    const u = (await res.json()) as { username?: string; name?: string };
+    if (!u.username) return { error: "Could not determine GitLab username" };
+    return { login: u.username, name: u.name };
+  }
+  const res = await fetch("https://api.github.com/user", {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "lakedive-mcp/0.2",
+    },
+  });
+  if (!res.ok) return { error: `GitHub auth error (${res.status})` };
+  const u = (await res.json()) as { login?: string; name?: string };
+  if (!u.login) return { error: "Could not determine GitHub login" };
+  return { login: u.login, name: u.name };
+}
+
+function deriveIssueStatus(labels: string[], state: string): string {
+  const set = new Set(labels.map((l) => l.toLowerCase()));
+  if (set.has("benchmark: failed")) return "failed";
+  if (set.has("benchmark: running")) return "running";
+  if (set.has("benchmark: done")) return set.has("benchmark: publish") ? "done_published" : "done_unpublished";
+  if (set.has("benchmark: invalid")) return "invalid";
+  if (set.has("benchmark: approved")) return "approved_queued";
+  return state === "closed" ? "closed" : "pending_approval";
+}
+
+// --- MCP Tools (14 tools) ---
 
 const TOOLS = [
+  // 1. Discovery & Catalog
   {
-    name: "list_published_runs",
-    description: "List published LakeDive benchmark runs from bench.lakedive.org (optionally filtered by benchmark, profile, or verified-only).",
+    name: "list_benchmarks",
+    description:
+      "List all available LakeDive benchmarks (tpch, tpcds, clickbench, hierarchy, logistics) with plain-English explanations of what each models, tables, scale factors, Iceberg layouts, validation policy, published run counts, and the full catalog of 24 SQL tags with meanings.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "get_benchmark_details",
+    description:
+      "Get full details for one benchmark: what it tests, tables, Iceberg layout descriptions, named subsets (e.g. quick), recent published runs, and its queries with plain-English explanations and SQL tags (optionally filtered by tag, subset, or keyword).",
+    inputSchema: {
+      type: "object",
+      required: ["benchmark"],
+      properties: {
+        benchmark: { type: "string", enum: [...BENCHMARKS], description: "Benchmark ID." },
+        tag: { type: "string", description: "Optional SQL tag filter (e.g. window, many-joins, recursive)." },
+        subset: { type: "string", description: "Optional named subset (e.g. quick)." },
+        search: { type: "string", description: "Optional keyword filter across query ID, description, and tags." },
+        include_sql: { type: "boolean", default: false, description: "Include canonical SQL for matching queries (capped at 20)." },
+      },
+    },
+  },
+  {
+    name: "get_query_details",
+    description:
+      "Inspect a single benchmark query in depth: plain-English explanation of what it examines, SQL tags with meanings, canonical Trino SQL, performance history across official Trino releases (with plan-change markers), and published runs for this benchmark.",
+    inputSchema: {
+      type: "object",
+      required: ["benchmark", "query"],
+      properties: {
+        benchmark: { type: "string", enum: [...BENCHMARKS], description: "Benchmark ID." },
+        query: { type: "string", description: "Query ID (e.g. q01, q00, i03, j05_exists)." },
+      },
+    },
+  },
+  {
+    name: "search_queries_catalog",
+    description:
+      "Search across all 218 queries in all benchmarks by SQL tag, keyword in description/ID, or SQL text (e.g. find queries using window functions, ROLLUP, UNNEST, or a specific table) to select the best target queries for testing a Trino PR.",
     inputSchema: {
       type: "object",
       properties: {
-        benchmark: { type: "string", enum: [...BENCHMARKS], description: "Filter by benchmark id." },
-        profile: { type: "string", enum: [...PROFILES], description: "Filter by cluster profile." },
+        benchmark: { type: "string", enum: [...BENCHMARKS], description: "Optional benchmark filter." },
+        tag: { type: "string", description: "Optional SQL tag (e.g. window, many-joins, cte-reuse, recursive, point-lookup)." },
+        search: { type: "string", description: "Keyword to search in query ID, description, tags (and SQL if search_sql is true)." },
+        search_sql: { type: "boolean", default: false, description: "Also search inside canonical SQL text." },
+        include_sql: { type: "boolean", default: false, description: "Include canonical SQL in each returned match." },
+        limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
+      },
+    },
+  },
+
+  // 2. Published Runs, Community PRs & Analytics
+  {
+    name: "list_published_runs",
+    description:
+      "List and filter published LakeDive benchmark runs from bench.lakedive.org by benchmark, profile, layout, kind, author/requester, PR #, free-text search, or verified status.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        benchmark: { type: "string", enum: [...BENCHMARKS], description: "Filter by benchmark ID." },
+        profile: { type: "string", description: "Filter by cluster profile (e.g. gh-standard, colab-highmem)." },
+        layout: { type: "string", description: "Filter by table layout (e.g. unpartitioned, date-partitioned)." },
+        kind: { type: "string", description: "Filter by run kind (sweep, pr, release, manual)." },
+        author: { type: "string", description: "Filter by PR author or requested_by username (substring, case-insensitive)." },
+        pr: { type: "string", description: "Filter by PR number or ref (e.g. '24123' or 'trinodb/trino#24123')." },
+        search: { type: "string", description: "Free-text search across run name, description, configs, and PR title." },
         verified_only: { type: "boolean", default: true, description: "Only return 100% verified runs." },
+        sort_by: { type: "string", enum: ["started_at", "geomean", "improvements", "regressions"], default: "started_at" },
+        limit: { type: "integer", minimum: 1, maximum: 50, default: 15 },
+      },
+    },
+  },
+  {
+    name: "list_community_prs",
+    description:
+      "List ranked community PR and branch performance benchmarks from bench.lakedive.org to see what Trino optimizations were previously tested and their wall/CPU/I/O impact.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        benchmark: { type: "string", enum: [...BENCHMARKS] },
+        author: { type: "string", description: "Filter by PR author or requester." },
+        only_pr: { type: "boolean", default: false },
+        only_ci_passed: { type: "boolean", default: false },
+        only_verified: { type: "boolean", default: true },
+        only_notable: { type: "boolean", default: false, description: "Only PRs with notable speedups/regressions or plan diffs." },
+        search: { type: "string", description: "Search PR #, title, branch, or description." },
         limit: { type: "integer", minimum: 1, maximum: 50, default: 15 },
       },
     },
   },
   {
     name: "get_run_summary",
-    description: "Fetch detailed configuration totals and per-query deltas for a published LakeDive run ID.",
+    description:
+      "Get detailed results for a published run: configuration totals (wall, CPU, input bytes, peak memory), geomean deltas, plan changes, config_diff (differing Trino settings), dataset layout, commit manifest, and optionally per-query results and actual executed SQL.",
     inputSchema: {
       type: "object",
       required: ["run_id"],
       properties: {
         run_id: { type: "string", description: "Run ID from list_published_runs." },
+        baseline: { type: "string", description: "Optional baseline configuration ID (defaults to first config)." },
+        include_queries: { type: "boolean", default: false, description: "Include per-query metrics, ratios, and status." },
+        query: { type: "string", description: "Optional single query ID (or comma-separated list) to inspect in detail with executed SQL." },
+        only_changed: { type: "boolean", default: false, description: "When include_queries is true, only return queries with >=5% change, plan change, or error." },
+      },
+    },
+  },
+  {
+    name: "compare_configs",
+    description:
+      "Compare any two configurations (from the same run or two different runs) on wall, CPU, input bytes, peak memory, or any Trino metric (e.g. planning_ms, scan_data_files, opa_requests). Returns geomean, totals/peaks, per-SQL-tag impact breakdown, top improvements, top regressions, plan diffs, and a shareable compare URL.",
+    inputSchema: {
+      type: "object",
+      required: ["run_a", "config_a", "run_b", "config_b"],
+      properties: {
+        run_a: { type: "string", description: "Baseline run ID." },
+        config_a: { type: "string", description: "Baseline configuration ID in run_a." },
+        run_b: { type: "string", description: "Target run ID (can be same as run_a)." },
+        config_b: { type: "string", description: "Target configuration ID in run_b." },
+        metric: { type: "string", default: "wall", description: "Metric key: wall, cpu, input, mem, or any Trino summary key (e.g. planning_ms, scan_data_files)." },
+        tag: { type: "string", description: "Optional SQL tag filter." },
+        only_changed: { type: "boolean", default: false, description: "Only include queries with >=5% change, plan diff, or failure." },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 30 },
+      },
+    },
+  },
+  {
+    name: "get_query_plan_diff",
+    description:
+      "Fetch the actual Trino EXPLAIN query plan(s) for a specific query from one or two published runs and return a line diff showing exactly how the plan changed (join order, broadcast vs partitioned, dynamic filters, pushdowns).",
+    inputSchema: {
+      type: "object",
+      required: ["run_a", "config_a", "query"],
+      properties: {
+        run_a: { type: "string", description: "Run ID for side A." },
+        config_a: { type: "string", description: "Configuration ID for side A." },
+        run_b: { type: "string", description: "Optional Run ID for side B (defaults to run_a)." },
+        config_b: { type: "string", description: "Optional Configuration ID for side B." },
+        query: { type: "string", description: "Query ID (e.g. q01, q00)." },
+        include_full_plans: { type: "boolean", default: false, description: "Include full raw plan text for both sides (otherwise returns compact diff)." },
+      },
+    },
+  },
+  {
+    name: "get_run_profiling",
+    description:
+      "Fetch async-profiler CPU/allocation flame graph URLs, top Trino operators by CPU time, and JMX GC/storage counter deltas for a profiled run (where has_profile is true).",
+    inputSchema: {
+      type: "object",
+      required: ["run_id"],
+      properties: {
+        run_id: { type: "string", description: "Run ID." },
+        config_id: { type: "string", description: "Optional configuration ID filter." },
+      },
+    },
+  },
+  {
+    name: "explore_query_changes",
+    description:
+      "Search across all published per-query comparisons to find the largest speedups, regressions, or plan changes (filterable by benchmark, query ID, SQL tag, direction, significance, and plan changes).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        benchmark: { type: "string", enum: [...BENCHMARKS], description: "Filter by benchmark (uses fast per-benchmark shard)." },
+        query: { type: "string", description: "Filter by exact or substring query ID." },
+        tag: { type: "string", description: "Filter by SQL tag (e.g. window, many-joins, recursive)." },
+        direction: { type: "string", enum: ["all", "faster", "slower"], default: "all" },
+        significant_only: { type: "boolean", default: true },
+        plan_changed_only: { type: "boolean", default: false },
+        search: { type: "string", description: "Search target, baseline, or run ID." },
+        limit: { type: "integer", minimum: 1, maximum: 50, default: 25 },
+      },
+    },
+  },
+
+  // 3. Authenticated User's Own Unpublished Runs & Submissions (SSO Required)
+  {
+    name: "list_my_benchmark_requests",
+    description:
+      "List benchmark requests and UNPUBLISHED runs submitted by the authenticated user (GitHub/GitLab SSO). Strictly scoped to the signed-in user's own issues — never exposes other users' unpublished runs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        state: { type: "string", enum: ["all", "open", "closed"], default: "all" },
+        limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
+      },
+    },
+  },
+  {
+    name: "get_my_benchmark_request",
+    description:
+      "Fetch full details, bot validation feedback, and UNPUBLISHED benchmark result summaries (summary.md + workflow run URL) for a benchmark request issue created by the authenticated user. Rejects issues created by other users.",
+    inputSchema: {
+      type: "object",
+      required: ["issue_number"],
+      properties: {
+        issue_number: { type: "integer", minimum: 1, description: "Issue number from list_my_benchmark_requests or open_benchmark_issue." },
       },
     },
   },
   {
     name: "open_benchmark_issue",
-    description: "Open a validated benchmark request issue on LakeDive/bench under the authenticated user's GitHub account. Publishing to bench.lakedive.org is controlled by maintainers via the `benchmark: publish` label.",
+    description:
+      "Open a validated benchmark request issue on LakeDive/bench under the authenticated user's GitHub/GitLab account. Publishing to bench.lakedive.org is controlled by maintainers via the `benchmark: publish` label.",
     inputSchema: {
       type: "object",
       required: ["baseline", "change", "benchmark", "description"],
@@ -234,46 +657,832 @@ async function handleToolCall(
   env: Env,
   githubToken: string | null,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
+  const cfg = providerConfig(env);
+  const siteUrl = cfg.siteUrl;
+
+  // --- 1. list_benchmarks ---
+  if (name === "list_benchmarks") {
+    const [metaRes, runsRes] = await Promise.all([
+      fetchSiteJson<MetaPayload>(siteUrl, "/data/meta.json"),
+      fetchSiteJson<RunSummaryItem[]>(siteUrl, "/data/runs.json"),
+    ]);
+    if (!metaRes.data) return err(`Failed to fetch meta.json (${metaRes.status})`);
+    const runCounts: Record<string, number> = {};
+    for (const r of runsRes.data || []) {
+      if (r.benchmark_id) runCounts[r.benchmark_id] = (runCounts[r.benchmark_id] || 0) + 1;
+    }
+    const benchmarks = Object.entries(metaRes.data.benchmarks || {}).map(([id, b]) => ({
+      id,
+      title: b.title,
+      short: b.short,
+      intro: b.intro,
+      validation: b.validation,
+      query_count: Object.keys(b.queries || {}).length,
+      table_count: (b.tables || []).length,
+      scale_factors: b.scale_factors,
+      layouts: b.layouts,
+      subsets: b.subsets,
+      published_runs: runCounts[id] || 0,
+      catalog_url: `${siteUrl}/benchmarks/${encodeURIComponent(id)}`,
+    }));
+    return ok({
+      benchmarks,
+      sql_tags: metaRes.data.tags || {},
+      profiles: metaRes.data.profiles || {},
+      presets: metaRes.data.presets || {},
+    });
+  }
+
+  // --- 2. get_benchmark_details ---
+  if (name === "get_benchmark_details") {
+    const benchId = safeSegment(args.benchmark);
+    const [metaRes, runsRes] = await Promise.all([
+      fetchSiteJson<MetaPayload>(siteUrl, "/data/meta.json"),
+      fetchSiteJson<RunSummaryItem[]>(siteUrl, "/data/runs.json"),
+    ]);
+    if (!metaRes.data) return err(`Failed to fetch meta.json (${metaRes.status})`);
+    const b = metaRes.data.benchmarks?.[benchId];
+    if (!b) return err(`Unknown benchmark: ${benchId}`);
+
+    const subsetSet =
+      args.subset && b.subset_details?.[String(args.subset)]
+        ? new Set(b.subset_details[String(args.subset)].queries)
+        : null;
+    const tagFilter = args.tag ? String(args.tag) : null;
+    const term = args.search ? String(args.search).trim().toLowerCase() : "";
+
+    let sqlMap: Record<string, string> | undefined;
+    if (args.include_sql === true) {
+      const sqlRes = await fetchSiteJson<Record<string, string>>(siteUrl, `/data/benchmarks/${encodeURIComponent(benchId)}/sql.json`);
+      sqlMap = sqlRes.data;
+    }
+
+    const queries = Object.entries(b.queries || {})
+      .filter(([qid, q]) => {
+        if (subsetSet && !subsetSet.has(qid)) return false;
+        if (tagFilter && !(q.tags || []).includes(tagFilter)) return false;
+        if (term && !`${qid} ${q.about || ""} ${(q.tags || []).join(" ")}`.toLowerCase().includes(term)) return false;
+        return true;
+      })
+      .map(([qid, q], idx) => ({
+        query: qid,
+        about: q.about || null,
+        tags: q.tags || [],
+        ...(sqlMap && idx < 20 ? { sql: sqlMap[qid] || null } : {}),
+        url: `${siteUrl}/queries/${encodeURIComponent(benchId)}/${encodeURIComponent(qid)}`,
+      }));
+
+    const recentRuns = (runsRes.data || [])
+      .filter((r) => r.benchmark_id === benchId)
+      .slice(0, 10)
+      .map((r) => ({
+        run_id: r.run_id,
+        name: r.name,
+        started_at: r.started_at,
+        scale_factor: r.scale_factor,
+        layout: r.layout,
+        profile: r.profile,
+        geomean: r.geomean,
+        verified: r.verified,
+        url: `${siteUrl}/runs/${encodeURIComponent(r.run_id)}`,
+      }));
+
+    return ok({
+      id: benchId,
+      title: b.title,
+      intro: b.intro,
+      validation: b.validation,
+      disclaimer: b.disclaimer,
+      spec: b.spec,
+      tables: b.tables,
+      scale_factors: b.scale_factors,
+      layouts: b.layout_details || b.layouts,
+      subsets: b.subset_details || b.subsets,
+      matched_queries: queries.length,
+      queries,
+      recent_runs: recentRuns,
+      url: `${siteUrl}/benchmarks/${encodeURIComponent(benchId)}`,
+    });
+  }
+
+  // --- 3. get_query_details ---
+  if (name === "get_query_details") {
+    const benchId = safeSegment(args.benchmark);
+    const qid = String(args.query || "").trim();
+    if (!benchId || !qid) return err("benchmark and query are required");
+
+    const [metaRes, sqlRes, histRes, runsRes] = await Promise.all([
+      fetchSiteJson<MetaPayload>(siteUrl, "/data/meta.json"),
+      fetchSiteJson<Record<string, string>>(siteUrl, `/data/benchmarks/${encodeURIComponent(benchId)}/sql.json`),
+      fetchSiteJson<Record<string, unknown[]>>(siteUrl, `/data/query-history/${encodeURIComponent(benchId)}.json`),
+      fetchSiteJson<RunSummaryItem[]>(siteUrl, "/data/runs.json"),
+    ]);
+    const b = metaRes.data?.benchmarks?.[benchId];
+    const qMeta = b?.queries?.[qid];
+    if (!b || !qMeta) return err(`Query ${qid} not found in benchmark ${benchId}`);
+
+    const tagDetails = (qMeta.tags || []).map((t) => ({
+      tag: t,
+      meaning: metaRes.data?.tags?.[t] || null,
+    }));
+    const relatedRuns = (runsRes.data || [])
+      .filter((r) => r.benchmark_id === benchId)
+      .slice(0, 15)
+      .map((r) => ({
+        run_id: r.run_id,
+        name: r.name,
+        started_at: r.started_at,
+        scale_factor: r.scale_factor,
+        layout: r.layout,
+        profile: r.profile,
+        verified: r.verified,
+        url: `${siteUrl}/runs/${encodeURIComponent(r.run_id)}?q=${encodeURIComponent(qid)}`,
+      }));
+
+    return ok({
+      benchmark: benchId,
+      benchmark_title: b.title,
+      query: qid,
+      about: qMeta.about || null,
+      tags: tagDetails,
+      canonical_sql: sqlRes.data?.[qid] || null,
+      release_history: histRes.data?.[qid] || [],
+      related_runs: relatedRuns,
+      url: `${siteUrl}/queries/${encodeURIComponent(benchId)}/${encodeURIComponent(qid)}`,
+    });
+  }
+
+  // --- 4. search_queries_catalog ---
+  if (name === "search_queries_catalog") {
+    const metaRes = await fetchSiteJson<MetaPayload>(siteUrl, "/data/meta.json");
+    if (!metaRes.data?.benchmarks) return err(`Failed to fetch meta.json (${metaRes.status})`);
+
+    const benchFilter = args.benchmark ? safeSegment(args.benchmark) : null;
+    const tagFilter = args.tag ? String(args.tag) : null;
+    const term = args.search ? String(args.search).trim().toLowerCase() : "";
+    const searchSql = args.search_sql === true;
+    const includeSql = args.include_sql === true;
+    const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 50);
+
+    const benchIds = benchFilter ? [benchFilter] : Object.keys(metaRes.data.benchmarks);
+    const sqlByBench: Record<string, Record<string, string>> = {};
+    if (searchSql || includeSql) {
+      await Promise.all(
+        benchIds.map(async (bid) => {
+          const r = await fetchSiteJson<Record<string, string>>(siteUrl, `/data/benchmarks/${encodeURIComponent(bid)}/sql.json`);
+          if (r.data) sqlByBench[bid] = r.data;
+        }),
+      );
+    }
+
+    const matches: Array<Record<string, unknown>> = [];
+    for (const bid of benchIds) {
+      const b = metaRes.data.benchmarks[bid];
+      if (!b) continue;
+      for (const [qid, q] of Object.entries(b.queries || {})) {
+        if (tagFilter && !(q.tags || []).includes(tagFilter)) continue;
+        const sqlText = sqlByBench[bid]?.[qid] || "";
+        if (term) {
+          const hay = `${bid} ${qid} ${q.about || ""} ${(q.tags || []).join(" ")} ${searchSql ? sqlText : ""}`.toLowerCase();
+          if (!hay.includes(term)) continue;
+        }
+        matches.push({
+          benchmark: bid,
+          benchmark_title: b.title,
+          query: qid,
+          about: q.about || null,
+          tags: q.tags || [],
+          ...(includeSql ? { sql: sqlText || null } : {}),
+          url: `${siteUrl}/queries/${encodeURIComponent(bid)}/${encodeURIComponent(qid)}`,
+        });
+        if (matches.length >= limit) break;
+      }
+      if (matches.length >= limit) break;
+    }
+
+    return ok({ count: matches.length, matches });
+  }
+
+  // --- 5. list_published_runs ---
   if (name === "list_published_runs") {
-    const res = await fetch(`${env.BENCH_SITE_URL}/data/runs.json`);
-    if (!res.ok) return { isError: true, content: [{ type: "text", text: `Failed to fetch runs.json (${res.status})` }] };
-    let runs = (await res.json()) as Array<Record<string, unknown>>;
+    const res = await fetchSiteJson<RunSummaryItem[]>(siteUrl, "/data/runs.json");
+    if (!res.data) return err(`Failed to fetch runs.json (${res.status})`);
+    let runs = res.data;
     if (args.benchmark) runs = runs.filter((r) => r.benchmark_id === args.benchmark);
     if (args.profile) runs = runs.filter((r) => r.profile === args.profile);
+    if (args.layout) runs = runs.filter((r) => r.layout === args.layout);
+    if (args.kind) runs = runs.filter((r) => r.kind === args.kind);
     if (args.verified_only !== false) runs = runs.filter((r) => r.verified === true);
+    if (args.author) {
+      const a = String(args.author).toLowerCase();
+      runs = runs.filter((r) => `${r.requested_by || ""} ${r.pr?.pr_author || ""}`.toLowerCase().includes(a));
+    }
+    if (args.pr) {
+      const pr = String(args.pr).replace(/^#/, "").toLowerCase();
+      runs = runs.filter((r) => `${r.pr?.pull_request || ""} ${r.pr?.pr_url || ""}`.toLowerCase().includes(pr));
+    }
+    if (args.search) {
+      const q = String(args.search).trim().toLowerCase();
+      runs = runs.filter((r) =>
+        `${r.name} ${r.description || ""} ${r.benchmark || ""} ${r.benchmark_id || ""} ${r.pr?.pr_title || ""} ${(r.configs || []).map((c) => `${c.id} ${c.version || ""}`).join(" ")}`
+          .toLowerCase()
+          .includes(q),
+      );
+    }
+    const sortBy = String(args.sort_by || "started_at");
+    runs = [...runs].sort((a, b) => {
+      if (sortBy === "geomean") return (a.geomean ?? 999) - (b.geomean ?? 999);
+      if (sortBy === "improvements") return (b.improvements || 0) - (a.improvements || 0);
+      if (sortBy === "regressions") return (b.regressions || 0) - (a.regressions || 0);
+      return (b.started_at || "").localeCompare(a.started_at || "");
+    });
     const limit = Math.min(Math.max(Number(args.limit) || 15, 1), 50);
-    return { content: [{ type: "text", text: JSON.stringify(runs.slice(0, limit), null, 2) }] };
+    return ok({
+      total_matching: runs.length,
+      runs: runs.slice(0, limit).map((r) => ({
+        ...r,
+        report_url: `${siteUrl}/runs/${encodeURIComponent(r.run_id)}`,
+      })),
+    });
   }
 
+  // --- 6. list_community_prs ---
+  if (name === "list_community_prs") {
+    const res = await fetchSiteJson<RunSummaryItem[]>(siteUrl, "/data/community.json");
+    if (!res.data) return err(`Failed to fetch community.json (${res.status})`);
+    let items = res.data;
+    if (args.benchmark) items = items.filter((r) => r.benchmark_id === args.benchmark);
+    if (args.author) {
+      const a = String(args.author).toLowerCase();
+      items = items.filter((r) => `${r.pr?.pr_author || ""} ${r.requested_by || ""}`.toLowerCase().includes(a));
+    }
+    if (args.only_pr === true) items = items.filter((r) => r.has_pr === true);
+    if (args.only_ci_passed === true) items = items.filter((r) => r.ci_passed === true);
+    if (args.only_verified !== false) items = items.filter((r) => r.verified === true);
+    if (args.only_notable === true) items = items.filter((r) => r.interesting === true);
+    if (args.search) {
+      const q = String(args.search).trim().toLowerCase();
+      items = items.filter((r) =>
+        `${r.name} ${r.description || ""} ${r.pr?.pull_request || ""} ${r.pr?.pr_title || ""} ${r.pr?.branch || ""}`
+          .toLowerCase()
+          .includes(q),
+      );
+    }
+    const limit = Math.min(Math.max(Number(args.limit) || 15, 1), 50);
+    return ok({
+      total_matching: items.length,
+      items: items.slice(0, limit).map((r) => ({
+        ...r,
+        report_url: `${siteUrl}/runs/${encodeURIComponent(r.run_id)}`,
+      })),
+    });
+  }
+
+  // --- 7. get_run_summary ---
   if (name === "get_run_summary") {
-    const runId = String(args.run_id || "").replace(/[^A-Za-z0-9._-]/g, "");
-    if (!runId) return { isError: true, content: [{ type: "text", text: "Invalid run_id" }] };
-    const res = await fetch(`${env.BENCH_SITE_URL}/runs/${encodeURIComponent(runId)}/result.json`);
-    if (!res.ok) return { isError: true, content: [{ type: "text", text: `Run ${runId} not found (${res.status})` }] };
-    const data = (await res.json()) as Record<string, unknown>;
-    return {
-      content: [{
-        type: "text",
-        text: JSON.stringify({
-          run_id: data.run_id,
-          name: data.name,
-          started_at: data.started_at,
-          benchmark: data.benchmark,
-          machine: data.machine,
-          configurations: (data.configurations as Array<Record<string, unknown>> || []).map((c) => ({
-            id: c.id, version: c.version, layout: c.layout, variant: c.variant, start_error: c.start_error,
-          })),
-          report_url: `${env.BENCH_SITE_URL}/runs/${runId}/index.html`,
-        }, null, 2),
-      }],
-    };
+    const runId = safeSegment(args.run_id);
+    if (!runId) return err("Invalid run_id");
+    const res = await fetchSiteJson<RawResult>(siteUrl, `/runs/${encodeURIComponent(runId)}/result.json`);
+    if (!res.data) return err(`Run ${runId} not found (${res.status})`);
+    const data = res.data;
+    const configs = data.configurations || [];
+    const baseId =
+      args.baseline && configs.some((c) => c.id === args.baseline) ? String(args.baseline) : configs[0]?.id || "";
+
+    const byCfg = new Map<string, Map<string, RawQueryEntry>>();
+    const sqlByQ = new Map<string, string>();
+    const allQids = new Set<string>();
+    for (const q of data.queries || []) {
+      if (!byCfg.has(q.config_id)) byCfg.set(q.config_id, new Map());
+      byCfg.get(q.config_id)!.set(q.query, q);
+      allQids.add(q.query);
+      if (q.sql && !sqlByQ.has(q.query)) sqlByQ.set(q.query, q.sql);
+    }
+    const qids = [...allQids].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const baseMap = byCfg.get(baseId) || new Map<string, RawQueryEntry>();
+
+    const configSummaries = configs.map((c) => {
+      const m = byCfg.get(c.id) || new Map<string, RawQueryEntry>();
+      const ratios: number[] = [];
+      let totalWall = 0;
+      let totalCpu = 0;
+      let totalInput = 0;
+      let peakMem = 0;
+      let planChanges = 0;
+      let problems = c.start_error ? qids.length : 0;
+      for (const qid of qids) {
+        const e = m.get(qid);
+        const be = baseMap.get(qid);
+        if (isQueryProblem(e)) {
+          if (!c.start_error) problems++;
+          continue;
+        }
+        totalWall += metricMedian(e, "wall") || 0;
+        totalCpu += metricMedian(e, "cpu") || 0;
+        totalInput += metricMedian(e, "input") || 0;
+        peakMem = Math.max(peakMem, metricMedian(e, "mem") || 0);
+        if (c.id !== baseId && be && !isQueryProblem(be)) {
+          const bw = metricMedian(be, "wall");
+          const tw = metricMedian(e, "wall");
+          if (bw && tw && bw > 0) ratios.push(tw / bw);
+          if (be.plan_hash && e?.plan_hash && be.plan_hash !== e.plan_hash) planChanges++;
+        }
+      }
+      const gm = c.id === baseId ? 1 : geomean(ratios);
+      return {
+        id: c.id,
+        version: c.version,
+        target_spec: c.target_spec,
+        layout: c.layout,
+        variant: c.variant,
+        start_error: c.start_error || null,
+        total_wall_ms: Math.round(totalWall),
+        total_cpu_ms: Math.round(totalCpu),
+        total_input_bytes: Math.round(totalInput),
+        peak_memory_bytes: Math.round(peakMem),
+        wall_geomean_vs_baseline: gm ? Number(gm.toFixed(4)) : null,
+        wall_change_vs_baseline: c.id === baseId ? "baseline" : pctChange(gm),
+        faster_5pct: ratios.filter((r) => r <= 0.95).length,
+        slower_5pct: ratios.filter((r) => r >= 1.05).length,
+        plan_changes: planChanges,
+        problems,
+      };
+    });
+
+    const requestedQueries = args.query
+      ? new Set(
+          String(args.query)
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        )
+      : null;
+
+    let queryRows: Array<Record<string, unknown>> | undefined;
+    if (args.include_queries === true || requestedQueries) {
+      const targetCfg = configs.length > 1 ? configs[configs.length - 1].id : baseId;
+      const targetMap = byCfg.get(targetCfg) || new Map<string, RawQueryEntry>();
+      queryRows = [];
+      for (const qid of qids) {
+        if (requestedQueries && !requestedQueries.has(qid)) continue;
+        const be = baseMap.get(qid);
+        const te = targetMap.get(qid);
+        const bw = metricMedian(be, "wall");
+        const tw = metricMedian(te, "wall");
+        const ratio = !isQueryProblem(be) && !isQueryProblem(te) && bw && tw && bw > 0 ? tw / bw : null;
+        const planChanged = Boolean(be?.plan_hash && te?.plan_hash && be.plan_hash !== te.plan_hash);
+        const problem = isQueryProblem(be) || isQueryProblem(te);
+        if (args.only_changed === true && !problem && !planChanged && (ratio == null || Math.abs(ratio - 1) < 0.05)) {
+          continue;
+        }
+        queryRows.push({
+          query: qid,
+          baseline_wall_ms: bw,
+          target_wall_ms: tw,
+          wall_change: pctChange(ratio),
+          baseline_cpu_ms: metricMedian(be, "cpu"),
+          target_cpu_ms: metricMedian(te, "cpu"),
+          baseline_input_bytes: metricMedian(be, "input"),
+          target_input_bytes: metricMedian(te, "input"),
+          plan_changed: planChanged,
+          status_base: be?.status || "missing",
+          status_target: te?.status || "missing",
+          error: te?.error || be?.error || null,
+          ...(requestedQueries ? { executed_sql: sqlByQ.get(qid) || null } : {}),
+        });
+      }
+    }
+
+    return ok({
+      run_id: data.run_id,
+      name: data.name,
+      started_at: data.started_at,
+      duration_seconds: data.duration_seconds,
+      settings: data.settings,
+      benchmark: data.benchmark,
+      machine: data.machine,
+      baseline: baseId,
+      has_profile: Boolean(data.has_profile),
+      configurations: configSummaries,
+      config_diff: data.config_diff || [],
+      ...(queryRows ? { queries: queryRows } : {}),
+      report_url: `${siteUrl}/runs/${encodeURIComponent(runId)}`,
+    });
   }
 
+  // --- 8. compare_configs ---
+  if (name === "compare_configs") {
+    const runA = safeSegment(args.run_a);
+    const runB = safeSegment(args.run_b);
+    const cfgA = String(args.config_a || "");
+    const cfgB = String(args.config_b || "");
+    const metric = String(args.metric || "wall");
+    const tagFilter = args.tag ? String(args.tag) : null;
+    const onlyChanged = args.only_changed === true;
+    const limit = Math.min(Math.max(Number(args.limit) || 30, 1), 100);
+
+    const [resA, resB, metaRes] = await Promise.all([
+      fetchSiteJson<RawResult>(siteUrl, `/runs/${encodeURIComponent(runA)}/result.json`),
+      runB === runA
+        ? Promise.resolve({ data: undefined as RawResult | undefined, status: 200 })
+        : fetchSiteJson<RawResult>(siteUrl, `/runs/${encodeURIComponent(runB)}/result.json`),
+      fetchSiteJson<MetaPayload>(siteUrl, "/data/meta.json"),
+    ]);
+    if (!resA.data) return err(`Run ${runA} not found (${resA.status})`);
+    const dataA = resA.data;
+    const dataB = runB === runA ? dataA : resB.data;
+    if (!dataB) return err(`Run ${runB} not found (${resB.status})`);
+
+    const mapA = new Map<string, RawQueryEntry>();
+    for (const q of dataA.queries || []) if (q.config_id === cfgA) mapA.set(q.query, q);
+    const mapB = new Map<string, RawQueryEntry>();
+    for (const q of dataB.queries || []) if (q.config_id === cfgB) mapB.set(q.query, q);
+
+    const benchName = dataA.benchmark?.name || "";
+    const queryMeta = metaRes.data?.benchmarks?.[benchName]?.queries || {};
+    const qids = [...new Set([...mapA.keys(), ...mapB.keys()])].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+    const ratios: number[] = [];
+    const valsA: number[] = [];
+    const valsB: number[] = [];
+    const tagBuckets = new Map<string, number[]>();
+    const rows: Array<{
+      query: string;
+      a: number | null;
+      b: number | null;
+      ratio: number | null;
+      change: string | null;
+      abs_delta: number | null;
+      plan_changed: boolean;
+      problem: boolean;
+      about: string | null;
+    }> = [];
+
+    for (const qid of qids) {
+      const qtags = queryMeta[qid]?.tags || [];
+      if (tagFilter && !qtags.includes(tagFilter)) continue;
+      const ea = mapA.get(qid);
+      const eb = mapB.get(qid);
+      const problem = isQueryProblem(ea) || isQueryProblem(eb);
+      const va = metricMedian(ea, metric);
+      const vb = metricMedian(eb, metric);
+      const ratio = !problem && va != null && vb != null && va > 0 && vb > 0 ? vb / va : null;
+      const planChanged = Boolean(ea?.plan_hash && eb?.plan_hash && ea.plan_hash !== eb.plan_hash);
+      if (ratio != null) {
+        ratios.push(ratio);
+        valsA.push(va!);
+        valsB.push(vb!);
+        for (const t of qtags) {
+          if (!tagBuckets.has(t)) tagBuckets.set(t, []);
+          tagBuckets.get(t)!.push(ratio);
+        }
+      }
+      if (onlyChanged && !problem && !planChanged && (ratio == null || Math.abs(ratio - 1) < 0.05)) continue;
+      rows.push({
+        query: qid,
+        a: va,
+        b: vb,
+        ratio: ratio ? Number(ratio.toFixed(4)) : null,
+        change: pctChange(ratio),
+        abs_delta: va != null && vb != null ? Number((vb - va).toFixed(2)) : null,
+        plan_changed: planChanged,
+        problem,
+        about: queryMeta[qid]?.about || null,
+      });
+    }
+
+    const agg = (xs: number[]) => (xs.length === 0 ? 0 : isPeakMetric(metric) ? Math.max(...xs) : xs.reduce((s, v) => s + v, 0));
+    const gm = geomean(ratios);
+    const tagImpacts = [...tagBuckets.entries()]
+      .map(([tag, rs]) => {
+        const tgm = geomean(rs);
+        return { tag, queries: rs.length, geomean: tgm ? Number(tgm.toFixed(4)) : null, change: pctChange(tgm) };
+      })
+      .sort((x, y) => Math.abs(Math.log(y.geomean || 1)) - Math.abs(Math.log(x.geomean || 1)));
+
+    const sortedByChange = [...rows].filter((r) => r.ratio != null).sort((x, y) => (x.ratio || 1) - (y.ratio || 1));
+
+    return ok({
+      comparable:
+        dataA.machine?.fingerprint === dataB.machine?.fingerprint &&
+        dataA.benchmark?.name === dataB.benchmark?.name &&
+        String(dataA.benchmark?.scale_factor) === String(dataB.benchmark?.scale_factor),
+      metric,
+      side_a: { run_id: runA, config: cfgA, aggregate: Math.round(agg(valsA)) },
+      side_b: { run_id: runB, config: cfgB, aggregate: Math.round(agg(valsB)) },
+      geomean: gm ? Number(gm.toFixed(4)) : null,
+      geomean_change: pctChange(gm),
+      faster_5pct: ratios.filter((r) => r <= 0.95).length,
+      slower_5pct: ratios.filter((r) => r >= 1.05).length,
+      plan_changes: rows.filter((r) => r.plan_changed).length,
+      problems: rows.filter((r) => r.problem).length,
+      tag_impacts: tagImpacts,
+      top_improvements: sortedByChange.filter((r) => (r.ratio || 1) < 0.95).slice(0, 10),
+      top_regressions: [...sortedByChange].reverse().filter((r) => (r.ratio || 1) > 1.05).slice(0, 10),
+      queries: rows.slice(0, limit),
+      compare_url: `${siteUrl}/compare?a=${encodeURIComponent(runA)}&ca=${encodeURIComponent(cfgA)}&b=${encodeURIComponent(runB)}&cb=${encodeURIComponent(cfgB)}&m=${encodeURIComponent(metric)}`,
+    });
+  }
+
+  // --- 9. get_query_plan_diff ---
+  if (name === "get_query_plan_diff") {
+    const runA = safeSegment(args.run_a);
+    const runB = safeSegment(args.run_b || args.run_a);
+    const cfgA = String(args.config_a || "");
+    const cfgB = String(args.config_b || "");
+    const qSafe = safeSegment(args.query);
+    if (!runA || !cfgA || !qSafe) return err("run_a, config_a, and query are required");
+
+    const [pA, pB] = await Promise.all([
+      fetchSiteJson<Record<string, string>>(siteUrl, `/runs/${encodeURIComponent(runA)}/plans/${encodeURIComponent(qSafe)}.json`),
+      runB === runA
+        ? Promise.resolve({ data: undefined as Record<string, string> | undefined, status: 200 })
+        : fetchSiteJson<Record<string, string>>(siteUrl, `/runs/${encodeURIComponent(runB)}/plans/${encodeURIComponent(qSafe)}.json`),
+    ]);
+    const textA = pA.data?.[cfgA] || null;
+    const textB = cfgB ? (runB === runA ? pA.data?.[cfgB] : pB.data?.[cfgB]) || null : null;
+    if (!textA && !textB) return err(`No published query plan found for ${qSafe}`);
+
+    const includeFull = args.include_full_plans === true || !cfgB;
+    return ok({
+      query: args.query,
+      side_a: { run_id: runA, config: cfgA, available: Boolean(textA) },
+      ...(cfgB ? { side_b: { run_id: runB, config: cfgB, available: Boolean(textB) } } : {}),
+      identical: Boolean(textA && textB && textA === textB),
+      ...(textA && textB ? { diff_lines: compactPlanDiff(textA, textB) } : {}),
+      ...(includeFull ? { plan_a: textA, ...(cfgB ? { plan_b: textB } : {}) } : {}),
+    });
+  }
+
+  // --- 10. get_run_profiling ---
+  if (name === "get_run_profiling") {
+    const runId = safeSegment(args.run_id);
+    if (!runId) return err("Invalid run_id");
+    const res = await fetchSiteJson<Record<string, {
+      dir?: string;
+      files?: string[];
+      errors?: string[];
+      queries?: Record<string, { operators?: Array<{ operatorType?: string; operator?: string; cpu_ms?: number; blocked_ms?: number; input_bytes?: number }>; counters?: Record<string, number> }>;
+    }>>(siteUrl, `/runs/${encodeURIComponent(runId)}/profile.json`);
+    if (!res.data) return err(`No profiling data published for run ${runId} (${res.status})`);
+
+    const cfgFilter = args.config_id ? String(args.config_id) : null;
+    const configs = Object.entries(res.data)
+      .filter(([cid]) => !cfgFilter || cid === cfgFilter)
+      .map(([cid, p]) => {
+        const ops = new Map<string, { cpu_ms: number; blocked_ms: number; input_bytes: number }>();
+        const jmx = new Map<string, number>();
+        for (const q of Object.values(p.queries || {})) {
+          for (const op of q.operators || []) {
+            const k = op.operatorType || op.operator || "unknown";
+            const cur = ops.get(k) || { cpu_ms: 0, blocked_ms: 0, input_bytes: 0 };
+            cur.cpu_ms += op.cpu_ms || 0;
+            cur.blocked_ms += op.blocked_ms || 0;
+            cur.input_bytes += op.input_bytes || 0;
+            ops.set(k, cur);
+          }
+          for (const [k, v] of Object.entries(q.counters || {})) {
+            if (typeof v === "number" && Number.isFinite(v)) jmx.set(k, (jmx.get(k) || 0) + v);
+          }
+        }
+        const encodedDir = (p.dir || "").replace(/\\/g, "/").split("/").filter(Boolean).map(encodeURIComponent).join("/");
+        return {
+          config_id: cid,
+          flame_graphs: (p.files || [])
+            .filter((f) => f.endsWith(".html"))
+            .map((f) => ({ name: f, url: `${siteUrl}/runs/${encodeURIComponent(runId)}/${encodedDir}/${encodeURIComponent(f)}` })),
+          top_operators: [...ops.entries()]
+            .map(([operator, v]) => ({ operator, ...v }))
+            .sort((a, b) => b.cpu_ms - a.cpu_ms)
+            .slice(0, 15),
+          jmx_deltas: Object.fromEntries([...jmx.entries()].filter(([, v]) => v !== 0)),
+          errors: p.errors || [],
+        };
+      });
+    return ok({ run_id: runId, profiles: configs });
+  }
+
+  // --- 11. explore_query_changes ---
+  if (name === "explore_query_changes") {
+    const bench = args.benchmark ? safeSegment(args.benchmark) : null;
+    const shardRes = bench
+      ? await fetchSiteJson<Array<Record<string, unknown>>>(siteUrl, `/data/queries/${encodeURIComponent(bench)}.json`)
+      : { data: undefined, status: 404 };
+    const allRes = shardRes.data ? shardRes : await fetchSiteJson<Array<Record<string, unknown>>>(siteUrl, "/data/queries.json");
+    if (!allRes.data) return err(`Failed to fetch query comparisons (${allRes.status})`);
+
+    let rows = allRes.data;
+    if (bench) rows = rows.filter((r) => r.benchmark === bench);
+    if (args.query) {
+      const q = String(args.query).toLowerCase();
+      rows = rows.filter((r) => String(r.query || "").toLowerCase().includes(q));
+    }
+    if (args.tag) {
+      const t = String(args.tag);
+      rows = rows.filter((r) => Array.isArray(r.tags) && r.tags.includes(t));
+    }
+    if (args.significant_only !== false) rows = rows.filter((r) => r.significant === true);
+    if (args.plan_changed_only === true) rows = rows.filter((r) => r.plan_changed === true);
+    const dir = String(args.direction || "all");
+    if (dir === "faster") rows = rows.filter((r) => typeof r.ratio === "number" && r.ratio < 1);
+    if (dir === "slower") rows = rows.filter((r) => typeof r.ratio === "number" && r.ratio > 1);
+    if (args.search) {
+      const s = String(args.search).toLowerCase();
+      rows = rows.filter((r) => `${r.query} ${r.target} ${r.baseline} ${r.run_id}`.toLowerCase().includes(s));
+    }
+    rows = [...rows].sort((a, b) => {
+      const ar = typeof a.ratio === "number" ? a.ratio : 1;
+      const br = typeof b.ratio === "number" ? b.ratio : 1;
+      return dir === "slower" ? br - ar : ar - br;
+    });
+    const limit = Math.min(Math.max(Number(args.limit) || 25, 1), 50);
+    return ok({
+      total_matching: rows.length,
+      rows: rows.slice(0, limit).map((r) => ({
+        ...r,
+        run_url: `${siteUrl}/runs/${encodeURIComponent(String(r.run_id || ""))}?q=${encodeURIComponent(String(r.query || ""))}`,
+      })),
+    });
+  }
+
+  // --- 12. list_my_benchmark_requests (SSO required, strictly own issues) ---
+  if (name === "list_my_benchmark_requests") {
+    if (!githubToken) return err("SSO authentication (GitHub/GitLab) is required to view your unpublished benchmark requests.");
+    const user = await getAuthenticatedUser(cfg, githubToken);
+    if ("error" in user) return err(user.error);
+
+    const state = ["all", "open", "closed"].includes(String(args.state || "all")) ? String(args.state || "all") : "all";
+    const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 50);
+
+    if (cfg.isGitLab) {
+      const glState = state === "open" ? "opened" : state;
+      const url = `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues?labels=benchmark&author_username=${encodeURIComponent(user.login)}&state=${glState}&per_page=${limit}`;
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${githubToken}` } });
+      if (!res.ok) return err(`GitLab API error (${res.status})`);
+      const issues = (await res.json()) as Array<{
+        iid: number;
+        title: string;
+        state: string;
+        labels: string[];
+        created_at: string;
+        updated_at: string;
+        web_url: string;
+        author?: { username?: string };
+      }>;
+      const mine = issues.filter((i) => (i.author?.username || "").toLowerCase() === user.login.toLowerCase());
+      return ok({
+        authenticated_as: user.login,
+        count: mine.length,
+        requests: mine.map((i) => ({
+          issue_number: i.iid,
+          title: i.title,
+          state: i.state,
+          status: deriveIssueStatus(i.labels || [], i.state),
+          labels: i.labels || [],
+          created_at: i.created_at,
+          updated_at: i.updated_at,
+          url: i.web_url,
+        })),
+      });
+    }
+
+    const url = `https://api.github.com/repos/${cfg.githubRepo}/issues?labels=benchmark&creator=${encodeURIComponent(user.login)}&state=${state}&per_page=${limit}`;
+    const res = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${githubToken}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "lakedive-mcp/0.2",
+      },
+    });
+    if (!res.ok) return err(`GitHub API error (${res.status})`);
+    const issues = (await res.json()) as Array<{
+      number: number;
+      title: string;
+      state: string;
+      labels: Array<{ name: string }>;
+      created_at: string;
+      updated_at: string;
+      html_url: string;
+      user?: { login?: string };
+      pull_request?: unknown;
+    }>;
+    const mine = issues.filter(
+      (i) => !i.pull_request && (i.user?.login || "").toLowerCase() === user.login.toLowerCase(),
+    );
+    return ok({
+      authenticated_as: user.login,
+      count: mine.length,
+      requests: mine.map((i) => {
+        const lbls = (i.labels || []).map((l) => l.name);
+        return {
+          issue_number: i.number,
+          title: i.title,
+          state: i.state,
+          status: deriveIssueStatus(lbls, i.state),
+          labels: lbls,
+          created_at: i.created_at,
+          updated_at: i.updated_at,
+          url: i.html_url,
+        };
+      }),
+    });
+  }
+
+  // --- 13. get_my_benchmark_request (SSO required, strictly own issue + unpublished results) ---
+  if (name === "get_my_benchmark_request") {
+    if (!githubToken) return err("SSO authentication (GitHub/GitLab) is required to view your unpublished benchmark results.");
+    const issueNum = Number(args.issue_number);
+    if (!Number.isInteger(issueNum) || issueNum < 1) return err("Valid positive integer issue_number is required.");
+
+    const user = await getAuthenticatedUser(cfg, githubToken);
+    if ("error" in user) return err(user.error);
+
+    if (cfg.isGitLab) {
+      const base = `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues/${issueNum}`;
+      const [issueRes, notesRes] = await Promise.all([
+        fetch(base, { headers: { Authorization: `Bearer ${githubToken}` } }),
+        fetch(`${base}/notes?per_page=100`, { headers: { Authorization: `Bearer ${githubToken}` } }),
+      ]);
+      if (!issueRes.ok) return err(`GitLab issue #${issueNum} not found (${issueRes.status})`);
+      const issue = (await issueRes.json()) as {
+        iid: number;
+        title: string;
+        state: string;
+        description?: string;
+        labels: string[];
+        web_url: string;
+        author?: { username?: string };
+      };
+      if ((issue.author?.username || "").toLowerCase() !== user.login.toLowerCase()) {
+        return err(`Access denied: issue #${issueNum} was not created by @${user.login}. Only your own unpublished runs are accessible.`);
+      }
+      const notes = notesRes.ok ? ((await notesRes.json()) as Array<{ body?: string; created_at?: string }>) : [];
+      const validationComment = [...notes].reverse().find((n) => (n.body || "").includes("<!-- ldbench-request -->"))?.body || null;
+      const resultComments = notes
+        .filter((n) => (n.body || "").includes("<!-- ldbench-result -->"))
+        .map((n) => ({ created_at: n.created_at, markdown: n.body }));
+      return ok({
+        authenticated_as: user.login,
+        issue_number: issue.iid,
+        title: issue.title,
+        state: issue.state,
+        status: deriveIssueStatus(issue.labels || [], issue.state),
+        labels: issue.labels || [],
+        url: issue.web_url,
+        request_body: issue.description || "",
+        validation_summary: validationComment,
+        results: resultComments,
+      });
+    }
+
+    const ghHeaders = {
+      Authorization: `Bearer ${githubToken}`,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "lakedive-mcp/0.2",
+    };
+    const [issueRes, commentsRes] = await Promise.all([
+      fetch(`https://api.github.com/repos/${cfg.githubRepo}/issues/${issueNum}`, { headers: ghHeaders }),
+      fetch(`https://api.github.com/repos/${cfg.githubRepo}/issues/${issueNum}/comments?per_page=100`, { headers: ghHeaders }),
+    ]);
+    if (!issueRes.ok) return err(`GitHub issue #${issueNum} not found (${issueRes.status})`);
+    const issue = (await issueRes.json()) as {
+      number: number;
+      title: string;
+      state: string;
+      body?: string;
+      labels: Array<{ name: string }>;
+      html_url: string;
+      user?: { login?: string };
+    };
+    if ((issue.user?.login || "").toLowerCase() !== user.login.toLowerCase()) {
+      return err(`Access denied: issue #${issueNum} was not created by @${user.login}. Only your own unpublished runs are accessible.`);
+    }
+    const comments = commentsRes.ok ? ((await commentsRes.json()) as Array<{ body?: string; created_at?: string }>) : [];
+    const lbls = (issue.labels || []).map((l) => l.name);
+    const validationComment = [...comments].reverse().find((c) => (c.body || "").includes("<!-- ldbench-request -->"))?.body || null;
+    const resultComments = comments
+      .filter((c) => (c.body || "").includes("<!-- ldbench-result -->"))
+      .map((c) => ({ created_at: c.created_at, markdown: c.body }));
+
+    return ok({
+      authenticated_as: user.login,
+      issue_number: issue.number,
+      title: issue.title,
+      state: issue.state,
+      status: deriveIssueStatus(lbls, issue.state),
+      labels: lbls,
+      url: issue.html_url,
+      request_body: issue.body || "",
+      validation_summary: validationComment,
+      results: resultComments,
+    });
+  }
+
+  // --- 14. open_benchmark_issue (SSO required) ---
   if (name === "open_benchmark_issue") {
     if (!githubToken) {
-      return { isError: true, content: [{ type: "text", text: "SSO authentication (GitHub/GitLab) is required to open benchmark issues." }] };
+      return err("SSO authentication (GitHub/GitLab) is required to open benchmark issues.");
     }
-    const cfg = providerConfig(env);
     const title = String(args.title || `Benchmark: ${args.change} vs ${args.baseline} (${args.benchmark || "tpch"})`).slice(0, 150);
     const body = renderIssueBody(args);
 
@@ -288,19 +1497,14 @@ async function handleToolCall(
       });
       const glData = (await glRes.json()) as Record<string, unknown>;
       if (!glRes.ok) {
-        return { isError: true, content: [{ type: "text", text: `GitLab API error (${glRes.status}): ${JSON.stringify(glData)}` }] };
+        return err(`GitLab API error (${glRes.status}): ${JSON.stringify(glData)}`);
       }
-      return {
-        content: [{
-          type: "text",
-          text: JSON.stringify({
-            issue_number: glData.iid,
-            url: glData.web_url,
-            title: glData.title,
-            note: "Issue opened under your GitLab account. A maintainer can approve and run it.",
-          }, null, 2),
-        }],
-      };
+      return ok({
+        issue_number: glData.iid,
+        url: glData.web_url,
+        title: glData.title,
+        note: "Issue opened under your GitLab account. Track its unpublished results anytime with get_my_benchmark_request.",
+      });
     }
 
     const ghRes = await fetch(`https://api.github.com/repos/${cfg.githubRepo}/issues`, {
@@ -308,29 +1512,24 @@ async function handleToolCall(
       headers: {
         Authorization: `Bearer ${githubToken}`,
         Accept: "application/vnd.github+json",
-        "User-Agent": "lakedive-mcp/0.1",
+        "User-Agent": "lakedive-mcp/0.2",
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ title, body, labels: ["benchmark"] }),
     });
     const ghData = (await ghRes.json()) as Record<string, unknown>;
     if (!ghRes.ok) {
-      return { isError: true, content: [{ type: "text", text: `GitHub API error (${ghRes.status}): ${JSON.stringify(ghData)}` }] };
+      return err(`GitHub API error (${ghRes.status}): ${JSON.stringify(ghData)}`);
     }
-    return {
-      content: [{
-        type: "text",
-        text: JSON.stringify({
-          issue_number: ghData.number,
-          url: ghData.html_url,
-          title: ghData.title,
-          note: "Issue opened under your GitHub account. The LakeDive bot will validate it in a few seconds.",
-        }, null, 2),
-      }],
-    };
+    return ok({
+      issue_number: ghData.number,
+      url: ghData.html_url,
+      title: ghData.title,
+      note: "Issue opened under your GitHub account. The LakeDive bot will validate it in a few seconds; track its unpublished results anytime with get_my_benchmark_request.",
+    });
   }
 
-  return { isError: true, content: [{ type: "text", text: `Unknown tool: ${name}` }] };
+  return err(`Unknown tool: ${name}`);
 }
 
 export default {
@@ -363,14 +1562,17 @@ export default {
     // 2. Dynamic Client Registration (stateless)
     if (url.pathname === "/register" && request.method === "POST") {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-      return json({
-        client_id: `lakedive-mcp-${crypto.randomUUID().slice(0, 8)}`,
-        client_name: body.client_name || "MCP Client",
-        redirect_uris: body.redirect_uris || [],
-        grant_types: ["authorization_code"],
-        response_types: ["code"],
-        token_endpoint_auth_method: "none",
-      }, 201);
+      return json(
+        {
+          client_id: `lakedive-mcp-${crypto.randomUUID().slice(0, 8)}`,
+          client_name: body.client_name || "MCP Client",
+          redirect_uris: body.redirect_uris || [],
+          grant_types: ["authorization_code"],
+          response_types: ["code"],
+          token_endpoint_auth_method: "none",
+        },
+        201,
+      );
     }
 
     // 3. OAuth Authorize -> GitHub or GitLab SSO
@@ -458,7 +1660,7 @@ export default {
           result: {
             protocolVersion: "2025-03-26",
             capabilities: { tools: {} },
-            serverInfo: { name: "lakedive-mcp", version: "0.1.0" },
+            serverInfo: { name: "lakedive-mcp", version: "0.2.0" },
           },
         });
       }
@@ -469,9 +1671,9 @@ export default {
       if (rpc.method === "tools/call") {
         const toolName = String(rpc.params?.name || "");
         const toolArgs = (rpc.params?.arguments as Record<string, unknown>) || {};
-        if (toolName === "open_benchmark_issue" && !ghToken) {
+        if (AUTH_REQUIRED_TOOLS.has(toolName) && !ghToken) {
           return json(
-            { jsonrpc: "2.0", id: rpc.id, error: { code: -32001, message: "GitHub SSO required" } },
+            { jsonrpc: "2.0", id: rpc.id, error: { code: -32001, message: "SSO authentication required" } },
             401,
             { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` },
           );
@@ -485,9 +1687,11 @@ export default {
     // 7. Health / info page
     return json({
       service: "LakeDive MCP Server",
+      version: "0.2.0",
+      tools: TOOLS.length,
       mcp_endpoint: `${origin}/mcp`,
       oauth_metadata: `${origin}/.well-known/oauth-protected-resource`,
-      docs: "https://bench.lakedive.org",
+      docs: "https://bench.lakedive.org/docs?tab=mcp",
     });
   },
 };
