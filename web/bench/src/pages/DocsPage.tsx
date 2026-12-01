@@ -145,21 +145,68 @@ uv run ldbench compare 483 484 -b tpch -q quick -n 3 # compare two releases loca
             <p className="text-xs text-slate-300 leading-relaxed">
               Connect your AI coding agent to <code className="text-violet-300">https://bench.lakedive.org/mcp</code> (or
               your own on-prem MCP container for GitLab). It uses standard <b>OAuth 2.0 + PKCE</b> so you sign in with
-              your own GitHub/GitLab account — every benchmark issue opened by your agent is authored under your real
-              identity, and publishing to the site stays maintainer-only.
+              your own GitHub/GitLab account — your agent can explore every benchmark &amp; query SQL, diagnose query plans
+              and profiling data, inspect <b>your own unpublished runs</b> (strictly scoped to your account), and open new
+              benchmark issues under your real identity.
             </p>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs pt-1">
-              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3">
-                <div className="font-mono font-bold text-sky-300">list_published_runs</div>
-                <div className="text-slate-400 mt-1">Query verified runs by benchmark &amp; profile.</div>
+            <div className="space-y-3 pt-1 text-xs">
+              <div>
+                <div className="text-[11px] font-bold uppercase tracking-wider text-sky-400 mb-1.5">
+                  1. Benchmarks, Queries &amp; SQL Catalog
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                  {[
+                    ['list_benchmarks', 'All suites, intros, layouts & 24 SQL tags.'],
+                    ['get_benchmark_details', 'Tables, layouts, subsets, runs & filtered queries.'],
+                    ['get_query_details', 'Explanation, tags, canonical SQL & release history.'],
+                    ['search_queries_catalog', 'Search all 218 queries by tag, text, or SQL.'],
+                  ].map(([tool, desc]) => (
+                    <div key={tool} className="rounded-xl bg-slate-950 border border-slate-800 p-2.5">
+                      <div className="font-mono font-bold text-sky-300">{tool}</div>
+                      <div className="text-slate-400 mt-0.5">{desc}</div>
+                    </div>
+                  ))}
+                </div>
               </div>
-              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3">
-                <div className="font-mono font-bold text-sky-300">get_run_summary</div>
-                <div className="text-slate-400 mt-1">Inspect config totals &amp; report links for any run.</div>
+
+              <div>
+                <div className="text-[11px] font-bold uppercase tracking-wider text-teal-400 mb-1.5">
+                  2. Published Runs, Comparisons &amp; Diagnostics
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                  {[
+                    ['list_published_runs', 'Filter by benchmark, profile, layout, author, PR, search.'],
+                    ['list_community_prs', 'Ranked Trino PR & branch performance benchmarks.'],
+                    ['get_run_summary', 'Config totals, peak mem, config_diff & executed SQL.'],
+                    ['compare_configs', 'Compare any 2 configs + per-SQL-tag geomean breakdown.'],
+                    ['get_query_plan_diff', 'Fetch & diff Trino EXPLAIN plans for any query.'],
+                    ['get_run_profiling', 'Flame graph URLs, top Trino operators & JMX deltas.'],
+                    ['explore_query_changes', 'Find largest speedups, regressions & plan diffs.'],
+                  ].map(([tool, desc]) => (
+                    <div key={tool} className="rounded-xl bg-slate-950 border border-slate-800 p-2.5">
+                      <div className="font-mono font-bold text-teal-300">{tool}</div>
+                      <div className="text-slate-400 mt-0.5">{desc}</div>
+                    </div>
+                  ))}
+                </div>
               </div>
-              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3">
-                <div className="font-mono font-bold text-violet-300">open_benchmark_issue</div>
-                <div className="text-slate-400 mt-1">Open a validated benchmark request via GitHub/GitLab SSO.</div>
+
+              <div>
+                <div className="text-[11px] font-bold uppercase tracking-wider text-violet-400 mb-1.5">
+                  3. Your Unpublished Runs &amp; Submissions (GitHub/GitLab SSO)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {[
+                    ['list_my_benchmark_requests', 'List your own pending & unpublished runs only.'],
+                    ['get_my_benchmark_request', 'Read your own unpublished summary.md & bot feedback.'],
+                    ['open_benchmark_issue', 'Open a validated benchmark request under your account.'],
+                  ].map(([tool, desc]) => (
+                    <div key={tool} className="rounded-xl bg-slate-950 border border-violet-500/20 p-2.5">
+                      <div className="font-mono font-bold text-violet-300">{tool}</div>
+                      <div className="text-slate-400 mt-0.5">{desc}</div>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
           </section>
