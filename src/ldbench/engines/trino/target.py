@@ -472,9 +472,11 @@ def maven_in_docker(src: Path, base_image: str, goals: str | list[str], extra_mo
     goals = [goals] if isinstance(goals, str) else goals
     if mvnd:
         # the mvnd client sometimes dies at startup on GitHub runners (java.lang.ExceptionInInitializerError,
-        # about one build in eight on 2026-11-30); fall back to ./mvnw for that goal instead of failing the run
+        # 4 of 19 builds on 2026-11-30); then run the goal with the plain Maven bundled in the mvnd
+        # distribution (./mvnw cannot unpack its download: the Trino images have no gzip)
         build = " && ".join(f"(/mvnd/bin/mvnd -Dmvnd.noBuffering=true {g} || "
-                            f"(echo 'mvnd failed; retrying with ./mvnw' >&2 && ./mvnw -T 1C {g}))" for g in goals)
+                            f"(echo 'mvnd failed; retrying with the bundled mvn' >&2 && "
+                            f"/mvnd/mvn/bin/mvn -T 1C {g}))" for g in goals)
     else:
         build = " && ".join(f"./mvnw -T 1C {g}" for g in goals)
     mounts = ["-v", f"{mvnd}:/mvnd:ro"] if mvnd else []
