@@ -11,6 +11,7 @@ interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
   available: boolean;
+  provider: 'github' | 'gitlab';
   loginUrl: (next?: string) => string;
   logout: () => Promise<void>;
 }
@@ -19,6 +20,7 @@ const AuthContext = createContext<AuthContextValue>({
   user: null,
   loading: false,
   available: false,
+  provider: 'github',
   loginUrl: (next = '/my-runs') => `/api/auth/login?next=${encodeURIComponent(next)}`,
   logout: async () => {},
 });
@@ -27,6 +29,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState(true);
   const [available, setAvailable] = useState(false);
+  const [provider, setProvider] = useState<'github' | 'gitlab'>('github');
 
   useEffect(() => {
     let cancelled = false;
@@ -40,6 +43,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .then((data: { authenticated?: boolean; login?: string; name?: string | null; avatar_url?: string | null; provider?: 'github' | 'gitlab' }) => {
         if (cancelled) return;
         setAvailable(true);
+        if (data.provider === 'gitlab' || data.provider === 'github') setProvider(data.provider);
         if (data.authenticated && data.login) {
           setUser({ login: data.login, name: data.name, avatar_url: data.avatar_url, provider: data.provider });
         } else {
@@ -71,7 +75,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const loginUrl = (next = '/my-runs') => `/api/auth/login?next=${encodeURIComponent(next)}`;
 
   return (
-    <AuthContext.Provider value={{ user, loading, available, loginUrl, logout }}>
+    <AuthContext.Provider value={{ user, loading, available, provider, loginUrl, logout }}>
       {children}
     </AuthContext.Provider>
   );

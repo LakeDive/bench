@@ -669,11 +669,11 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
     # Unlisted runs: written ONLY under u/<share_token>/, excluded from all public indexes.
     for path, r in _runs(results_dir, "unlisted"):
         token = r.get("share_token")
-        if not token or not isinstance(token, str) or len(token) < 12:
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", token):
             continue
         r = {**r, "comparable": True, "visibility": "unlisted"}
         a = report.analyze(r)
-        u_dir = out / "u" / _safe_name(token)
+        u_dir = out / "u" / token
         u_dir.mkdir(parents=True, exist_ok=True)
         (u_dir / "result.json").write_text(json.dumps(_compact_result(r, a), separators=(",", ":")))
         _write_lazy_plans(r, u_dir)

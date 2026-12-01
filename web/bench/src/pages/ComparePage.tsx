@@ -112,8 +112,20 @@ export function ComparePage() {
     basePathB ? `${basePathB}/result.json` : null,
     null,
   );
-  const readyA = resA && (unlistedTokenA || resA.run_id === sumA?.run_id) ? resA : null;
-  const readyB = resB && (unlistedTokenB || resB.run_id === sumB?.run_id) ? resB : null;
+  const readyA = !loadA && resA && (unlistedTokenA || resA.run_id === sumA?.run_id) ? resA : null;
+  const readyB = !loadB && resB && (unlistedTokenB || resB.run_id === sumB?.run_id) ? resB : null;
+
+  // Prevent search engines from indexing comparisons that include unlisted runs
+  useEffect(() => {
+    if (!unlistedTokenA && !unlistedTokenB) return;
+    const tag = document.createElement('meta');
+    tag.name = 'robots';
+    tag.content = 'noindex, nofollow';
+    document.head.appendChild(tag);
+    return () => {
+      document.head.removeChild(tag);
+    };
+  }, [unlistedTokenA, unlistedTokenB]);
 
   const cfgsA = sumA?.configs || (readyA?.configurations || []).map((c) => ({ id: c.id, failed: 0 }));
   const cfgsB = sumB?.configs || (readyB?.configurations || []).map((c) => ({ id: c.id, failed: 0 }));
@@ -326,7 +338,7 @@ export function ComparePage() {
   };
 
   if (runsLoading) return <div className="p-12 text-center text-slate-400">Loading runs…</div>;
-  if (!runs.length) return <div className="p-12 text-center text-slate-400">No published runs yet.</div>;
+  if (!runs.length && !unlistedTokenA && !unlistedTokenB) return <div className="p-12 text-center text-slate-400">No published runs yet.</div>;
 
   return (
     <div className="space-y-5">
@@ -760,11 +772,11 @@ export function ComparePage() {
           <ConfigDiffPanel rows={configDiffRows} columns={[labelA, labelB]} />
 
           <div className="text-xs text-slate-500 space-x-3">
-            <Link to={`/runs/${encodeURIComponent(readyA.run_id)}`} className="text-sky-300 hover:underline">
+            <Link to={basePathA || `/runs/${encodeURIComponent(readyA.run_id)}`} className="text-sky-300 hover:underline">
               All configurations of run A
             </Link>
-            {readyB.run_id !== readyA.run_id && (
-              <Link to={`/runs/${encodeURIComponent(readyB.run_id)}`} className="text-sky-300 hover:underline">
+            {selKeyB !== selKeyA && (
+              <Link to={basePathB || `/runs/${encodeURIComponent(readyB.run_id)}`} className="text-sky-300 hover:underline">
                 All configurations of run B
               </Link>
             )}

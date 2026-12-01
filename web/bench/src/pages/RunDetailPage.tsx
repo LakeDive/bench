@@ -76,7 +76,7 @@ export function RunDetailPage() {
     };
   }, [isUnlisted]);
 
-  const ready = res && (isUnlisted || res.run_id === runId) ? res : null;
+  const ready = !loading && res && (isUnlisted || res.run_id === runId) ? res : null;
   usePageTitle(ready ? `${ready.name || ready.run_id}${isUnlisted ? ' (Unlisted)' : ''}` : 'Run Detail');
 
   const configs = useMemo(() => (ready?.configurations || []).filter((c) => c && c.id), [ready]);
@@ -212,10 +212,10 @@ export function RunDetailPage() {
     return (
       <div className="p-12 text-center space-y-3">
         <div className="text-rose-400">
-          Could not load run {runId}: {error || 'not found'}
+          Could not load {isUnlisted ? 'unlisted run' : `run ${runId}`}: {error || 'not found'}
         </div>
-        <Link to="/runs" className="text-sm text-sky-300 hover:underline">
-          Back to runs
+        <Link to={isUnlisted ? '/my-runs' : '/runs'} className="text-sm text-sky-300 hover:underline">
+          {isUnlisted ? 'Back to My Runs' : 'Back to runs'}
         </Link>
       </div>
     );
@@ -295,11 +295,11 @@ export function RunDetailPage() {
           <div className="flex items-center gap-2 text-amber-200">
             <EyeOff className="w-4 h-4 shrink-0 text-amber-300" />
             <span>
-              <b>Unlisted Run</b> — not shown in public feeds. Only visible to you (via{' '}
+              <b>Unlisted Run</b> — excluded from public feeds and search engines. Accessible from{' '}
               <Link to="/my-runs" className="underline hover:text-white">
                 My Runs
-              </Link>
-              ) and anyone you share this exact link with.
+              </Link>{' '}
+              or via this shareable link.
             </span>
           </div>
           <button

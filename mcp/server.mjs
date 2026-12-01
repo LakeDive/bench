@@ -19,7 +19,13 @@ const server = http.createServer(async (req, res) => {
     body: req.method === "GET" || req.method === "HEAD" ? undefined : body,
   });
   const webRes = await worker.fetch(webReq, process.env);
-  res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
+  const outHeaders = {};
+  for (const [k, v] of webRes.headers.entries()) {
+    if (k.toLowerCase() !== "set-cookie") outHeaders[k] = v;
+  }
+  const setCookies = typeof webRes.headers.getSetCookie === "function" ? webRes.headers.getSetCookie() : [];
+  if (setCookies.length) outHeaders["set-cookie"] = setCookies;
+  res.writeHead(webRes.status, outHeaders);
   const buf = Buffer.from(await webRes.arrayBuffer());
   res.end(buf);
 });

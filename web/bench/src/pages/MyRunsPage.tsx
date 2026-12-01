@@ -45,7 +45,8 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
 
 export function MyRunsPage() {
   usePageTitle('My Runs');
-  const { user, loading: authLoading, loginUrl } = useAuth();
+  const { user, loading: authLoading, available, provider, loginUrl } = useAuth();
+  const providerName = provider === 'gitlab' ? 'GitLab' : 'GitHub';
   const [items, setItems] = useState<MyRequestItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -90,19 +91,25 @@ export function MyRunsPage() {
         </div>
         <h1 className="text-xl font-extrabold text-white">Sign in to view your unpublished runs</h1>
         <p className="text-sm text-slate-400 leading-relaxed">
-          Sign in with your GitHub account to see all benchmark requests you&apos;ve submitted — including{' '}
-          <strong className="text-slate-200">unlisted interactive reports</strong> that aren&apos;t shown in public feeds
-          but can be shared via their secret link.
+          Sign in with your {providerName} account to see all benchmark requests you&apos;ve submitted — including{' '}
+          <strong className="text-slate-200">unlisted interactive reports</strong> that are excluded from public feeds
+          and search engines, and can be shared via their direct link.
         </p>
-        <div className="pt-2">
-          <a
-            href={loginUrl('/my-runs')}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-bold bg-gradient-to-r from-sky-400 to-teal-300 text-slate-950 hover:brightness-110 transition shadow-lg shadow-sky-500/20"
-          >
-            <LogIn className="w-4 h-4" />
-            Sign in with GitHub
-          </a>
-        </div>
+        {available ? (
+          <div className="pt-2">
+            <a
+              href={loginUrl('/my-runs')}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-bold bg-gradient-to-r from-sky-400 to-teal-300 text-slate-950 hover:brightness-110 transition shadow-lg shadow-sky-500/20"
+            >
+              <LogIn className="w-4 h-4" />
+              Sign in with {providerName}
+            </a>
+          </div>
+        ) : (
+          <p className="text-xs text-amber-300/90 pt-2">
+            Sign-in is not available on this static preview (requires the LakeDive auth API at <code>/api/auth/*</code>).
+          </p>
+        )}
       </div>
     );
   }
@@ -116,9 +123,9 @@ export function MyRunsPage() {
             My Runs &amp; Requests
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Signed in as <span className="font-mono text-sky-300">@{user.login}</span>. Only you can browse your
-            unlisted runs here; share any <code className="text-sky-300">/u/&lt;token&gt;</code> link to let reviewers
-            inspect the full interactive report.
+            Signed in as <span className="font-mono text-sky-300">@{user.login}</span>. Unlisted runs are excluded from
+            public feeds and search engines; share any <code className="text-sky-300">/u/&lt;token&gt;</code> link to
+            let reviewers inspect the full interactive report.
           </p>
         </div>
         <Link
@@ -235,7 +242,7 @@ export function MyRunsPage() {
                     )}
                     {item.unlisted_token && (
                       <Link
-                        to={`/compare?b=${encodeURIComponent(`u:${item.unlisted_token}`)}`}
+                        to={`/compare?a=${encodeURIComponent(`u:${item.unlisted_token}`)}&b=${encodeURIComponent(`u:${item.unlisted_token}`)}`}
                         className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 text-slate-200 hover:bg-slate-700 transition"
                       >
                         Compare

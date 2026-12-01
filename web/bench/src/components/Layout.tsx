@@ -22,7 +22,7 @@ const NAV = [
 export function Layout({ children }: { children: ReactNode }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
-  const { user, available, loginUrl, logout } = useAuth();
+  const { user, available, provider, loginUrl, logout } = useAuth();
   const { pathname } = useLocation();
 
   useEffect(() => {
@@ -113,7 +113,7 @@ export function Layout({ children }: { children: ReactNode }) {
             ) : available ? (
               <a
                 href={loginUrl(pathname === '/' ? '/my-runs' : pathname)}
-                title="Sign in with GitHub to view your unpublished runs"
+                title={`Sign in with ${provider === 'gitlab' ? 'GitLab' : 'GitHub'} to view your unpublished runs`}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 border border-slate-800 hover:border-sky-500/40 text-slate-200 transition shrink-0"
               >
                 <LogIn className="w-3.5 h-3.5 text-sky-400" />

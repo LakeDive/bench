@@ -582,10 +582,17 @@ def publish(run_dir: Path, results_repo: Path, unlisted: bool, token_out: Path |
     if res_src.exists():
         if unlisted:
             data = read_json(res_src)
-            share_token = str(data.get("share_token") or secrets.token_urlsafe(16))
+            existing_token: str | None = None
+            dest_res = dest / "result.json"
+            if dest_res.exists():
+                try:
+                    existing_token = read_json(dest_res).get("share_token")
+                except (OSError, ValueError):
+                    existing_token = None
+            share_token = str(data.get("share_token") or existing_token or secrets.token_urlsafe(16))
             data["share_token"] = share_token
             data["visibility"] = "unlisted"
-            write_json(dest / "result.json", data)
+            write_json(dest_res, data)
         else:
             shutil.copy(res_src, dest / "result.json")
     if (run_dir / "summary.md").exists():
@@ -594,7 +601,8 @@ def publish(run_dir: Path, results_repo: Path, unlisted: bool, token_out: Path |
         shutil.copytree(run_dir / "profiles", dest / "profiles", dirs_exist_ok=True)
     if token_out and share_token:
         token_out.write_text(share_token)
-    click.echo(f"published {run_dir.name} to {dest}" + (f" (unlisted token: {share_token})" if share_token else ""))
+    suffix = " (unlisted)" if unlisted else ""
+    click.echo(f"published {run_dir.name} to {dest}{suffix}")
 
 
 @main.group("data")

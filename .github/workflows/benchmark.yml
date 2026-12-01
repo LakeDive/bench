@@ -302,18 +302,22 @@ jobs:
         run: |
           if [ "$IS_PUBLIC" = "true" ]; then
             uv run ldbench publish "artifact/results/$RUN_ID" --results-repo results-branch
+            vis="public"
             echo "visibility=public" >> "$GITHUB_OUTPUT"
             echo "share_token=" >> "$GITHUB_OUTPUT"
           else
             uv run ldbench publish "artifact/results/$RUN_ID" --results-repo results-branch --unlisted --token-out share_token.txt
+            vis="unlisted"
+            tok=$(cat share_token.txt)
+            echo "::add-mask::$tok"
             echo "visibility=unlisted" >> "$GITHUB_OUTPUT"
-            echo "share_token=$(cat share_token.txt)" >> "$GITHUB_OUTPUT"
+            echo "share_token=$tok" >> "$GITHUB_OUTPUT"
           fi
           cd results-branch
           git config user.name "ldbench-bot"
           git config user.email "ldbench-bot@users.noreply.github.com"
           git add runs unlisted 2>/dev/null || git add -A
-          git commit -m "Add ${IS_PUBLIC:+public }run $RUN_ID"
+          git commit -m "Add $vis run $RUN_ID"
           for i in 1 2 3 4 5; do git pull --rebase origin results && git push origin HEAD:results && break; sleep $((i * 5)); done
 
   site:
