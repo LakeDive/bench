@@ -66,6 +66,13 @@ function json(data: unknown, status = 200, extraHeaders: Record<string, string> 
   });
 }
 
+function apiJson(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...extraHeaders },
+  });
+}
+
 // --- Stateless AES-GCM sealing for OAuth state, auth codes, and bearer tokens ---
 
 async function deriveKey(secret: string): Promise<CryptoKey> {
@@ -98,7 +105,13 @@ async function seal(payload: Record<string, unknown>, secret: string): Promise<s
   return b64uEncode(combined);
 }
 
-async function unseal<T = Record<string, unknown>>(token: string, secret: string): Promise<T | null> {
+type SealType = "oauth_state" | "oauth_code" | "mcp_token" | "browser_session";
+
+async function unseal<T = Record<string, unknown>>(
+  token: string,
+  secret: string,
+  expectedType?: SealType,
+): Promise<T | null> {
   try {
     const combined = b64uDecode(token);
     if (combined.length < 28) return null;
@@ -108,8 +121,9 @@ async function unseal<T = Record<string, unknown>>(token: string, secret: string
       key,
       combined.slice(12),
     );
-    const obj = JSON.parse(new TextDecoder().decode(pt)) as T & { exp?: number };
+    const obj = JSON.parse(new TextDecoder().decode(pt)) as T & { exp?: number; typ?: string };
     if (obj.exp && Date.now() > obj.exp) return null;
+    if (expectedType && obj.typ !== expectedType) return null;
     return obj;
   } catch {
     return null;
@@ -252,7 +266,13 @@ function err(message: string) {
 async function fetchSiteJson<T>(siteUrl: string, path: string): Promise<{ data?: T; status: number }> {
   const res = await fetch(`${siteUrl}${path}`);
   if (!res.ok) return { status: res.status };
-  return { data: (await res.json()) as T, status: res.status };
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (ct && !ct.includes("json")) return { status: 404 };
+  try {
+    return { data: (await res.json()) as T, status: res.status };
+  } catch {
+    return { status: 404 };
+  }
 }
 
 const METRIC_KEYS: Record<string, string[]> = {
@@ -323,15 +343,15 @@ function compactPlanDiff(a: string, b: string, maxLines = 120): string[] {
 async function getAuthenticatedUser(
   cfg: ReturnType<typeof providerConfig>,
   token: string,
-): Promise<{ login: string; name?: string } | { error: string }> {
+): Promise<{ login: string; name?: string; avatar_url?: string } | { error: string }> {
   if (cfg.isGitLab) {
     const res = await fetch(`${cfg.gitlabBase}/api/v4/user`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) return { error: `GitLab auth error (${res.status})` };
-    const u = (await res.json()) as { username?: string; name?: string };
+    const u = (await res.json()) as { username?: string; name?: string; avatar_url?: string };
     if (!u.username) return { error: "Could not determine GitLab username" };
-    return { login: u.username, name: u.name };
+    return { login: u.username, name: u.name, avatar_url: u.avatar_url };
   }
   const res = await fetch("https://api.github.com/user", {
     headers: {
@@ -341,9 +361,87 @@ async function getAuthenticatedUser(
     },
   });
   if (!res.ok) return { error: `GitHub auth error (${res.status})` };
-  const u = (await res.json()) as { login?: string; name?: string };
+  const u = (await res.json()) as { login?: string; name?: string; avatar_url?: string };
   if (!u.login) return { error: "Could not determine GitHub login" };
-  return { login: u.login, name: u.name };
+  return { login: u.login, name: u.name, avatar_url: u.avatar_url };
+}
+
+function parseCookie(header: string | null, name: string): string | null {
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) {
+      try {
+        return decodeURIComponent(rest.join("="));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function sessionCookieHeader(value: string, origin: string, maxAgeSeconds: number): string {
+  const secure = origin.startsWith("https://") ? "; Secure" : "";
+  return `ld_session=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${secure}`;
+}
+
+function oauthNonceCookieHeader(value: string, origin: string, maxAgeSeconds: number): string {
+  const secure = origin.startsWith("https://") ? "; Secure" : "";
+  return `ld_oauth_nonce=${encodeURIComponent(value)}; HttpOnly; SameSite=Lax; Path=/callback; Max-Age=${maxAgeSeconds}${secure}`;
+}
+
+function safeNextPath(rawNext: string | null | undefined, origin: string): string {
+  if (!rawNext || !rawNext.startsWith("/") || rawNext.startsWith("//") || rawNext.startsWith("/\\")) return "/my-runs";
+  if (/[\x00-\x1f\x7f]/.test(rawNext)) return "/my-runs";
+  try {
+    const parsed = new URL(rawNext, origin);
+    if (parsed.origin !== origin) return "/my-runs";
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return "/my-runs";
+  }
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isTrustedResultComment(
+  c: { user?: { login?: string; type?: string }; author_association?: string },
+  isGitLab: boolean,
+): boolean {
+  if (isGitLab) return true;
+  const login = (c.user?.login || "").toLowerCase();
+  if (login === "github-actions[bot]" || c.user?.type === "Bot") return true;
+  return ["OWNER", "MEMBER", "COLLABORATOR"].includes((c.author_association || "").toUpperCase());
+}
+
+function extractReportLinks(
+  comments: Array<{ body?: string; user?: { login?: string; type?: string }; author_association?: string }>,
+  cfg: ReturnType<typeof providerConfig>,
+) {
+  const resultComments = comments.filter(
+    (c) => (c.body || "").includes("<!-- ldbench-result -->") && isTrustedResultComment(c, cfg.isGitLab),
+  );
+  const latest = resultComments[resultComments.length - 1]?.body || "";
+  const escapedSite = escapeRegExp(cfg.siteUrl);
+  const unlistedMatch = latest.match(new RegExp(`${escapedSite}/u/([A-Za-z0-9_-]{12,64})`));
+  const publicMatch = latest.match(new RegExp(`${escapedSite}/runs/([A-Za-z0-9._-]{6,80})(?:/index\\.html)?`));
+  const workflowRe = cfg.isGitLab
+    ? new RegExp(`${escapeRegExp(cfg.gitlabBase)}/[^\\s)]+/(?:pipelines|jobs)/\\d+`)
+    : new RegExp(`https://github\\.com/${escapeRegExp(cfg.githubRepo)}/actions/runs/\\d+`);
+  const workflowMatch = latest.match(workflowRe);
+  const unlisted_token = unlistedMatch ? unlistedMatch[1] : null;
+  const published_run_id = publicMatch ? publicMatch[1] : null;
+  return {
+    has_result: resultComments.length > 0,
+    unlisted_token,
+    unlisted_url: unlisted_token ? `${cfg.siteUrl}/u/${encodeURIComponent(unlisted_token)}` : null,
+    published_run_id,
+    published_url: published_run_id ? `${cfg.siteUrl}/runs/${encodeURIComponent(published_run_id)}` : null,
+    workflow_url: workflowMatch ? workflowMatch[0] : null,
+  };
 }
 
 function deriveIssueStatus(labels: string[], state: string): string {
@@ -557,6 +655,22 @@ const TOOLS = [
       required: ["issue_number"],
       properties: {
         issue_number: { type: "integer", minimum: 1, description: "Issue number from list_my_benchmark_requests or open_benchmark_issue." },
+      },
+    },
+  },
+  {
+    name: "get_unlisted_run_summary",
+    description:
+      "Fetch full structured results (config totals, peak memory, geomean deltas, config_diff, and optional per-query metrics + executed SQL) for an unlisted run using its secret share_token (from get_my_benchmark_request or a /u/<token> link).",
+    inputSchema: {
+      type: "object",
+      required: ["share_token"],
+      properties: {
+        share_token: { type: "string", description: "Unlisted share token from /u/<share_token>." },
+        baseline: { type: "string", description: "Optional baseline configuration ID." },
+        include_queries: { type: "boolean", default: false },
+        query: { type: "string", description: "Optional query ID(s) to inspect with executed SQL." },
+        only_changed: { type: "boolean", default: false },
       },
     },
   },
@@ -938,12 +1052,21 @@ async function handleToolCall(
     });
   }
 
-  // --- 7. get_run_summary ---
-  if (name === "get_run_summary") {
-    const runId = safeSegment(args.run_id);
-    if (!runId) return err("Invalid run_id");
-    const res = await fetchSiteJson<RawResult>(siteUrl, `/runs/${encodeURIComponent(runId)}/result.json`);
-    if (!res.data) return err(`Run ${runId} not found (${res.status})`);
+  // --- 7. get_run_summary & 14. get_unlisted_run_summary ---
+  if (name === "get_run_summary" || name === "get_unlisted_run_summary") {
+    const isUnlisted = name === "get_unlisted_run_summary";
+    let idSeg = "";
+    if (isUnlisted) {
+      const rawTok = String(args.share_token || "").trim();
+      if (!/^[A-Za-z0-9_-]{12,64}$/.test(rawTok)) return err("Invalid share_token");
+      idSeg = rawTok;
+    } else {
+      idSeg = safeSegment(args.run_id);
+      if (!idSeg) return err("Invalid run_id");
+    }
+    const basePath = isUnlisted ? `/u/${encodeURIComponent(idSeg)}` : `/runs/${encodeURIComponent(idSeg)}`;
+    const res = await fetchSiteJson<RawResult>(siteUrl, `${basePath}/result.json`);
+    if (!res.data) return err(`${isUnlisted ? "Unlisted run" : "Run"} ${idSeg} not found (${res.status})`);
     const data = res.data;
     const configs = data.configurations || [];
     const baseId =
@@ -1066,7 +1189,8 @@ async function handleToolCall(
       configurations: configSummaries,
       config_diff: data.config_diff || [],
       ...(queryRows ? { queries: queryRows } : {}),
-      report_url: `${siteUrl}/runs/${encodeURIComponent(runId)}`,
+      visibility: isUnlisted ? "unlisted" : "public",
+      report_url: `${siteUrl}${basePath}`,
     });
   }
 
@@ -1401,7 +1525,7 @@ async function handleToolCall(
       const base = `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues/${issueNum}`;
       const [issueRes, notesRes] = await Promise.all([
         fetch(base, { headers: { Authorization: `Bearer ${githubToken}` } }),
-        fetch(`${base}/notes?per_page=100`, { headers: { Authorization: `Bearer ${githubToken}` } }),
+        fetch(`${base}/notes?per_page=100&sort=asc`, { headers: { Authorization: `Bearer ${githubToken}` } }),
       ]);
       if (!issueRes.ok) return err(`GitLab issue #${issueNum} not found (${issueRes.status})`);
       const issue = (await issueRes.json()) as {
@@ -1421,6 +1545,7 @@ async function handleToolCall(
       const resultComments = notes
         .filter((n) => (n.body || "").includes("<!-- ldbench-result -->"))
         .map((n) => ({ created_at: n.created_at, markdown: n.body }));
+      const links = extractReportLinks(notes, cfg);
       return ok({
         authenticated_as: user.login,
         issue_number: issue.iid,
@@ -1429,6 +1554,7 @@ async function handleToolCall(
         status: deriveIssueStatus(issue.labels || [], issue.state),
         labels: issue.labels || [],
         url: issue.web_url,
+        ...links,
         request_body: issue.description || "",
         validation_summary: validationComment,
         results: resultComments,
@@ -1457,12 +1583,20 @@ async function handleToolCall(
     if ((issue.user?.login || "").toLowerCase() !== user.login.toLowerCase()) {
       return err(`Access denied: issue #${issueNum} was not created by @${user.login}. Only your own unpublished runs are accessible.`);
     }
-    const comments = commentsRes.ok ? ((await commentsRes.json()) as Array<{ body?: string; created_at?: string }>) : [];
+    const comments = commentsRes.ok
+      ? ((await commentsRes.json()) as Array<{
+          body?: string;
+          created_at?: string;
+          user?: { login?: string; type?: string };
+          author_association?: string;
+        }>)
+      : [];
     const lbls = (issue.labels || []).map((l) => l.name);
     const validationComment = [...comments].reverse().find((c) => (c.body || "").includes("<!-- ldbench-request -->"))?.body || null;
     const resultComments = comments
-      .filter((c) => (c.body || "").includes("<!-- ldbench-result -->"))
+      .filter((c) => (c.body || "").includes("<!-- ldbench-result -->") && isTrustedResultComment(c, false))
       .map((c) => ({ created_at: c.created_at, markdown: c.body }));
+    const links = extractReportLinks(comments, cfg);
 
     return ok({
       authenticated_as: user.login,
@@ -1472,6 +1606,7 @@ async function handleToolCall(
       status: deriveIssueStatus(lbls, issue.state),
       labels: lbls,
       url: issue.html_url,
+      ...links,
       request_body: issue.body || "",
       validation_summary: validationComment,
       results: resultComments,
@@ -1583,7 +1718,13 @@ export default {
       const codeChallenge = url.searchParams.get("code_challenge") || "";
       if (!redirectUri) return json({ error: "invalid_request", error_description: "missing redirect_uri" }, 400);
       const state = await seal(
-        { redirect_uri: redirectUri, client_state: clientState, code_challenge: codeChallenge, exp: Date.now() + 10 * 60_000 },
+        {
+          typ: "oauth_state",
+          redirect_uri: redirectUri,
+          client_state: clientState,
+          code_challenge: codeChallenge,
+          exp: Date.now() + 10 * 60_000,
+        },
         env.TOKEN_SECRET,
       );
       const authUrl = new URL(cfg.authorizeUrl);
@@ -1595,13 +1736,182 @@ export default {
       return Response.redirect(authUrl.toString(), 302);
     }
 
-    // 4. OAuth Callback -> mint encrypted authorization code
+    // 3b. Browser OAuth Login / Logout / Me / My Runs (same GitHub/GitLab OAuth App, HttpOnly sealed cookie)
+    if (url.pathname === "/api/auth/login" && request.method === "GET") {
+      const cfg = providerConfig(env);
+      const safeNext = safeNextPath(url.searchParams.get("next"), origin);
+      const nonce = b64uEncode(crypto.getRandomValues(new Uint8Array(16)));
+      const state = await seal(
+        { typ: "oauth_state", flow: "browser", next: safeNext, nonce, exp: Date.now() + 10 * 60_000 },
+        env.TOKEN_SECRET,
+      );
+      const authUrl = new URL(cfg.authorizeUrl);
+      authUrl.searchParams.set("client_id", cfg.clientId);
+      authUrl.searchParams.set("redirect_uri", `${origin}/callback`);
+      authUrl.searchParams.set("scope", cfg.scope);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("state", state);
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: authUrl.toString(),
+          "Set-Cookie": oauthNonceCookieHeader(nonce, origin, 600),
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    if (url.pathname === "/api/auth/logout" && request.method === "POST") {
+      const reqOrigin = request.headers.get("Origin");
+      if (reqOrigin && reqOrigin !== origin) return apiJson({ error: "Forbidden" }, 403);
+      return apiJson({ ok: true }, 200, { "Set-Cookie": sessionCookieHeader("", origin, 0) });
+    }
+
+    if (url.pathname === "/api/auth/me" && request.method === "GET") {
+      const cfg = providerConfig(env);
+      const provider = cfg.isGitLab ? "gitlab" : "github";
+      const rawCookie = parseCookie(request.headers.get("Cookie"), "ld_session");
+      if (!rawCookie) return apiJson({ authenticated: false, provider }, 200);
+      const sess = await unseal<{ gh_token: string; login: string; name?: string; avatar_url?: string }>(
+        rawCookie,
+        env.TOKEN_SECRET,
+        "browser_session",
+      );
+      if (!sess?.login) return apiJson({ authenticated: false, provider }, 200);
+      return apiJson({
+        authenticated: true,
+        login: sess.login,
+        name: sess.name || null,
+        avatar_url: sess.avatar_url || null,
+        provider,
+      });
+    }
+
+    if (url.pathname === "/api/my-runs" && request.method === "GET") {
+      const rawCookie = parseCookie(request.headers.get("Cookie"), "ld_session");
+      if (!rawCookie) return apiJson({ error: "Not authenticated" }, 401);
+      const sess = await unseal<{ gh_token: string; login: string }>(rawCookie, env.TOKEN_SECRET, "browser_session");
+      if (!sess?.gh_token) return apiJson({ error: "Session expired" }, 401);
+
+      const cfg = providerConfig(env);
+      const user = await getAuthenticatedUser(cfg, sess.gh_token);
+      if ("error" in user) return apiJson({ error: user.error }, 401);
+
+      if (cfg.isGitLab) {
+        const listUrl = `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues?labels=benchmark&author_username=${encodeURIComponent(user.login)}&state=all&per_page=30`;
+        const res = await fetch(listUrl, { headers: { Authorization: `Bearer ${sess.gh_token}` } });
+        if (!res.ok) return apiJson({ error: `GitLab API error (${res.status})` }, 502);
+        const issues = (await res.json()) as Array<{
+          iid: number;
+          title: string;
+          state: string;
+          labels: string[];
+          created_at: string;
+          updated_at: string;
+          web_url: string;
+          author?: { username?: string };
+        }>;
+        const mine = issues.filter((i) => (i.author?.username || "").toLowerCase() === user.login.toLowerCase());
+        const enriched = await Promise.all(
+          mine.slice(0, 20).map(async (i) => {
+            const notesRes = await fetch(
+              `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues/${i.iid}/notes?per_page=100&sort=asc`,
+              { headers: { Authorization: `Bearer ${sess.gh_token}` } },
+            );
+            const notes = notesRes.ok ? ((await notesRes.json()) as Array<{ body?: string }>) : [];
+            const links = extractReportLinks(notes, cfg);
+            return {
+              issue_number: i.iid,
+              title: i.title,
+              state: i.state,
+              status: deriveIssueStatus(i.labels || [], i.state),
+              labels: i.labels || [],
+              created_at: i.created_at,
+              updated_at: i.updated_at,
+              issue_url: i.web_url,
+              ...links,
+            };
+          }),
+        );
+        return apiJson({ authenticated_as: user.login, requests: enriched });
+      }
+
+      const ghHeaders = {
+        Authorization: `Bearer ${sess.gh_token}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "lakedive-mcp/0.2",
+      };
+      const listRes = await fetch(
+        `https://api.github.com/repos/${cfg.githubRepo}/issues?labels=benchmark&creator=${encodeURIComponent(user.login)}&state=all&per_page=30`,
+        { headers: ghHeaders },
+      );
+      if (!listRes.ok) return apiJson({ error: `GitHub API error (${listRes.status})` }, 502);
+      const issues = (await listRes.json()) as Array<{
+        number: number;
+        title: string;
+        state: string;
+        labels: Array<{ name: string }>;
+        created_at: string;
+        updated_at: string;
+        html_url: string;
+        user?: { login?: string };
+        pull_request?: unknown;
+      }>;
+      const mine = issues.filter(
+        (i) => !i.pull_request && (i.user?.login || "").toLowerCase() === user.login.toLowerCase(),
+      );
+      const enriched = await Promise.all(
+        mine.slice(0, 20).map(async (i) => {
+          const lbls = (i.labels || []).map((l) => l.name);
+          const commentsRes = await fetch(
+            `https://api.github.com/repos/${cfg.githubRepo}/issues/${i.number}/comments?per_page=100`,
+            { headers: ghHeaders },
+          );
+          const comments = commentsRes.ok
+            ? ((await commentsRes.json()) as Array<{
+                body?: string;
+                user?: { login?: string; type?: string };
+                author_association?: string;
+              }>)
+            : [];
+          const links = extractReportLinks(comments, cfg);
+          return {
+            issue_number: i.number,
+            title: i.title,
+            state: i.state,
+            status: deriveIssueStatus(lbls, i.state),
+            labels: lbls,
+            created_at: i.created_at,
+            updated_at: i.updated_at,
+            issue_url: i.html_url,
+            ...links,
+          };
+        }),
+      );
+      return apiJson({ authenticated_as: user.login, requests: enriched });
+    }
+
+    // 4. OAuth Callback -> handles both Browser SSO (sets HttpOnly cookie) and MCP PKCE flow
     if (url.pathname === "/callback" && request.method === "GET") {
       const cfg = providerConfig(env);
       const providerCode = url.searchParams.get("code") || "";
       const stateRaw = url.searchParams.get("state") || "";
-      const state = await unseal<{ redirect_uri: string; client_state: string; code_challenge: string }>(stateRaw, env.TOKEN_SECRET);
+      const state = await unseal<{
+        flow?: string;
+        next?: string;
+        nonce?: string;
+        redirect_uri?: string;
+        client_state?: string;
+        code_challenge?: string;
+      }>(stateRaw, env.TOKEN_SECRET, "oauth_state");
       if (!providerCode || !state) return json({ error: "invalid_request", error_description: "invalid or expired state" }, 400);
+
+      if (state.flow === "browser") {
+        const cookieNonce = parseCookie(request.headers.get("Cookie"), "ld_oauth_nonce");
+        if (!cookieNonce || !state.nonce || cookieNonce !== state.nonce) {
+          return apiJson({ error: "invalid_request", error_description: "OAuth login CSRF check failed" }, 400);
+        }
+      }
 
       const tokenRes = await fetch(cfg.tokenUrl, {
         method: "POST",
@@ -1617,8 +1927,35 @@ export default {
       const tokenData = (await tokenRes.json()) as { access_token?: string; error?: string };
       if (!tokenData.access_token) return json({ error: "access_denied", error_description: tokenData.error || "OAuth failed" }, 401);
 
+      if (state.flow === "browser") {
+        const user = await getAuthenticatedUser(cfg, tokenData.access_token);
+        if ("error" in user) return apiJson({ error: "access_denied", error_description: user.error }, 401);
+        const cookieVal = await seal(
+          {
+            typ: "browser_session",
+            gh_token: tokenData.access_token,
+            login: user.login,
+            name: user.name,
+            avatar_url: user.avatar_url,
+            exp: Date.now() + 7 * 24 * 3600_000,
+          },
+          env.TOKEN_SECRET,
+        );
+        const dest = safeNextPath(state.next, origin);
+        const headers = new Headers({ Location: `${origin}${dest}`, "Cache-Control": "no-store" });
+        headers.append("Set-Cookie", sessionCookieHeader(cookieVal, origin, 7 * 24 * 3600));
+        headers.append("Set-Cookie", oauthNonceCookieHeader("", origin, 0));
+        return new Response(null, { status: 302, headers });
+      }
+
+      if (!state.redirect_uri) return json({ error: "invalid_request", error_description: "missing redirect_uri" }, 400);
       const authCode = await seal(
-        { gh_token: tokenData.access_token, code_challenge: state.code_challenge, exp: Date.now() + 5 * 60_000 },
+        {
+          typ: "oauth_code",
+          gh_token: tokenData.access_token,
+          code_challenge: state.code_challenge,
+          exp: Date.now() + 5 * 60_000,
+        },
         env.TOKEN_SECRET,
       );
       const back = new URL(state.redirect_uri);
@@ -1632,13 +1969,16 @@ export default {
       const form = await request.formData().catch(() => null);
       const code = String(form?.get("code") || "");
       const verifier = String(form?.get("code_verifier") || "");
-      const payload = await unseal<{ gh_token: string; code_challenge?: string }>(code, env.TOKEN_SECRET);
+      const payload = await unseal<{ gh_token: string; code_challenge?: string }>(code, env.TOKEN_SECRET, "oauth_code");
       if (!payload) return json({ error: "invalid_grant" }, 400);
       if (payload.code_challenge) {
         const expected = await sha256B64u(verifier);
         if (expected !== payload.code_challenge) return json({ error: "invalid_grant", error_description: "PKCE mismatch" }, 400);
       }
-      const accessToken = await seal({ gh_token: payload.gh_token, exp: Date.now() + 7 * 24 * 3600_000 }, env.TOKEN_SECRET);
+      const accessToken = await seal(
+        { typ: "mcp_token", gh_token: payload.gh_token, exp: Date.now() + 7 * 24 * 3600_000 },
+        env.TOKEN_SECRET,
+      );
       return json({ access_token: accessToken, token_type: "Bearer", expires_in: 7 * 24 * 3600 });
     }
 
@@ -1647,7 +1987,7 @@ export default {
       const authHeader = request.headers.get("Authorization") || "";
       let ghToken: string | null = null;
       if (authHeader.startsWith("Bearer ")) {
-        const decrypted = await unseal<{ gh_token: string }>(authHeader.slice(7).trim(), env.TOKEN_SECRET);
+        const decrypted = await unseal<{ gh_token: string }>(authHeader.slice(7).trim(), env.TOKEN_SECRET, "mcp_token");
         ghToken = decrypted?.gh_token ?? null;
       }
       const rpc = (await request.json().catch(() => null)) as { id?: unknown; method?: string; params?: Record<string, unknown> } | null;

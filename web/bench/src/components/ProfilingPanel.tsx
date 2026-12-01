@@ -25,9 +25,9 @@ interface ProfileConfigData {
   >;
 }
 
-function ProfilingContent({ runId }: { runId: string }) {
+function ProfilingContent({ basePath }: { basePath: string }) {
   const { data: profile, loading, error } = useJson<Record<string, ProfileConfigData> | null>(
-    `/runs/${encodeURIComponent(runId)}/profile.json`,
+    `${basePath}/profile.json`,
     null,
   );
   const configs = useMemo(() => Object.keys(profile || {}), [profile]);
@@ -49,9 +49,9 @@ function ProfilingContent({ runId }: { runId: string }) {
       .filter((f) => f.endsWith('.html'))
       .map((f) => ({
         name: f,
-        url: `/runs/${encodeURIComponent(runId)}/${encodedDir}/${encodeURIComponent(f)}`,
+        url: `${basePath}/${encodedDir}/${encodeURIComponent(f)}`,
       }));
-  }, [data, runId]);
+  }, [data, basePath]);
 
   const topOperators = useMemo(() => {
     const agg = new Map<string, { cpu_ms: number; blocked_ms: number; input_bytes: number }>();
@@ -210,9 +210,10 @@ function ProfilingContent({ runId }: { runId: string }) {
   );
 }
 
-export function ProfilingPanel({ runId, hasProfile }: { runId: string; hasProfile?: boolean }) {
+export function ProfilingPanel({ runId, basePath, hasProfile }: { runId: string; basePath?: string; hasProfile?: boolean }) {
   const [open, setOpen] = useState(false);
   if (!hasProfile) return null;
+  const resolvedBase = basePath || `/runs/${encodeURIComponent(runId)}`;
 
   return (
     <details
@@ -225,7 +226,7 @@ export function ProfilingPanel({ runId, hasProfile }: { runId: string; hasProfil
         Profiling &amp; Flame Graphs
         <span className="text-xs font-normal text-slate-400 ml-1">async-profiler CPU/alloc flame graphs, operators &amp; JMX</span>
       </summary>
-      {open && <ProfilingContent runId={runId} />}
+      {open && <ProfilingContent basePath={resolvedBase} />}
     </details>
   );
 }

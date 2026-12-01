@@ -10,6 +10,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  EyeOff,
   FileJson,
   GitCommit,
   History,
@@ -48,10 +49,12 @@ import { ProfilingPanel } from '../components/ProfilingPanel';
 import { computeTagImpacts, TagBreakdown } from '../components/TagBreakdown';
 
 export function RunDetailPage() {
-  const { runId } = useParams();
+  const { runId, token } = useParams();
+  const isUnlisted = Boolean(token);
+  const basePath = token ? `/u/${encodeURIComponent(token)}` : runId ? `/runs/${encodeURIComponent(runId)}` : null;
   const [params, setParams] = useSearchParams();
   const { data: res, loading, error } = useJson<RawResult | null>(
-    runId ? `/runs/${encodeURIComponent(runId)}/result.json` : null,
+    basePath ? `${basePath}/result.json` : null,
     null,
   );
   const { data: meta } = useJson<SiteMeta | null>('/data/meta.json', null);
@@ -61,8 +64,20 @@ export function RunDetailPage() {
   const [chartSorted, setChartSorted] = useState(false);
   const [copied, setCopied] = useState<'md' | 'link' | null>(null);
 
-  const ready = res && res.run_id === runId ? res : null;
-  usePageTitle(ready ? `${ready.name || ready.run_id}` : 'Run Detail');
+  // Prevent search engines from indexing unlisted share links
+  useEffect(() => {
+    if (!isUnlisted) return;
+    const tag = document.createElement('meta');
+    tag.name = 'robots';
+    tag.content = 'noindex, nofollow';
+    document.head.appendChild(tag);
+    return () => {
+      document.head.removeChild(tag);
+    };
+  }, [isUnlisted]);
+
+  const ready = !loading && res && (isUnlisted || res.run_id === runId) ? res : null;
+  usePageTitle(ready ? `${ready.name || ready.run_id}${isUnlisted ? ' (Unlisted)' : ''}` : 'Run Detail');
 
   const configs = useMemo(() => (ready?.configurations || []).filter((c) => c && c.id), [ready]);
   const index = useMemo(() => indexQueries(ready), [ready]);
@@ -91,7 +106,7 @@ export function RunDetailPage() {
   // Reset tag filter when switching runs
   useEffect(() => {
     setSelectedTag('all');
-  }, [runId]);
+  }, [runId, token]);
 
   // Auto-scroll to deep-linked ?q=<query> once data loads
   useEffect(() => {
@@ -197,10 +212,10 @@ export function RunDetailPage() {
     return (
       <div className="p-12 text-center space-y-3">
         <div className="text-rose-400">
-          Could not load run {runId}: {error || 'not found'}
+          Could not load {isUnlisted ? 'unlisted run' : `run ${runId}`}: {error || 'not found'}
         </div>
-        <Link to="/runs" className="text-sm text-sky-300 hover:underline">
-          Back to runs
+        <Link to={isUnlisted ? '/my-runs' : '/runs'} className="text-sm text-sky-300 hover:underline">
+          {isUnlisted ? 'Back to My Runs' : 'Back to runs'}
         </Link>
       </div>
     );
@@ -275,11 +290,34 @@ export function RunDetailPage() {
 
   return (
     <div className="space-y-5">
+      {isUnlisted && (
+        <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2 text-amber-200">
+            <EyeOff className="w-4 h-4 shrink-0 text-amber-300" />
+            <span>
+              <b>Unlisted Run</b> — excluded from public feeds and search engines. Accessible from{' '}
+              <Link to="/my-runs" className="underline hover:text-white">
+                My Runs
+              </Link>{' '}
+              or via this shareable link.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleCopyLink}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg font-semibold bg-amber-400/20 text-amber-100 border border-amber-400/30 hover:bg-amber-400/30"
+          >
+            {copied === 'link' ? <Check className="w-3.5 h-3.5 text-teal-300" /> : <Copy className="w-3.5 h-3.5" />}
+            {copied === 'link' ? 'Share Link Copied' : 'Copy Shareable Link'}
+          </button>
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
-          <Link to="/runs" className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-sky-300 mb-2">
-            <ArrowLeft className="w-3.5 h-3.5" /> All runs
+          <Link to={isUnlisted ? '/my-runs' : '/runs'} className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-sky-300 mb-2">
+            <ArrowLeft className="w-3.5 h-3.5" /> {isUnlisted ? 'My runs' : 'All runs'}
           </Link>
           <h1 className="text-2xl font-extrabold text-white">{ready.name || ready.run_id}</h1>
           {ready.run_config?.description && <p className="text-sm text-slate-300 mt-1.5 max-w-3xl">{ready.run_config.description}</p>}
@@ -342,7 +380,7 @@ export function RunDetailPage() {
             {copied === 'link' ? 'Copied' : 'Share'}
           </button>
           <a
-            href={`/runs/${encodeURIComponent(ready.run_id)}/result.json`}
+            href={`${basePath}/result.json`}
             target="_blank"
             rel="noreferrer"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 border border-slate-800 text-slate-200 hover:border-sky-500/40"
@@ -351,8 +389,8 @@ export function RunDetailPage() {
           </a>
           {configs.length > 1 && (
             <Link
-              to={`/compare?a=${encodeURIComponent(ready.run_id)}&ca=${encodeURIComponent(baseId)}&b=${encodeURIComponent(
-                ready.run_id,
+              to={`/compare?a=${encodeURIComponent(isUnlisted ? `u:${token}` : ready.run_id)}&ca=${encodeURIComponent(baseId)}&b=${encodeURIComponent(
+                isUnlisted ? `u:${token}` : ready.run_id,
               )}&cb=${encodeURIComponent(baseId === lastId ? configs[0].id : lastId)}&m=${metric}`}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400"
             >
@@ -761,12 +799,13 @@ export function RunDetailPage() {
                                 .map((c) => ({ label: c.id, entry: index.get(c.id)?.get(q) })),
                             ]}
                             planSides={[
-                              { label: baseId, runId: ready.run_id, configId: baseId, planHash: baseEntry?.plan_hash },
+                              { label: baseId, runId: ready.run_id, basePath: basePath || undefined, configId: baseId, planHash: baseEntry?.plan_hash },
                               ...configs
                                 .filter((c) => c.id !== baseId)
                                 .map((c) => ({
                                   label: c.id,
                                   runId: ready.run_id,
+                                  basePath: basePath || undefined,
                                   configId: c.id,
                                   planHash: index.get(c.id)?.get(q)?.plan_hash,
                                 })),
@@ -785,7 +824,7 @@ export function RunDetailPage() {
       </div>
 
       {/* Profiling, Config Diff & Dataset / Iceberg Layout */}
-      <ProfilingPanel runId={ready.run_id} hasProfile={ready.has_profile} />
+      <ProfilingPanel runId={ready.run_id} basePath={basePath || undefined} hasProfile={ready.has_profile} />
       <ConfigDiffPanel rows={configDiffRows} columns={configs.map((c) => c.id)} />
       <DatasetPanel result={ready} />
     </div>

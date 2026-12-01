@@ -44,9 +44,12 @@ def _sf_sort_key(sf) -> tuple[int, float, str]:
         return (1, 0.0, str(sf))
 
 
-def _runs(results_dir: Path) -> list[tuple[Path, dict]]:
+def _runs(results_dir: Path, subdir: str = "runs") -> list[tuple[Path, dict]]:
     out = []
-    for p in sorted((results_dir / "runs").glob("*/result.json")):
+    base = results_dir / subdir
+    if not base.is_dir():
+        return out
+    for p in sorted(base.glob("*/result.json")):
         try:
             out.append((p, read_json(p)))
         except (OSError, ValueError):
@@ -399,6 +402,7 @@ def _compact_result(r: dict, a: dict | None = None) -> dict:
         "configurations": r.get("configurations"),
         "config_diff": (a or {}).get("config_diff") or [],
         "has_profile": bool(r.get("profile")),
+        "visibility": r.get("visibility") or "public",
         "run_config": r.get("run_config"),
         "queries": compact_queries,
     }
@@ -662,6 +666,18 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
         _write_profile_assets(path.parent, r, run_dir)
         summaries.append(_summary(r, a))
         qrows += _query_rows(r, a)
+    # Unlisted runs: written ONLY under u/<share_token>/, excluded from all public indexes.
+    for path, r in _runs(results_dir, "unlisted"):
+        token = r.get("share_token")
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", token):
+            continue
+        r = {**r, "comparable": True, "visibility": "unlisted"}
+        a = report.analyze(r)
+        u_dir = out / "u" / token
+        u_dir.mkdir(parents=True, exist_ok=True)
+        (u_dir / "result.json").write_text(json.dumps(_compact_result(r, a), separators=(",", ":")))
+        _write_lazy_plans(r, u_dir)
+        _write_profile_assets(path.parent, r, u_dir)
     series = _series(runs)
     community = _community_entries(summaries)
     _write_query_histories(runs, out)

@@ -6,6 +6,7 @@ import { copyText } from '../export';
 export interface PlanSideRef {
   label: string;
   runId: string;
+  basePath?: string; // defaults to `/runs/${encodeURIComponent(runId)}`; e.g. `/u/${token}` for unlisted runs
   configId: string;
   planHash?: string | null;
 }
@@ -118,8 +119,10 @@ function PlanViewer({
   const sideA = sides[clampedA];
   const sideB = sides[clampedB];
 
-  const urlA = sideA ? `/runs/${encodeURIComponent(sideA.runId)}/plans/${safeQ}.json` : null;
-  const urlB = sideB && sideB.runId !== sideA?.runId ? `/runs/${encodeURIComponent(sideB.runId)}/plans/${safeQ}.json` : null;
+  const pathA = sideA ? sideA.basePath || `/runs/${encodeURIComponent(sideA.runId)}` : null;
+  const pathB = sideB ? sideB.basePath || `/runs/${encodeURIComponent(sideB.runId)}` : null;
+  const urlA = pathA ? `${pathA}/plans/${safeQ}.json` : null;
+  const urlB = pathB && pathB !== pathA ? `${pathB}/plans/${safeQ}.json` : null;
 
   const { data: plansA, loading: loadA } = useJson<Record<string, string> | null>(urlA, null);
   const { data: plansB, loading: loadB } = useJson<Record<string, string> | null>(urlB, null);

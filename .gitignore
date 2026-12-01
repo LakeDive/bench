@@ -12,5 +12,6 @@ web/bench/node_modules/
 web/bench/dist/
 web/bench/public/data/
 web/bench/public/runs/
+web/bench/public/u/
 mcp/node_modules/
 .claude/

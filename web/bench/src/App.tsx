@@ -1,5 +1,6 @@
 import { Component, ReactNode } from 'react';
 import { BrowserRouter, Link, Routes, Route, useLocation } from 'react-router-dom';
+import { AuthProvider } from './auth';
 import { Layout } from './components/Layout';
 import { ReleasesPage } from './pages/ReleasesPage';
 import { CommunityPage } from './pages/CommunityPage';
@@ -10,6 +11,7 @@ import { ExplorePage } from './pages/ExplorePage';
 import { BenchmarksPage } from './pages/BenchmarksPage';
 import { QueryTimelinePage } from './pages/QueryTimelinePage';
 import { RequestPage } from './pages/RequestPage';
+import { MyRunsPage } from './pages/MyRunsPage';
 import { DocsPage } from './pages/DocsPage';
 import { usePageTitle } from './export';
 
@@ -70,24 +72,28 @@ function RoutedBoundary({ children }: { children: ReactNode }) {
 export function App() {
   return (
     <BrowserRouter>
-      <Layout>
-        <RoutedBoundary>
-          <Routes>
-            <Route path="/" element={<ReleasesPage />} />
-            <Route path="/community" element={<CommunityPage />} />
-            <Route path="/compare" element={<ComparePage />} />
-            <Route path="/runs" element={<RunsPage />} />
-            <Route path="/runs/:runId" element={<RunDetailPage />} />
-            <Route path="/explore" element={<ExplorePage />} />
-            <Route path="/benchmarks" element={<BenchmarksPage />} />
-            <Route path="/benchmarks/:benchmark" element={<BenchmarksPage />} />
-            <Route path="/queries/:benchmark/:query" element={<QueryTimelinePage />} />
-            <Route path="/request" element={<RequestPage />} />
-            <Route path="/docs" element={<DocsPage />} />
-            <Route path="*" element={<NotFoundPage />} />
-          </Routes>
-        </RoutedBoundary>
-      </Layout>
+      <AuthProvider>
+        <Layout>
+          <RoutedBoundary>
+            <Routes>
+              <Route path="/" element={<ReleasesPage />} />
+              <Route path="/community" element={<CommunityPage />} />
+              <Route path="/compare" element={<ComparePage />} />
+              <Route path="/runs" element={<RunsPage />} />
+              <Route path="/runs/:runId" element={<RunDetailPage />} />
+              <Route path="/u/:token" element={<RunDetailPage />} />
+              <Route path="/my-runs" element={<MyRunsPage />} />
+              <Route path="/explore" element={<ExplorePage />} />
+              <Route path="/benchmarks" element={<BenchmarksPage />} />
+              <Route path="/benchmarks/:benchmark" element={<BenchmarksPage />} />
+              <Route path="/queries/:benchmark/:query" element={<QueryTimelinePage />} />
+              <Route path="/request" element={<RequestPage />} />
+              <Route path="/docs" element={<DocsPage />} />
+              <Route path="*" element={<NotFoundPage />} />
+            </Routes>
+          </RoutedBoundary>
+        </Layout>
+      </AuthProvider>
     </BrowserRouter>
   );
 }
