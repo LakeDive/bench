@@ -1,12 +1,16 @@
-import { ReactNode } from 'react';
+import { ReactNode, useEffect, useState } from 'react';
 import { NavLink, Link } from 'react-router-dom';
-import { BarChart3, GitPullRequest, Columns2, List, Search, BookOpen, ExternalLink, Sparkles } from 'lucide-react';
+import { BarChart3, GitPullRequest, Columns2, List, Search, BookOpen, Database, Sparkles } from 'lucide-react';
 import { SealLogo } from './SealLogo';
+import { CommandPalette } from './CommandPalette';
+import { SiteIndex } from '../types';
+import { useJson } from '../utils';
 
 const REPO = 'LakeDive/bench';
 
 const NAV = [
   { to: '/', label: 'Releases', icon: BarChart3, end: true },
+  { to: '/benchmarks', label: 'Benchmarks', icon: Database },
   { to: '/community', label: 'Community', icon: GitPullRequest },
   { to: '/compare', label: 'Compare', icon: Columns2 },
   { to: '/runs', label: 'Runs', icon: List },
@@ -15,76 +19,92 @@ const NAV = [
 ];
 
 export function Layout({ children }: { children: ReactNode }) {
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
   return (
     <div className="min-h-screen flex flex-col bg-slate-950 text-slate-100">
       <header className="sticky top-0 z-40 border-b border-sky-400/15 bg-slate-950/85 backdrop-blur-xl">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-6 min-w-0">
-            <Link to="/" className="flex items-center gap-2.5 group shrink-0">
-              <SealLogo size={34} />
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-4 shrink-0">
+            <Link to="/" className="flex items-center gap-2 group shrink-0">
+              <SealLogo size={32} />
               <div className="leading-tight">
                 <div className="flex items-center gap-1.5">
-                  <span className="font-extrabold text-base tracking-tight text-white group-hover:text-sky-300 transition">
+                  <span className="font-extrabold text-sm sm:text-base tracking-tight text-white group-hover:text-sky-300 transition">
                     LakeDive
                   </span>
-                  <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-400/20">
+                  <span className="text-[10px] sm:text-[11px] font-semibold px-1.5 py-0.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-400/20">
                     Bench
                   </span>
                 </div>
               </div>
             </Link>
 
-            <nav className="hidden md:flex items-center gap-1 shrink-0">
+            <nav className="hidden lg:flex items-center gap-0.5">
               {NAV.map(({ to, label, icon: Icon, end }) => (
                 <NavLink
                   key={to}
                   to={to}
                   end={end}
                   className={({ isActive }) =>
-                    `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap shrink-0 transition ${
+                    `inline-flex items-center gap-1.5 px-2 xl:px-2.5 py-1.5 rounded-lg text-[13px] font-medium whitespace-nowrap shrink-0 transition ${
                       isActive
                         ? 'bg-sky-500/20 text-sky-200 border border-sky-400/25'
                         : 'text-slate-300 hover:text-white hover:bg-white/5'
                     }`
                   }
                 >
-                  <Icon className="w-4 h-4 opacity-80 shrink-0" />
+                  <Icon className="w-3.5 h-3.5 opacity-80 shrink-0" />
                   {label}
                 </NavLink>
               ))}
             </nav>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
-            <a
-              href="https://lakedive.org"
-              className="hidden sm:inline-flex items-center gap-1 text-xs font-medium text-slate-400 hover:text-sky-300 px-2.5 py-1.5 rounded-lg hover:bg-white/5 transition"
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-white bg-slate-900/90 border border-slate-800 hover:border-sky-500/40 transition shrink-0"
+              title="Quick search (⌘K / Ctrl+K)"
+              aria-label="Quick search"
             >
-              lakedive.org
-              <ExternalLink className="w-3.5 h-3.5" />
-            </a>
-            <a
-              href={`https://github.com/${REPO}/issues/new?template=benchmark.yml`}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold bg-gradient-to-r from-sky-400 to-teal-300 text-slate-950 hover:brightness-110 transition shadow-lg shadow-sky-500/20"
+              <Search className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden xl:inline">Search…</span>
+              <kbd className="hidden sm:inline px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-slate-400">⌘K</kbd>
+            </button>
+            <Link
+              to="/request"
+              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold bg-gradient-to-r from-sky-400 to-teal-300 text-slate-950 hover:brightness-110 transition shadow-lg shadow-sky-500/20 whitespace-nowrap shrink-0"
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              Request Benchmark
-            </a>
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Request Benchmark</span>
+              <span className="sm:hidden">Request</span>
+            </Link>
           </div>
         </div>
 
-        {/* Mobile nav */}
-        <div className="md:hidden border-t border-slate-800/80 px-3 py-2 flex gap-1 overflow-x-auto">
+        {/* Tablet & Mobile nav */}
+        <div className="lg:hidden border-t border-slate-800/80 px-3 py-2 flex flex-wrap gap-1">
           {NAV.map(({ to, label, end }) => (
             <NavLink
               key={to}
               to={to}
               end={end}
               className={({ isActive }) =>
-                `px-3 py-1 rounded-md text-xs font-medium whitespace-nowrap ${
-                  isActive ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400'
+                `px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap ${
+                  isActive ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400 hover:text-slate-200'
                 }`
               }
             >
@@ -103,7 +123,15 @@ export function Layout({ children }: { children: ReactNode }) {
             Results derived from TPC-H, TPC-DS, and ClickBench are not comparable to audited published results.
             Timings are only directly comparable within the same machine class and profile.
           </div>
-          <div className="flex items-center gap-3 whitespace-nowrap">
+          <div className="flex flex-wrap items-center gap-3 whitespace-nowrap">
+            {index?.generated_at && (
+              <>
+                <span className="text-slate-500" title={`Index built at ${index.generated_at}`}>
+                  Updated {index.generated_at.replace('T', ' ').slice(0, 16)} UTC
+                </span>
+                <span>·</span>
+              </>
+            )}
             <a href="/data/index.json" target="_blank" rel="noreferrer" className="hover:text-sky-300">JSON API</a>
             <span>·</span>
             <a href={`https://github.com/${REPO}`} target="_blank" rel="noreferrer" className="hover:text-sky-300">GitHub</a>
@@ -112,6 +140,7 @@ export function Layout({ children }: { children: ReactNode }) {
           </div>
         </div>
       </footer>
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </div>
   );
 }

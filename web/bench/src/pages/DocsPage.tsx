@@ -1,8 +1,18 @@
-import { useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { BookOpen, Cloud, ShieldCheck, Terminal, GitBranch, Layers, ArrowRight, Bot } from 'lucide-react';
+import { usePageTitle } from '../export';
 
 export function DocsPage() {
-  const [tab, setTab] = useState<'hosted' | 'mcp' | 'onprem'>('hosted');
+  usePageTitle('Docs');
+  const [params, setParams] = useSearchParams();
+  const rawTab = params.get('tab');
+  const tab: 'hosted' | 'mcp' | 'onprem' = rawTab === 'mcp' || rawTab === 'onprem' ? rawTab : 'hosted';
+  const setTab = (nextTab: 'hosted' | 'mcp' | 'onprem') => {
+    const next = new URLSearchParams(params);
+    if (nextTab === 'hosted') next.delete('tab');
+    else next.set('tab', nextTab);
+    setParams(next, { replace: true });
+  };
 
   return (
     <div className="space-y-8 max-w-5xl">
