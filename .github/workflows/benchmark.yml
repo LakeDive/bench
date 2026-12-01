@@ -280,9 +280,12 @@ jobs:
 
   publish:
     needs: [plan, bench]
-    if: needs.bench.result == 'success' && fromJSON(needs.plan.outputs.request).publish
+    if: needs.bench.result == 'success'
     runs-on: ubuntu-24.04
     concurrency: {group: publish-results, cancel-in-progress: false}
+    outputs:
+      visibility: ${{ steps.pub.outputs.visibility }}
+      share_token: ${{ steps.pub.outputs.share_token }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -292,15 +295,25 @@ jobs:
       - uses: actions/download-artifact@v4
         with: {name: results, path: artifact}
       - name: Commit run to the results branch
+        id: pub
         env:
           RUN_ID: ${{ needs.bench.outputs.run_id }}
+          IS_PUBLIC: ${{ fromJSON(needs.plan.outputs.request).publish }}
         run: |
-          uv run ldbench publish "artifact/results/$RUN_ID" --results-repo results-branch
+          if [ "$IS_PUBLIC" = "true" ]; then
+            uv run ldbench publish "artifact/results/$RUN_ID" --results-repo results-branch
+            echo "visibility=public" >> "$GITHUB_OUTPUT"
+            echo "share_token=" >> "$GITHUB_OUTPUT"
+          else
+            uv run ldbench publish "artifact/results/$RUN_ID" --results-repo results-branch --unlisted --token-out share_token.txt
+            echo "visibility=unlisted" >> "$GITHUB_OUTPUT"
+            echo "share_token=$(cat share_token.txt)" >> "$GITHUB_OUTPUT"
+          fi
           cd results-branch
           git config user.name "ldbench-bot"
           git config user.email "ldbench-bot@users.noreply.github.com"
-          git add runs
-          git commit -m "Add run $RUN_ID"
+          git add runs unlisted 2>/dev/null || git add -A
+          git commit -m "Add ${IS_PUBLIC:+public }run $RUN_ID"
           for i in 1 2 3 4 5; do git pull --rebase origin results && git push origin HEAD:results && break; sleep $((i * 5)); done
 
   site:
@@ -333,6 +346,8 @@ jobs:
           STATUS: ${{ needs.plan.outputs.status }}
           BENCH: ${{ needs.bench.result }}
           PUBLISHED: ${{ needs.publish.result }}
+          VISIBILITY: ${{ needs.publish.outputs.visibility }}
+          SHARE_TOKEN: ${{ needs.publish.outputs.share_token }}
           RUN_ID: ${{ needs.bench.outputs.run_id }}
         run: |
           issue=$(jq -r '.issue // empty' <<< "$REQUEST")
@@ -346,7 +361,11 @@ jobs:
             elif [ "$BENCH" = "success" ]; then
               cat "artifact/results/$RUN_ID/summary.md"
               echo
-              if [ "$PUBLISHED" = "success" ]; then echo "**Report:** $site/runs/$RUN_ID/index.html"; fi
+              if [ "$PUBLISHED" = "success" ] && [ "$VISIBILITY" = "public" ]; then
+                echo "**Report:** $site/runs/$RUN_ID"
+              elif [ "$PUBLISHED" = "success" ] && [ -n "$SHARE_TOKEN" ]; then
+                echo "**Interactive Report (unlisted — shareable link):** $site/u/$SHARE_TOKEN"
+              fi
               echo "Workflow run and raw results (artifact \`results\`): $run_url"
             else
               echo "### ❌ Benchmark failed"; echo; echo "See the workflow run: $run_url"

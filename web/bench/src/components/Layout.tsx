@@ -1,8 +1,9 @@
 import { ReactNode, useEffect, useState } from 'react';
-import { NavLink, Link } from 'react-router-dom';
-import { BarChart3, GitPullRequest, Columns2, List, Search, BookOpen, Database, Sparkles } from 'lucide-react';
+import { NavLink, Link, useLocation } from 'react-router-dom';
+import { BarChart3, GitPullRequest, Columns2, List, Search, BookOpen, Database, LogIn, LogOut, Sparkles, User } from 'lucide-react';
 import { SealLogo } from './SealLogo';
 import { CommandPalette } from './CommandPalette';
+import { useAuth } from '../auth';
 import { SiteIndex } from '../types';
 import { useJson } from '../utils';
 
@@ -21,6 +22,8 @@ const NAV = [
 export function Layout({ children }: { children: ReactNode }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
+  const { user, available, loginUrl, logout } = useAuth();
+  const { pathname } = useLocation();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -72,25 +75,57 @@ export function Layout({ children }: { children: ReactNode }) {
             </nav>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-white bg-slate-900/90 border border-slate-800 hover:border-sky-500/40 transition shrink-0"
+              className="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs text-slate-400 hover:text-white bg-slate-900/90 border border-slate-800 hover:border-sky-500/40 transition shrink-0"
               title="Quick search (⌘K / Ctrl+K)"
               aria-label="Quick search"
             >
               <Search className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden xl:inline">Search…</span>
-              <kbd className="hidden sm:inline px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-slate-400">⌘K</kbd>
+              <kbd className="hidden xl:inline px-1 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-slate-400">⌘K</kbd>
             </button>
+            {user ? (
+              <div className="inline-flex items-center gap-1 shrink-0">
+                <Link
+                  to="/my-runs"
+                  title={`Signed in as @${user.login} — view your unpublished runs`}
+                  className="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 border border-slate-800 hover:border-sky-500/40 text-slate-200 transition"
+                >
+                  {user.avatar_url ? (
+                    <img src={user.avatar_url} alt={user.login} className="w-4 h-4 rounded-full" />
+                  ) : (
+                    <User className="w-3.5 h-3.5 text-sky-400" />
+                  )}
+                  <span className="hidden xl:inline">My Runs</span>
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => logout()}
+                  title="Sign out"
+                  aria-label="Sign out"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white bg-slate-900 border border-slate-800 hover:border-slate-600 transition"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : available ? (
+              <a
+                href={loginUrl(pathname === '/' ? '/my-runs' : pathname)}
+                title="Sign in with GitHub to view your unpublished runs"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 border border-slate-800 hover:border-sky-500/40 text-slate-200 transition shrink-0"
+              >
+                <LogIn className="w-3.5 h-3.5 text-sky-400" />
+                <span className="hidden xl:inline">Sign in</span>
+              </a>
+            ) : null}
             <Link
               to="/request"
-              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold bg-gradient-to-r from-sky-400 to-teal-300 text-slate-950 hover:brightness-110 transition shadow-lg shadow-sky-500/20 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 sm:py-2 rounded-lg text-xs font-bold bg-gradient-to-r from-sky-400 to-teal-300 text-slate-950 hover:brightness-110 transition shadow-lg shadow-sky-500/20 whitespace-nowrap shrink-0"
             >
               <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">Request Benchmark</span>
-              <span className="sm:hidden">Request</span>
+              <span className="hidden sm:inline">Request</span>
             </Link>
           </div>
         </div>

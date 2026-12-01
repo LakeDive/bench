@@ -564,14 +564,37 @@ def report_cmd(results, out_html, out_md, baseline) -> None:
 @click.argument("run_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option("--results-repo", type=click.Path(file_okay=False, path_type=Path), required=True,
               help="Checkout of the results repository.")
-def publish(run_dir: Path, results_repo: Path) -> None:
-    """Copy a run (result.json + summary.md) into a results repository checkout."""
-    dest = results_repo / "runs" / run_dir.name
+@click.option("--unlisted", is_flag=True,
+              help="Publish as an unlisted run with a secret share_token (excluded from public feeds).")
+@click.option("--token-out", type=click.Path(path_type=Path), default=None,
+              help="Optional file path to write the generated share_token.")
+def publish(run_dir: Path, results_repo: Path, unlisted: bool, token_out: Path | None) -> None:
+    """Copy a run (result.json + summary.md + profiles) into a results repository checkout."""
+    import secrets
+
+    from .util import read_json, write_json
+
+    subdir = "unlisted" if unlisted else "runs"
+    dest = results_repo / subdir / run_dir.name
     dest.mkdir(parents=True, exist_ok=True)
-    for name in ("result.json", "summary.md"):
-        if (run_dir / name).exists():
-            shutil.copy(run_dir / name, dest / name)
-    click.echo(f"published {run_dir.name} to {dest}")
+    share_token: str | None = None
+    res_src = run_dir / "result.json"
+    if res_src.exists():
+        if unlisted:
+            data = read_json(res_src)
+            share_token = str(data.get("share_token") or secrets.token_urlsafe(16))
+            data["share_token"] = share_token
+            data["visibility"] = "unlisted"
+            write_json(dest / "result.json", data)
+        else:
+            shutil.copy(res_src, dest / "result.json")
+    if (run_dir / "summary.md").exists():
+        shutil.copy(run_dir / "summary.md", dest / "summary.md")
+    if (run_dir / "profiles").is_dir():
+        shutil.copytree(run_dir / "profiles", dest / "profiles", dirs_exist_ok=True)
+    if token_out and share_token:
+        token_out.write_text(share_token)
+    click.echo(f"published {run_dir.name} to {dest}" + (f" (unlisted token: {share_token})" if share_token else ""))
 
 
 @main.group("data")

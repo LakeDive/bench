@@ -88,40 +88,58 @@ export function ComparePage() {
   const [copied, setCopied] = useState<'md' | 'link' | null>(null);
 
   // The URL is the only state for the selection, so every view is shareable and back/forward work.
+  // Supports both published run IDs and unlisted tokens prefixed with `u:<token>`.
   const byId = useMemo(() => new Map(runs.map((r) => [r.run_id, r])), [runs]);
-  const sumA = byId.get(params.get('a') || '') || runs[0];
-  const cfgA = sumA?.configs.some((c) => c.id === params.get('ca')) ? params.get('ca')! : sumA?.configs[0]?.id || '';
-  const sumB =
-    byId.get(params.get('b') || '') ||
-    (sumA && sumA.configs.length > 1 ? sumA : runs.find((r) => r.run_id !== sumA?.run_id) || sumA);
-  const cfgB = sumB?.configs.some((c) => c.id === params.get('cb'))
-    ? params.get('cb')!
-    : sumB && sumB.run_id === sumA?.run_id && sumB.configs.length > 1
-      ? sumB.configs[sumB.configs.length - 1].id
-      : sumB?.configs[0]?.id || '';
-  const rawMetric = params.get('m') || 'wall';
-  const open = params.get('q') || null;
-  usePageTitle(cfgA && cfgB ? `${cfgA} vs ${cfgB}` : 'Compare');
+  const rawA = params.get('a') || '';
+  const rawB = params.get('b') || '';
+  const unlistedTokenA = rawA.startsWith('u:') ? rawA.slice(2) : null;
+  const unlistedTokenB = rawB.startsWith('u:') ? rawB.slice(2) : null;
+
+  const sumA = unlistedTokenA ? undefined : byId.get(rawA) || runs[0];
+  const sumB = unlistedTokenB
+    ? undefined
+    : byId.get(rawB) ||
+      (sumA && sumA.configs.length > 1 ? sumA : runs.find((r) => r.run_id !== sumA?.run_id) || sumA);
+
+  const basePathA = unlistedTokenA ? `/u/${encodeURIComponent(unlistedTokenA)}` : sumA ? `/runs/${encodeURIComponent(sumA.run_id)}` : null;
+  const basePathB = unlistedTokenB ? `/u/${encodeURIComponent(unlistedTokenB)}` : sumB ? `/runs/${encodeURIComponent(sumB.run_id)}` : null;
 
   const { data: resA, loading: loadA, error: errA } = useJson<RawResult | null>(
-    sumA ? `/runs/${encodeURIComponent(sumA.run_id)}/result.json` : null,
+    basePathA ? `${basePathA}/result.json` : null,
     null,
   );
   const { data: resB, loading: loadB, error: errB } = useJson<RawResult | null>(
-    sumB ? `/runs/${encodeURIComponent(sumB.run_id)}/result.json` : null,
+    basePathB ? `${basePathB}/result.json` : null,
     null,
   );
-  const readyA = resA && resA.run_id === sumA?.run_id ? resA : null;
-  const readyB = resB && resB.run_id === sumB?.run_id ? resB : null;
+  const readyA = resA && (unlistedTokenA || resA.run_id === sumA?.run_id) ? resA : null;
+  const readyB = resB && (unlistedTokenB || resB.run_id === sumB?.run_id) ? resB : null;
+
+  const cfgsA = sumA?.configs || (readyA?.configurations || []).map((c) => ({ id: c.id, failed: 0 }));
+  const cfgsB = sumB?.configs || (readyB?.configurations || []).map((c) => ({ id: c.id, failed: 0 }));
+  const cfgA = cfgsA.some((c) => c.id === params.get('ca')) ? params.get('ca')! : cfgsA[0]?.id || '';
+  const sameSelection = Boolean((unlistedTokenA && unlistedTokenA === unlistedTokenB) || (!unlistedTokenA && !unlistedTokenB && sumB && sumB.run_id === sumA?.run_id));
+  const cfgB = cfgsB.some((c) => c.id === params.get('cb'))
+    ? params.get('cb')!
+    : sameSelection && cfgsB.length > 1
+      ? cfgsB[cfgsB.length - 1].id
+      : cfgsB[0]?.id || '';
+
+  const rawMetric = params.get('m') || 'wall';
+  const open = params.get('q') || null;
+  usePageTitle(cfgA && cfgB ? `${cfgA} vs ${cfgB}` : 'Compare');
 
   const availMetrics = useMemo(() => availableMetrics(readyA, readyB), [readyA, readyB]);
   const metric: MetricKey = availMetrics.some((m) => m.key === rawMetric) ? rawMetric : 'wall';
   const metricDef = getMetricDef(metric);
 
+  const selKeyA = unlistedTokenA ? `u:${unlistedTokenA}` : sumA?.run_id || '';
+  const selKeyB = unlistedTokenB ? `u:${unlistedTokenB}` : sumB?.run_id || '';
+
   const update = (patch: Record<string, string | null>) => {
     const next: Record<string, string> = {};
     const keepM = readyA && readyB ? metric : rawMetric;
-    const cur = { a: sumA?.run_id || '', ca: cfgA, b: sumB?.run_id || '', cb: cfgB, m: keepM, q: open || '', ...patch };
+    const cur = { a: selKeyA, ca: cfgA, b: selKeyB, cb: cfgB, m: keepM, q: open || '', ...patch };
     for (const [k, v] of Object.entries(cur)) if (v) next[k] = v;
     setParams(next, { replace: true });
   };
@@ -359,7 +377,22 @@ export function ComparePage() {
               tag="A"
               tone="bg-slate-700 text-slate-100"
               runs={runs}
-              run={sumA}
+              run={
+                sumA ||
+                (readyA
+                  ? ({
+                      run_id: selKeyA,
+                      name: `${readyA.name} (unlisted)`,
+                      benchmark: readyA.benchmark.title,
+                      benchmark_id: readyA.benchmark.name,
+                      scale_factor: readyA.benchmark.scale_factor,
+                      layout: readyA.benchmark.layout,
+                      started_at: readyA.started_at,
+                      verified: true,
+                      configs: cfgsA,
+                    } as RunSummary)
+                  : undefined)
+              }
               cfg={cfgA}
               onRun={(id) => update({ a: id, ca: null })}
               onCfg={(id) => update({ ca: id })}
@@ -368,14 +401,29 @@ export function ComparePage() {
               tag="B"
               tone="bg-sky-500 text-slate-950"
               runs={runsForB}
-              run={sumB}
+              run={
+                sumB ||
+                (readyB
+                  ? ({
+                      run_id: selKeyB,
+                      name: `${readyB.name} (unlisted)`,
+                      benchmark: readyB.benchmark.title,
+                      benchmark_id: readyB.benchmark.name,
+                      scale_factor: readyB.benchmark.scale_factor,
+                      layout: readyB.benchmark.layout,
+                      started_at: readyB.started_at,
+                      verified: true,
+                      configs: cfgsB,
+                    } as RunSummary)
+                  : undefined)
+              }
               cfg={cfgB}
               onRun={(id) => update({ b: id, cb: null })}
               onCfg={(id) => update({ cb: id })}
             />
           </div>
           <button
-            onClick={() => update({ a: sumB?.run_id || null, ca: cfgB, b: sumA?.run_id || null, cb: cfgA })}
+            onClick={() => update({ a: selKeyB || null, ca: cfgB, b: selKeyA || null, cb: cfgA })}
             title="Swap A and B"
             className="shrink-0 p-2 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white"
           >
@@ -693,8 +741,8 @@ export function ComparePage() {
                                   { label: labelB, entry: r.eb },
                                 ]}
                                 planSides={[
-                                  { label: labelA, runId: readyA.run_id, configId: cfgA, planHash: r.ea?.plan_hash },
-                                  { label: labelB, runId: readyB.run_id, configId: cfgB, planHash: r.eb?.plan_hash },
+                                  { label: labelA, runId: readyA.run_id, basePath: basePathA || undefined, configId: cfgA, planHash: r.ea?.plan_hash },
+                                  { label: labelB, runId: readyB.run_id, basePath: basePathB || undefined, configId: cfgB, planHash: r.eb?.plan_hash },
                                 ]}
                                 sql={sqlFor(readyB, r.query) || sqlFor(readyA, r.query)}
                               />
