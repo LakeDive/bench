@@ -19,12 +19,29 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import report
+from . import benchmarks, profiles, report, tags
+from .plans import query_plan_hash
 from .util import read_json
+
+_SAFE_SEGMENT = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_name(name: str) -> str:
+    cleaned = _SAFE_SEGMENT.sub("_", str(name or "").strip()).strip(".")
+    return cleaned or "unknown"
+
+
+def _sf_sort_key(sf) -> tuple[int, float, str]:
+    try:
+        return (0, float(sf), str(sf))
+    except (TypeError, ValueError):
+        return (1, 0.0, str(sf))
 
 
 def _runs(results_dir: Path) -> list[tuple[Path, dict]]:
@@ -34,8 +51,18 @@ def _runs(results_dir: Path) -> list[tuple[Path, dict]]:
             out.append((p, read_json(p)))
         except (OSError, ValueError):
             continue
-    out.sort(key=lambda x: x[1]["started_at"], reverse=True)
+    out.sort(key=lambda x: x[1].get("started_at") or "", reverse=True)
     return out
+
+
+def _peak_mem(summary: dict | None) -> float | None:
+    if not summary:
+        return None
+    for k in ("peak_total_memory_reservation_bytes", "peak_user_memory_reservation_bytes", "peak_memory_bytes"):
+        v = (summary.get(k) or {}).get("median")
+        if v is not None:
+            return v
+    return None
 
 
 def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
@@ -60,17 +87,19 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
             if (c.get("source") or {}).get("kind") != "release" or c.get("version_number") is None:
                 continue
             per_q = {}
-            for q in r["queries"]:
-                if q["config_id"] == c["id"] and q["status"] == "ok" and q["summary"].get("wall_ms"):
-                    s = q["summary"]
+            for q in r.get("queries") or []:
+                s = q.get("summary") or {}
+                wall_med = (s.get("wall_ms") or {}).get("median")
+                if q.get("config_id") == c["id"] and q.get("status") == "ok" and wall_med is not None:
                     per_q[q["query"]] = {
-                        "wall": s["wall_ms"]["median"],
+                        "wall": wall_med,
                         "cpu": (s.get("total_cpu_ms") or {}).get("median"),
                         "input": (s.get("physical_input_bytes") or {}).get("median"),
-                        "mem": (s.get("peak_memory_bytes") or {}).get("median"),
+                        "mem": _peak_mem(s),
                     }
             groups.setdefault(key, {})[c["version_number"]] = {
                 "run_id": r["run_id"],
+                "config_id": c["id"],
                 "q": per_q,
                 "started_at": r["started_at"],
             }
@@ -88,6 +117,7 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
             rows.append({
                 "version": v,
                 "run_id": p["run_id"],
+                "config_id": p["config_id"],
                 "started_at": p["started_at"],
                 "total_ms": sum(p["q"][q]["wall"] for q in common),
                 "cpu_ms": sum(cpus) if all(x is not None for x in cpus) else None,
@@ -103,7 +133,7 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
             "common_queries": len(common),
             "same_run": len({r["run_id"] for r in rows}) == 1,
         })
-    series.sort(key=lambda s: (s["benchmark"], float(s["scale_factor"]), s["layout"]))
+    series.sort(key=lambda s: (s["benchmark"], _sf_sort_key(s["scale_factor"]), s["layout"]))
     return series
 
 
@@ -141,6 +171,14 @@ def _extract_pr_info(r: dict, a: dict) -> dict | None:
 def _summary(r: dict, a: dict) -> dict:
     rc = r.get("run_config") or {}
     base = a.get("baseline")
+    peak_mem_by_cfg: dict[str, float] = {}
+    for q in r.get("queries") or []:
+        if q.get("status") != "ok":
+            continue
+        pm = _peak_mem(q.get("summary"))
+        if pm is not None:
+            cid = q["config_id"]
+            peak_mem_by_cfg[cid] = max(peak_mem_by_cfg.get(cid, 0.0), pm)
     cfgs = []
     for c in a["configs"]:
         t = a["totals"].get(c["id"], {})
@@ -152,8 +190,8 @@ def _summary(r: dict, a: dict) -> dict:
             "variant": c.get("variant"),
             "total_ms": t.get("total_ms"),
             "cpu_ms": t.get("total_cpu_ms"),
-            "peak_memory_bytes": t.get("peak_memory_bytes"),
-            "physical_input_bytes": t.get("physical_input_bytes"),
+            "peak_memory_bytes": t.get("peak_memory_bytes") or peak_mem_by_cfg.get(c["id"]),
+            "physical_input_bytes": t.get("physical_input_bytes") or t.get("total_input_bytes"),
             "geomean": t.get("geomean_ratio") if c["id"] != base else None,
             "failed": t.get("error", 0) + t.get("wrong_result", 0),
         })
@@ -269,14 +307,19 @@ def _query_rows(r: dict, a: dict) -> list[dict]:
                 continue
             rr = cell.get("ratio") or {}
             cr = cell.get("cpu_ratio") or {}
+            try:
+                q_tags = list(tags.query_tags(r["benchmark"]["name"], row["query"]))
+            except (ValueError, KeyError, OSError):
+                q_tags = []
             rows.append({
                 "run_id": r["run_id"],
-                "started_at": r["started_at"][:10],
+                "started_at": (r.get("started_at") or "")[:10],
                 "kind": (r.get("run_config") or {}).get("kind", "manual"),
                 "benchmark": r["benchmark"]["name"],
                 "sf": r["benchmark"]["scale_factor"],
                 "profile": r["machine"].get("profile"),
                 "query": row["query"],
+                "tags": q_tags,
                 "baseline": f"{base} ({bcfg.get('version')})" if bcfg else base,
                 "target": f"{c['id']} ({c.get('version')})",
                 "status": cell["status"],
@@ -294,25 +337,50 @@ def _query_rows(r: dict, a: dict) -> list[dict]:
     return rows
 
 
-def _compact_result(r: dict) -> dict:
+def _measured_runs(q: dict, metric: str) -> list[float]:
+    out = []
+    for e in q.get("executions") or []:
+        if e.get("warmup") or not e.get("ok"):
+            continue
+        v = e.get("wall_ms") if metric == "wall_ms" else (e.get("stats") or {}).get(metric)
+        if isinstance(v, (int, float)):
+            out.append(round(float(v), 2))
+    return out
+
+
+def _compact_result(r: dict, a: dict | None = None) -> dict:
     """Compact web-friendly result.json for Cloudflare Pages (< 25 MiB limit & fast browser loads).
 
-    Preserves all run metadata, configuration summaries, feature manifest, and per-query
-    summary metrics/status/validation/plan_hash; drops huge raw per-iteration arrays and
-    repeated multi-MB plan texts (the full untouched result.json remains on the `results` branch).
+    Preserves all run metadata, settings, datasets, config diffs, configuration summaries,
+    feature manifest, and per-query summary metrics/status/validation/plan_hash plus compact
+    measured run arrays for client-side 95% bootstrap CIs; moves multi-MB plan texts to
+    lazy per-query files under `runs/<run_id>/plans/<query>.json`.
     """
     seen_sql: set[str] = set()
     compact_queries = []
     for q in r.get("queries") or []:
         qid = q.get("query") or ""
+        raw_summary = q.get("summary") or {}
+        summary = {}
+        for mk, mv in raw_summary.items():
+            if isinstance(mv, dict):
+                item = dict(mv)
+                if mk in report.BOOTSTRAP_METRICS:
+                    runs = _measured_runs(q, mk)
+                    if runs:
+                        item["runs"] = runs
+                summary[mk] = item
+            else:
+                summary[mk] = mv
         entry = {
             "config_id": q.get("config_id"),
             "query": qid,
             "status": q.get("status"),
             "validation": q.get("validation"),
-            "plan_hash": q.get("plan_hash"),
+            "plan_hash": query_plan_hash(q),
+            "has_plan": bool((q.get("plan") or {}).get("text")),
             "error": q.get("error"),
-            "summary": q.get("summary"),
+            "summary": summary,
         }
         if q.get("sql") and qid not in seen_sql:
             entry["sql"] = q["sql"]
@@ -323,12 +391,258 @@ def _compact_result(r: dict) -> dict:
         "name": r.get("name"),
         "started_at": r.get("started_at"),
         "duration_seconds": r.get("duration_seconds"),
+        "settings": r.get("settings"),
         "benchmark": r.get("benchmark"),
         "machine": r.get("machine"),
+        "dataset": r.get("dataset"),
+        "datasets": r.get("datasets"),
         "configurations": r.get("configurations"),
+        "config_diff": (a or {}).get("config_diff") or [],
+        "has_profile": bool(r.get("profile")),
         "run_config": r.get("run_config"),
         "queries": compact_queries,
     }
+
+
+def _write_profile_assets(src_run_dir: Path, r: dict, out_run_dir: Path) -> None:
+    prof = r.get("profile")
+    if not prof:
+        return
+    (out_run_dir / "profile.json").write_text(json.dumps(prof, separators=(",", ":")))
+    src_prof = src_run_dir / "profiles"
+    if src_prof.is_dir():
+        for html_file in src_prof.rglob("*.html"):
+            rel = html_file.relative_to(src_prof)
+            dst = out_run_dir / "profiles" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(html_file, dst)
+
+
+def _write_lazy_plans(r: dict, run_dir: Path) -> None:
+    plans_by_q: dict[str, dict[str, str]] = {}
+    for q in r.get("queries") or []:
+        text = (q.get("plan") or {}).get("text")
+        if text and q.get("query") and q.get("config_id"):
+            plans_by_q.setdefault(q["query"], {})[q["config_id"]] = text
+    if not plans_by_q:
+        return
+    plans_dir = run_dir / "plans"
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    for qid, cfg_plans in plans_by_q.items():
+        safe = _safe_name(qid)
+        (plans_dir / f"{safe}.json").write_text(json.dumps(cfg_plans, separators=(",", ":")))
+
+
+BENCHMARK_INTROS: dict[str, dict[str, str]] = {
+    "tpch": {
+        "short": "Wholesale supplier decision-support suite: 8 tables, 22 classic join/aggregation queries with official TPC validation answers.",
+        "intro": (
+            "TPC-H models a wholesale supplier with 8 tables (lineitem and orders are the large ones) and 22 "
+            "ad-hoc decision-support queries covering joins, aggregations, and correlated subqueries. Data comes "
+            "from tpcgen-cli (byte-identical to official dbgen; SF1 is ~1 GB / 6M lineitem rows). SF1 results are "
+            "checked against the official validation answer set."
+        ),
+        "validation": "Official TPC-H validation answers (SF1)",
+    },
+    "tpcds": {
+        "short": "Multi-channel retail analytics suite: 24 tables, 99 complex queries (CTEs, windows, ROLLUP, INTERSECT, subqueries).",
+        "intro": (
+            "TPC-DS models a retailer selling through stores, catalogs, and the web: 24 tables (7 fact tables "
+            "such as store_sales and 17 dimensions) and 99 queries exercising complex multi-way joins, CTEs, "
+            "window functions, ROLLUP, INTERSECT, and correlated subqueries. SF1 results are checked against "
+            "the official qualification answer sets."
+        ),
+        "validation": "Official TPC-DS qualification answers (SF1)",
+    },
+    "clickbench": {
+        "short": "Web-analytics wide table (105 columns) and 43 dashboard-style scan, GROUP BY, COUNT DISTINCT, and string-search queries.",
+        "intro": (
+            "ClickBench (by ClickHouse) is a single wide table of anonymized web-analytics events (hits, 105 columns) "
+            "and 43 queries typical of dashboards and ad-hoc analytics: scans, COUNT DISTINCT, high-cardinality "
+            "GROUP BY, string search, top-N, and date-range reports. SF N loads the first N million-row Parquet files "
+            "(SF100 is the full dataset)."
+        ),
+        "validation": "Cross-configuration fingerprint check (no published answers)",
+    },
+    "hierarchy": {
+        "short": "ldbench stress test for WITH RECURSIVE over 30-level trees combined with 15–22 joins, ROLLUP/CUBE, and CTE reuse.",
+        "intro": (
+            "A LakeDive Bench suite designed to stress recursive query planning and wide join optimization. It extends "
+            "14 TPC-DS tables with three 30-level skewed trees (employees, product categories, geographic units). "
+            "Its 20 queries walk trees top-down and bottom-up with WITH RECURSIVE (plus a 16-self-join baseline) "
+            "combined with 15–22 joins of every kind, CTE reuse, ROLLUP/CUBE/GROUPING SETS, windows, and UNNEST."
+        ),
+        "validation": "Cross-configuration fingerprint check (generated data)",
+    },
+    "logistics": {
+        "short": "ldbench OPA access-control benchmark: measures Trino overhead for row filters, column masks, and 1,000-table metadata checks.",
+        "intro": (
+            "A LakeDive Bench suite measuring what Open Policy Agent (OPA) row filters, column masks, and metadata "
+            "authorization checks cost Trino itself (planning, optimization, execution). It models a maritime logistics "
+            "domain with 30 operational tables, a security manifest, a 1,000-column wide_events table, and 1,000 empty "
+            "tables for metadata discovery. Queries run both as the harness user and as policy-restricted users."
+        ),
+        "validation": "Cross-configuration fingerprint check (generated data)",
+    },
+}
+
+
+def _build_meta(out: Path | None = None) -> dict:
+    """Export benchmark intros, query tags, descriptions, layouts, profiles, presets, and lazy SQL."""
+    benches: dict[str, dict] = {}
+    sql_dir = (out / "data" / "benchmarks") if out else None
+    for name in benchmarks.available():
+        try:
+            b = benchmarks.load(name)
+            descs = b.descriptions()
+            sf0 = b.scale_factors()[0]
+            qmap: dict[str, dict] = {}
+            qsql: dict[str, str] = {}
+            for qid in b.queries:
+                try:
+                    qtags = list(tags.query_tags(name, qid))
+                except (ValueError, KeyError, OSError):
+                    qtags = []
+                entry: dict = {"tags": qtags}
+                if descs.get(qid):
+                    entry["about"] = descs[qid]
+                qmap[qid] = entry
+                if sql_dir is not None:
+                    try:
+                        qsql[qid] = b.query(qid, sf0).canonical_sql
+                    except (ValueError, KeyError, OSError):
+                        pass
+            if sql_dir is not None and qsql:
+                bdir = sql_dir / _safe_name(name)
+                bdir.mkdir(parents=True, exist_ok=True)
+                (bdir / "sql.json").write_text(json.dumps(qsql, separators=(",", ":")))
+
+            info = BENCHMARK_INTROS.get(name, {})
+            layout_details = {}
+            for lname, lval in (b.layouts or {}).items():
+                desc = lval.get("description") if isinstance(lval, dict) else getattr(lval, "description", "")
+                val = lval.get("validated", False) if isinstance(lval, dict) else getattr(lval, "validated", False)
+                basis = lval.get("basis") if isinstance(lval, dict) else getattr(lval, "basis", "")
+                layout_details[lname] = {
+                    "description": (desc or "").strip(),
+                    "validated": bool(val),
+                    "basis": (basis or "").strip(),
+                }
+            subset_details = {}
+            for sname, sval in (b.subsets or {}).items():
+                if isinstance(sval, dict):
+                    subset_details[sname] = {
+                        "description": (sval.get("description") or "").strip(),
+                        "queries": list(sval.get("queries") or []),
+                    }
+                elif isinstance(sval, (list, tuple)):
+                    subset_details[sname] = {"description": "", "queries": list(sval)}
+                else:
+                    subset_details[sname] = {
+                        "description": (getattr(sval, "description", "") or "").strip(),
+                        "queries": list(getattr(sval, "queries", []) or []),
+                    }
+
+            benches[name] = {
+                "title": b.title,
+                "short": info.get("short") or b.title,
+                "intro": info.get("intro") or "",
+                "validation": info.get("validation") or "",
+                "disclaimer": b.disclaimer or "",
+                "spec": getattr(b, "spec", None),
+                "tables": list(b.tables),
+                "scale_factors": b.scale_factors(),
+                "layouts": list((b.layouts or {}).keys()),
+                "layout_details": layout_details,
+                "subsets": list((b.subsets or {}).keys()),
+                "subset_details": subset_details,
+                "queries": qmap,
+            }
+        except (ValueError, OSError):
+            continue
+    prof_map: dict[str, dict] = {}
+    for pname, p in profiles.clusters().items():
+        if isinstance(p, dict):
+            prof_map[pname] = {
+                "description": p.get("description") or "",
+                "scale_factors": p.get("scale_factors") or {},
+            }
+    preset_map: dict[str, dict] = {}
+    for k, v in profiles.presets().items():
+        if isinstance(v, dict):
+            preset_map[k] = {
+                "description": v.get("description") or "",
+                "warmup": v.get("warmup"),
+                "repetitions": v.get("repetitions"),
+                "rounds": v.get("rounds"),
+            }
+    return {
+        "tags": dict(tags.TAGS),
+        "benchmarks": benches,
+        "profiles": prof_map,
+        "presets": preset_map,
+    }
+
+
+def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
+    """Write per-benchmark release history for every query: data/query-history/<benchmark>.json."""
+    # bench -> query -> series_key -> version -> point
+    by_bench: dict[str, dict[str, dict[tuple, dict[int, dict]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(dict)),
+    )
+    series_meta: dict[tuple, dict] = {}
+    for _, r in sorted(runs, key=lambda x: x[1]["started_at"]):
+        b = r["benchmark"]
+        bname = b["name"]
+        for c in r.get("configurations") or []:
+            if c.get("start_error") or c.get("variant") != "default":
+                continue
+            if (c.get("source") or {}).get("kind") != "release" or c.get("version_number") is None:
+                continue
+            layout = c.get("layout") or b["layout"]
+            skey = (r["machine"]["fingerprint"], bname, b["scale_factor"], layout)
+            series_meta[skey] = {
+                "machine": r["machine"]["display"],
+                "fingerprint": r["machine"]["fingerprint"],
+                "profile": r["machine"].get("profile"),
+                "sf": b["scale_factor"],
+                "layout": layout,
+            }
+            vnum = c["version_number"]
+            for q in r.get("queries") or []:
+                if q.get("config_id") != c["id"] or q.get("status") != "ok":
+                    continue
+                s = q.get("summary") or {}
+                wall = (s.get("wall_ms") or {}).get("median")
+                if wall is None:
+                    continue
+                by_bench[bname][q["query"]][skey][vnum] = {
+                    "version": vnum,
+                    "run_id": r["run_id"],
+                    "config_id": c["id"],
+                    "started_at": r["started_at"],
+                    "wall_ms": wall,
+                    "cpu_ms": (s.get("total_cpu_ms") or {}).get("median"),
+                    "input_bytes": (s.get("physical_input_bytes") or {}).get("median"),
+                    "peak_memory_bytes": _peak_mem(s),
+                    "plan_hash": query_plan_hash(q),
+                }
+    if not by_bench:
+        return
+    hdir = out / "data" / "query-history"
+    hdir.mkdir(parents=True, exist_ok=True)
+    for bname, qmap in by_bench.items():
+        payload: dict[str, list[dict]] = {}
+        for qid, smap in qmap.items():
+            slist = []
+            for skey, vmap in smap.items():
+                pts = [vmap[v] for v in sorted(vmap)]
+                if pts:
+                    slist.append({**series_meta[skey], "points": pts})
+            slist.sort(key=lambda x: (_sf_sort_key(x["sf"]), x["layout"], x.get("profile") or ""))
+            if slist:
+                payload[qid] = slist
+        (hdir / f"{_safe_name(bname)}.json").write_text(json.dumps(payload, separators=(",", ":")))
 
 
 def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
@@ -338,16 +652,19 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
     out.mkdir(parents=True, exist_ok=True)
     (out / "data").mkdir(exist_ok=True)
     summaries, qrows = [], []
-    for _path, r in runs:
+    for path, r in runs:
         r = {**r, "comparable": True}
         a = report.analyze(r)
-        run_dir = out / "runs" / r["run_id"]
+        run_dir = out / "runs" / _safe_name(r["run_id"])
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "result.json").write_text(json.dumps(_compact_result(r), separators=(",", ":")))
+        (run_dir / "result.json").write_text(json.dumps(_compact_result(r, a), separators=(",", ":")))
+        _write_lazy_plans(r, run_dir)
+        _write_profile_assets(path.parent, r, run_dir)
         summaries.append(_summary(r, a))
         qrows += _query_rows(r, a)
     series = _series(runs)
     community = _community_entries(summaries)
+    _write_query_histories(runs, out)
     verified_count = sum(1 for s in summaries if s["verified"])
     stats = {
         "runs": len(summaries),
@@ -357,21 +674,34 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
         "queries": len(qrows),
         "releases": len({p["version"] for s in series for p in s["points"]}),
     }
+    (out / "data" / "meta.json").write_text(json.dumps(_build_meta(out), separators=(",", ":")))
     (out / "data" / "runs.json").write_text(json.dumps(summaries, indent=2))
     (out / "data" / "releases.json").write_text(json.dumps(series, indent=2))
     (out / "data" / "series.json").write_text(json.dumps(series, indent=2))
     (out / "data" / "community.json").write_text(json.dumps(community, indent=2))
     (out / "data" / "queries.json").write_text(json.dumps(qrows))
+    q_by_bench: dict[str, list[dict]] = defaultdict(list)
+    for row in qrows:
+        q_by_bench[row["benchmark"]].append(row)
+    if q_by_bench:
+        qdir = out / "data" / "queries"
+        qdir.mkdir(parents=True, exist_ok=True)
+        for bname, brows in q_by_bench.items():
+            (qdir / f"{_safe_name(bname)}.json").write_text(json.dumps(brows))
     (out / "data" / "index.json").write_text(json.dumps({
         "schema_version": 2,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "repo": repo,
         "stats": stats,
+        "query_shards": sorted(q_by_bench.keys()),
         "endpoints": {
+            "meta": "data/meta.json",
             "releases": "data/releases.json",
             "community": "data/community.json",
             "runs": "data/runs.json",
             "queries": "data/queries.json",
+            "queries_shard_template": "data/queries/{benchmark}.json",
+            "query_history_template": "data/query-history/{benchmark}.json",
             "run_result_template": "runs/{run_id}/result.json",
         },
     }, indent=2))

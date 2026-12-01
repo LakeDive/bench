@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useMemo } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -8,6 +8,7 @@ import {
   YAxis,
   Tooltip,
   CartesianGrid,
+  ReferenceLine,
 } from 'recharts';
 import {
   CheckCircle2,
@@ -18,9 +19,11 @@ import {
   HardDrive,
   MemoryStick,
   TrendingDown,
+  Zap,
 } from 'lucide-react';
 import { CommunityRun, ReleaseSeries, SiteIndex } from '../types';
 import { fmtBytes, fmtDelta, fmtTime, useJson } from '../utils';
+import { usePageTitle } from '../export';
 import { SealLogo } from '../components/SealLogo';
 
 type MetricKey = 'total_ms' | 'cpu_ms' | 'input_bytes' | 'peak_memory_bytes';
@@ -33,29 +36,93 @@ const METRICS: Array<{ key: MetricKey; label: string; kind: 'time' | 'bytes'; co
 ];
 
 export function ReleasesPage() {
+  usePageTitle('Releases');
+  const navigate = useNavigate();
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
   const { data: series, loading } = useJson<ReleaseSeries[]>('/data/releases.json', []);
   const { data: community } = useJson<CommunityRun[]>('/data/community.json', []);
+  const [params, setParams] = useSearchParams();
 
-  const [selectedBench, setSelectedBench] = useState<string>('all');
-  const [selectedSf, setSelectedSf] = useState<string>('all');
-  const [metric, setMetric] = useState<MetricKey>('total_ms');
+  const selectedBench = params.get('bench') || 'all';
+  const selectedSf = params.get('sf') || 'all';
+  const selectedLayout = params.get('layout') || 'all';
+  const normalized = params.get('norm') === '1';
+  const metricParam = params.get('m') as MetricKey | null;
+  const metric: MetricKey = METRICS.some((m) => m.key === metricParam) ? metricParam! : 'total_ms';
+
+  const set = (patch: Record<string, string | null>) => {
+    const next = new URLSearchParams(params);
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === null || v === '' || v === 'all') next.delete(k);
+      else next.set(k, v);
+    }
+    setParams(next, { replace: true });
+  };
+  const setSelectedBench = (v: string) => set({ bench: v });
+  const setSelectedSf = (v: string) => set({ sf: v });
+  const setSelectedLayout = (v: string) => set({ layout: v });
+  const setMetric = (v: MetricKey) => set({ m: v === 'total_ms' ? null : v });
 
   const benchmarks = useMemo(() => [...new Set(series.map((s) => s.benchmark))], [series]);
   const scaleFactors = useMemo(
     () => [...new Set(series.map((s) => String(s.scale_factor)))].sort((a, b) => Number(a) - Number(b)),
     [series],
   );
+  const layouts = useMemo(() => [...new Set(series.map((s) => s.layout))].sort(), [series]);
 
   const filteredSeries = useMemo(
     () =>
       series.filter(
         (s) =>
           (selectedBench === 'all' || s.benchmark === selectedBench) &&
-          (selectedSf === 'all' || String(s.scale_factor) === selectedSf),
+          (selectedSf === 'all' || String(s.scale_factor) === selectedSf) &&
+          (selectedLayout === 'all' || s.layout === selectedLayout),
       ),
-    [series, selectedBench, selectedSf],
+    [series, selectedBench, selectedSf, selectedLayout],
   );
+
+  // Detect largest single-step version-to-version jumps (>= 5%)
+  const versionJumps = useMemo(() => {
+    const jumps: Array<{
+      benchmark: string;
+      sf: string | number;
+      layout: string;
+      fromV: number;
+      toV: number;
+      ratio: number;
+      fromRun: string;
+      toRun: string;
+      fromCfg: string;
+      toCfg: string;
+    }> = [];
+    for (const s of filteredSeries) {
+      for (let i = 1; i < s.points.length; i++) {
+        const a = s.points[i - 1];
+        const b = s.points[i];
+        const va = a[metric];
+        const vb = b[metric];
+        if (va && vb && va > 0) {
+          const r = vb / va;
+          if (Math.abs(r - 1) >= 0.05) {
+            jumps.push({
+              benchmark: s.benchmark,
+              sf: s.scale_factor,
+              layout: s.layout,
+              fromV: a.version,
+              toV: b.version,
+              ratio: r,
+              fromRun: a.run_id,
+              toRun: b.run_id,
+              fromCfg: a.config_id || `trino-${a.version}`,
+              toCfg: b.config_id || `trino-${b.version}`,
+            });
+          }
+        }
+      }
+    }
+    jumps.sort((x, y) => Math.abs(Math.log(y.ratio)) - Math.abs(Math.log(x.ratio)));
+    return jumps.slice(0, 4);
+  }, [filteredSeries, metric]);
 
   const activeMetric = METRICS.find((m) => m.key === metric) || METRICS[0];
   const topCommunity = useMemo(() => community.slice(0, 4), [community]);
@@ -144,6 +211,31 @@ export function ReleasesPage() {
                 ))}
               </select>
             )}
+
+            {layouts.length > 1 && (
+              <select
+                value={selectedLayout}
+                onChange={(e) => setSelectedLayout(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-slate-200 border border-slate-800"
+              >
+                <option value="all">All Layouts</option>
+                {layouts.map((l) => (
+                  <option key={l} value={l}>
+                    {l}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer ml-1">
+              <input
+                type="checkbox"
+                checked={normalized}
+                onChange={(e) => set({ norm: e.target.checked ? '1' : null })}
+                className="accent-sky-400"
+              />
+              % vs first
+            </label>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 bg-slate-900/90 border border-slate-800 p-1 rounded-xl">
@@ -164,10 +256,53 @@ export function ReleasesPage() {
           </div>
         </div>
 
+        {/* Notable Release-to-Release Jumps */}
+        {versionJumps.length > 0 && (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3.5 space-y-2">
+            <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+              <Zap className="w-3.5 h-3.5 text-amber-400" />
+              Notable Release-to-Release Shifts ({activeMetric.label})
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {versionJumps.map((j, idx) => {
+                const jd = fmtDelta(j.ratio);
+                return (
+                  <Link
+                    key={idx}
+                    to={`/compare?a=${encodeURIComponent(j.fromRun)}&ca=${encodeURIComponent(j.fromCfg)}&b=${encodeURIComponent(
+                      j.toRun,
+                    )}&cb=${encodeURIComponent(j.toCfg)}`}
+                    className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-950/80 border border-slate-800 hover:border-sky-500/40 text-xs transition"
+                  >
+                    <span className="text-slate-300 font-medium">
+                      {j.benchmark} SF{j.sf}
+                    </span>
+                    <span className="font-mono text-slate-400">
+                      {j.fromV} → {j.toV}
+                    </span>
+                    <span
+                      className={`font-mono font-bold ${
+                        jd.tone === 'good' ? 'text-teal-300' : jd.tone === 'bad' ? 'text-rose-400' : 'text-slate-300'
+                      }`}
+                    >
+                      {jd.text}
+                    </span>
+                  </Link>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Release Trend Charts */}
         {loading ? (
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-12 text-center text-slate-400">
-            Loading official release benchmarks…
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            {Array.from({ length: 2 }).map((_, i) => (
+              <div key={i} className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 animate-pulse space-y-4">
+                <div className="h-5 w-48 rounded bg-slate-800" />
+                <div className="h-60 w-full rounded-xl bg-slate-800/60" />
+              </div>
+            ))}
           </div>
         ) : filteredSeries.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-12 text-center space-y-3">
@@ -180,12 +315,17 @@ export function ReleasesPage() {
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             {filteredSeries.map((s) => {
+              if (!s.points.length) return null;
               const first = s.points[0];
               const last = s.points[s.points.length - 1];
-              const firstVal = first?.[metric];
+              const firstWithVal = s.points.find((p) => p[metric] != null && p[metric]! > 0);
+              const firstVal = firstWithVal?.[metric] ?? null;
               const lastVal = last?.[metric];
               const d = fmtDelta(firstVal && lastVal ? lastVal / firstVal : null);
               const fmtVal = (v: number) => (activeMetric.kind === 'time' ? fmtTime(v) : fmtBytes(v));
+              const gradId = `grad-${s.fingerprint}-${s.benchmark_id}-${s.scale_factor}-${s.layout}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+              const firstCfg = first.config_id || `trino-${first.version}`;
+              const lastCfg = last.config_id || `trino-${last.version}`;
 
               return (
                 <div
@@ -196,7 +336,14 @@ export function ReleasesPage() {
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
                         <h3 className="font-bold text-base text-white">
-                          {s.benchmark} <span className="text-sky-400">SF{s.scale_factor}</span>
+                          <Link
+                            to={`/benchmarks/${encodeURIComponent(s.benchmark_id)}`}
+                            className="hover:text-sky-300 transition"
+                            title="View benchmark overview, queries & SQL"
+                          >
+                            {s.benchmark}
+                          </Link>{' '}
+                          <span className="text-sky-400">SF{s.scale_factor}</span>
                         </h3>
                         <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">
                           {s.layout}
@@ -234,9 +381,21 @@ export function ReleasesPage() {
 
                   <div className="h-60 w-full">
                     <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={s.points} margin={{ top: 6, right: 12, left: 4, bottom: 0 }}>
+                      <AreaChart
+                        data={s.points.map((p) => {
+                          const raw = p[metric];
+                          const pct = firstVal && raw != null ? (raw / firstVal - 1) * 100 : null;
+                          return { ...p, _norm: pct };
+                        })}
+                        margin={{ top: 6, right: 12, left: 4, bottom: 0 }}
+                        onClick={(state) => {
+                          const payload = (state as { activePayload?: Array<{ payload?: { run_id?: string } }> })?.activePayload?.[0]
+                            ?.payload;
+                          if (payload?.run_id) navigate(`/runs/${encodeURIComponent(payload.run_id)}`);
+                        }}
+                      >
                         <defs>
-                          <linearGradient id={`grad-${s.benchmark_id}-${s.scale_factor}`} x1="0" y1="0" x2="0" y2="1">
+                          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
                             <stop offset="5%" stopColor={activeMetric.color} stopOpacity={0.35} />
                             <stop offset="95%" stopColor={activeMetric.color} stopOpacity={0.02} />
                           </linearGradient>
@@ -246,9 +405,13 @@ export function ReleasesPage() {
                         <YAxis
                           stroke="#64748b"
                           fontSize={11}
-                          tickFormatter={(v) => fmtVal(Number(v))}
+                          domain={normalized ? ['auto', 'auto'] : undefined}
+                          tickFormatter={(v) =>
+                            normalized ? `${Number(v) > 0 ? '+' : ''}${Number(v).toFixed(0)}%` : fmtVal(Number(v))
+                          }
                           width={64}
                         />
+                        {normalized && <ReferenceLine y={0} stroke="#475569" />}
                         <Tooltip
                           contentStyle={{
                             backgroundColor: '#0f172a',
@@ -256,17 +419,26 @@ export function ReleasesPage() {
                             borderRadius: '10px',
                             fontSize: '12px',
                           }}
-                          formatter={(value) => [fmtVal(Number(value)), activeMetric.label]}
-                          labelFormatter={(v) => `Trino ${v}`}
+                          formatter={(value) => {
+                            if (value == null) return ['–', activeMetric.label];
+                            return normalized
+                              ? [
+                                  `${Number(value) > 0 ? '+' : ''}${Number(value).toFixed(1)}%`,
+                                  `${activeMetric.label} vs ${firstWithVal?.version ?? first?.version}`,
+                                ]
+                              : [fmtVal(Number(value)), activeMetric.label];
+                          }}
+                          labelFormatter={(v) => `Trino ${v} (click to open run)`}
                         />
                         <Area
                           type="monotone"
-                          dataKey={metric}
+                          dataKey={normalized ? '_norm' : metric}
                           stroke={activeMetric.color}
                           strokeWidth={2.5}
-                          fill={`url(#grad-${s.benchmark_id}-${s.scale_factor})`}
-                          dot={{ r: 4, fill: activeMetric.color, strokeWidth: 0 }}
-                          activeDot={{ r: 6 }}
+                          fill={`url(#${gradId})`}
+                          isAnimationActive={false}
+                          dot={{ r: 4, fill: activeMetric.color, strokeWidth: 0, cursor: 'pointer' }}
+                          activeDot={{ r: 6, cursor: 'pointer' }}
                         />
                       </AreaChart>
                     </ResponsiveContainer>
@@ -281,7 +453,7 @@ export function ReleasesPage() {
                     </span>
                     <div className="flex items-center gap-3">
                       <Link
-                        to={`/compare?a=${encodeURIComponent(first.run_id)}&ca=trino-${first.version}&b=${encodeURIComponent(last.run_id)}&cb=trino-${last.version}`}
+                        to={`/compare?a=${encodeURIComponent(first.run_id)}&ca=${encodeURIComponent(firstCfg)}&b=${encodeURIComponent(last.run_id)}&cb=${encodeURIComponent(lastCfg)}`}
                         className="text-sky-400 hover:text-sky-300 font-medium"
                       >
                         Compare {first.version} vs {last.version}
@@ -374,7 +546,8 @@ export function ReleasesPage() {
                   </div>
                   <div className="text-xs text-slate-400 mt-3 flex items-center justify-between">
                     <span>
-                      {c.benchmark} SF{c.scale_factor} · {c.profile}
+                      {c.benchmark} SF{c.scale_factor}
+                      {c.profile ? ` · ${c.profile}` : ''}
                     </span>
                     <span>
                       <span className="text-teal-300">{c.improvements} faster</span> /{' '}

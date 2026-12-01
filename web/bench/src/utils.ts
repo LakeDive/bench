@@ -38,10 +38,16 @@ export function useJson<T>(url: string | null, fallback: T): { data: T; loading:
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!url) return;
+    if (!url) {
+      setData(fallback);
+      setLoading(false);
+      setError(null);
+      return;
+    }
     if (jsonCache.has(url)) {
       setData(jsonCache.get(url) as T);
       setLoading(false);
+      setError(null);
       return;
     }
     let cancelled = false;

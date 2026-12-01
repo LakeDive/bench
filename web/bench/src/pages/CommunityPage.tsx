@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useMemo } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   CheckCircle2,
   XCircle,
@@ -12,15 +12,36 @@ import {
 } from 'lucide-react';
 import { CommunityRun } from '../types';
 import { fmtDelta, useJson } from '../utils';
+import { usePageTitle } from '../export';
 
 export function CommunityPage() {
+  usePageTitle('Community PRs');
   const { data: items, loading } = useJson<CommunityRun[]>('/data/community.json', []);
-  const [query, setQuery] = useState('');
-  const [onlyPr, setOnlyPr] = useState(false);
-  const [onlyCiPassed, setOnlyCiPassed] = useState(false);
-  const [onlyVerified, setOnlyVerified] = useState(true);
-  const [onlyInteresting, setOnlyInteresting] = useState(false);
-  const [bench, setBench] = useState('all');
+  const [params, setParams] = useSearchParams();
+
+  const query = params.get('q') || '';
+  const onlyPr = params.get('pr') === '1';
+  const onlyCiPassed = params.get('ci') === '1';
+  const onlyVerified = params.get('verified') !== '0';
+  const onlyInteresting = params.get('notable') === '1';
+  const groupByPr = params.get('group') !== '0';
+  const bench = params.get('bench') || 'all';
+
+  const set = (patch: Record<string, string | null>) => {
+    const next = new URLSearchParams(params);
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === null || v === '' || v === 'all') next.delete(k);
+      else next.set(k, v);
+    }
+    setParams(next, { replace: true });
+  };
+  const setQuery = (v: string) => set({ q: v || null });
+  const setOnlyPr = (v: boolean) => set({ pr: v ? '1' : null });
+  const setOnlyCiPassed = (v: boolean) => set({ ci: v ? '1' : null });
+  const setOnlyVerified = (v: boolean) => set({ verified: v ? null : '0' });
+  const setOnlyInteresting = (v: boolean) => set({ notable: v ? '1' : null });
+  const setGroupByPr = (v: boolean) => set({ group: v ? null : '0' });
+  const setBench = (v: string) => set({ bench: v });
 
   const benchmarks = useMemo(() => [...new Set(items.map((i) => i.benchmark))], [items]);
 
@@ -50,6 +71,18 @@ export function CommunityPage() {
       return true;
     });
   }, [items, query, onlyPr, onlyCiPassed, onlyVerified, onlyInteresting, bench]);
+
+  const grouped = useMemo(() => {
+    if (!groupByPr) return filtered.map((item) => ({ primary: item, others: [] as CommunityRun[] }));
+    const map = new Map<string, { primary: CommunityRun; others: CommunityRun[] }>();
+    for (const item of filtered) {
+      const key = item.pr?.pull_request || (item.pr?.repo && item.pr?.branch ? `${item.pr.repo}@${item.pr.branch}` : item.run_id);
+      const existing = map.get(key);
+      if (!existing) map.set(key, { primary: item, others: [] });
+      else existing.others.push(item);
+    }
+    return [...map.values()];
+  }, [filtered, groupByPr]);
 
   return (
     <div className="space-y-6">
@@ -131,16 +164,33 @@ export function CommunityPage() {
           />
           Notable gains / plan diffs
         </label>
+        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={groupByPr}
+            onChange={(e) => setGroupByPr(e.target.checked)}
+            className="accent-sky-400"
+          />
+          Group by PR
+        </label>
 
         <span className="text-xs text-slate-500 ml-auto">
-          {filtered.length} of {items.length}
+          {grouped.length} {groupByPr ? 'PRs/branches' : 'runs'} ({filtered.length} of {items.length})
         </span>
       </div>
 
       {/* Cards */}
       {loading ? (
-        <div className="p-12 text-center text-slate-400">Loading community benchmarks…</div>
-      ) : filtered.length === 0 ? (
+        <div className="space-y-3">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <div key={i} className="rounded-xl border border-slate-800 bg-slate-900/75 p-5 animate-pulse space-y-3">
+              <div className="h-4 w-48 rounded bg-slate-800" />
+              <div className="h-5 w-2/3 rounded bg-slate-800" />
+              <div className="h-3 w-1/3 rounded bg-slate-800/70" />
+            </div>
+          ))}
+        </div>
+      ) : grouped.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-12 text-center space-y-2">
           <div className="text-base font-bold text-white">No matching PR or branch runs yet</div>
           <p className="text-xs text-slate-400">
@@ -150,7 +200,7 @@ export function CommunityPage() {
         </div>
       ) : (
         <div className="space-y-3">
-          {filtered.map((item) => {
+          {grouped.map(({ primary: item, others }) => {
             const wall = fmtDelta(item.geomean);
             const cpu = fmtDelta(item.cpu_ratio);
             const io = fmtDelta(item.input_ratio);
@@ -223,18 +273,33 @@ export function CommunityPage() {
 
                     <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
                       <span>
-                        {item.benchmark} SF{item.scale_factor} ({item.layout})
+                        <Link
+                          to={`/benchmarks/${encodeURIComponent(item.benchmark_id)}`}
+                          className="text-slate-300 hover:text-sky-300 transition"
+                          title="View benchmark overview & queries"
+                        >
+                          {item.benchmark}
+                        </Link>{' '}
+                        SF{item.scale_factor} ({item.layout})
                       </span>
-                      <span>·</span>
-                      <span>{item.profile}</span>
+                      {item.profile && (
+                        <>
+                          <span>·</span>
+                          <span>{item.profile}</span>
+                        </>
+                      )}
                       {item.pr?.pr_author && (
                         <>
                           <span>·</span>
                           <span>by @{item.pr.pr_author}</span>
                         </>
                       )}
-                      <span>·</span>
-                      <span>{item.started_at.slice(0, 10)}</span>
+                      {item.started_at && (
+                        <>
+                          <span>·</span>
+                          <span>{item.started_at.slice(0, 10)}</span>
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -275,7 +340,9 @@ export function CommunityPage() {
 
                     <div className="flex items-center gap-2">
                       <Link
-                        to={`/compare?a=${encodeURIComponent(item.run_id)}&b=${encodeURIComponent(item.run_id)}`}
+                        to={`/compare?a=${encodeURIComponent(item.run_id)}&b=${encodeURIComponent(item.run_id)}${
+                          item.configs[0] ? `&ca=${encodeURIComponent(item.configs[0].id)}` : ''
+                        }${item.configs[1] ? `&cb=${encodeURIComponent(item.configs[1].id)}` : ''}`}
                         className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 text-slate-200 hover:bg-slate-700 transition"
                       >
                         Side-by-Side
@@ -289,6 +356,32 @@ export function CommunityPage() {
                     </div>
                   </div>
                 </div>
+                {others.length > 0 && (
+                  <div className="mt-3 pt-3 border-t border-slate-800/80 flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-slate-500 text-[11px]">Also benchmarked on:</span>
+                    {others.map((o) => {
+                      const od = fmtDelta(o.geomean);
+                      return (
+                        <Link
+                          key={o.run_id}
+                          to={`/runs/${encodeURIComponent(o.run_id)}`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/80 border border-slate-800 hover:border-sky-500/40 text-slate-300 transition"
+                        >
+                          <span>
+                            {o.benchmark} SF{o.scale_factor}
+                          </span>
+                          <span
+                            className={`font-mono font-bold ${
+                              od.tone === 'good' ? 'text-teal-300' : od.tone === 'bad' ? 'text-rose-400' : 'text-slate-400'
+                            }`}
+                          >
+                            {od.text}
+                          </span>
+                        </Link>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             );
           })}
