@@ -62,6 +62,7 @@ export function RunCombobox({
         aria-label={ariaLabel}
         aria-expanded={open}
         aria-haspopup="listbox"
+        title={value ? runTitle(value) : undefined}
         onClick={() => (open ? close() : setOpen(true))}
         className={`${fieldClass} w-full h-9 px-3 flex items-center justify-between gap-2 text-left ${open ? 'border-line-strong' : ''}`}
       >

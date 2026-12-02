@@ -456,12 +456,13 @@ export function RunDetailPage() {
               <span className="font-normal text-muted">({metricDef.label.toLowerCase()} geomean)</span>
             </div>
             <div className="text-xs text-muted mt-1 flex flex-wrap gap-x-3 gap-y-1">
-              <span className="text-good">
-                <span className="tabular-nums">{primaryOther.faster}</span> faster (≥5%)
+              <span className="text-good" title="Queries at least 5% faster">
+                <span className="tabular-nums">{primaryOther.faster}</span> faster
               </span>
-              <span className="text-bad">
-                <span className="tabular-nums">{primaryOther.slower}</span> slower (≥5%)
+              <span className="text-bad" title="Queries at least 5% slower">
+                <span className="tabular-nums">{primaryOther.slower}</span> slower
               </span>
+              <span className="text-faint">by 5% or more</span>
               <span className="text-warn">
                 <span className="tabular-nums">{primaryOther.planChanges}</span> plan changes
               </span>

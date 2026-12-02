@@ -134,8 +134,8 @@ export function RequestPage() {
                   className={`${fieldClass} w-full h-9 px-3 font-mono`}
                 />
               </Field>
-              <div className="flex items-end min-w-0">
-                <div className="text-xs text-muted bg-surface-2 border border-line rounded-lg px-3 py-2 w-full leading-relaxed">
+              <div className="flex sm:items-end min-w-0">
+                <div className="text-xs text-muted w-full leading-relaxed sm:pb-2.5">
                   Compares <code className="font-mono text-fg break-all">{effectiveChange || 'pr:<N>'}</code> against its merge
                   base <code className="font-mono text-fg break-all">{effectiveBaseline || 'pr-base:<N>'}</code>.
                 </div>
@@ -279,8 +279,14 @@ export function RequestPage() {
         {/* Primary CTA */}
         <div className="p-4 sm:p-5 bg-surface-2 rounded-b-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <p className="text-xs text-muted leading-relaxed">
-            Opens a pre-filled GitHub issue on <code className="font-mono text-fg">{REPO}</code> for bot validation and
-            maintainer approval.
+            {canSubmit ? (
+              <>
+                Opens a pre-filled GitHub issue on <code className="font-mono text-fg">{REPO}</code> for bot validation
+                and maintainer approval.
+              </>
+            ) : (
+              <span className="text-warn">{mode === 'pr' ? 'Enter a Trino pull request number above to continue.' : 'Enter a baseline and a change target above to continue.'}</span>
+            )}
           </p>
           <a
             href={canSubmit ? githubIssueUrl : undefined}

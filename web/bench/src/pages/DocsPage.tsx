@@ -209,16 +209,16 @@ export function DocsPage() {
           </Card>
 
           <Card title="Benchmark options reference">
-            <div className="overflow-x-auto -mx-4 sm:-mx-5 px-4 sm:px-5">
-              <table className="w-full min-w-[640px] text-left text-[13px]">
-                <thead className="text-xs text-muted border-b border-line">
+            <div className="sm:overflow-x-auto sm:-mx-5 sm:px-5">
+              <table className="w-full sm:min-w-[640px] text-left text-[13px] block sm:table">
+                <thead className="hidden sm:table-header-group text-xs text-muted border-b border-line">
                   <tr>
                     <th scope="col" className="h-9 pr-4 font-medium">Option</th>
                     <th scope="col" className="h-9 pr-4 font-medium">Accepted values</th>
                     <th scope="col" className="h-9 font-medium">Guidance</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-line align-top">
+                <tbody className="block sm:table-row-group divide-y divide-line align-top">
                   {(
                     [
                       [
@@ -255,10 +255,10 @@ export function DocsPage() {
                       ],
                     ] as Array<[string, string, ReactNode]>
                   ).map(([opt, values, guide]) => (
-                    <tr key={opt}>
-                      <td className="py-2.5 pr-4 font-medium text-fg whitespace-nowrap">{opt}</td>
-                      <td className="py-2.5 pr-4 font-mono text-[12px] text-fg-2 max-w-[18rem]">{values}</td>
-                      <td className="py-2.5 text-muted">{guide}</td>
+                    <tr key={opt} className="block sm:table-row py-3 sm:py-0 first:pt-0 sm:first:pt-0">
+                      <td className="block sm:table-cell sm:py-2.5 pr-4 font-medium text-fg whitespace-nowrap">{opt}</td>
+                      <td className="block sm:table-cell pt-1 sm:py-2.5 pr-4 font-mono text-[12px] text-fg-2 sm:max-w-[18rem] break-words">{values}</td>
+                      <td className="block sm:table-cell pt-1 sm:py-2.5 text-muted">{guide}</td>
                     </tr>
                   ))}
                 </tbody>

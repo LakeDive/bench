@@ -626,9 +626,9 @@ export function ComparePage() {
                   <div className="mt-1.5">
                     <Delta neutralBand={0.05} ratio={s.gm} size="xl" />
                   </div>
-                  <div className="text-xs text-muted mt-0.5">{fmtTimes(s.gm, m) || 'no data'} (geomean)</div>
+                  <div className="text-xs text-muted mt-0.5">{fmtTimes(s.gm, m) || 'no data'} (per-query geomean)</div>
                   <div className="text-[11px] text-faint mt-2 pt-2 border-t border-line tabular-nums inline-flex items-center gap-1 w-full">
-                    <span className="text-faint mr-1">{m === 'mem' ? 'Peak' : 'Total'}</span>
+                    <span className="text-faint mr-1">{m === 'mem' ? 'Max peak' : 'Total'}</span>
                     {METRICS[m].fmt(s.a)} <Arrow /> {METRICS[m].fmt(s.b)}
                   </div>
                 </button>
@@ -705,7 +705,7 @@ export function ComparePage() {
                 className="w-full sm:w-56"
               />
               <Checkbox checked={onlyChanged} onChange={setOnlyChanged}>
-                Only changes (≥5%, plan or problems)
+                Only changes (5%+, plan or problems)
               </Checkbox>
               <span className="text-xs text-faint sm:ml-auto">
                 <span className="tabular-nums">
