@@ -62,14 +62,16 @@ export function RunCombobox({
         aria-label={ariaLabel}
         aria-expanded={open}
         aria-haspopup="listbox"
+        title={value ? runTitle(value) : undefined}
         onClick={() => (open ? close() : setOpen(true))}
-        className={`${fieldClass} w-full h-9 px-3 flex items-center justify-between gap-2 text-left ${open ? 'border-line-strong' : ''}`}
+        className={`${fieldClass} w-full ${value ? 'h-auto min-h-9 py-1.5' : 'h-9'} px-3 flex items-center justify-between gap-2 text-left ${open ? 'border-line-strong' : ''}`}
       >
-        <span className="truncate min-w-0">
+        <span className="min-w-0 flex-1">
           {value ? (
             <>
-              <span className="font-medium text-fg">{runTitle(value)}</span>
-              <span className="text-faint ml-1.5">
+              <span className="block truncate font-medium text-fg leading-5">{value.name}</span>
+              <span className="block truncate text-[11px] text-faint leading-4">
+                {value.benchmark} SF{value.scale_factor} ·{' '}
                 <span className="tabular-nums">{(value.started_at || '').replace('T', ' ').slice(0, 16)}</span>
                 {value.profile ? ` · ${value.profile}` : ''}
               </span>

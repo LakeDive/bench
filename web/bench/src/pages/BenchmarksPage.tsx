@@ -100,9 +100,9 @@ function BenchmarkCatalogView() {
             const facts: Array<{ label: string; value: string | number }> = [
               { label: qEntries.length === 1 ? 'Query' : 'Queries', value: qEntries.length },
               ...(b.tables ? [{ label: b.tables.length === 1 ? 'Table' : 'Tables', value: b.tables.length }] : []),
-              { label: 'Scale factors', value: b.scale_factors.join(', ') },
               { label: b.layouts.length === 1 ? 'Layout' : 'Layouts', value: b.layouts.length },
               { label: bRuns.length === 1 ? 'Run' : 'Runs', value: bRuns.length },
+              { label: 'Scale factors', value: b.scale_factors.map((sf) => `SF${sf}`).join(' · ') },
             ];
 
             return (
@@ -117,9 +117,9 @@ function BenchmarkCatalogView() {
                     </Link>
                   </h2>
 
-                  <dl className="flex flex-wrap gap-x-5 gap-y-2">
+                  <dl className="grid grid-cols-4 gap-x-4 gap-y-2">
                     {facts.map((f) => (
-                      <div key={f.label} className="min-w-0">
+                      <div key={f.label} className={`min-w-0 ${f.label === 'Scale factors' ? 'col-span-4' : ''}`}>
                         <dt className="text-[11px] text-faint">{f.label}</dt>
                         <dd className="text-sm font-semibold text-fg tabular-nums">{f.value}</dd>
                       </div>
@@ -161,13 +161,13 @@ function BenchmarkCatalogView() {
                     Explore all <span className="tabular-nums">{qEntries.length}</span> queries and SQL
                     <ArrowRight className="w-3.5 h-3.5" />
                   </Link>
-                  <div className="flex items-center gap-0.5 -mr-1.5">
+                  <div className="flex items-center gap-1.5">
                     {bRuns.length > 0 && (
-                      <Link to={`/runs?bench=${encodeURIComponent(bRuns[0].benchmark)}`} className={buttonClass('ghost', 'sm')}>
+                      <Link to={`/runs?bench=${encodeURIComponent(bRuns[0].benchmark)}`} className={buttonClass('secondary', 'sm')}>
                         View runs
                       </Link>
                     )}
-                    <Link to={`/request?bench=${encodeURIComponent(id)}`} className={buttonClass('ghost', 'sm')}>
+                    <Link to={`/request?bench=${encodeURIComponent(id)}`} className={buttonClass('secondary', 'sm')}>
                       Benchmark it
                     </Link>
                   </div>

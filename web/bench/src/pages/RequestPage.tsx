@@ -134,8 +134,8 @@ export function RequestPage() {
                   className={`${fieldClass} w-full h-9 px-3 font-mono`}
                 />
               </Field>
-              <div className="flex items-end min-w-0">
-                <div className="text-xs text-muted bg-surface-2 border border-line rounded-lg px-3 py-2 w-full leading-relaxed">
+              <div className="flex sm:items-end min-w-0">
+                <div className="text-xs text-muted w-full leading-relaxed sm:pb-2.5">
                   Compares <code className="font-mono text-fg break-all">{effectiveChange || 'pr:<N>'}</code> against its merge
                   base <code className="font-mono text-fg break-all">{effectiveBaseline || 'pr-base:<N>'}</code>.
                 </div>
@@ -172,7 +172,7 @@ export function RequestPage() {
               type="text"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="e.g. Push dynamic filter bounds into Iceberg row-group pruning"
+              placeholder="e.g. Iceberg row-group pruning"
               className={`${fieldClass} w-full h-9 px-3`}
             />
           </Field>
@@ -244,6 +244,7 @@ export function RequestPage() {
             <div className="ld-scroll-x max-w-full">
               <SegmentedControl<'all' | 'quick' | 'tag' | 'custom'>
                 ariaLabel="Query selection"
+                size="sm"
                 value={queryMode}
                 onChange={setQueryMode}
                 options={[
@@ -279,8 +280,14 @@ export function RequestPage() {
         {/* Primary CTA */}
         <div className="p-4 sm:p-5 bg-surface-2 rounded-b-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <p className="text-xs text-muted leading-relaxed">
-            Opens a pre-filled GitHub issue on <code className="font-mono text-fg">{REPO}</code> for bot validation and
-            maintainer approval.
+            {canSubmit ? (
+              <>
+                Opens a pre-filled GitHub issue on <code className="font-mono text-fg">{REPO}</code> for bot validation
+                and maintainer approval.
+              </>
+            ) : (
+              <span className="text-fg-2">{mode === 'pr' ? 'Enter a Trino pull request number above to continue.' : 'Enter a baseline and a change target above to continue.'}</span>
+            )}
           </p>
           <a
             href={canSubmit ? githubIssueUrl : undefined}
@@ -290,7 +297,7 @@ export function RequestPage() {
             className={buttonClass(
               'primary',
               'md',
-              `shrink-0 ${canSubmit ? '' : 'opacity-45 pointer-events-none'}`,
+              `shrink-0 ${canSubmit ? '' : '!bg-raised-2 !text-muted !shadow-none pointer-events-none'}`,
             )}
           >
             <Sparkles className="w-3.5 h-3.5" />
@@ -318,7 +325,7 @@ export function RequestPage() {
               {copied === 'cli' ? 'Copied' : 'Copy'}
             </Button>
           </div>
-          <pre className="p-3 rounded-lg bg-surface-2 border border-line font-mono text-[12.5px] leading-relaxed text-fg-2 overflow-x-auto">
+          <pre className="p-3 rounded-lg bg-surface-2 border border-line font-mono text-[12.5px] leading-relaxed text-fg-2 whitespace-pre-wrap break-words">
             {cliCommand}
           </pre>
         </div>

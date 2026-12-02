@@ -63,6 +63,8 @@ import {
 import { Delta } from '../ui/Delta';
 import { EmptyState, ErrorState, Skeleton, SkeletonRows } from '../ui/states';
 
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
 export function RunDetailPage() {
   const { runId, token } = useParams();
   const isUnlisted = Boolean(token);
@@ -79,6 +81,7 @@ export function RunDetailPage() {
   const [chartView, setChartView] = useState<'bar' | 'scatter'>('bar');
   const [chartSorted, setChartSorted] = useState(false);
   const [copied, setCopied] = useState<'md' | 'link' | null>(null);
+  const [showAllQueries, setShowAllQueries] = useState(false);
 
   // Prevent search engines from indexing unlisted share links
   useEffect(() => {
@@ -222,6 +225,14 @@ export function RunDetailPage() {
       return true;
     });
   }, [queries, qFilter, selectedTag, queryMeta]);
+
+  // Long suites (TPC-DS has 99 queries) start with the first rows; filters, a selected query or
+  // "Show all" lift the limit.
+  const QUERY_LIMIT = 25;
+  const selectedQueryIndex = shown.indexOf(params.get('q') || '');
+  const limitQueries =
+    !showAllQueries && !qFilter.trim() && selectedTag === 'all' && shown.length > QUERY_LIMIT + 5 && selectedQueryIndex < QUERY_LIMIT;
+  const visibleQueries = limitQueries ? shown.slice(0, QUERY_LIMIT) : shown;
 
   if (loading)
     return (
@@ -392,7 +403,7 @@ export function RunDetailPage() {
                   to={`/compare?a=${encodeURIComponent(isUnlisted ? `u:${token}` : ready.run_id)}&ca=${encodeURIComponent(baseId)}&b=${encodeURIComponent(
                     isUnlisted ? `u:${token}` : ready.run_id,
                   )}&cb=${encodeURIComponent(baseId === lastId ? configs[0].id : lastId)}&m=${metric}`}
-                  className={buttonClass('primary', 'sm')}
+                  className={buttonClass('primary', 'sm', 'order-first sm:order-none')}
                 >
                   <Columns2 className="w-3.5 h-3.5" aria-hidden /> Compare two
                 </Link>
@@ -424,7 +435,7 @@ export function RunDetailPage() {
             </Badge>
             {ready.settings?.repetitions != null && (
               <Badge>
-                {ready.settings.repetitions} runs · {ready.settings.warmup ?? 0} warmup · {ready.settings.rounds ?? 1} round(s)
+                {plural(ready.settings.repetitions, 'run')} · {ready.settings.warmup ?? 0} warmup · {plural(ready.settings.rounds ?? 1, 'round')}
               </Badge>
             )}
             {reqInfo?.issue && (
@@ -456,12 +467,13 @@ export function RunDetailPage() {
               <span className="font-normal text-muted">({metricDef.label.toLowerCase()} geomean)</span>
             </div>
             <div className="text-xs text-muted mt-1 flex flex-wrap gap-x-3 gap-y-1">
-              <span className="text-good">
-                <span className="tabular-nums">{primaryOther.faster}</span> faster (≥5%)
+              <span className="text-good" title="Queries at least 5% faster">
+                <span className="tabular-nums">{primaryOther.faster}</span> faster
               </span>
-              <span className="text-bad">
-                <span className="tabular-nums">{primaryOther.slower}</span> slower (≥5%)
+              <span className="text-bad" title="Queries at least 5% slower">
+                <span className="tabular-nums">{primaryOther.slower}</span> slower
               </span>
+              <span className="text-faint">by 5% or more</span>
               <span className="text-warn">
                 <span className="tabular-nums">{primaryOther.planChanges}</span> plan changes
               </span>
@@ -503,7 +515,7 @@ export function RunDetailPage() {
                     </a>
                   )}
                   {t.ci_status === 'passed' && <Badge tone="good">Upstream tests passed</Badge>}
-                  {t.ahead_by != null && <Badge>{t.ahead_by} commit(s) ahead</Badge>}
+                  {t.ahead_by != null && <Badge>{plural(t.ahead_by, 'commit')} ahead</Badge>}
                   {t.behind_by != null && t.behind_by > 0 && <Badge tone="warn">{t.behind_by} behind baseline</Badge>}
                 </div>
                 {t.pr_title && <div className="text-muted break-words">{t.pr_title}</div>}
@@ -539,7 +551,7 @@ export function RunDetailPage() {
         <MetricPicker metrics={availMetrics} value={metric} onChange={(m) => set({ m })} />
         {configs.length > 1 && (
           <span className="text-xs text-muted min-w-0">
-            Baseline: <MonoId value={baseId} className="font-medium text-fg" /> (click a column header to change)
+            Baseline: <MonoId value={baseId} className="font-medium text-fg" /> (click a configuration row to change it)
           </span>
         )}
       </div>
@@ -774,7 +786,7 @@ export function RunDetailPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
-                  {shown.map((q) => {
+                  {visibleQueries.map((q) => {
                     const baseEntry = index.get(baseId)?.get(q);
                     const base = metricValue(baseEntry, metric);
                     const isOpen = open === q;
@@ -899,6 +911,17 @@ export function RunDetailPage() {
                   })}
                 </tbody>
               </table>
+            </div>
+          )}
+          {limitQueries && (
+            <div className="border-t border-line p-2">
+              <button
+                type="button"
+                onClick={() => setShowAllQueries(true)}
+                className="w-full h-10 rounded-lg text-[13px] font-medium text-accent-text hover:bg-raised/60 transition-colors"
+              >
+                Show all {shown.length} queries
+              </button>
             </div>
           )}
         </div>

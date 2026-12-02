@@ -231,7 +231,7 @@ export function PageHeader({
   children?: ReactNode;
 }) {
   return (
-    <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+    <header className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
       <div className="min-w-0">
         <h1 className="flex items-center gap-2.5 text-[22px] sm:text-2xl font-semibold tracking-tight text-fg">
           {icon && <span className="grid place-items-center w-7 h-7 rounded-lg bg-raised text-accent-text ring-1 ring-inset ring-line [&>svg]:w-4 [&>svg]:h-4">{icon}</span>}

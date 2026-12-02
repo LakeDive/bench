@@ -14,7 +14,6 @@ import { ArrowRight, CheckCircle2, Clock, Cpu, GitPullRequest, HardDrive, Memory
 import { CommunityRun, ReleasePoint, ReleaseSeries, SiteIndex } from '../types';
 import { fmtBytes, fmtDelta, fmtTime, useJson } from '../utils';
 import { usePageTitle } from '../export';
-import { SealLogo } from '../components/SealLogo';
 import { useChartTheme } from '../ui/chartTheme';
 import { Badge, Checkbox, chipClass, Select, SegmentedControl, SortHeader, buttonClass, tableHeadClass } from '../ui/controls';
 import { Delta, DeltaBar, deltaRange } from '../ui/Delta';
@@ -215,18 +214,21 @@ export function ReleasesPage() {
   const stats: Array<{ label: string; value: number | string | undefined; hint?: string }> = [
     { label: 'Versions tracked', value: index?.stats.releases, hint: versionsRange ? `Trino ${versionsRange[0]} to ${versionsRange[1]}` : undefined },
     { label: 'Verified runs', value: index?.stats.verified, hint: index ? `of ${index.stats.runs} published` : undefined },
-    { label: 'Upstream PRs', value: index?.stats.community_prs ?? (index ? 0 : undefined), hint: index ? `${index.stats.community} community branch runs` : undefined },
+    {
+      label: 'Community runs',
+      value: index?.stats.community,
+      hint: index ? (index.stats.community_prs ? `${index.stats.community_prs} upstream PRs` : 'PR and branch builds') : undefined,
+    },
     { label: 'Query diffs', value: index?.stats.queries, hint: 'per-query comparisons' },
   ];
 
   return (
-    <div className="space-y-8 sm:space-y-10">
+    <div className="space-y-6 sm:space-y-10">
       {/* Header */}
       <section className="space-y-5 sm:space-y-6">
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
           <div className="max-w-2xl">
-            <div className="flex items-center gap-2 mb-3">
-              <SealLogo size={22} />
+            <div className="mb-3">
               <Badge tone="accent">Official engine version benchmarks</Badge>
             </div>
             <h1 className="text-[26px] sm:text-[34px] leading-[1.1] font-semibold tracking-[-0.02em] text-fg">
@@ -246,14 +248,14 @@ export function ReleasesPage() {
               <dd className="mt-1 text-xl sm:text-[28px] font-semibold tracking-tight text-fg tabular-nums">
                 {st.value == null ? <Skeleton className="h-7 w-14 mt-1" /> : Number(st.value).toLocaleString()}
               </dd>
-              {st.hint && <dd className="text-[11px] text-faint mt-0.5 truncate">{st.hint}</dd>}
+              {st.hint && <dd className="hidden sm:block text-[11px] text-faint mt-0.5 truncate">{st.hint}</dd>}
             </div>
           ))}
         </dl>
       </section>
 
       {/* Filter & metric controls */}
-      <section className="space-y-5" aria-label="Release trends">
+      <section className="space-y-4 sm:space-y-5" aria-label="Release trends">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <Select value={selectedBench} onChange={(e) => setSelectedBench(e.target.value)} aria-label="Benchmark" className="sm:hidden w-full">
             <option value="all">All benchmarks</option>
@@ -340,14 +342,14 @@ export function ReleasesPage() {
                       <th scope="col" className="px-3 h-9 font-medium text-muted text-left">Trend</th>
                       <SortHeader label="Latest" align="right" active={sort.key === 'latest'} desc={sort.desc} onClick={() => toggleSort('latest')} />
                       <SortHeader label="Change" align="right" active={sort.key === 'change'} desc={sort.desc} onClick={() => toggleSort('change')} title="Latest release vs first release" />
-                      <th scope="col" className="px-3 h-9 font-normal text-faint text-[11px] text-left w-[150px]">
+                      <th scope="col" className="hidden xl:table-cell px-3 h-9 font-normal text-faint text-[11px] text-left w-[150px]">
                         <div className="flex justify-between tabular-nums" title="Bar scale, centered on 0%">
                           <span>−{barRange}%</span>
                           <span>0</span>
                           <span>+{barRange}%</span>
                         </div>
                       </th>
-                      <th scope="col" className="px-3 h-9 font-medium text-muted text-right">Best release</th>
+                      <th scope="col" className="hidden lg:table-cell px-3 h-9 font-medium text-muted text-right">Best release</th>
                       <SortHeader label="Biggest step" align="right" active={sort.key === 'step'} desc={sort.desc} onClick={() => toggleSort('step')} className="pr-4" />
                     </tr>
                   </thead>
@@ -355,10 +357,10 @@ export function ReleasesPage() {
                     {rows.map((r) => (
                       <tr key={seriesKey(r.s)} className="group hover:bg-raised/50 transition-colors">
                         <td className="pl-4 pr-3 py-3">
-                          <a href={`#${anchorId(r.s)}`} className="font-medium text-fg group-hover:text-accent-text transition-colors">
+                          <a href={`#${anchorId(r.s)}`} className="font-medium text-fg whitespace-nowrap group-hover:text-accent-text transition-colors">
                             {r.s.benchmark} <span className="text-muted">SF{r.s.scale_factor}</span>
                           </a>
-                          <div className="text-[11px] text-faint mt-0.5">
+                          <div className="text-[11px] text-faint mt-0.5 whitespace-nowrap">
                             {r.s.layout} · {r.s.profile || r.s.machine} · {r.s.common_queries} queries
                           </div>
                         </td>
@@ -379,19 +381,21 @@ export function ReleasesPage() {
                         <td className="px-3 py-3 text-right">
                           <Delta ratio={r.change} variant="chip" size="sm" />
                         </td>
-                        <td className="px-3 py-3">
+                        <td className="hidden xl:table-cell px-3 py-3">
                           <DeltaBar ratio={r.change} range={barRange} />
                         </td>
-                        <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
+                        <td className="hidden lg:table-cell px-3 py-3 text-right tabular-nums whitespace-nowrap">
                           {r.best ? (
                             r.best.version === r.last.version ? (
                               <Badge tone="good">Latest is best</Badge>
                             ) : (
                               <>
-                                <span className="text-fg">{r.best.version}</span>
+                                <span className="text-fg font-medium">Trino {r.best.version}</span>
                                 <div className="text-[11px] text-faint">
-                                  {fmtVal(r.best[metric])} · latest{' '}
-                                  {r.lastVal && r.best[metric] ? `+${((r.lastVal / r.best[metric]! - 1) * 100).toFixed(1)}%` : ''}
+                                  {fmtVal(r.best[metric])}
+                                  {r.lastVal && r.best[metric] ? (
+                                    <span className="text-bad"> · latest +{((r.lastVal / r.best[metric]! - 1) * 100).toFixed(1)}%</span>
+                                  ) : null}
                                 </div>
                               </>
                             )
@@ -461,7 +465,7 @@ export function ReleasesPage() {
                   className="ld-card group px-3.5 py-3 flex items-center justify-between gap-3 hover:border-line-strong hover:bg-surface-2 transition-colors"
                 >
                   <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-fg truncate">
+                    <div className="text-[13px] font-medium text-fg line-clamp-2">
                       {j.benchmark} <span className="text-muted">SF{j.sf}</span>
                     </div>
                     <div className="text-[11px] text-faint tabular-nums mt-0.5 inline-flex items-center gap-1">
@@ -477,7 +481,7 @@ export function ReleasesPage() {
 
         {/* Release trend charts */}
         {loading ? (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {Array.from({ length: 2 }).map((_, i) => (
               <div key={i} className="ld-card p-5 space-y-4">
                 <Skeleton className="h-4 w-48" />
@@ -487,7 +491,7 @@ export function ReleasesPage() {
             ))}
           </div>
         ) : rows.length === 0 ? null : (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {filteredSeries.map((s) => {
               if (!s.points.length) return null;
               const first = s.points[0];
@@ -531,7 +535,7 @@ export function ReleasesPage() {
 
                     <div className="text-right shrink-0">
                       <Delta ratio={change} size="xl" />
-                      <div className="text-[11px] text-faint tabular-nums mt-0.5 inline-flex items-center gap-1">
+                      <div className="text-[11px] text-faint tabular-nums mt-1 flex items-center justify-end gap-1">
                         Trino {first?.version} <Arrow /> {last?.version}
                       </div>
                     </div>
@@ -575,7 +579,7 @@ export function ReleasesPage() {
                           axisLine={false}
                           domain={normalized ? ['auto', 'auto'] : undefined}
                           tickFormatter={(v) =>
-                            normalized ? `${Number(v) > 0 ? '+' : ''}${Number(v).toFixed(0)}%` : fmtVal(Number(v))
+                            Number(v) === 0 ? '0' : normalized ? `${Number(v) > 0 ? '+' : ''}${Number(v).toFixed(0)}%` : fmtVal(Number(v))
                           }
                           width={58}
                         />
