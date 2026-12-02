@@ -200,19 +200,6 @@ small wall-time differences; a change counts only when its 95% interval excludes
 - **Image pulls** can hang on slow networks; `LDBENCH_TRINO_BASE_IMAGE` makes source and JMH builds use an image
   that is already local (only its JDK is used).
 
-## Agent skills
-
-Workspace skills live in `.kiro/skills/<name>/SKILL.md`; agents load them when a request matches the skill's
-description.
-
-| skill | use it for | source |
-|---|---|---|
-| `cook` | long visual builds that must match reference images or videos (site UI, charts, launch videos): an intake, then build, render, side-by-side compare and fresh-context critique rounds against a numeric bar | [Leonxlnx/cook](https://github.com/Leonxlnx/cook) at `b23cac6`, MIT, vendored unchanged |
-
-`cook` keeps its run state in `cook/` at the project root and moves shipped runs to `cook-archive/`; both
-folders are ignored by `.gitignore`. Its `scripts/side-by-side.mjs` needs Node 18+ and ffmpeg. To update a vendored skill, copy the new upstream files
-over it unchanged and record the new commit here.
-
 ## Changing documentation
 
 Update the README (overview, commands, automation table), `docs/how-to.md` (user guide) and this file when you
