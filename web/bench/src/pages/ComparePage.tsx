@@ -403,7 +403,7 @@ export function ComparePage() {
             </div>
           ))}
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
           {Array.from({ length: 4 }).map((_, i) => (
             <div key={i} className="ld-card p-4 space-y-2">
               <Skeleton className="h-3 w-20" />
@@ -548,7 +548,7 @@ export function ComparePage() {
       )}
       {(loadA || loadB) && !(readyA && readyB) && (
         <div className="space-y-4" aria-busy="true">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
             {Array.from({ length: 4 }).map((_, i) => (
               <div key={i} className="ld-card p-4 space-y-2">
                 <Skeleton className="h-3 w-20" />
@@ -605,7 +605,7 @@ export function ComparePage() {
           </div>
 
           {/* Totals */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3" role="group" aria-label="Summary by metric">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3" role="group" aria-label="Summary by metric">
             {CORE_METRIC_KEYS.map((m) => {
               const s = stats.byMetric[m];
               const active = metric === m;
@@ -615,20 +615,24 @@ export function ComparePage() {
                   type="button"
                   aria-pressed={active}
                   onClick={() => update({ m })}
-                  className={`ld-card text-left p-4 min-w-0 transition-colors duration-150 ${
+                  className={`ld-card text-left p-3 sm:p-4 min-w-0 transition-colors duration-150 ${
                     active ? 'border-accent/50 ring-1 ring-inset ring-accent/30' : 'hover:border-line-strong hover:bg-surface-2'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className={`text-xs font-medium ${active ? 'text-fg' : 'text-muted'}`}>{METRICS[m].label}</span>
-                    {active && <Badge tone="accent">Selected</Badge>}
+                    {active && (
+                      <span className="hidden sm:inline-flex">
+                        <Badge tone="accent">Selected</Badge>
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1.5">
                     <Delta neutralBand={0.05} ratio={s.gm} size="xl" />
                   </div>
                   <div className="text-xs text-muted mt-0.5">{fmtTimes(s.gm, m) || 'no data'} (geomean)</div>
-                  <div className="text-[11px] text-faint mt-2 pt-2 border-t border-line tabular-nums inline-flex items-center gap-1 w-full">
-                    <span className="text-faint mr-1">{m === 'mem' ? 'Peak' : 'Total'}</span>
+                  <div className="text-[11px] text-faint mt-2 pt-2 border-t border-line tabular-nums flex flex-wrap items-center gap-x-1 w-full">
+                    <span className="text-faint mr-1 hidden sm:inline">{m === 'mem' ? 'Peak' : 'Total'}</span>
                     {METRICS[m].fmt(s.a)} <Arrow /> {METRICS[m].fmt(s.b)}
                   </div>
                 </button>
