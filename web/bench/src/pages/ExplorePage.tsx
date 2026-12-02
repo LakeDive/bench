@@ -2,9 +2,13 @@ import { useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, History, Search } from 'lucide-react';
 import { QueryRow, SiteIndex, SiteMeta } from '../types';
-import { fmtDelta, fmtTime, useJson } from '../utils';
+import { fmtTime, useJson } from '../utils';
 import { queryOrder } from '../metrics';
 import { usePageTitle } from '../export';
+import { Badge, buttonClass, Checkbox, PageHeader, SearchInput, SegmentedControl, Select, SortHeader, tableHeadClass, Toolbar, shortId } from '../ui/controls';
+import { Delta, Percentile } from '../ui/Delta';
+import { EmptyState, ErrorState, SkeletonRows } from '../ui/states';
+import { Arrow } from '../ui/Arrow';
 
 type SortKey = 'query' | 'benchmark' | 'base_ms' | 'ms' | 'ratio' | 'cpu_ratio';
 type Direction = 'all' | 'faster' | 'slower';
@@ -99,252 +103,252 @@ export function ExplorePage() {
     [filtered, safePage],
   );
 
+  /**
+   * Percentile of each row's wall-time ratio within the current filter: the share of
+   * compared queries this one is faster than (P99 = among the biggest speedups).
+   */
+  const percentileOf = useMemo(() => {
+    const sorted = filtered.map((r) => r.ratio).filter((x): x is number => x != null && Number.isFinite(x)).sort((a, b) => a - b);
+    const n = sorted.length;
+    return (ratio: number | null | undefined): number | null => {
+      if (ratio == null || n < 2) return null;
+      // count of rows with a strictly larger (slower) ratio
+      let lo = 0;
+      let hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (sorted[mid] <= ratio) lo = mid + 1;
+        else hi = mid;
+      }
+      return ((n - lo) / (n - 1)) * 100;
+    };
+  }, [filtered]);
+
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) set({ desc: sortDesc ? null : '1', page: null });
     else set({ sort: key, desc: key === 'base_ms' || key === 'ms' ? '1' : null, page: null });
   };
-  const sortMark = (key: SortKey) => (sortKey === key ? (sortDesc ? ' ↓' : ' ↑') : '');
+  const benchName = (id: string) => meta?.benchmarks?.[id]?.title || id;
+  const runHref = (r: QueryRow) => `/runs/${encodeURIComponent(r.run_id)}?q=${encodeURIComponent(r.query)}`;
+  const historyHref = (r: QueryRow) => `/queries/${encodeURIComponent(r.benchmark)}/${encodeURIComponent(r.query)}`;
+  const sh = (key: SortKey, label: string, align: 'left' | 'right' = 'left', className = '') => (
+    <SortHeader label={label} align={align} active={sortKey === key} desc={sortDesc} onClick={() => toggleSort(key)} className={className} />
+  );
 
   return (
-    <div className="space-y-5">
-      <div>
-        <h1 className="text-2xl font-extrabold text-white flex items-center gap-2.5">
-          <Search className="w-6 h-6 text-sky-400" />
-          Explore Queries
-        </h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Find the largest speedups, regressions, and plan changes across all published runs.
-        </p>
-      </div>
+    <div className="space-y-6">
+      <PageHeader
+        icon={<Search />}
+        title="Explore queries"
+        description="Find the largest speedups, regressions, and plan changes across all published runs."
+      />
 
-      <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 flex flex-wrap items-center gap-3">
-        <input
-          type="search"
+      <Toolbar>
+        <SearchInput
           value={q}
           onChange={(e) => set({ q: e.target.value || null, page: null })}
           placeholder="Search query, target, run…"
-          className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100"
+          aria-label="Search queries"
+          className="flex-1 min-w-[200px]"
         />
-        <select
-          value={bench}
-          onChange={(e) => set({ bench: e.target.value === 'all' ? null : e.target.value, page: null })}
-          className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
-        >
+        <Select value={bench} onChange={(e) => set({ bench: e.target.value === 'all' ? null : e.target.value, page: null })} aria-label="Benchmark">
           <option value="all">All benchmarks</option>
           {benchmarks.map((b) => (
             <option key={b} value={b}>
               {b}
             </option>
           ))}
-        </select>
-
+        </Select>
         {allTags.length > 0 && (
-          <select
-            value={tag}
-            onChange={(e) => set({ tag: e.target.value === 'all' ? null : e.target.value, page: null })}
-            className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
-          >
+          <Select value={tag} onChange={(e) => set({ tag: e.target.value === 'all' ? null : e.target.value, page: null })} aria-label="SQL tag">
             <option value="all">All SQL tags</option>
             {allTags.map((t) => (
               <option key={t} value={t}>
                 {t}
               </option>
             ))}
-          </select>
+          </Select>
         )}
-
-        <div className="inline-flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-xs">
-          {(
-            [
-              ['all', 'All'],
-              ['faster', 'Speedups'],
-              ['slower', 'Regressions'],
-            ] as const
-          ).map(([k, label]) => (
-            <button
-              key={k}
-              onClick={() =>
-                set({
-                  dir: k === 'all' ? null : k,
-                  sort: 'ratio',
-                  desc: k === 'slower' ? '1' : null,
-                  page: null,
-                })
-              }
-              className={`px-2.5 py-1 rounded-md font-semibold transition ${
-                dir === k
-                  ? k === 'faster'
-                    ? 'bg-teal-500/20 text-teal-300'
-                    : k === 'slower'
-                      ? 'bg-rose-500/20 text-rose-300'
-                      : 'bg-sky-500/20 text-sky-200'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
+        <SegmentedControl
+          ariaLabel="Direction"
+          value={dir}
+          onChange={(k) =>
+            set({
+              dir: k === 'all' ? null : k,
+              sort: 'ratio',
+              desc: k === 'slower' ? '1' : null,
+              page: null,
+            })
+          }
+          options={[
+            { value: 'all', label: 'All' },
+            { value: 'faster', label: <span className={dir === 'faster' ? 'text-good' : ''}>Speedups</span> },
+            { value: 'slower', label: <span className={dir === 'slower' ? 'text-bad' : ''}>Regressions</span> },
+          ]}
+        />
+        <div className="flex items-center gap-4 px-1">
+          <Checkbox checked={onlySig} onChange={(v) => set({ sig: v ? null : '0', page: null })}>Significant only</Checkbox>
+          <Checkbox checked={onlyPlan} onChange={(v) => set({ plan: v ? '1' : null, page: null })}>Plan changed</Checkbox>
         </div>
-
-        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={onlySig}
-            onChange={(e) => set({ sig: e.target.checked ? null : '0', page: null })}
-            className="accent-sky-400"
-          />
-          Significant only
-        </label>
-        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={onlyPlan}
-            onChange={(e) => set({ plan: e.target.checked ? '1' : null, page: null })}
-            className="accent-amber-400"
-          />
-          Plan changed
-        </label>
-        <span className="text-xs text-slate-500 ml-auto">
+        <span className="text-xs text-faint ml-auto px-1 tabular-nums" aria-live="polite">
           {filtered.length.toLocaleString()} match{filtered.length === 1 ? '' : 'es'}
         </span>
-      </div>
+      </Toolbar>
 
-      <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/75">
-        <table className="w-full text-left text-xs">
-          <thead className="bg-slate-950/70 text-slate-400 border-b border-slate-800 select-none">
-            <tr>
-              <th className="px-3 py-2.5 cursor-pointer hover:text-white" onClick={() => toggleSort('query')}>
-                Query{sortMark('query')}
-              </th>
-              <th className="px-3 py-2.5 cursor-pointer hover:text-white" onClick={() => toggleSort('benchmark')}>
-                Benchmark{sortMark('benchmark')}
-              </th>
-              <th className="px-3 py-2.5">Target vs Baseline</th>
-              <th className="px-3 py-2.5 text-right cursor-pointer hover:text-white" onClick={() => toggleSort('base_ms')}>
-                Base{sortMark('base_ms')}
-              </th>
-              <th className="px-3 py-2.5 text-right cursor-pointer hover:text-white" onClick={() => toggleSort('ms')}>
-                Target{sortMark('ms')}
-              </th>
-              <th className="px-3 py-2.5 text-right cursor-pointer hover:text-white" onClick={() => toggleSort('ratio')}>
-                Wall Δ{sortMark('ratio')}
-              </th>
-              <th className="px-3 py-2.5 text-right cursor-pointer hover:text-white" onClick={() => toggleSort('cpu_ratio')}>
-                CPU Δ{sortMark('cpu_ratio')}
-              </th>
-              <th className="px-3 py-2.5">Plan</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70">
-            {loading ? (
-              Array.from({ length: 8 }).map((_, i) => (
-                <tr key={i} className="animate-pulse">
-                  <td colSpan={8} className="px-3 py-3">
-                    <div className="h-4 rounded bg-slate-800/80 w-full" />
-                  </td>
-                </tr>
-              ))
-            ) : loadError ? (
-              <tr>
-                <td colSpan={8} className="p-8 text-center text-rose-400">
-                  Could not load queries: {loadError}
-                </td>
-              </tr>
-            ) : pageRows.length === 0 ? (
-              <tr>
-                <td colSpan={8} className="p-8 text-center text-slate-500">
-                  No matching query comparisons.
-                </td>
-              </tr>
-            ) : (
-              pageRows.map((r, i) => {
-                const wd = fmtDelta(r.ratio);
-                const cd = fmtDelta(r.cpu_ratio);
-                return (
-                  <tr key={`${r.run_id}-${r.query}-${i}`} className="hover:bg-slate-800/40">
-                    <td className="px-3 py-2 font-mono font-bold text-white whitespace-nowrap">
-                      <Link
-                        to={`/runs/${encodeURIComponent(r.run_id)}?q=${encodeURIComponent(r.query)}`}
-                        className="hover:text-sky-300"
-                        title={meta?.benchmarks?.[r.benchmark]?.queries?.[r.query]?.about || undefined}
-                      >
-                        {r.query}
-                      </Link>
-                      <Link
-                        to={`/queries/${encodeURIComponent(r.benchmark)}/${encodeURIComponent(r.query)}`}
-                        title="Query description, SQL & release history"
-                        className="ml-1.5 inline-flex text-slate-500 hover:text-sky-400 align-middle"
-                      >
-                        <History className="w-3 h-3" />
-                      </Link>
-                    </td>
-                    <td className="px-3 py-2 text-slate-300">
-                      <Link
-                        to={`/benchmarks/${encodeURIComponent(r.benchmark)}`}
-                        className="hover:text-sky-300 transition"
-                        title={meta?.benchmarks?.[r.benchmark]?.short || 'View benchmark overview'}
-                      >
-                        {r.benchmark}
-                      </Link>{' '}
-                      SF{r.sf}
-                    </td>
-                    <td className="px-3 py-2 text-slate-300">
-                      {r.target} <span className="text-slate-500">vs {r.baseline}</span>
-                    </td>
-                    <td className="px-3 py-2 text-right font-mono text-slate-400">{fmtTime(r.base_ms)}</td>
-                    <td className="px-3 py-2 text-right font-mono text-slate-200">{fmtTime(r.ms)}</td>
-                    <td
-                      className={`px-3 py-2 text-right font-mono font-bold ${
-                        wd.tone === 'good' ? 'text-teal-300' : wd.tone === 'bad' ? 'text-rose-400' : 'text-slate-400'
-                      }`}
-                    >
-                      {wd.text}
-                    </td>
-                    <td
-                      className={`px-3 py-2 text-right font-mono ${
-                        cd.tone === 'good' ? 'text-teal-300' : cd.tone === 'bad' ? 'text-rose-400' : 'text-slate-400'
-                      }`}
-                    >
-                      {cd.text}
-                    </td>
-                    <td className="px-3 py-2">
-                      {r.plan_changed ? (
-                        <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300">changed</span>
-                      ) : (
-                        <span className="text-slate-500">same</span>
-                      )}
-                    </td>
+      <div className="ld-card overflow-hidden">
+        {loading ? (
+          <SkeletonRows rows={10} cols={7} />
+        ) : loadError ? (
+          <ErrorState title="Could not load queries" detail={loadError} />
+        ) : pageRows.length === 0 ? (
+          <EmptyState title="No matching query comparisons">Loosen the filters, for example turn off “Significant only”.</EmptyState>
+        ) : (
+          <>
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-[13px]">
+                <thead className={tableHeadClass}>
+                  <tr>
+                    {sh('query', 'Query', 'left', 'pl-4')}
+                    {sh('benchmark', 'Benchmark')}
+                    <th scope="col" className="px-3 h-9 font-medium text-muted text-left">Target vs baseline</th>
+                    {sh('base_ms', 'Base', 'right')}
+                    {sh('ms', 'Target', 'right')}
+                    {sh('ratio', 'Wall Δ', 'right')}
+                    {sh('cpu_ratio', 'CPU Δ', 'right')}
+                    <th scope="col" className="px-3 h-9 font-medium text-muted text-left" title="Share of queries in this view that this one is faster than">
+                      Percentile
+                    </th>
+                    <th scope="col" className="pr-4 pl-3 h-9 font-medium text-muted text-left">Plan</th>
                   </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {pageRows.map((r, i) => (
+                    <tr key={`${r.run_id}-${r.query}-${i}`} className="hover:bg-raised/50 transition-colors">
+                      <td className="pl-4 pr-3 py-2.5 whitespace-nowrap">
+                        <Link
+                          to={runHref(r)}
+                          className="font-mono font-medium text-fg hover:text-accent-text"
+                          title={meta?.benchmarks?.[r.benchmark]?.queries?.[r.query]?.about || undefined}
+                        >
+                          {r.query}
+                        </Link>
+                        <Link
+                          to={historyHref(r)}
+                          title="Query description, SQL & release history"
+                          aria-label={`${r.query} release history`}
+                          className="ml-1.5 inline-flex text-faint hover:text-accent-text align-middle"
+                        >
+                          <History className="w-3 h-3" />
+                        </Link>
+                      </td>
+                      <td className="px-3 py-2.5 text-fg-2 whitespace-nowrap">
+                        <Link
+                          to={`/benchmarks/${encodeURIComponent(r.benchmark)}`}
+                          className="hover:text-accent-text transition-colors"
+                          title={meta?.benchmarks?.[r.benchmark]?.short || 'View benchmark overview'}
+                        >
+                          {benchName(r.benchmark)}
+                        </Link>{' '}
+                        <span className="text-muted">SF{r.sf}</span>
+                      </td>
+                      <td className="px-3 py-2.5 max-w-[340px]">
+                        <div className="truncate font-mono text-[12px] text-fg-2" title={r.target}>{shortId(r.target)}</div>
+                        <div className="truncate font-mono text-[11px] text-faint" title={r.baseline}>vs {shortId(r.baseline)}</div>
+                      </td>
+                      <td className="px-3 py-2.5 text-right text-muted">{fmtTime(r.base_ms)}</td>
+                      <td className="px-3 py-2.5 text-right text-fg">{fmtTime(r.ms)}</td>
+                      <td className="px-3 py-2.5 text-right">
+                        <Delta ratio={r.ratio} size="sm" significant={r.significant} />
+                      </td>
+                      <td className="px-3 py-2.5 text-right">
+                        <Delta ratio={r.cpu_ratio} size="sm" arrow={false} className="font-medium" />
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <Percentile p={percentileOf(r.ratio)} />
+                      </td>
+                      <td className="pr-4 pl-3 py-2.5">
+                        {r.plan_changed ? (
+                          <span className="inline-flex items-center gap-1.5 text-xs text-fg-2" title="Query plan changed between baseline and target">
+                            <span className="w-1.5 h-1.5 rounded-full bg-warn" aria-hidden />
+                            Changed
+                          </span>
+                        ) : (
+                          <span className="text-faint text-xs" aria-label="Plan unchanged">–</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <ul className="md:hidden divide-y divide-line">
+              {pageRows.map((r, i) => (
+                <li key={`${r.run_id}-${r.query}-${i}`} className="px-4 py-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <Link to={runHref(r)} className="min-w-0 flex items-baseline gap-2">
+                      <span className="font-mono text-[13px] font-medium text-fg">{r.query}</span>
+                      <span className="text-xs text-muted truncate">
+                        {benchName(r.benchmark)} SF{r.sf}
+                      </span>
+                    </Link>
+                    <Link to={historyHref(r)} aria-label={`${r.query} release history`} className="text-faint hover:text-accent-text shrink-0 -ml-1">
+                      <History className="w-3.5 h-3.5" />
+                    </Link>
+                    <span className="flex-1" />
+                    <Delta ratio={r.ratio} variant="chip" size="xs" significant={r.significant} className="shrink-0" />
+                  </div>
+                  <div className="mt-1 truncate font-mono text-[11px] text-faint" title={`${r.target} vs ${r.baseline}`}>
+                    {shortId(r.target)} vs {shortId(r.baseline)}
+                  </div>
+                  <div className="mt-2 grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1.5 text-[11px] text-faint">
+                    <span className="inline-flex items-center gap-1 whitespace-nowrap tabular-nums text-xs">
+                      {fmtTime(r.base_ms)} <Arrow /> <span className="text-fg font-medium">{fmtTime(r.ms)}</span>
+                    </span>
+                    <span className="whitespace-nowrap text-right">
+                      CPU <Delta ratio={r.cpu_ratio} size="xs" arrow={false} />
+                    </span>
+                    <span className="flex items-center gap-2">
+                      <Percentile p={percentileOf(r.ratio)} />
+                      {r.plan_changed && (
+                        <span className="inline-flex items-center gap-1 text-fg-2">
+                          <span className="w-1.5 h-1.5 rounded-full bg-warn" aria-hidden /> Plan changed
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
       </div>
 
       {totalPages > 1 && (
-        <div className="flex items-center justify-between text-xs text-slate-400">
-          <span>
+        <nav className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted" aria-label="Pagination">
+          <span className="tabular-nums">
             Page {safePage} of {totalPages} ({(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filtered.length)} of{' '}
-            {filtered.length})
+            {filtered.length.toLocaleString()})
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <button
+              type="button"
               disabled={safePage <= 1}
               onClick={() => set({ page: safePage - 1 <= 1 ? null : String(safePage - 1) })}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 disabled:opacity-40 hover:border-sky-500/40"
+              className={buttonClass('secondary', 'sm')}
             >
               <ChevronLeft className="w-3.5 h-3.5" /> Prev
             </button>
             <button
+              type="button"
               disabled={safePage >= totalPages}
               onClick={() => set({ page: String(safePage + 1) })}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 disabled:opacity-40 hover:border-sky-500/40"
+              className={buttonClass('secondary', 'sm')}
             >
               Next <ChevronRight className="w-3.5 h-3.5" />
             </button>
           </div>
-        </div>
+        </nav>
       )}
     </div>
   );

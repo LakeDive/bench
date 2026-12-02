@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, KeyboardEvent, useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { CartesianGrid, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import {
@@ -47,12 +47,28 @@ import { QueryDetail } from '../components/QueryDetail';
 import { computeConfigDiff, ConfigDiffPanel, DatasetPanel, MetricPicker } from '../components/RunMetaPanels';
 import { ProfilingPanel } from '../components/ProfilingPanel';
 import { computeTagImpacts, TagBreakdown } from '../components/TagBreakdown';
+import { useChartTheme } from '../ui/chartTheme';
+import {
+  Badge,
+  Button,
+  buttonClass,
+  Checkbox,
+  MonoId,
+  PageHeader,
+  SearchInput,
+  SegmentedControl,
+  shortId,
+  tableHeadClass,
+} from '../ui/controls';
+import { Delta } from '../ui/Delta';
+import { EmptyState, ErrorState, Skeleton, SkeletonRows } from '../ui/states';
 
 export function RunDetailPage() {
   const { runId, token } = useParams();
   const isUnlisted = Boolean(token);
   const basePath = token ? `/u/${encodeURIComponent(token)}` : runId ? `/runs/${encodeURIComponent(runId)}` : null;
   const [params, setParams] = useSearchParams();
+  const chart = useChartTheme();
   const { data: res, loading, error } = useJson<RawResult | null>(
     basePath ? `${basePath}/result.json` : null,
     null,
@@ -207,16 +223,42 @@ export function RunDetailPage() {
     });
   }, [queries, qFilter, selectedTag, queryMeta]);
 
-  if (loading) return <div className="p-12 text-center text-slate-400">Loading run…</div>;
+  if (loading)
+    return (
+      <div className="space-y-5" aria-busy="true">
+        <div className="space-y-3">
+          <Skeleton className="h-3 w-20" />
+          <Skeleton className="h-7 w-80 max-w-full" />
+          <div className="flex flex-wrap gap-1.5">
+            {Array.from({ length: 5 }).map((_, i) => (
+              <Skeleton key={i} className="h-5 w-20" />
+            ))}
+          </div>
+        </div>
+        <div className="ld-card p-5 flex items-center gap-4">
+          <Skeleton className="h-8 w-24" />
+          <div className="flex-1 space-y-2">
+            <Skeleton className="h-4 w-72 max-w-full" />
+            <Skeleton className="h-3 w-56 max-w-full" />
+          </div>
+        </div>
+        <div className="ld-card overflow-hidden">
+          <SkeletonRows rows={8} cols={4} />
+        </div>
+      </div>
+    );
   if (error || !ready)
     return (
-      <div className="p-12 text-center space-y-3">
-        <div className="text-rose-400">
-          Could not load {isUnlisted ? 'unlisted run' : `run ${runId}`}: {error || 'not found'}
+      <div className="ld-card">
+        <ErrorState
+          title={`Could not load ${isUnlisted ? 'unlisted run' : 'this run'}`}
+          detail={`${isUnlisted ? '' : `${runId}: `}${error || 'not found'}`}
+        />
+        <div className="pb-8 -mt-4 text-center">
+          <Link to={isUnlisted ? '/my-runs' : '/runs'} className="text-sm font-medium text-accent-text hover:underline">
+            {isUnlisted ? 'Back to My Runs' : 'Back to runs'}
+          </Link>
         </div>
-        <Link to={isUnlisted ? '/my-runs' : '/runs'} className="text-sm text-sky-300 hover:underline">
-          {isUnlisted ? 'Back to My Runs' : 'Back to runs'}
-        </Link>
       </div>
     );
 
@@ -279,207 +321,209 @@ export function RunDetailPage() {
     downloadCsv(`${ready.run_id}-${metric}.csv`, headers, csvRows);
   };
 
-  const verdictTone =
-    primaryOther?.gm == null
-      ? 'border-slate-800 bg-slate-900/75'
-      : primaryOther.gm <= 0.95
-        ? 'border-teal-400/30 bg-teal-500/10'
-        : primaryOther.gm >= 1.05
-          ? 'border-rose-400/30 bg-rose-500/10'
-          : 'border-slate-700 bg-slate-900/75';
+  const onRowKey = (e: KeyboardEvent<HTMLElement>, fn: () => void) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fn();
+    }
+  };
+  const selectQuery = (q: string) => {
+    set({ q });
+    setQFilter('');
+    setSelectedTag('all');
+  };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {isUnlisted && (
-        <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-2 text-amber-200">
-            <EyeOff className="w-4 h-4 shrink-0 text-amber-300" />
-            <span>
-              <b>Unlisted Run</b> — excluded from public feeds and search engines. Accessible from{' '}
-              <Link to="/my-runs" className="underline hover:text-white">
+        <div
+          role="note"
+          className="rounded-xl border border-warn/25 bg-warn/10 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex items-start gap-2 text-fg-2 min-w-0">
+            <EyeOff className="w-4 h-4 shrink-0 text-warn mt-px" aria-hidden />
+            <span className="leading-relaxed">
+              <span className="font-semibold text-warn">Unlisted run.</span> Excluded from public feeds and search
+              engines. Accessible from{' '}
+              <Link to="/my-runs" className="font-medium text-fg underline underline-offset-2 hover:text-accent-text">
                 My Runs
               </Link>{' '}
               or via this shareable link.
             </span>
           </div>
-          <button
-            type="button"
-            onClick={handleCopyLink}
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg font-semibold bg-amber-400/20 text-amber-100 border border-amber-400/30 hover:bg-amber-400/30"
-          >
-            {copied === 'link' ? <Check className="w-3.5 h-3.5 text-teal-300" /> : <Copy className="w-3.5 h-3.5" />}
-            {copied === 'link' ? 'Share Link Copied' : 'Copy Shareable Link'}
-          </button>
+          <Button variant="secondary" size="sm" onClick={handleCopyLink} className="self-start sm:self-auto">
+            {copied === 'link' ? <Check className="w-3.5 h-3.5 text-good" aria-hidden /> : <Copy className="w-3.5 h-3.5" aria-hidden />}
+            {copied === 'link' ? 'Share link copied' : 'Copy shareable link'}
+          </Button>
         </div>
       )}
 
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0">
-          <Link to={isUnlisted ? '/my-runs' : '/runs'} className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-sky-300 mb-2">
-            <ArrowLeft className="w-3.5 h-3.5" /> {isUnlisted ? 'My runs' : 'All runs'}
-          </Link>
-          <h1 className="text-2xl font-extrabold text-white">{ready.name || ready.run_id}</h1>
-          {ready.run_config?.description && <p className="text-sm text-slate-300 mt-1.5 max-w-3xl">{ready.run_config.description}</p>}
-          <div className="flex flex-wrap gap-1.5 mt-2 text-[11px]">
+      <div className="space-y-3">
+        <Link
+          to={isUnlisted ? '/my-runs' : '/runs'}
+          className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg transition-colors"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" aria-hidden /> {isUnlisted ? 'My runs' : 'All runs'}
+        </Link>
+        <PageHeader
+          title={<span className="min-w-0 break-words">{ready.name || ready.run_id}</span>}
+          description={
+            ready.run_config?.description && ready.run_config.description !== ready.name ? ready.run_config.description : undefined
+          }
+          actions={
+            <>
+              <Button variant="secondary" size="sm" onClick={handleCopyMarkdown} title="Copy PR-ready Markdown summary">
+                {copied === 'md' ? <Check className="w-3.5 h-3.5 text-good" aria-hidden /> : <Copy className="w-3.5 h-3.5" aria-hidden />}
+                {copied === 'md' ? 'Copied MD' : 'Copy MD'}
+              </Button>
+              <Button variant="secondary" size="sm" onClick={handleExportCsv} title="Download current metric as CSV">
+                <Download className="w-3.5 h-3.5" aria-hidden /> CSV
+              </Button>
+              <Button variant="secondary" size="sm" onClick={handleCopyLink} title="Copy shareable link">
+                {copied === 'link' ? <Check className="w-3.5 h-3.5 text-good" aria-hidden /> : <Link2 className="w-3.5 h-3.5" aria-hidden />}
+                {copied === 'link' ? 'Copied' : 'Share'}
+              </Button>
+              <a href={`${basePath}/result.json`} target="_blank" rel="noreferrer" className={buttonClass('secondary', 'sm')}>
+                <FileJson className="w-3.5 h-3.5" aria-hidden /> JSON
+              </a>
+              {configs.length > 1 && (
+                <Link
+                  to={`/compare?a=${encodeURIComponent(isUnlisted ? `u:${token}` : ready.run_id)}&ca=${encodeURIComponent(baseId)}&b=${encodeURIComponent(
+                    isUnlisted ? `u:${token}` : ready.run_id,
+                  )}&cb=${encodeURIComponent(baseId === lastId ? configs[0].id : lastId)}&m=${metric}`}
+                  className={buttonClass('primary', 'sm')}
+                >
+                  <Columns2 className="w-3.5 h-3.5" aria-hidden /> Compare two
+                </Link>
+              )}
+            </>
+          }
+        >
+          <div className="flex flex-wrap items-center gap-1.5 mt-3">
             <Link
               to={`/benchmarks/${encodeURIComponent(bench.name || '')}`}
               title={meta?.benchmarks?.[bench.name]?.short || 'View benchmark overview, queries & SQL'}
-              className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 font-semibold transition"
+              className="rounded-md hover:opacity-80 transition-opacity"
             >
-              {bench.title || bench.name} SF{bench.scale_factor}
+              <Badge tone="accent">
+                {bench.title || bench.name} SF{bench.scale_factor}
+              </Badge>
             </Link>
-            {bench.layout && <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">{bench.layout}</span>}
-            <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">{ready.machine?.profile || 'machine'}</span>
-            <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">{queries.length} queries</span>
-            <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">{configs.length} configurations</span>
-            <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">
+            {bench.layout && <Badge>{bench.layout}</Badge>}
+            <Badge>{ready.machine?.profile || 'machine'}</Badge>
+            <Badge>
+              <span className="tabular-nums">{queries.length}</span> queries
+            </Badge>
+            <Badge>
+              <span className="tabular-nums">{configs.length}</span> configurations
+            </Badge>
+            <Badge>
               {(ready.started_at || '').replace('T', ' ').slice(0, 16)}
               {ready.duration_seconds ? ` · ${Math.round(ready.duration_seconds / 60)} min` : ''}
-            </span>
+            </Badge>
             {ready.settings?.repetitions != null && (
-              <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">
+              <Badge>
                 {ready.settings.repetitions} runs · {ready.settings.warmup ?? 0} warmup · {ready.settings.rounds ?? 1} round(s)
-              </span>
+              </Badge>
             )}
             {reqInfo?.issue && (
               <a
                 href={`https://github.com/${reqInfo.repo || 'LakeDive/bench'}/issues/${reqInfo.issue}`}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-800 text-sky-300 hover:bg-slate-700"
+                className="rounded-md hover:opacity-80 transition-opacity"
               >
-                Issue #{reqInfo.issue} <ExternalLink className="w-2.5 h-2.5" />
+                <Badge tone="accent" icon={<ExternalLink className="w-3 h-3" aria-hidden />}>
+                  Issue #{reqInfo.issue}
+                </Badge>
               </a>
             )}
           </div>
-          {ready.machine?.display && <div className="text-[11px] text-slate-500 mt-1.5">{ready.machine.display}</div>}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={handleCopyMarkdown}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 border border-slate-800 text-slate-200 hover:border-sky-500/40"
-            title="Copy PR-ready Markdown summary"
-          >
-            {copied === 'md' ? <Check className="w-3.5 h-3.5 text-teal-300" /> : <Copy className="w-3.5 h-3.5 text-sky-400" />}
-            {copied === 'md' ? 'Copied MD' : 'Copy MD'}
-          </button>
-          <button
-            onClick={handleExportCsv}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 border border-slate-800 text-slate-200 hover:border-sky-500/40"
-            title="Download current metric as CSV"
-          >
-            <Download className="w-3.5 h-3.5 text-sky-400" /> CSV
-          </button>
-          <button
-            onClick={handleCopyLink}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 border border-slate-800 text-slate-200 hover:border-sky-500/40"
-            title="Copy shareable link"
-          >
-            {copied === 'link' ? <Check className="w-3.5 h-3.5 text-teal-300" /> : <Link2 className="w-3.5 h-3.5 text-sky-400" />}
-            {copied === 'link' ? 'Copied' : 'Share'}
-          </button>
-          <a
-            href={`${basePath}/result.json`}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 border border-slate-800 text-slate-200 hover:border-sky-500/40"
-          >
-            <FileJson className="w-3.5 h-3.5 text-sky-400" /> JSON
-          </a>
-          {configs.length > 1 && (
-            <Link
-              to={`/compare?a=${encodeURIComponent(isUnlisted ? `u:${token}` : ready.run_id)}&ca=${encodeURIComponent(baseId)}&b=${encodeURIComponent(
-                isUnlisted ? `u:${token}` : ready.run_id,
-              )}&cb=${encodeURIComponent(baseId === lastId ? configs[0].id : lastId)}&m=${metric}`}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400"
-            >
-              <Columns2 className="w-3.5 h-3.5" /> Compare two
-            </Link>
-          )}
-        </div>
+          {ready.machine?.display && <div className="text-xs text-faint mt-2 break-words">{ready.machine.display}</div>}
+        </PageHeader>
       </div>
 
-      {/* Verdict banner */}
+      {/* Verdict */}
       {primaryOther && (
-        <div className={`rounded-xl border px-5 py-4 flex flex-wrap items-center justify-between gap-4 ${verdictTone}`}>
-          <div className="flex items-center gap-4">
-            <div className={`text-3xl font-extrabold font-mono ${toneClass(primaryOther.gm)}`}>
-              {fmtChange(primaryOther.gm)}
+        <section className="ld-card px-4 sm:px-5 py-4 flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-5" aria-label="Verdict">
+          <Delta neutralBand={0.05} ratio={primaryOther.gm} size="xl" className="shrink-0" title={fmtTimes(primaryOther.gm, metric) || undefined} />
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-fg leading-relaxed">
+              <MonoId value={primaryOther.id} className="text-[13px]" /> is{' '}
+              <span className={toneClass(primaryOther.gm)}>{fmtTimes(primaryOther.gm, metric) || 'comparable'}</span> vs{' '}
+              <MonoId value={baseId} className="text-[13px]" />{' '}
+              <span className="font-normal text-muted">({metricDef.label.toLowerCase()} geomean)</span>
             </div>
-            <div>
-              <div className="text-sm font-semibold text-white">
-                <span className="font-mono">{primaryOther.id}</span> is{' '}
-                <span className={toneClass(primaryOther.gm)}>{fmtTimes(primaryOther.gm, metric) || 'comparable'}</span> vs{' '}
-                <span className="font-mono">{baseId}</span> ({metricDef.label.toLowerCase()} geomean)
-              </div>
-              <div className="text-xs text-slate-400 mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5">
-                <span className="text-teal-300">{primaryOther.faster} faster (≥5%)</span>
-                <span className="text-rose-400">{primaryOther.slower} slower (≥5%)</span>
-                <span className="text-amber-300">{primaryOther.planChanges} plan changes</span>
-                {primaryOther.problems > 0 ? (
-                  <span className="text-rose-300">{primaryOther.problems} failed / wrong result in {primaryOther.id}</span>
-                ) : totalRunProblems > 0 ? (
-                  <span className="text-amber-300">{totalRunProblems} failed / wrong result across other configs</span>
-                ) : (
-                  <span className="text-teal-300">all queries succeeded</span>
-                )}
-              </div>
+            <div className="text-xs text-muted mt-1 flex flex-wrap gap-x-3 gap-y-1">
+              <span className="text-good">
+                <span className="tabular-nums">{primaryOther.faster}</span> faster (≥5%)
+              </span>
+              <span className="text-bad">
+                <span className="tabular-nums">{primaryOther.slower}</span> slower (≥5%)
+              </span>
+              <span className="text-warn">
+                <span className="tabular-nums">{primaryOther.planChanges}</span> plan changes
+              </span>
+              {primaryOther.problems > 0 ? (
+                <span className="text-bad">
+                  <span className="tabular-nums">{primaryOther.problems}</span> failed or wrong result in{' '}
+                  <MonoId value={primaryOther.id} className="text-[11px]" />
+                </span>
+              ) : totalRunProblems > 0 ? (
+                <span className="text-warn">
+                  <span className="tabular-nums">{totalRunProblems}</span> failed or wrong result across other configs
+                </span>
+              ) : (
+                <span className="text-good">All queries succeeded</span>
+              )}
             </div>
           </div>
-        </div>
+        </section>
       )}
 
       {/* Change under test (Manifest + Commits) */}
       {manifestTargets.some((t) => t.pull_request || (t.commits && t.commits.length)) && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-3">
-          <div className="text-xs font-bold uppercase tracking-wider text-sky-400">Change under test</div>
+        <section className="ld-card p-4 space-y-3" aria-label="Change under test">
+          <h2 className="text-sm font-semibold text-fg">Change under test</h2>
           {manifestTargets.slice(1).map((t, idx) => {
             const totalCommits = t.total_commits ?? t.commits?.length ?? 0;
             return (
-              <div key={idx} className="text-xs text-slate-300 space-y-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-bold text-white">{t.name || t.label || t.spec}</span>
+              <div key={idx} className="text-xs text-fg-2 space-y-2 min-w-0">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="font-semibold text-fg break-all">{t.name || t.label || t.spec}</span>
                   {t.pull_request && t.pr_url && (
                     <a
                       href={t.pr_url}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-sky-300 hover:underline"
+                      className="inline-flex items-center gap-1 font-medium text-accent-text hover:underline"
                     >
-                      {t.pull_request} <ExternalLink className="w-3 h-3" />
+                      {t.pull_request} <ExternalLink className="w-3 h-3" aria-hidden />
                     </a>
                   )}
-                  {t.ci_status === 'passed' && (
-                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 font-semibold">
-                      upstream tests passed
-                    </span>
-                  )}
-                  {t.ahead_by != null && (
-                    <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">{t.ahead_by} commit(s) ahead</span>
-                  )}
-                  {t.behind_by != null && t.behind_by > 0 && (
-                    <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300">
-                      {t.behind_by} behind baseline
-                    </span>
-                  )}
+                  {t.ci_status === 'passed' && <Badge tone="good">Upstream tests passed</Badge>}
+                  {t.ahead_by != null && <Badge>{t.ahead_by} commit(s) ahead</Badge>}
+                  {t.behind_by != null && t.behind_by > 0 && <Badge tone="warn">{t.behind_by} behind baseline</Badge>}
                 </div>
-                {t.pr_title && <div className="text-slate-400">{t.pr_title}</div>}
+                {t.pr_title && <div className="text-muted break-words">{t.pr_title}</div>}
                 {t.commits && t.commits.length > 0 && (
                   <details className="pt-1">
-                    <summary className="cursor-pointer text-slate-400 hover:text-slate-200 select-none inline-flex items-center gap-1">
-                      <GitCommit className="w-3.5 h-3.5" />
+                    <summary className="cursor-pointer text-muted hover:text-fg select-none inline-flex items-center gap-1 font-medium transition-colors">
+                      <GitCommit className="w-3.5 h-3.5" aria-hidden />
                       {totalCommits} commit{totalCommits === 1 ? '' : 's'} on top of baseline
                     </summary>
-                    <ul className="mt-2 space-y-1 pl-2 border-l border-slate-800">
+                    <ul className="mt-2 space-y-1 pl-3 border-l border-line">
                       {t.commits.map((c) => (
-                        <li key={c.sha} className="flex items-baseline gap-2 text-[11px]">
-                          <code className="text-sky-400 shrink-0">{c.sha.slice(0, 10)}</code>
-                          <span className="text-slate-300">{c.title}</span>
+                        <li key={c.sha} className="flex items-baseline gap-2 text-[11px] min-w-0">
+                          <code className="font-mono text-accent-text shrink-0" title={c.sha}>
+                            {c.sha.slice(0, 10)}
+                          </code>
+                          <span className="text-fg-2 min-w-0 break-words">{c.title}</span>
                         </li>
                       ))}
                       {totalCommits > t.commits.length && (
-                        <li className="text-[11px] text-slate-500">… {totalCommits - t.commits.length} more</li>
+                        <li className="text-[11px] text-faint">… {totalCommits - t.commits.length} more</li>
                       )}
                     </ul>
                   </details>
@@ -487,341 +531,378 @@ export function RunDetailPage() {
               </div>
             );
           })}
-        </div>
+        </section>
       )}
 
       {/* Metric */}
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
         <MetricPicker metrics={availMetrics} value={metric} onChange={(m) => set({ m })} />
         {configs.length > 1 && (
-          <span className="text-xs text-slate-500 ml-auto">
-            Baseline: <span className="font-semibold text-slate-200">{baseId}</span> (click a column header to change)
+          <span className="text-xs text-muted min-w-0">
+            Baseline: <MonoId value={baseId} className="font-medium text-fg" /> (click a column header to change)
           </span>
         )}
       </div>
 
       {/* Configurations overview */}
       <div className={`grid gap-4 ${configs.length > 2 ? 'lg:grid-cols-5' : ''}`}>
-        <div className={`overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/75 ${configs.length > 2 ? 'lg:col-span-2' : ''}`}>
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-950/70 text-slate-400 border-b border-slate-800">
-              <tr>
-                <th className="px-3 py-2.5">Configuration</th>
-                <th className="px-3 py-2.5 text-right">
-                  {isPeakMetric(metric) ? 'Peak' : 'Total'} {metricDef.short}
-                </th>
-                <th className="px-3 py-2.5 text-right">vs baseline</th>
-                <th className="px-3 py-2.5 text-right">Problems</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/70">
-              {cfgStats.map((s) => (
-                <tr
-                  key={s.id}
-                  onClick={() => set({ base: s.id })}
-                  className={`cursor-pointer ${s.id === baseId ? 'bg-slate-800/50' : 'hover:bg-slate-800/30'}`}
-                  title="Use as baseline"
-                >
-                  <td className="px-3 py-2 font-mono text-slate-100 whitespace-nowrap">
-                    {s.id}
-                    {s.id === baseId && (
-                      <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-700 text-slate-200 font-sans text-[10px]">
-                        baseline
-                      </span>
-                    )}
-                    {s.start_error && (
-                      <div className="text-rose-300 font-sans text-[11px] truncate max-w-xs">
-                        did not start: {s.start_error}
-                      </div>
-                    )}
-                  </td>
-                  <td className="px-3 py-2 text-right font-mono text-slate-300">{fmt(s.total)}</td>
-                  <td className={`px-3 py-2 text-right font-mono font-bold ${toneClass(s.gm)}`} title={fmtTimes(s.gm, metric)}>
-                    {s.id === baseId ? '–' : fmtChange(s.gm)}
-                  </td>
-                  <td className={`px-3 py-2 text-right font-mono ${s.problems ? 'text-rose-300' : 'text-slate-500'}`}>
-                    {s.problems}
-                  </td>
+        <section className={`ld-card overflow-hidden min-w-0 ${configs.length > 2 ? 'lg:col-span-2' : ''}`} aria-label="Configurations">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className={tableHeadClass}>
+                <tr>
+                  <th scope="col" className="px-3 h-9 font-medium text-muted text-left">Configuration</th>
+                  <th scope="col" className="px-3 h-9 font-medium text-muted text-right whitespace-nowrap">
+                    {isPeakMetric(metric) ? 'Peak' : 'Total'} {metricDef.short}
+                  </th>
+                  <th scope="col" className="px-3 h-9 font-medium text-muted text-right whitespace-nowrap">vs baseline</th>
+                  <th scope="col" className="px-3 h-9 font-medium text-muted text-right">Problems</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-          <div className="px-3 py-2 text-[10px] text-slate-500 border-t border-slate-800">
+              </thead>
+              <tbody className="divide-y divide-line">
+                {cfgStats.map((s) => (
+                  <tr
+                    key={s.id}
+                    tabIndex={0}
+                    onClick={() => set({ base: s.id })}
+                    onKeyDown={(e) => onRowKey(e, () => set({ base: s.id }))}
+                    className={`cursor-pointer transition-colors ${s.id === baseId ? 'bg-accent/5' : 'hover:bg-raised/50'}`}
+                    title="Use as baseline"
+                  >
+                    <td className="px-3 py-2.5 text-fg max-w-[16rem]">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <MonoId value={s.id} className="truncate min-w-0" />
+                        {s.id === baseId && <Badge tone="accent">Baseline</Badge>}
+                      </div>
+                      {s.start_error && (
+                        <div className="text-bad text-[11px] truncate" title={s.start_error}>
+                          Did not start: {s.start_error}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-fg-2 whitespace-nowrap">{fmt(s.total)}</td>
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap" title={fmtTimes(s.gm, metric)}>
+                      {s.id === baseId ? <span className="text-faint">–</span> : <Delta neutralBand={0.05} ratio={s.gm} variant="chip" size="xs" />}
+                    </td>
+                    <td className={`px-3 py-2.5 text-right ${s.problems ? 'text-bad font-medium' : 'text-faint'}`}>{s.problems}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="px-3 py-2 text-[11px] text-faint border-t border-line">
             &quot;vs baseline&quot; is the geometric mean of the per-query ratios. Click a row to make it the baseline.
           </div>
-        </div>
+        </section>
 
         {configs.length > 2 && (
-          <div className="lg:col-span-3 rounded-xl border border-slate-800 bg-slate-900/75 p-4">
-            <div className="text-sm font-bold text-white">
-              {metricDef.label} vs {baseId}
-            </div>
-            <div className="text-[11px] text-slate-500 mb-2">Geomean change per configuration, lower is better.</div>
-            <div className="h-56">
+          <section className="lg:col-span-3 ld-card p-4 sm:p-5 min-w-0" aria-label="Geomean change per configuration">
+            <h2 className="text-sm font-semibold text-fg min-w-0 truncate" title={`${metricDef.label} vs ${baseId}`}>
+              {metricDef.label} vs <MonoId value={baseId} className="text-[13px]" />
+            </h2>
+            <p className="text-xs text-muted mt-0.5 mb-3">Geomean change per configuration, lower is better.</p>
+            <div className="h-56 -ml-1">
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={trend} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                  <XAxis dataKey="label" stroke="#64748b" fontSize={11} />
-                  <YAxis stroke="#64748b" fontSize={11} width={52} tickFormatter={(v) => `${Number(v).toFixed(0)}%`} />
-                  <ReferenceLine y={0} stroke="#475569" />
+                  <CartesianGrid stroke={chart.grid} vertical={false} />
+                  <XAxis
+                    dataKey="label"
+                    stroke={chart.grid}
+                    tick={chart.tick}
+                    tickLine={false}
+                    axisLine={{ stroke: chart.grid }}
+                    interval="preserveStartEnd"
+                    minTickGap={8}
+                    tickFormatter={(v) => shortId(String(v))}
+                  />
+                  <YAxis
+                    stroke={chart.grid}
+                    tick={chart.tick}
+                    tickLine={false}
+                    axisLine={false}
+                    width={52}
+                    tickFormatter={(v) => `${Number(v).toFixed(0)}%`}
+                  />
+                  <ReferenceLine y={0} stroke={chart.ref} strokeDasharray="3 3" />
                   <Tooltip
-                    contentStyle={{ backgroundColor: '#0f172a', border: '1px solid #334155', borderRadius: 10, fontSize: 12 }}
+                    contentStyle={chart.tooltip}
+                    labelStyle={chart.tooltipLabel}
+                    itemStyle={chart.tooltipItem}
+                    cursor={{ stroke: chart.ref, strokeDasharray: '3 3' }}
                     formatter={(v) => [v == null ? '–' : `${Number(v) > 0 ? '+' : ''}${Number(v).toFixed(1)}%`, 'geomean change']}
                     labelFormatter={(_, p) => (p?.[0]?.payload as { id?: string })?.id || ''}
                   />
-                  <Line type="linear" dataKey="gm" stroke="#38bdf8" strokeWidth={2} dot={{ r: 3 }} isAnimationActive={false} connectNulls />
+                  <Line
+                    type="linear"
+                    dataKey="gm"
+                    stroke={chart.series[0]}
+                    strokeWidth={2}
+                    dot={{ r: 3, fill: chart.tooltipBg, stroke: chart.series[0], strokeWidth: 1.5 }}
+                    activeDot={{ r: 5, fill: chart.series[0], stroke: chart.tooltipBg, strokeWidth: 2 }}
+                    isAnimationActive={false}
+                    connectNulls
+                  />
                 </LineChart>
               </ResponsiveContainer>
             </div>
-          </div>
+          </section>
         )}
       </div>
 
       {/* 2-Config Per-Query Change Chart */}
       {configs.length === 2 && primaryOther && twoCfgPoints.length > 0 && (
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-            <div>
-              <h3 className="font-bold text-sm text-white">
-                {chartView === 'bar'
-                  ? `${metricDef.label} change per query (${primaryOther.id} vs ${baseId})`
-                  : `${metricDef.label}: ${baseId} vs ${primaryOther.id} (log-log scatter)`}
-              </h3>
-              <div className="text-[11px] text-slate-500 mt-0.5">
-                {chartView === 'bar'
-                  ? `Below zero: ${primaryOther.id} is better. Log scale. Click a bar to inspect that query.`
-                  : `Below the diagonal: ${primaryOther.id} is better. Click a dot to inspect that query.`}
-              </div>
+        <section className="ld-card p-4 sm:p-5 min-w-0" aria-label="Per-query change">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between mb-4">
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-fg break-words">
+                {chartView === 'bar' ? (
+                  <>
+                    {metricDef.label} change per query (<MonoId value={primaryOther.id} className="text-[13px]" /> vs{' '}
+                    <MonoId value={baseId} className="text-[13px]" />)
+                  </>
+                ) : (
+                  <>
+                    {metricDef.label}: <MonoId value={baseId} className="text-[13px]" /> vs{' '}
+                    <MonoId value={primaryOther.id} className="text-[13px]" /> (log-log scatter)
+                  </>
+                )}
+              </h2>
+              <p className="text-xs text-muted mt-0.5">
+                {chartView === 'bar' ? (
+                  <>
+                    Below zero: <MonoId value={primaryOther.id} className="text-[11px]" /> is better. Log scale. Click a bar to
+                    inspect that query.
+                  </>
+                ) : (
+                  <>
+                    Below the diagonal: <MonoId value={primaryOther.id} className="text-[11px]" /> is better. Click a dot to
+                    inspect that query.
+                  </>
+                )}
+              </p>
             </div>
-            <div className="flex items-center gap-3 text-xs">
-              <div className="inline-flex rounded-lg bg-slate-950 border border-slate-800 p-0.5">
-                <button
-                  type="button"
-                  onClick={() => setChartView('bar')}
-                  className={`px-2 py-0.5 rounded font-semibold ${
-                    chartView === 'bar' ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Bars
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setChartView('scatter')}
-                  className={`px-2 py-0.5 rounded font-semibold ${
-                    chartView === 'scatter' ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Scatter
-                </button>
-              </div>
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <SegmentedControl
+                ariaLabel="Chart type"
+                size="sm"
+                value={chartView}
+                onChange={setChartView}
+                options={[
+                  { value: 'bar', label: 'Bars' },
+                  { value: 'scatter', label: 'Scatter' },
+                ]}
+              />
               {chartView === 'bar' && (
-                <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={chartSorted}
-                    onChange={(e) => setChartSorted(e.target.checked)}
-                    className="accent-sky-400"
-                  />
+                <Checkbox checked={chartSorted} onChange={setChartSorted}>
                   Sort by change
-                </label>
+                </Checkbox>
               )}
             </div>
           </div>
           {chartView === 'bar' ? (
-            <ChangeChart
-              points={twoCfgPoints}
-              metric={metric}
-              labelA={baseId}
-              labelB={primaryOther.id}
-              onSelect={(q) => {
-                set({ q });
-                setQFilter('');
-                setSelectedTag('all');
-              }}
-            />
+            <ChangeChart points={twoCfgPoints} metric={metric} labelA={baseId} labelB={primaryOther.id} onSelect={selectQuery} />
           ) : (
             <ScatterCompareChart
               points={twoCfgPoints}
               metric={metric}
               labelA={baseId}
               labelB={primaryOther.id}
-              onSelect={(q) => {
-                set({ q });
-                setQFilter('');
-                setSelectedTag('all');
-              }}
+              onSelect={selectQuery}
             />
           )}
-        </div>
+        </section>
       )}
 
       {tagImpacts.length > 0 && (
-        <TagBreakdown
-          items={tagImpacts}
-          selected={selectedTag}
-          onSelect={setSelectedTag}
-          descriptions={meta?.tags}
-        />
+        <TagBreakdown items={tagImpacts} selected={selectedTag} onSelect={setSelectedTag} descriptions={meta?.tags} />
       )}
 
       {/* Query matrix */}
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <h3 className="text-sm font-bold text-white">Queries</h3>
-          <input
-            type="search"
+      <section className="space-y-3" aria-label="Queries">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+          <h2 className="text-sm font-semibold text-fg shrink-0">
+            Queries <span className="font-normal text-muted tabular-nums">{shown.length}</span>
+          </h2>
+          <SearchInput
             value={qFilter}
             onChange={(e) => setQFilter(e.target.value)}
             placeholder="Filter query id…"
-            className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-100"
+            aria-label="Filter queries"
+            className="w-full sm:w-56"
           />
-          <span className="text-xs text-slate-500 ml-auto">
+          <span className="text-xs text-faint sm:ml-auto">
             Cells show the median and the change against the baseline column. Click a row for every metric and the SQL.
           </span>
         </div>
-        <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/75">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-950/70 text-slate-400 border-b border-slate-800">
-              <tr>
-                <th className="px-3 py-2.5 sticky left-0 bg-slate-950">Query</th>
-                {configs.map((c) => (
-                  <th
-                    key={c.id}
-                    onClick={() => set({ base: c.id })}
-                    className={`px-3 py-2.5 text-right whitespace-nowrap cursor-pointer hover:text-white ${
-                      c.id === baseId ? 'text-slate-100' : ''
-                    }`}
-                    title="Use as baseline"
-                  >
-                    {c.version || c.id}
-                    {c.id === baseId && <div className="text-[10px] font-normal text-slate-500">baseline</div>}
-                    {c.version &&
-                      c.id !== baseId &&
-                      c.id.includes('/') &&
-                      c.id.split('/').slice(1).join('/') !== 'default' && (
-                        <div className="text-[10px] font-normal text-slate-600">{c.id.split('/').slice(1).join('/')}</div>
-                      )}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/70">
-              {shown.map((q) => {
-                const baseEntry = index.get(baseId)?.get(q);
-                const base = metricValue(baseEntry, metric);
-                const isOpen = open === q;
-                return (
-                  <Fragment key={q}>
-                    <tr
-                      id={`row-${q}`}
-                      onClick={() => set({ q: isOpen ? null : q })}
-                      className={`cursor-pointer ${isOpen ? 'bg-slate-800/50' : 'hover:bg-slate-800/30'}`}
-                    >
-                      <td className="px-3 py-1.5 font-mono font-bold text-sky-300 whitespace-nowrap sticky left-0 bg-slate-900">
-                        <div>
-                          {isOpen ? (
-                            <ChevronDown className="inline w-3.5 h-3.5 mr-1 text-slate-500" />
-                          ) : (
-                            <ChevronRight className="inline w-3.5 h-3.5 mr-1 text-slate-500" />
-                          )}
-                          {q}
-                          {bench.name && (
-                            <Link
-                              to={`/queries/${encodeURIComponent(bench.name)}/${encodeURIComponent(q)}`}
-                              onClick={(e) => e.stopPropagation()}
-                              title="Release history for this query"
-                              className="ml-1.5 inline-flex text-slate-500 hover:text-sky-400 align-middle"
-                            >
-                              <History className="w-3 h-3" />
-                            </Link>
-                          )}
-                        </div>
-                        {queryMeta?.[q]?.about && (
-                          <div className="font-sans font-normal text-[10px] text-slate-500 truncate max-w-[220px]" title={queryMeta[q].about}>
-                            {queryMeta[q].about}
-                          </div>
-                        )}
-                      </td>
-                      {configs.map((c) => {
-                        const e = index.get(c.id)?.get(q);
-                        const v = metricValue(e, metric);
-                        const cv = metricCv(e, metric);
-                        const bad = isProblem(e);
-                        const baseBad = isProblem(baseEntry);
-                        const ci = c.id === baseId || bad || baseBad ? null : ratioCi(baseEntry, e, metric);
-                        const r = ci?.ratio ?? (c.id === baseId || bad || baseBad ? null : changeRatio(base, v));
-                        const ciStr = fmtCiRange(ci);
-                        return (
+        <div className="ld-card overflow-hidden">
+          {shown.length === 0 ? (
+            <EmptyState title="No queries match">
+              Clear the query filter{selectedTag !== 'all' ? ' or the tag filter' : ''} to see every query.
+            </EmptyState>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className={tableHeadClass}>
+                  <tr>
+                    <th scope="col" className="px-3 h-10 font-medium text-muted text-left sticky left-0 z-10 bg-surface-2">
+                      Query
+                    </th>
+                    {configs.map((c) => (
+                      <th
+                        key={c.id}
+                        scope="col"
+                        className={`px-3 py-2 font-medium text-right whitespace-nowrap align-bottom ${c.id === baseId ? 'text-fg' : 'text-muted'}`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => set({ base: c.id })}
+                          title={`Use ${c.id} as baseline`}
+                          aria-pressed={c.id === baseId}
+                          className="inline-flex flex-col items-end rounded hover:text-fg transition-colors"
+                        >
+                          <span className={c.version ? '' : 'font-mono text-[11px]'}>{c.version || shortId(c.id)}</span>
+                          {c.id === baseId && <span className="text-[11px] font-normal text-accent-text">Baseline</span>}
+                          {c.version &&
+                            c.id !== baseId &&
+                            c.id.includes('/') &&
+                            c.id.split('/').slice(1).join('/') !== 'default' && (
+                              <span className="text-[11px] font-normal text-faint">{c.id.split('/').slice(1).join('/')}</span>
+                            )}
+                        </button>
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {shown.map((q) => {
+                    const baseEntry = index.get(baseId)?.get(q);
+                    const base = metricValue(baseEntry, metric);
+                    const isOpen = open === q;
+                    const toggle = () => set({ q: isOpen ? null : q });
+                    return (
+                      <Fragment key={q}>
+                        <tr
+                          id={`row-${q}`}
+                          tabIndex={0}
+                          aria-expanded={isOpen}
+                          onClick={toggle}
+                          onKeyDown={(e) => {
+                            if (e.target === e.currentTarget) onRowKey(e, toggle);
+                          }}
+                          className={`group cursor-pointer transition-colors ${isOpen ? 'bg-raised/60' : 'hover:bg-raised/40'}`}
+                        >
                           <td
-                            key={c.id}
-                            className="px-3 py-1.5 text-right font-mono whitespace-nowrap"
-                            style={bad ? undefined : tintStyle(r, ci?.significant)}
-                            title={ciStr ? `95% CI ${ciStr}${ci?.significant ? ' (significant)' : ' (not significant)'}` : undefined}
+                            className={`px-3 py-2 whitespace-nowrap sticky left-0 transition-colors ${
+                              isOpen ? 'bg-raised' : 'bg-surface group-hover:bg-raised'
+                            }`}
                           >
-                            {!e ? (
-                              <span className="text-slate-600">–</span>
-                            ) : bad ? (
-                              <span className="text-rose-300 font-sans" title={e.error || undefined}>
-                                {e.status !== 'ok' ? e.status : 'wrong result'}
-                              </span>
-                            ) : (
-                              <>
-                                <div className={c.id === baseId ? 'text-slate-100' : 'text-slate-200'}>
-                                  {fmt(v)}
-                                  {cv != null && cv >= 0.1 && (
-                                    <span className="ml-1 text-[10px] text-amber-300" title={`CV ${(cv * 100).toFixed(1)}%`}>
-                                      ±{(cv * 100).toFixed(0)}%
-                                    </span>
-                                  )}
-                                </div>
-                                {c.id !== baseId && (
-                                  <div className={`text-[10px] ${toneClass(r, ci?.significant)}`}>{fmtChange(r)}</div>
-                                )}
-                              </>
+                            <div className="flex items-center gap-1">
+                              {isOpen ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-faint shrink-0" aria-hidden />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-faint shrink-0" aria-hidden />
+                              )}
+                              <span className="font-mono font-medium text-fg">{q}</span>
+                              {bench.name && (
+                                <Link
+                                  to={`/queries/${encodeURIComponent(bench.name)}/${encodeURIComponent(q)}`}
+                                  onClick={(e) => e.stopPropagation()}
+                                  title="Release history for this query"
+                                  aria-label={`Release history for ${q}`}
+                                  className="ml-1 inline-grid place-items-center w-5 h-5 rounded text-faint hover:text-accent-text hover:bg-raised-2 transition-colors"
+                                >
+                                  <History className="w-3 h-3" aria-hidden />
+                                </Link>
+                              )}
+                            </div>
+                            {queryMeta?.[q]?.about && (
+                              <div className="pl-[18px] text-[11px] text-faint truncate max-w-[220px]" title={queryMeta[q].about}>
+                                {queryMeta[q].about}
+                              </div>
                             )}
                           </td>
-                        );
-                      })}
-                    </tr>
-                    {isOpen && (
-                      <tr className="bg-slate-950/60">
-                        <td colSpan={configs.length + 1} className="px-5 py-4">
-                          <QueryDetail
-                            query={q}
-                            benchmarkId={bench.name}
-                            about={queryMeta?.[q]?.about}
-                            tags={queryMeta?.[q]?.tags}
-                            tagDescriptions={meta?.tags}
-                            sides={[
-                              { label: baseId, entry: baseEntry },
-                              ...configs
-                                .filter((c) => c.id !== baseId)
-                                .map((c) => ({ label: c.id, entry: index.get(c.id)?.get(q) })),
-                            ]}
-                            planSides={[
-                              { label: baseId, runId: ready.run_id, basePath: basePath || undefined, configId: baseId, planHash: baseEntry?.plan_hash },
-                              ...configs
-                                .filter((c) => c.id !== baseId)
-                                .map((c) => ({
-                                  label: c.id,
-                                  runId: ready.run_id,
-                                  basePath: basePath || undefined,
-                                  configId: c.id,
-                                  planHash: index.get(c.id)?.get(q)?.plan_hash,
-                                })),
-                            ]}
-                            sql={sqlFor(ready, q)}
-                          />
-                        </td>
-                      </tr>
-                    )}
-                  </Fragment>
-                );
-              })}
-            </tbody>
-          </table>
+                          {configs.map((c) => {
+                            const e = index.get(c.id)?.get(q);
+                            const v = metricValue(e, metric);
+                            const cv = metricCv(e, metric);
+                            const bad = isProblem(e);
+                            const baseBad = isProblem(baseEntry);
+                            const ci = c.id === baseId || bad || baseBad ? null : ratioCi(baseEntry, e, metric);
+                            const r = ci?.ratio ?? (c.id === baseId || bad || baseBad ? null : changeRatio(base, v));
+                            const ciStr = fmtCiRange(ci);
+                            return (
+                              <td
+                                key={c.id}
+                                className="px-3 py-2 text-right whitespace-nowrap"
+                                style={bad ? undefined : tintStyle(r, ci?.significant)}
+                                title={ciStr ? `95% CI ${ciStr}${ci?.significant ? ' (significant)' : ' (not significant)'}` : undefined}
+                              >
+                                {!e ? (
+                                  <span className="text-faint">–</span>
+                                ) : bad ? (
+                                  <span className="text-bad font-medium" title={e.error || undefined}>
+                                    {e.status !== 'ok' ? e.status : 'wrong result'}
+                                  </span>
+                                ) : (
+                                  <>
+                                    <div className="text-fg">
+                                      {fmt(v)}
+                                      {cv != null && cv >= 0.1 && (
+                                        <span className="ml-1 text-[11px] text-warn" title={`CV ${(cv * 100).toFixed(1)}%`}>
+                                          ±{(cv * 100).toFixed(0)}%
+                                        </span>
+                                      )}
+                                    </div>
+                                    {c.id !== baseId && (
+                                      <div className={`text-[11px] font-medium ${toneClass(r, ci?.significant)}`}>{fmtChange(r)}</div>
+                                    )}
+                                  </>
+                                )}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                        {isOpen && (
+                          <tr className="bg-canvas/60">
+                            <td colSpan={configs.length + 1} className="px-3 sm:px-5 py-4">
+                              <QueryDetail
+                                query={q}
+                                benchmarkId={bench.name}
+                                about={queryMeta?.[q]?.about}
+                                tags={queryMeta?.[q]?.tags}
+                                tagDescriptions={meta?.tags}
+                                sides={[
+                                  { label: baseId, entry: baseEntry },
+                                  ...configs
+                                    .filter((c) => c.id !== baseId)
+                                    .map((c) => ({ label: c.id, entry: index.get(c.id)?.get(q) })),
+                                ]}
+                                planSides={[
+                                  { label: baseId, runId: ready.run_id, basePath: basePath || undefined, configId: baseId, planHash: baseEntry?.plan_hash },
+                                  ...configs
+                                    .filter((c) => c.id !== baseId)
+                                    .map((c) => ({
+                                      label: c.id,
+                                      runId: ready.run_id,
+                                      basePath: basePath || undefined,
+                                      configId: c.id,
+                                      planHash: index.get(c.id)?.get(q)?.plan_hash,
+                                    })),
+                                ]}
+                                sql={sqlFor(ready, q)}
+                              />
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
-      </div>
+      </section>
 
       {/* Profiling, Config Diff & Dataset / Iceberg Layout */}
       <ProfilingPanel runId={ready.run_id} basePath={basePath || undefined} hasProfile={ready.has_profile} />

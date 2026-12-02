@@ -1,10 +1,237 @@
 @import "tailwindcss";
 
+/*
+ * LakeDive Bench design tokens.
+ * Semantic colors are CSS variables so the same utilities (bg-surface, text-muted,
+ * border-line, text-good …) render correctly in dark and light themes.
+ * Theme is chosen by [data-theme] on <html>, set before first paint in index.html.
+ */
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+@custom-variant light (&:where([data-theme='light'], [data-theme='light'] *));
+
+@theme inline {
+  --font-sans: 'Inter', ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: var(--ld-canvas);
+  --color-surface: var(--ld-surface);
+  --color-surface-2: var(--ld-surface-2);
+  --color-raised: var(--ld-raised);
+  --color-raised-2: var(--ld-raised-2);
+  --color-line: var(--ld-line);
+  --color-line-strong: var(--ld-line-strong);
+
+  --color-fg: var(--ld-fg);
+  --color-fg-2: var(--ld-fg-2);
+  --color-muted: var(--ld-muted);
+  --color-faint: var(--ld-faint);
+
+  --color-accent: var(--ld-accent);
+  --color-accent-hover: var(--ld-accent-hover);
+  --color-accent-text: var(--ld-accent-text);
+  --color-on-accent: var(--ld-on-accent);
+
+  --color-good: var(--ld-good);
+  --color-bad: var(--ld-bad);
+  --color-warn: var(--ld-warn);
+  --color-info: var(--ld-info);
+
+  --shadow-card: var(--ld-shadow-card);
+  --shadow-pop: var(--ld-shadow-pop);
+
+  --animate-shimmer: ld-shimmer 1.6s ease-in-out infinite;
+  --animate-fade-in: ld-fade-in 180ms ease-out both;
+}
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --ld-canvas: #07090d;
+  --ld-surface: #0c1017;
+  --ld-surface-2: #10151d;
+  --ld-raised: #161c26;
+  --ld-raised-2: #1d2430;
+  --ld-line: rgb(255 255 255 / 0.075);
+  --ld-line-strong: rgb(255 255 255 / 0.13);
+
+  --ld-fg: #e9edf3;
+  --ld-fg-2: #c3cad5;
+  --ld-muted: #8f99a8;
+  --ld-faint: #7d8796;
+
+  --ld-accent: #4cc3ff;
+  --ld-accent-hover: #74d1ff;
+  --ld-accent-text: #6fcfff;
+  --ld-on-accent: #04121c;
+  --ld-focus: #4cc3ff;
+
+  --ld-good: #3dd68c;
+  --ld-bad: #ff6b6b;
+  --ld-warn: #f5b83d;
+  --ld-info: #8ea8ff;
+
+  --ld-highlight: rgb(255 255 255 / 0.04);
+  --ld-shadow-card: 0 0 0 0 transparent;
+  --ld-shadow-pop: 0 16px 48px -12px rgb(0 0 0 / 0.7), 0 0 0 1px rgb(255 255 255 / 0.08);
+
+  /* chart palette (read by src/ui/chartTheme.ts) */
+  --ld-chart-grid: rgb(255 255 255 / 0.06);
+  --ld-chart-axis: #7d8796;
+  --ld-chart-ref: rgb(255 255 255 / 0.22);
+  --ld-chart-tooltip: #121822;
+  --ld-series-1: #4cc3ff;
+  --ld-series-2: #f5b83d;
+  --ld-series-3: #3dd68c;
+  --ld-series-4: #8ea8ff;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --ld-canvas: #f7f8fa;
+  --ld-surface: #ffffff;
+  --ld-surface-2: #fbfcfd;
+  --ld-raised: #f0f2f5;
+  --ld-raised-2: #e6e9ee;
+  --ld-line: #e3e6eb;
+  --ld-line-strong: #cfd4dc;
+
+  --ld-fg: #0e1116;
+  --ld-fg-2: #2f3743;
+  --ld-muted: #566070;
+  --ld-faint: #626c7b;
+
+  --ld-accent: #0873b0;
+  --ld-accent-hover: #0a649a;
+  --ld-accent-text: #0868a0;
+  --ld-on-accent: #ffffff;
+  --ld-focus: #1a8fd6;
+
+  --ld-good: #087747;
+  --ld-bad: #c12c2c;
+  --ld-warn: #8f5a00;
+  --ld-info: #3858d6;
+
+  --ld-highlight: rgb(255 255 255 / 0.9);
+  --ld-shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 1px 3px rgb(16 24 40 / 0.06);
+  --ld-shadow-pop: 0 16px 40px -12px rgb(16 24 40 / 0.22), 0 0 0 1px rgb(16 24 40 / 0.06);
+
+  --ld-chart-grid: #eceef2;
+  --ld-chart-axis: #626c7b;
+  --ld-chart-ref: #b8bfca;
+  --ld-chart-tooltip: #ffffff;
+  --ld-series-1: #0873b0;
+  --ld-series-2: #b7791f;
+  --ld-series-3: #087747;
+  --ld-series-4: #3858d6;
+}
+
+@keyframes ld-shimmer {
+  0% { background-position: -400px 0; }
+  100% { background-position: 400px 0; }
+}
+@keyframes ld-fade-in {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: none; }
+}
+
 @layer base {
-  body {
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  html {
+    background: var(--ld-canvas);
+    -webkit-text-size-adjust: 100%;
   }
-  code, pre, .font-mono {
-    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  body {
+    font-family: var(--font-sans);
+    font-feature-settings: 'cv11', 'ss01', 'ss03';
+    background: var(--ld-canvas);
+    color: var(--ld-fg);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  code, pre, kbd, samp, .font-mono {
+    font-family: var(--font-mono);
+    font-feature-settings: normal;
+    font-variant-ligatures: none;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--ld-accent) 30%, transparent);
+  }
+  :focus-visible {
+    outline: 2px solid var(--ld-focus);
+    outline-offset: 1px;
+    box-shadow: 0 0 0 4px color-mix(in oklab, var(--ld-focus) 22%, transparent);
+  }
+  input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline-offset: 0;
+  }
+  button:not(:disabled), [role='button'], summary, label:has(> input[type='checkbox']) {
+    cursor: pointer;
+  }
+  select {
+    color: var(--ld-fg);
+  }
+  select option {
+    background: var(--ld-surface);
+    color: var(--ld-fg);
+  }
+  input[type='checkbox'], input[type='radio'] {
+    accent-color: var(--ld-accent);
+  }
+  /* Tabular figures for numeric content. Applied per element rather than on <body>
+     because Inter's tnum also widens hyphens in names like "TPC-DS". */
+  td.text-right, th.text-right, kbd, .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+  /* thin, theme-aware scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--ld-line-strong) transparent;
+  }
+}
+
+@layer components {
+  /* Card surface: hairline border, 1px inner top highlight, soft shadow in light mode. */
+  .ld-card {
+    background: var(--ld-surface);
+    border: 1px solid var(--ld-line);
+    border-radius: 12px;
+    box-shadow: inset 0 1px 0 var(--ld-highlight), var(--ld-shadow-card);
+  }
+  .ld-skeleton {
+    background: linear-gradient(
+      90deg,
+      var(--ld-raised) 0%,
+      var(--ld-raised-2) 50%,
+      var(--ld-raised) 100%
+    );
+    background-size: 800px 100%;
+    animation: var(--animate-shimmer);
+    border-radius: 6px;
+  }
+  .ld-scroll-x {
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .ld-scroll-x::-webkit-scrollbar {
+    display: none;
+  }
+  .ld-fade-x {
+    mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 48px), transparent 100%);
+  }
+  .ld-grid-bg {
+    background-image:
+      linear-gradient(var(--ld-line) 1px, transparent 1px),
+      linear-gradient(90deg, var(--ld-line) 1px, transparent 1px);
+    background-size: 32px 32px;
+    mask-image: radial-gradient(ellipse 80% 70% at 30% 0%, #000 0%, transparent 75%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

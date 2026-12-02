@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Search } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, Search } from 'lucide-react';
 import { RunSummary } from '../types';
+import { Badge, fieldClass } from '../ui/controls';
 
 const runTitle = (r: RunSummary) => `${r.benchmark} SF${r.scale_factor} · ${r.name}`;
 
@@ -62,32 +63,37 @@ export function RunCombobox({
         aria-expanded={open}
         aria-haspopup="listbox"
         onClick={() => (open ? close() : setOpen(true))}
-        className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 hover:border-slate-600 text-xs text-slate-100 flex items-center justify-between gap-2 text-left"
+        className={`${fieldClass} w-full h-9 px-3 flex items-center justify-between gap-2 text-left ${open ? 'border-line-strong' : ''}`}
       >
-        <span className="truncate">
+        <span className="truncate min-w-0">
           {value ? (
             <>
-              <span className="font-semibold text-white">{runTitle(value)}</span>
-              <span className="text-slate-500 ml-1.5">
-                {(value.started_at || '').replace('T', ' ').slice(0, 16)}
+              <span className="font-medium text-fg">{runTitle(value)}</span>
+              <span className="text-faint ml-1.5">
+                <span className="tabular-nums">{(value.started_at || '').replace('T', ' ').slice(0, 16)}</span>
                 {value.profile ? ` · ${value.profile}` : ''}
-                {value.verified ? '' : ' · ⚠'}
               </span>
             </>
           ) : (
-            <span className="text-slate-500">Select run…</span>
+            <span className="text-faint">Select run…</span>
           )}
         </span>
-        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        <span className="flex items-center gap-1.5 shrink-0">
+          {value && !value.verified && (
+            <AlertTriangle className="w-3.5 h-3.5 text-warn" aria-label="Not verified" />
+          )}
+          <ChevronDown className={`w-3.5 h-3.5 text-faint transition-transform duration-150 ${open ? 'rotate-180' : ''}`} aria-hidden />
+        </span>
       </button>
 
       {open && (
-        <div className="absolute left-0 right-0 mt-1 z-50 rounded-xl border border-slate-700 bg-slate-950 shadow-2xl overflow-hidden">
-          <div className="p-2 border-b border-slate-800 relative">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-4 top-1/2 -translate-y-1/2" />
+        <div className="absolute left-0 right-0 mt-1.5 z-50 rounded-xl border border-line-strong bg-surface shadow-pop overflow-hidden animate-fade-in">
+          <div className="p-2 border-b border-line relative">
+            <Search className="w-3.5 h-3.5 text-faint absolute left-4.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden />
             <input
               type="search"
               autoFocus
+              aria-label="Search runs"
               value={term}
               onChange={(e) => {
                 setTerm(e.target.value);
@@ -107,12 +113,12 @@ export function RunCombobox({
                 }
               }}
               placeholder="Search benchmark, SF, version, PR, profile…"
-              className="w-full pl-7 pr-2 py-1.5 rounded-md bg-slate-900 border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+              className={`${fieldClass} w-full pl-8 pr-2.5`}
             />
           </div>
-          <div role="listbox" className="max-h-72 overflow-y-auto divide-y divide-slate-800/60">
+          <div role="listbox" aria-label={ariaLabel} className="max-h-72 overflow-y-auto p-1">
             {filtered.length === 0 ? (
-              <div className="p-4 text-center text-xs text-slate-500">No matching runs</div>
+              <div className="px-4 py-6 text-center text-xs text-muted">No matching runs</div>
             ) : (
               <>
                 {filtered.map((r, idx) => {
@@ -128,43 +134,42 @@ export function RunCombobox({
                         onChange(r.run_id);
                         close();
                       }}
-                      className={`w-full px-3 py-2 text-left text-xs transition ${
-                        selected
-                          ? 'bg-sky-500/20 text-white'
-                          : idx === active
-                            ? 'bg-slate-800/80 text-white'
-                            : 'hover:bg-slate-900 text-slate-200'
+                      className={`w-full px-2.5 py-2 rounded-lg text-left text-xs text-fg transition-colors duration-150 ${
+                        idx === active ? 'bg-raised' : selected ? 'bg-accent/10' : 'hover:bg-raised/60'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold truncate">{runTitle(r)}</span>
+                      <div className="flex items-center justify-between gap-2 min-w-0">
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          {selected && <Check className="w-3.5 h-3.5 text-accent-text shrink-0" aria-hidden />}
+                          <span className="font-medium truncate">{runTitle(r)}</span>
+                        </span>
                         {r.verified ? (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-teal-500/15 text-teal-300 shrink-0">✓</span>
+                          <Badge tone="good" className="shrink-0">Verified</Badge>
                         ) : (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 shrink-0">
-                            {r.failed} err
-                          </span>
+                          <Badge tone="bad" className="shrink-0">
+                            <span className="tabular-nums">{r.failed}</span> err
+                          </Badge>
                         )}
                       </div>
-                      <div className="text-[10px] text-slate-500 flex items-center gap-2 mt-0.5">
-                        <span>{(r.started_at || '').replace('T', ' ').slice(0, 16)}</span>
-                        <span>·</span>
-                        <span>{r.layout}</span>
+                      <div className="text-[11px] text-faint flex items-center gap-1.5 mt-0.5 min-w-0 overflow-hidden whitespace-nowrap">
+                        <span className="tabular-nums">{(r.started_at || '').replace('T', ' ').slice(0, 16)}</span>
+                        <span aria-hidden>·</span>
+                        <span className="truncate">{r.layout}</span>
                         {r.profile && (
                           <>
-                            <span>·</span>
-                            <span>{r.profile}</span>
+                            <span aria-hidden>·</span>
+                            <span className="truncate">{r.profile}</span>
                           </>
                         )}
-                        <span>·</span>
-                        <span>{r.configs.length} cfg</span>
+                        <span aria-hidden>·</span>
+                        <span className="tabular-nums shrink-0">{r.configs.length} cfg</span>
                       </div>
                     </button>
                   );
                 })}
                 {totalMatches > filtered.length && (
-                  <div className="px-3 py-1.5 text-center text-[10px] text-slate-500">
-                    Showing {filtered.length} of {totalMatches} runs — type to narrow results
+                  <div className="px-3 py-2 text-center text-[11px] text-faint tabular-nums">
+                    Showing {filtered.length} of {totalMatches} runs. Type to narrow results.
                   </div>
                 )}
               </>

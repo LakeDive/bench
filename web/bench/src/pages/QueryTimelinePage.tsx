@@ -1,24 +1,33 @@
 import { useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { ChevronRight, Code2, Database, GitCompare, History, List, Tag } from 'lucide-react';
+import { ArrowRight, ChevronRight, Clock, Code2, Cpu, Database, GitCompare, HardDrive, History, List, MemoryStick, Tag } from 'lucide-react';
 import { QueryHistorySeries, RunSummary, SiteMeta } from '../types';
-import { fmtBytes, fmtDelta, fmtTime, useJson } from '../utils';
+import { fmtBytes, fmtTime, useJson } from '../utils';
 import { usePageTitle } from '../export';
 import { SqlBlock } from '../components/SqlBlock';
+import { useChartTheme } from '../ui/chartTheme';
+import { Badge, Button, PageHeader, SegmentedControl, buttonClass, tableHeadClass } from '../ui/controls';
+import { Delta } from '../ui/Delta';
+import { EmptyState, Skeleton } from '../ui/states';
+import { Arrow } from '../ui/Arrow';
 
 type HistMetric = 'wall_ms' | 'cpu_ms' | 'input_bytes' | 'peak_memory_bytes';
 
-const METRICS: Array<{ key: HistMetric; label: string; kind: 'time' | 'bytes'; color: string }> = [
-  { key: 'wall_ms', label: 'Wall Time', kind: 'time', color: '#38bdf8' },
-  { key: 'cpu_ms', label: 'CPU Time', kind: 'time', color: '#f59e0b' },
-  { key: 'input_bytes', label: 'Input Bytes', kind: 'bytes', color: '#2dd4bf' },
-  { key: 'peak_memory_bytes', label: 'Peak Memory', kind: 'bytes', color: '#a78bfa' },
+const METRICS: Array<{ key: HistMetric; label: string; kind: 'time' | 'bytes'; series: 0 | 1 | 2 | 3; icon: typeof Clock }> = [
+  { key: 'wall_ms', label: 'Wall time', kind: 'time', series: 0, icon: Clock },
+  { key: 'cpu_ms', label: 'CPU time', kind: 'time', series: 1, icon: Cpu },
+  { key: 'input_bytes', label: 'Input bytes', kind: 'bytes', series: 2, icon: HardDrive },
+  { key: 'peak_memory_bytes', label: 'Peak memory', kind: 'bytes', series: 3, icon: MemoryStick },
 ];
+
+/** Plan-change markers use the warn token so they read the same in both themes. */
+const PLAN_CHANGE_COLOR = 'var(--ld-warn)';
 
 export function QueryTimelinePage() {
   const { benchmark, query } = useParams();
   usePageTitle(benchmark && query ? `${benchmark} ${query}` : 'Query Details');
+  const chart = useChartTheme();
 
   const { data: meta } = useJson<SiteMeta | null>('/data/meta.json', null);
   const { data: runs } = useJson<RunSummary[]>('/data/runs.json', []);
@@ -38,193 +47,209 @@ export function QueryTimelinePage() {
   const seriesList = useMemo(() => (query && historyMap ? historyMap[query] || [] : []), [historyMap, query]);
   const benchRuns = useMemo(() => runs.filter((r) => r.benchmark_id === benchmark), [runs, benchmark]);
   const activeMetric = METRICS.find((m) => m.key === metric) || METRICS[0];
+  const color = chart.series[activeMetric.series];
   const fmtVal = (v?: number | null) => (activeMetric.kind === 'time' ? fmtTime(v) : fmtBytes(v));
   const canonicalSql = query ? sqlMap?.[query] : undefined;
+  const benchHref = `/benchmarks/${encodeURIComponent(benchmark || '')}`;
 
   return (
     <div className="space-y-6">
-      {/* Breadcrumb & Title */}
-      <div className="space-y-2">
-        <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
-          <Link to="/benchmarks" className="hover:text-sky-300">
+      {/* Breadcrumb & title */}
+      <div className="space-y-3">
+        <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-1 text-xs text-muted min-w-0">
+          <Link to="/benchmarks" className="hover:text-fg transition-colors">
             Benchmarks
           </Link>
-          <ChevronRight className="w-3 h-3 text-slate-600" />
-          <Link to={`/benchmarks/${encodeURIComponent(benchmark || '')}`} className="hover:text-sky-300">
+          <ChevronRight className="w-3 h-3 text-faint shrink-0" aria-hidden />
+          <Link to={benchHref} className="hover:text-fg transition-colors truncate">
             {benchMeta?.title || benchmark}
           </Link>
-          <ChevronRight className="w-3 h-3 text-slate-600" />
-          <span className="font-mono text-slate-200">{query}</span>
-        </div>
+          <ChevronRight className="w-3 h-3 text-faint shrink-0" aria-hidden />
+          <span className="font-mono text-fg break-all" aria-current="page">
+            {query}
+          </span>
+        </nav>
 
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
-            <h1 className="text-2xl font-extrabold text-white flex items-center gap-2.5">
-              <History className="w-6 h-6 text-sky-400" />
-              <span className="font-mono">{query}</span>
-            </h1>
-            <Link
-              to={`/benchmarks/${encodeURIComponent(benchmark || '')}`}
-              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 text-xs font-semibold transition"
-            >
-              <Database className="w-3 h-3" />
-              {benchMeta?.title || benchmark}
+        <PageHeader
+          icon={<History />}
+          title={<span className="font-mono break-all">{query}</span>}
+          actions={
+            <Button variant="secondary" aria-pressed={showSql} onClick={() => setShowSql((v) => !v)}>
+              <Code2 className="w-3.5 h-3.5" />
+              {showSql ? 'Hide canonical SQL' : 'View canonical SQL'}
+            </Button>
+          }
+        >
+          <div className="mt-2">
+            <Link to={benchHref} className="inline-flex rounded-md hover:opacity-80 transition-opacity">
+              <Badge tone="accent" icon={<Database className="w-3 h-3" />}>
+                {benchMeta?.title || benchmark}
+              </Badge>
             </Link>
           </div>
-
-          <button
-            type="button"
-            onClick={() => setShowSql((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
-              showSql
-                ? 'bg-sky-500/20 border-sky-400/40 text-sky-200'
-                : 'bg-slate-900 border-slate-800 text-slate-200 hover:border-sky-500/40'
-            }`}
-          >
-            <Code2 className="w-3.5 h-3.5 text-sky-400" />
-            {showSql ? 'Hide Canonical SQL' : 'View Canonical SQL'}
-          </button>
-        </div>
+        </PageHeader>
       </div>
 
       {/* What this query examines */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-3">
-        <div className="text-xs font-bold uppercase tracking-wider text-sky-400">What this query examines</div>
-        <p className="text-sm text-slate-200 leading-relaxed">
+      <section className="ld-card p-4 sm:p-5 space-y-3" aria-labelledby="q-about">
+        <h2 id="q-about" className="text-sm font-semibold text-fg">
+          What this query examines
+        </h2>
+        <p className="text-sm text-fg-2 leading-relaxed">
           {qMeta?.about || 'No plain-English description recorded for this query.'}
         </p>
         {qMeta?.tags && qMeta.tags.length > 0 && (
-          <div className="flex flex-wrap gap-2 pt-1">
+          <ul className="flex flex-wrap gap-1.5 pt-0.5">
             {qMeta.tags.map((t) => (
-              <Link
-                key={t}
-                to={`/benchmarks/${encodeURIComponent(benchmark || '')}?tag=${encodeURIComponent(t)}`}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 hover:border-sky-500/40 text-xs transition"
-              >
-                <Tag className="w-3 h-3 text-sky-400 shrink-0" />
-                <span className="font-semibold text-slate-200">{t}</span>
-                {meta?.tags?.[t] && <span className="text-slate-500 hidden sm:inline">· {meta.tags[t]}</span>}
-              </Link>
+              <li key={t} className="min-w-0 max-w-full">
+                <Link
+                  to={`${benchHref}?tag=${encodeURIComponent(t)}`}
+                  title={meta?.tags?.[t] || t}
+                  className="inline-flex items-center gap-1.5 max-w-full h-6 px-2 rounded-md bg-raised text-xs text-fg-2 ring-1 ring-inset ring-line hover:text-fg hover:ring-line-strong transition-colors"
+                >
+                  <Tag className="w-3 h-3 text-faint shrink-0" aria-hidden />
+                  <span className="font-medium shrink-0">{t}</span>
+                  {meta?.tags?.[t] && <span className="text-faint hidden sm:inline truncate">{meta.tags[t]}</span>}
+                </Link>
+              </li>
             ))}
-          </div>
+          </ul>
         )}
         {benchMeta?.short && (
-          <div className="pt-2 border-t border-slate-800/80 text-xs text-slate-400 flex flex-wrap items-center justify-between gap-2">
-            <span>
-              Part of{' '}
-              <Link to={`/benchmarks/${encodeURIComponent(benchmark || '')}`} className="text-sky-400 hover:underline font-medium">
-                {benchMeta.title}
-              </Link>
-              : {benchMeta.short}
-            </span>
-          </div>
+          <p className="pt-3 border-t border-line text-xs text-muted leading-relaxed">
+            Part of{' '}
+            <Link to={benchHref} className="text-accent-text hover:underline font-medium">
+              {benchMeta.title}
+            </Link>
+            : {benchMeta.short}
+          </p>
         )}
-      </div>
+      </section>
 
       {/* Canonical SQL */}
       {showSql && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-2">
-          <div className="text-xs font-bold uppercase tracking-wider text-sky-400">Canonical SQL</div>
+        <section className="ld-card p-4 sm:p-5 space-y-3 animate-fade-in" aria-labelledby="q-sql">
+          <h2 id="q-sql" className="text-sm font-semibold text-fg">
+            Canonical SQL
+          </h2>
           {!sqlMap && !sqlError ? (
-            <div className="text-xs text-slate-400 py-2">Loading SQL…</div>
+            <Skeleton className="h-40 w-full" />
           ) : canonicalSql ? (
             <SqlBlock sql={canonicalSql} maxHeight="max-h-[480px]" />
           ) : (
-            <div className="text-xs text-slate-500 py-2">Canonical SQL not available for this query.</div>
+            <p className="text-[13px] text-muted py-2">Canonical SQL not available for this query.</p>
           )}
-        </div>
+        </section>
       )}
 
-      {/* Release History Section */}
-      <div className="space-y-4">
+      {/* Release history */}
+      <section className="space-y-4" aria-labelledby="q-history">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-base font-bold text-white">Performance Across Official Releases</h2>
-          <div className="flex flex-wrap items-center gap-1.5 bg-slate-900/90 border border-slate-800 p-1 rounded-xl">
-            {METRICS.map((m) => (
-              <button
-                key={m.key}
-                onClick={() => setMetric(m.key)}
-                className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
-                  metric === m.key
-                    ? 'bg-sky-500/20 text-sky-200 border border-sky-400/30'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
+          <h2 id="q-history" className="text-base font-semibold text-fg">
+            Performance across official releases
+          </h2>
+          <div className="ld-scroll-x max-w-full">
+            <SegmentedControl
+              ariaLabel="Metric"
+              value={metric}
+              onChange={setMetric}
+              options={METRICS.map(({ key, label, icon: Icon }) => ({ value: key, label, icon: <Icon className="w-3.5 h-3.5" /> }))}
+            />
           </div>
         </div>
 
         {loading ? (
-          <div className="p-12 text-center text-slate-400">Loading release history…</div>
+          <div className="ld-card p-5 space-y-4">
+            <Skeleton className="h-4 w-40" />
+            <Skeleton className="h-3 w-72 max-w-full" />
+            <Skeleton className="h-60 w-full" />
+          </div>
         ) : error || seriesList.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-10 text-center space-y-2">
-            <div className="text-base font-bold text-white">No release history yet for {benchmark} {query}</div>
-            <p className="text-xs text-slate-400">
-              Publish official release runs for <code className="text-sky-300">{benchmark}</code> to track this query across Trino versions.
-            </p>
+          <div className="ld-card">
+            <EmptyState title={`No release history yet for ${benchmark} ${query}`}>
+              Publish official release runs for <code className="font-mono text-fg">{benchmark}</code> to track this
+              query across Trino versions.
+            </EmptyState>
           </div>
         ) : (
-          <div className="space-y-5">
+          <div className="space-y-4">
             {seriesList.map((s) => {
               const first = s.points[0];
               const last = s.points[s.points.length - 1];
               const firstVal = first?.[metric];
               const lastVal = last?.[metric];
-              const d = fmtDelta(firstVal && lastVal ? lastVal / firstVal : null);
+              const change = firstVal && lastVal ? lastVal / firstVal : null;
               const enriched = s.points.map((p, i) => ({
                 ...p,
                 planChanged: i > 0 && Boolean(p.plan_hash && s.points[i - 1].plan_hash && p.plan_hash !== s.points[i - 1].plan_hash),
               }));
 
               return (
-                <div
-                  key={`${s.fingerprint}-${s.sf}-${s.layout}`}
-                  className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-4"
-                >
+                <article key={`${s.fingerprint}-${s.sf}-${s.layout}`} className="ld-card p-4 sm:p-5 space-y-4 min-w-0">
                   <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
+                    <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-bold text-white">SF{s.sf}</span>
-                        <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 text-[11px]">{s.layout}</span>
-                        <span className="text-xs text-slate-400">{s.profile || s.machine}</span>
+                        <h3 className="text-[15px] font-semibold text-fg">SF{s.sf}</h3>
+                        <Badge>{s.layout}</Badge>
+                        <span className="text-xs text-muted">{s.profile || s.machine}</span>
                       </div>
-                      <div className="text-[11px] text-slate-500 mt-0.5">
-                        {s.points.length} releases · Trino {first.version} → {last.version} · amber dots indicate a query plan change
+                      <div className="text-xs text-faint mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        <span className="tabular-nums">{s.points.length} releases</span>
+                        <span aria-hidden>·</span>
+                        <span className="tabular-nums inline-flex items-center gap-1">
+                          Trino {first.version} <Arrow /> {last.version}
+                        </span>
+                        <span aria-hidden>·</span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-warn shrink-0" aria-hidden />
+                          amber dots indicate a query plan change
+                        </span>
                       </div>
                     </div>
-                    <div className="text-right">
-                      <div
-                        className={`text-lg font-extrabold font-mono ${
-                          d.tone === 'good' ? 'text-teal-300' : d.tone === 'bad' ? 'text-rose-400' : 'text-slate-300'
-                        }`}
-                      >
-                        {d.text}
-                      </div>
-                      <div className="text-[11px] text-slate-500">
-                        {fmtVal(firstVal)} → {fmtVal(lastVal)}
+                    <div className="shrink-0 flex flex-col items-end gap-1">
+                      <Delta ratio={change} size="xl" />
+                      <div className="text-xs text-faint tabular-nums inline-flex items-center gap-1 whitespace-nowrap">
+                        {fmtVal(firstVal)} <Arrow /> {fmtVal(lastVal)}
                       </div>
                     </div>
                   </div>
 
-                  <div className="h-60 w-full">
+                  <div className="h-60 w-full -ml-1">
                     <ResponsiveContainer width="100%" height="100%">
-                      <LineChart data={enriched} margin={{ top: 8, right: 12, left: 4, bottom: 0 }}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                        <XAxis dataKey="version" stroke="#64748b" fontSize={12} />
-                        <YAxis stroke="#64748b" fontSize={11} width={64} tickFormatter={(v) => fmtVal(Number(v))} />
+                      <LineChart data={enriched} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                        <CartesianGrid stroke={chart.grid} vertical={false} />
+                        <XAxis
+                          dataKey="version"
+                          stroke={chart.grid}
+                          tick={chart.tick}
+                          tickLine={false}
+                          axisLine={{ stroke: chart.grid }}
+                          interval="preserveStartEnd"
+                          minTickGap={8}
+                        />
+                        <YAxis
+                          stroke={chart.grid}
+                          tick={chart.tick}
+                          tickLine={false}
+                          axisLine={false}
+                          width={64}
+                          tickFormatter={(v) => fmtVal(Number(v))}
+                        />
                         <Tooltip
-                          contentStyle={{ backgroundColor: '#0f172a', border: '1px solid #334155', borderRadius: 10, fontSize: 12 }}
+                          contentStyle={chart.tooltip}
+                          labelStyle={chart.tooltipLabel}
+                          itemStyle={chart.tooltipItem}
+                          cursor={{ stroke: chart.ref, strokeDasharray: '3 3' }}
                           formatter={(v) => [v == null ? '–' : fmtVal(Number(v)), activeMetric.label]}
                           labelFormatter={(v) => `Trino ${v}`}
                         />
                         <Line
                           type="monotone"
                           dataKey={metric}
-                          stroke={activeMetric.color}
-                          strokeWidth={2.5}
+                          stroke={color}
+                          strokeWidth={2}
                           isAnimationActive={false}
+                          activeDot={{ r: 5, fill: color, stroke: chart.tooltipBg, strokeWidth: 2 }}
                           dot={(props: { cx?: number; cy?: number; payload?: (typeof enriched)[number] }) => {
                             if (props.cx == null || props.cy == null) return <g key={`empty-${props.payload?.version}`} />;
                             const ch = props.payload?.planChanged;
@@ -233,10 +258,10 @@ export function QueryTimelinePage() {
                                 key={`dot-${props.payload?.version}`}
                                 cx={props.cx}
                                 cy={props.cy}
-                                r={ch ? 5.5 : 3.5}
-                                fill={ch ? '#f59e0b' : activeMetric.color}
-                                stroke={ch ? '#0f172a' : 'none'}
-                                strokeWidth={ch ? 1.5 : 0}
+                                r={ch ? 5 : 3}
+                                fill={ch ? PLAN_CHANGE_COLOR : chart.tooltipBg}
+                                stroke={ch ? chart.tooltipBg : color}
+                                strokeWidth={1.5}
                               />
                             );
                           }}
@@ -245,55 +270,59 @@ export function QueryTimelinePage() {
                     </ResponsiveContainer>
                   </div>
 
-                  <div className="overflow-x-auto rounded-lg border border-slate-800/80">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-slate-950/70 text-slate-400 border-b border-slate-800">
-                        <tr>
-                          <th className="px-3 py-2">Trino</th>
-                          <th className="px-3 py-2 text-right">Wall</th>
-                          <th className="px-3 py-2 text-right">CPU</th>
-                          <th className="px-3 py-2 text-right">Input</th>
-                          <th className="px-3 py-2">Plan</th>
-                          <th className="px-3 py-2 text-right">Actions</th>
+                  <div className="overflow-x-auto rounded-lg border border-line">
+                    <table className="w-full min-w-[560px] text-left text-[13px]">
+                      <thead className={tableHeadClass}>
+                        <tr className="text-muted">
+                          <th scope="col" className="px-3 h-9 font-medium">Trino</th>
+                          <th scope="col" className="px-3 h-9 font-medium text-right">Wall</th>
+                          <th scope="col" className="px-3 h-9 font-medium text-right">CPU</th>
+                          <th scope="col" className="px-3 h-9 font-medium text-right">Input</th>
+                          <th scope="col" className="px-3 h-9 font-medium">Plan</th>
+                          <th scope="col" className="px-3 h-9 font-medium text-right">
+                            <span className="sr-only">Actions</span>
+                          </th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-800/60">
+                      <tbody className="divide-y divide-line">
                         {enriched.map((p, i) => {
                           const prev = i > 0 ? enriched[i - 1] : null;
                           return (
-                            <tr key={p.version} className="hover:bg-slate-800/30">
-                              <td className="px-3 py-1.5 font-mono font-bold text-white">{p.version}</td>
-                              <td className="px-3 py-1.5 text-right font-mono text-slate-200">{fmtTime(p.wall_ms)}</td>
-                              <td className="px-3 py-1.5 text-right font-mono text-slate-300">{fmtTime(p.cpu_ms)}</td>
-                              <td className="px-3 py-1.5 text-right font-mono text-slate-300">{fmtBytes(p.input_bytes)}</td>
-                              <td className="px-3 py-1.5">
+                            <tr key={p.version} className="hover:bg-raised/50 transition-colors">
+                              <td className="px-3 py-2 font-medium text-fg tabular-nums">{p.version}</td>
+                              <td className="px-3 py-2 text-right text-fg">{fmtTime(p.wall_ms)}</td>
+                              <td className="px-3 py-2 text-right text-fg-2">{fmtTime(p.cpu_ms)}</td>
+                              <td className="px-3 py-2 text-right text-fg-2">{fmtBytes(p.input_bytes)}</td>
+                              <td className="px-3 py-2">
                                 {p.planChanged ? (
-                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[11px]">changed</span>
+                                  <Badge tone="warn">Changed</Badge>
                                 ) : (
-                                  <span className="font-mono text-[11px] text-slate-500">
+                                  <span className="font-mono text-[12px] text-faint" title={p.plan_hash || undefined}>
                                     {p.plan_hash ? p.plan_hash.slice(0, 8) : '–'}
                                   </span>
                                 )}
                               </td>
-                              <td className="px-3 py-1.5 text-right whitespace-nowrap space-x-2">
-                                {prev && (
+                              <td className="px-3 py-1.5 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-0.5">
+                                  {prev && (
+                                    <Link
+                                      to={`/compare?a=${encodeURIComponent(prev.run_id)}&ca=${encodeURIComponent(
+                                        prev.config_id || `trino-${prev.version}`,
+                                      )}&b=${encodeURIComponent(p.run_id)}&cb=${encodeURIComponent(
+                                        p.config_id || `trino-${p.version}`,
+                                      )}&q=${encodeURIComponent(query || '')}`}
+                                      className={buttonClass('ghost', 'sm', 'tabular-nums')}
+                                    >
+                                      <GitCompare className="w-3.5 h-3.5" /> vs {prev.version}
+                                    </Link>
+                                  )}
                                   <Link
-                                    to={`/compare?a=${encodeURIComponent(prev.run_id)}&ca=${encodeURIComponent(
-                                      prev.config_id || `trino-${prev.version}`,
-                                    )}&b=${encodeURIComponent(p.run_id)}&cb=${encodeURIComponent(
-                                      p.config_id || `trino-${p.version}`,
-                                    )}&q=${encodeURIComponent(query || '')}`}
-                                    className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
+                                    to={`/runs/${encodeURIComponent(p.run_id)}?q=${encodeURIComponent(query || '')}`}
+                                    className={buttonClass('ghost', 'sm')}
                                   >
-                                    <GitCompare className="w-3 h-3" /> vs {prev.version}
+                                    Run <ArrowRight className="w-3.5 h-3.5" />
                                   </Link>
-                                )}
-                                <Link
-                                  to={`/runs/${encodeURIComponent(p.run_id)}?q=${encodeURIComponent(query || '')}`}
-                                  className="text-slate-300 hover:text-white"
-                                >
-                                  Run →
-                                </Link>
+                                </div>
                               </td>
                             </tr>
                           );
@@ -301,49 +330,45 @@ export function QueryTimelinePage() {
                       </tbody>
                     </table>
                   </div>
-                </div>
+                </article>
               );
             })}
           </div>
         )}
-      </div>
+      </section>
 
-      {/* All Published Runs for this benchmark */}
+      {/* All published runs for this benchmark */}
       {benchRuns.length > 0 && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-3">
-          <div className="text-xs font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1.5">
-            <List className="w-3.5 h-3.5" /> Published Runs Including {benchMeta?.title || benchmark} ({benchRuns.length})
+        <section className="ld-card overflow-hidden" aria-labelledby="q-runs">
+          <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-line">
+            <h2 id="q-runs" className="text-sm font-semibold text-fg flex items-center gap-2 min-w-0">
+              <List className="w-3.5 h-3.5 text-muted shrink-0" />
+              <span className="truncate">Published runs including {benchMeta?.title || benchmark}</span>
+            </h2>
+            <span className="text-xs text-faint tabular-nums shrink-0">{benchRuns.length} runs</span>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-            {benchRuns.slice(0, 9).map((r) => {
-              const d = fmtDelta(r.geomean);
-              return (
+          <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1 p-1.5">
+            {benchRuns.slice(0, 9).map((r) => (
+              <li key={r.run_id} className="min-w-0">
                 <Link
-                  key={r.run_id}
                   to={`/runs/${encodeURIComponent(r.run_id)}?q=${encodeURIComponent(query || '')}`}
-                  className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 hover:border-sky-500/40 transition block"
+                  className="block h-full px-3 py-2.5 rounded-lg hover:bg-raised/60 transition-colors"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-white truncate">{r.name}</span>
-                    <span
-                      className={`text-xs font-mono font-bold shrink-0 ${
-                        d.tone === 'good' ? 'text-teal-300' : d.tone === 'bad' ? 'text-rose-400' : 'text-slate-400'
-                      }`}
-                    >
-                      {d.text}
-                    </span>
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <span className="text-[13px] font-medium text-fg truncate">{r.name}</span>
+                    <Delta ratio={r.geomean} size="sm" className="shrink-0" />
                   </div>
-                  <div className="text-[11px] text-slate-500 mt-1 flex items-center gap-2">
-                    <span>SF{r.scale_factor}</span>
-                    <span>·</span>
-                    <span>{r.layout}</span>
-                    <span className="ml-auto">{(r.started_at || '').slice(0, 10)}</span>
+                  <div className="text-xs text-faint mt-1 flex items-center gap-1.5 min-w-0">
+                    <span className="shrink-0">SF{r.scale_factor}</span>
+                    <span aria-hidden>·</span>
+                    <span className="truncate">{r.layout}</span>
+                    <span className="ml-auto shrink-0 tabular-nums">{(r.started_at || '').slice(0, 10)}</span>
                   </div>
                 </Link>
-              );
-            })}
-          </div>
-        </div>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
     </div>
   );

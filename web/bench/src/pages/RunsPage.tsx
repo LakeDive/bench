@@ -1,15 +1,18 @@
 import { useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { List, Search } from 'lucide-react';
+import { CheckCircle2, List } from 'lucide-react';
 import { RunSummary } from '../types';
-import { fmtDelta, fmtTime, useJson } from '../utils';
+import { fmtTime, useJson } from '../utils';
 import { usePageTitle } from '../export';
+import { Badge, buttonClass, Checkbox, PageHeader, SearchInput, Select, SortHeader, tableHeadClass, Toolbar, shortId } from '../ui/controls';
+import { Delta, DeltaBar, deltaRange } from '../ui/Delta';
+import { EmptyState, ErrorState, SkeletonRows } from '../ui/states';
 
 type SortKey = 'started_at' | 'name' | 'geomean' | 'total';
 
 export function RunsPage() {
   usePageTitle('Runs');
-  const { data: runs, loading } = useJson<RunSummary[]>('/data/runs.json', []);
+  const { data: runs, loading, error } = useJson<RunSummary[]>('/data/runs.json', []);
   const [params, setParams] = useSearchParams();
 
   const q = params.get('q') || '';
@@ -81,167 +84,158 @@ export function RunsPage() {
     if (sortKey === key) set({ asc: sortAsc ? null : '1' });
     else set({ sort: key === 'started_at' ? null : key, asc: key === 'name' || key === 'geomean' ? '1' : null });
   };
-  const sortMark = (key: SortKey) => (sortKey === key ? (sortAsc ? ' ↑' : ' ↓') : '');
+  const barRange = deltaRange(filtered.map((r) => r.geomean));
+  const fmtStarted = (v: string) => (v || '').replace('T', ' ').slice(0, 16);
+  const runHref = (r: RunSummary) => `/runs/${encodeURIComponent(r.run_id)}`;
 
   return (
-    <div className="space-y-5">
-      <div>
-        <h1 className="text-2xl font-extrabold text-white flex items-center gap-2.5">
-          <List className="w-6 h-6 text-sky-400" />
-          All Published Runs
-        </h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Every run explicitly marked <code className="text-sky-300">publish: true</code> — including sweeps, release checks,
-          and ad-hoc runs.
-        </p>
-      </div>
+    <div className="space-y-6">
+      <PageHeader
+        icon={<List />}
+        title="All published runs"
+        description={
+          <>
+            Every run explicitly marked <code className="text-accent-text text-[13px]">publish: true</code>, including sweeps,
+            release checks, and ad-hoc runs.
+          </>
+        }
+      />
 
-      <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 flex flex-wrap items-center gap-3">
-        <div className="relative flex-1 min-w-[220px]">
-          <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="search"
-            value={q}
-            onChange={(e) => set({ q: e.target.value || null })}
-            placeholder="Search run name, version, id…"
-            className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100"
-          />
-        </div>
-        <select
-          value={bench}
-          onChange={(e) => set({ bench: e.target.value })}
-          className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
-        >
+      <Toolbar>
+        <SearchInput
+          value={q}
+          onChange={(e) => set({ q: e.target.value || null })}
+          placeholder="Search run name, version, id…"
+          aria-label="Search runs"
+          className="flex-1 min-w-[220px]"
+        />
+        <Select value={bench} onChange={(e) => set({ bench: e.target.value })} aria-label="Benchmark">
           <option value="all">All benchmarks</option>
           {benchmarks.map((b) => (
             <option key={b} value={b}>
               {b}
             </option>
           ))}
-        </select>
-        <select
-          value={profile}
-          onChange={(e) => set({ profile: e.target.value })}
-          className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
-        >
+        </Select>
+        <Select value={profile} onChange={(e) => set({ profile: e.target.value })} aria-label="Profile">
           <option value="all">All profiles</option>
           {profiles.map((p) => (
             <option key={p} value={p}>
               {p}
             </option>
           ))}
-        </select>
-        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={onlyVerified}
-            onChange={(e) => set({ verified: e.target.checked ? null : '0' })}
-            className="accent-teal-400"
-          />
+        </Select>
+        <Checkbox checked={onlyVerified} onChange={(v) => set({ verified: v ? null : '0' })} className="px-1">
           Verified only
-        </label>
-        <span className="text-xs text-slate-500 ml-auto">
+        </Checkbox>
+        <span className="text-xs text-faint ml-auto px-1 tabular-nums" aria-live="polite">
           {filtered.length} of {runs.length}
         </span>
-      </div>
+      </Toolbar>
 
-      <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/75">
-        <table className="w-full text-left text-xs">
-          <thead className="bg-slate-950/70 text-slate-400 border-b border-slate-800 select-none">
-            <tr>
-              <th className="px-3 py-3 cursor-pointer hover:text-white" onClick={() => toggleSort('started_at')}>
-                Started{sortMark('started_at')}
-              </th>
-              <th className="px-3 py-3 cursor-pointer hover:text-white" onClick={() => toggleSort('name')}>
-                Run{sortMark('name')}
-              </th>
-              <th className="px-3 py-3">Status</th>
-              <th className="px-3 py-3">Benchmark</th>
-              <th className="px-3 py-3">Profile</th>
-              <th className="px-3 py-3 text-right cursor-pointer hover:text-white" onClick={() => toggleSort('geomean')}>
-                Change{sortMark('geomean')}
-              </th>
-              <th className="px-3 py-3 text-right cursor-pointer hover:text-white" onClick={() => toggleSort('total')}>
-                Baseline Total{sortMark('total')}
-              </th>
-              <th className="px-3 py-3"></th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70">
-            {loading ? (
-              Array.from({ length: 8 }).map((_, i) => (
-                <tr key={i} className="animate-pulse">
-                  <td colSpan={8} className="px-3 py-3">
-                    <div className="h-4 rounded bg-slate-800/80 w-full" />
-                  </td>
-                </tr>
-              ))
-            ) : filtered.length === 0 ? (
-              <tr>
-                <td colSpan={8} className="p-8 text-center text-slate-500">
-                  No published runs match these filters.
-                </td>
-              </tr>
-            ) : (
-              filtered.map((r) => {
-                const d = fmtDelta(r.geomean);
-                return (
-                  <tr key={r.run_id} className="hover:bg-slate-800/40">
-                    <td className="px-3 py-2.5 text-slate-400 whitespace-nowrap">{(r.started_at || '').replace('T', ' ').slice(0, 16)}</td>
-                    <td className="px-3 py-2.5">
-                      <Link to={`/runs/${encodeURIComponent(r.run_id)}`} className="font-bold text-white hover:text-sky-300">
-                        {r.name}
-                      </Link>
-                      <div className="text-[11px] text-slate-500">
-                        {r.kind}
-                        {r.requested_by ? ` · ${r.requested_by}` : ''}
+      <div className="ld-card overflow-hidden">
+        {loading ? (
+          <SkeletonRows rows={8} cols={6} />
+        ) : error ? (
+          <ErrorState detail={error} />
+        ) : filtered.length === 0 ? (
+          <EmptyState title="No published runs match these filters">Try clearing the search or turning off “Verified only”.</EmptyState>
+        ) : (
+          <>
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-[13px]">
+                <thead className={tableHeadClass}>
+                  <tr>
+                    <SortHeader label="Started" active={sortKey === 'started_at'} desc={!sortAsc} onClick={() => toggleSort('started_at')} className="pl-4 w-[130px]" />
+                    <SortHeader label="Run" active={sortKey === 'name'} desc={!sortAsc} onClick={() => toggleSort('name')} />
+                    <th scope="col" className="px-3 h-9 font-medium text-muted text-left">Benchmark</th>
+                    <SortHeader label="Change" align="right" active={sortKey === 'geomean'} desc={!sortAsc} onClick={() => toggleSort('geomean')} title="Geomean of per-query wall time ratios" />
+                    <th scope="col" className="px-3 h-9 w-[130px] font-normal text-faint text-[11px]">
+                      <div className="flex justify-between tabular-nums" title="Bar scale, centered on 0%">
+                        <span>−{barRange}%</span>
+                        <span>0</span>
+                        <span>+{barRange}%</span>
                       </div>
-                    </td>
-                    <td className="px-3 py-2.5">
-                      {r.verified ? (
-                        <span className="px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300 font-semibold">✓ Verified</span>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 font-semibold">
-                          {r.failed} failed
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 text-slate-200">
-                      <Link
-                        to={`/benchmarks/${encodeURIComponent(r.benchmark_id)}`}
-                        className="hover:text-sky-300 transition font-medium"
-                        title="View benchmark overview & queries"
-                      >
-                        {r.benchmark}
-                      </Link>{' '}
-                      SF{r.scale_factor}
-                      <div className="text-[11px] text-slate-500">{r.layout}</div>
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300">{r.profile || '–'}</span>
-                    </td>
-                    <td
-                      className={`px-3 py-2.5 text-right font-mono font-bold ${
-                        d.tone === 'good' ? 'text-teal-300' : d.tone === 'bad' ? 'text-rose-400' : 'text-slate-400'
-                      }`}
-                    >
-                      {d.text}
-                    </td>
-                    <td className="px-3 py-2.5 text-right font-mono text-slate-300">{fmtTime(r.configs[0]?.total_ms)}</td>
-                    <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                      <Link
-                        to={`/compare?a=${encodeURIComponent(r.run_id)}`}
-                        className="px-2.5 py-1 rounded-md bg-slate-800 text-slate-200 hover:bg-slate-700 font-medium"
-                      >
-                        Compare
-                      </Link>
-                    </td>
+                    </th>
+                    <SortHeader label="Baseline" align="right" active={sortKey === 'total'} desc={!sortAsc} onClick={() => toggleSort('total')} />
+                    <th scope="col" className="pr-4 h-9"><span className="sr-only">Actions</span></th>
                   </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {filtered.map((r) => (
+                    <tr key={r.run_id} className="group hover:bg-raised/50 transition-colors">
+                      <td className="pl-4 pr-3 py-3 text-muted whitespace-nowrap align-top">{fmtStarted(r.started_at)}</td>
+                      <td className="px-3 py-3 min-w-[280px] max-w-[460px] align-top">
+                        <Link to={runHref(r)} className="font-medium text-fg hover:text-accent-text transition-colors line-clamp-2" title={r.name}>
+                          {shortId(r.name)}
+                        </Link>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-faint">
+                          {r.verified ? (
+                            <span className="inline-flex items-center gap-1 text-good" title="Verified: all queries ran and answers matched">
+                              <CheckCircle2 className="w-3 h-3" />
+                            </span>
+                          ) : (
+                            <Badge tone="bad">{r.failed} failed</Badge>
+                          )}
+                          <span>{r.kind}</span>
+                          {r.requested_by && <span>· {r.requested_by}</span>}
+                        </div>
+                      </td>
+                      <td className="px-3 py-3 align-top">
+                        <Link
+                          to={`/benchmarks/${encodeURIComponent(r.benchmark_id)}`}
+                          className="text-fg-2 hover:text-accent-text transition-colors whitespace-nowrap"
+                          title="View benchmark overview & queries"
+                        >
+                          {r.benchmark} <span className="text-muted">SF{r.scale_factor}</span>
+                        </Link>
+                        <div className="text-[11px] text-faint mt-0.5 whitespace-nowrap">
+                          {r.layout}
+                          {r.profile ? ` · ${r.profile}` : ''}
+                        </div>
+                      </td>
+                      <td className="px-3 py-3 text-right align-top">
+                        <Delta ratio={r.geomean} variant="chip" size="xs" />
+                      </td>
+                      <td className="px-3 py-3 align-top pt-[19px]">
+                        <DeltaBar ratio={r.geomean} range={barRange} />
+                      </td>
+                      <td className="px-3 py-3 text-right text-fg-2 align-top">{fmtTime(r.configs[0]?.total_ms)}</td>
+                      <td className="pr-4 pl-3 py-3 text-right whitespace-nowrap align-top">
+                        <Link to={`/compare?a=${encodeURIComponent(r.run_id)}`} className={buttonClass('secondary', 'sm', 'opacity-80 group-hover:opacity-100')}>
+                          Compare
+                        </Link>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <ul className="md:hidden divide-y divide-line">
+              {filtered.map((r) => (
+                <li key={r.run_id}>
+                  <Link to={runHref(r)} className="block px-4 py-3.5 active:bg-raised/60">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-[13px] font-medium text-fg line-clamp-2">{shortId(r.name)}</div>
+                        <div className="text-[11px] text-faint mt-1">
+                          {r.benchmark} SF{r.scale_factor} · {r.profile || r.layout}
+                        </div>
+                      </div>
+                      <Delta ratio={r.geomean} variant="chip" size="xs" className="shrink-0" />
+                    </div>
+                    <div className="mt-2 flex items-center gap-2 text-[11px] text-faint">
+                      {r.verified ? <Badge tone="good">Verified</Badge> : <Badge tone="bad">{r.failed} failed</Badge>}
+                      <span>{fmtStarted(r.started_at)}</span>
+                      <span className="ml-auto">{fmtTime(r.configs[0]?.total_ms)}</span>
+                    </div>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
       </div>
     </div>
   );

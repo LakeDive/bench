@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import { ExternalLink, Flame } from 'lucide-react';
 import { fmtBytes, fmtTime, useJson } from '../utils';
+import { Select, shortId, tableHeadClass } from '../ui/controls';
+import { EmptyState, Skeleton } from '../ui/states';
 
 interface ProfileOperator {
   operatorType?: string;
@@ -81,47 +83,65 @@ function ProfilingContent({ basePath }: { basePath: string }) {
     return [...agg.entries()].filter(([, v]) => v !== 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
   }, [data]);
 
-  if (loading) return <div className="p-4 text-xs text-slate-400">Loading profiling data…</div>;
+  if (loading) {
+    return (
+      <div className="mt-4 space-y-3" role="status" aria-label="Loading profiling data">
+        <Skeleton className="h-7 w-64 max-w-full" />
+        <Skeleton className="h-32 w-full" />
+      </div>
+    );
+  }
   if (error || !profile || !configs.length) {
-    return <div className="p-4 text-xs text-slate-500">Profiling data is unavailable for this run.</div>;
+    return (
+      <EmptyState title="Profiling data is unavailable for this run" icon={<Flame className="w-5 h-5" />} className="!py-8" />
+    );
   }
 
   return (
-    <div className="mt-4 space-y-4 text-xs">
+    <div className="mt-4 space-y-5 text-xs">
       {configs.length > 1 && (
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-slate-400">Configuration</span>
-          {configs.map((c) => (
-            <button
-              key={c}
-              type="button"
-              onClick={() => {
-                setSelectedCfg(c);
-                setActiveFlame(null);
-              }}
-              className={`px-2.5 py-1 rounded-lg font-mono font-semibold ${
-                cfgId === c ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-              }`}
-            >
-              {c}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span className="text-muted font-medium">Configuration</span>
+          <Select
+            value={cfgId}
+            onChange={(e) => {
+              setSelectedCfg(e.target.value);
+              setActiveFlame(null);
+            }}
+            aria-label="Profiling configuration"
+            className="min-w-0 max-w-full sm:max-w-[22rem]"
+          >
+            {configs.map((c) => (
+              <option key={c} value={c} title={c}>
+                {shortId(c)}
+              </option>
+            ))}
+          </Select>
         </div>
       )}
 
-      {/* Flame Graphs */}
+      {/* Flame graphs */}
       {htmlFlames.length > 0 && (
         <div className="space-y-2.5">
-          <div className="font-semibold text-slate-200">Flame Graphs (async-profiler)</div>
+          <h4 className="text-[13px] font-semibold text-fg">
+            Flame graphs <span className="font-normal text-muted">async-profiler</span>
+          </h4>
           <div className="flex flex-wrap gap-2">
             {htmlFlames.map((f) => (
-              <div key={f.name} className="inline-flex items-center rounded-lg border border-slate-800 bg-slate-950 overflow-hidden">
+              <div
+                key={f.name}
+                className={`inline-flex max-w-full min-w-0 items-center rounded-lg border overflow-hidden transition-colors ${
+                  activeFlame === f.url ? 'border-warn/40 bg-warn/10' : 'border-line bg-surface hover:border-line-strong'
+                }`}
+              >
                 <button
                   type="button"
+                  aria-pressed={activeFlame === f.url}
                   onClick={() => setActiveFlame(activeFlame === f.url ? null : f.url)}
-                  className={`px-3 py-1.5 font-mono transition ${
-                    activeFlame === f.url ? 'bg-amber-500/20 text-amber-200' : 'text-slate-300 hover:text-white'
+                  className={`h-7 px-2.5 min-w-0 truncate font-mono text-[11px] transition-colors ${
+                    activeFlame === f.url ? 'text-warn' : 'text-fg-2 hover:text-fg'
                   }`}
+                  title={f.name}
                 >
                   {f.name}
                 </button>
@@ -130,19 +150,20 @@ function ProfilingContent({ basePath }: { basePath: string }) {
                   target="_blank"
                   rel="noreferrer"
                   title="Open flame graph in new tab"
-                  className="px-2 py-1.5 border-l border-slate-800 text-slate-400 hover:text-sky-300"
+                  aria-label={`Open ${f.name} in new tab`}
+                  className="grid place-items-center h-7 w-7 shrink-0 border-l border-line text-muted hover:text-accent-text transition-colors"
                 >
-                  <ExternalLink className="w-3.5 h-3.5" />
+                  <ExternalLink className="w-3.5 h-3.5" aria-hidden />
                 </a>
               </div>
             ))}
           </div>
           {activeFlame && (
-            <div className="rounded-xl border border-slate-700 overflow-hidden bg-white">
+            <div className="rounded-lg border border-line-strong overflow-hidden bg-surface">
               <iframe
                 src={activeFlame}
                 title="Flame graph"
-                className="w-full h-[540px] border-0"
+                className="w-full h-[420px] sm:h-[540px] border-0"
                 sandbox="allow-scripts"
               />
             </div>
@@ -151,37 +172,37 @@ function ProfilingContent({ basePath }: { basePath: string }) {
       )}
 
       {data?.errors && data.errors.length > 0 && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-950/30 p-3 space-y-1">
-          <div className="font-semibold text-rose-300">Profiling errors</div>
+        <div role="alert" className="rounded-lg border border-bad/25 bg-bad/10 p-3 space-y-1.5">
+          <div className="font-semibold text-bad">Profiling errors</div>
           {data.errors.map((err, i) => (
-            <pre key={i} className="whitespace-pre-wrap text-[11px] text-rose-200/90 max-h-32 overflow-auto">
+            <pre key={i} className="whitespace-pre-wrap break-all font-mono text-[11px] text-bad max-h-32 overflow-auto">
               {err}
             </pre>
           ))}
         </div>
       )}
 
-      {/* Top Operators */}
+      {/* Top operators */}
       {topOperators.length > 0 && (
         <div className="space-y-2">
-          <div className="font-semibold text-slate-200">Top Trino Operators by CPU Time</div>
-          <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950/60">
-            <table className="w-full text-left">
-              <thead className="text-slate-500 border-b border-slate-800">
+          <h4 className="text-[13px] font-semibold text-fg">Top Trino operators by CPU time</h4>
+          <div className="overflow-x-auto rounded-lg border border-line">
+            <table className="w-full text-left text-xs">
+              <thead className={tableHeadClass}>
                 <tr>
-                  <th className="px-3 py-1.5">Operator</th>
-                  <th className="px-3 py-1.5 text-right">CPU Time</th>
-                  <th className="px-3 py-1.5 text-right">Blocked</th>
-                  <th className="px-3 py-1.5 text-right">Input</th>
+                  <th scope="col" className="px-3 h-8 font-medium text-muted text-left">Operator</th>
+                  <th scope="col" className="px-3 h-8 font-medium text-muted text-right">CPU time</th>
+                  <th scope="col" className="px-3 h-8 font-medium text-muted text-right">Blocked</th>
+                  <th scope="col" className="px-3 h-8 font-medium text-muted text-right">Input</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60">
+              <tbody className="divide-y divide-line">
                 {topOperators.map((op) => (
-                  <tr key={op.name}>
-                    <td className="px-3 py-1.5 font-mono text-slate-200">{op.name}</td>
-                    <td className="px-3 py-1.5 text-right font-mono text-sky-300">{fmtTime(op.cpu_ms)}</td>
-                    <td className="px-3 py-1.5 text-right font-mono text-slate-400">{fmtTime(op.blocked_ms)}</td>
-                    <td className="px-3 py-1.5 text-right font-mono text-slate-300">{fmtBytes(op.input_bytes)}</td>
+                  <tr key={op.name} className="hover:bg-raised/50 transition-colors">
+                    <td className="px-3 py-2 font-mono text-[11px] text-fg whitespace-nowrap">{op.name}</td>
+                    <td className="px-3 py-2 text-right font-medium text-fg whitespace-nowrap">{fmtTime(op.cpu_ms)}</td>
+                    <td className="px-3 py-2 text-right text-muted whitespace-nowrap">{fmtTime(op.blocked_ms)}</td>
+                    <td className="px-3 py-2 text-right text-fg-2 whitespace-nowrap">{fmtBytes(op.input_bytes)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -190,20 +211,22 @@ function ProfilingContent({ basePath }: { basePath: string }) {
         </div>
       )}
 
-      {/* JMX Deltas */}
+      {/* JMX deltas */}
       {jmxTotals.length > 0 && (
         <div className="space-y-2">
-          <div className="font-semibold text-slate-200">JMX Counter Deltas (GC / Storage / Runtime)</div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+          <h4 className="text-[13px] font-semibold text-fg">
+            JMX counter deltas <span className="font-normal text-muted">GC, storage, runtime</span>
+          </h4>
+          <dl className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
             {jmxTotals.slice(0, 12).map(([k, v]) => (
-              <div key={k} className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
-                <div className="text-[10px] text-slate-500 truncate" title={k}>
+              <div key={k} className="min-w-0 rounded-lg border border-line bg-surface-2 px-3 py-2">
+                <dt className="text-[11px] text-muted truncate" title={k}>
                   {k}
-                </div>
-                <div className="font-mono font-bold text-slate-200 mt-0.5">{v.toLocaleString()}</div>
+                </dt>
+                <dd className="font-semibold text-fg mt-0.5 tabular-nums">{v.toLocaleString()}</dd>
               </div>
             ))}
-          </div>
+          </dl>
         </div>
       )}
     </div>
@@ -219,12 +242,12 @@ export function ProfilingPanel({ runId, basePath, hasProfile }: { runId: string;
     <details
       open={open}
       onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
-      className="rounded-xl border border-amber-500/25 bg-slate-900/75 p-4"
+      className="ld-card p-4"
     >
-      <summary className="cursor-pointer select-none flex items-center gap-2 text-sm font-bold text-white">
-        <Flame className="w-4 h-4 text-amber-400" />
-        Profiling &amp; Flame Graphs
-        <span className="text-xs font-normal text-slate-400 ml-1">async-profiler CPU/alloc flame graphs, operators &amp; JMX</span>
+      <summary className="cursor-pointer select-none flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-semibold text-fg">
+        <Flame className="w-4 h-4 text-warn shrink-0" aria-hidden />
+        Profiling and flame graphs
+        <span className="text-xs font-normal text-muted">async-profiler CPU and alloc flame graphs, operators, JMX</span>
       </summary>
       {open && <ProfilingContent basePath={resolvedBase} />}
     </details>

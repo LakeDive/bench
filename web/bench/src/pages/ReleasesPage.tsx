@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ResponsiveContainer,
@@ -10,38 +10,89 @@ import {
   CartesianGrid,
   ReferenceLine,
 } from 'recharts';
-import {
-  CheckCircle2,
-  GitPullRequest,
-  ArrowRight,
-  Cpu,
-  Clock,
-  HardDrive,
-  MemoryStick,
-  TrendingDown,
-  Zap,
-} from 'lucide-react';
-import { CommunityRun, ReleaseSeries, SiteIndex } from '../types';
+import { ArrowRight, CheckCircle2, Clock, Cpu, GitPullRequest, HardDrive, MemoryStick, Zap } from 'lucide-react';
+import { CommunityRun, ReleasePoint, ReleaseSeries, SiteIndex } from '../types';
 import { fmtBytes, fmtDelta, fmtTime, useJson } from '../utils';
 import { usePageTitle } from '../export';
 import { SealLogo } from '../components/SealLogo';
+import { useChartTheme } from '../ui/chartTheme';
+import { Badge, Checkbox, chipClass, Select, SegmentedControl, SortHeader, buttonClass, tableHeadClass } from '../ui/controls';
+import { Delta, DeltaBar, deltaRange } from '../ui/Delta';
+import { Sparkline } from '../ui/Sparkline';
+import { EmptyState, ErrorState, Skeleton, SkeletonRows } from '../ui/states';
+import { Arrow } from '../ui/Arrow';
 
 type MetricKey = 'total_ms' | 'cpu_ms' | 'input_bytes' | 'peak_memory_bytes';
+type SortKey = 'suite' | 'latest' | 'change' | 'step';
 
-const METRICS: Array<{ key: MetricKey; label: string; kind: 'time' | 'bytes'; color: string; icon: typeof Clock }> = [
-  { key: 'total_ms', label: 'Wall Time', kind: 'time', color: '#38bdf8', icon: Clock },
-  { key: 'cpu_ms', label: 'CPU Time', kind: 'time', color: '#f59e0b', icon: Cpu },
-  { key: 'input_bytes', label: 'Input Bytes', kind: 'bytes', color: '#2dd4bf', icon: HardDrive },
-  { key: 'peak_memory_bytes', label: 'Peak Memory', kind: 'bytes', color: '#a78bfa', icon: MemoryStick },
+const METRICS: Array<{ key: MetricKey; label: string; kind: 'time' | 'bytes'; series: 0 | 1 | 2 | 3; icon: typeof Clock }> = [
+  { key: 'total_ms', label: 'Wall time', kind: 'time', series: 0, icon: Clock },
+  { key: 'cpu_ms', label: 'CPU time', kind: 'time', series: 1, icon: Cpu },
+  { key: 'input_bytes', label: 'Input bytes', kind: 'bytes', series: 2, icon: HardDrive },
+  { key: 'peak_memory_bytes', label: 'Peak memory', kind: 'bytes', series: 3, icon: MemoryStick },
 ];
+
+const seriesKey = (s: ReleaseSeries) => `${s.fingerprint}-${s.benchmark_id}-${s.scale_factor}-${s.layout}`;
+const anchorId = (s: ReleaseSeries) => `trend-${seriesKey(s)}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+const cfgOf = (p: ReleasePoint) => p.config_id || `trino-${p.version}`;
+const compareHref = (a: ReleasePoint, b: ReleasePoint) =>
+  `/compare?a=${encodeURIComponent(a.run_id)}&ca=${encodeURIComponent(cfgOf(a))}&b=${encodeURIComponent(b.run_id)}&cb=${encodeURIComponent(cfgOf(b))}`;
+
+interface SeriesStats {
+  s: ReleaseSeries;
+  first: ReleasePoint;
+  last: ReleasePoint;
+  firstVal: number | null;
+  lastVal: number | null;
+  change: number | null;
+  best: ReleasePoint | null;
+  step: { from: ReleasePoint; to: ReleasePoint; ratio: number } | null;
+  values: Array<number | null>;
+}
+
+function statsFor(s: ReleaseSeries, metric: MetricKey): SeriesStats | null {
+  if (!s.points.length) return null;
+  const first = s.points[0];
+  const last = s.points[s.points.length - 1];
+  const firstWithVal = s.points.find((p) => p[metric] != null && p[metric]! > 0);
+  const firstVal = firstWithVal?.[metric] ?? null;
+  const lastVal = last[metric] ?? null;
+  let best: ReleasePoint | null = null;
+  let step: SeriesStats['step'] = null;
+  for (let i = 0; i < s.points.length; i++) {
+    const p = s.points[i];
+    const v = p[metric];
+    if (v != null && v > 0 && (best == null || v < (best[metric] ?? Infinity))) best = p;
+    if (i > 0) {
+      const a = s.points[i - 1][metric];
+      if (a && v && a > 0) {
+        const r = v / a;
+        if (!step || Math.abs(Math.log(r)) > Math.abs(Math.log(step.ratio))) step = { from: s.points[i - 1], to: p, ratio: r };
+      }
+    }
+  }
+  return {
+    s,
+    first,
+    last,
+    firstVal,
+    lastVal,
+    change: firstVal && lastVal ? lastVal / firstVal : null,
+    best,
+    step,
+    values: s.points.map((p) => p[metric] ?? null),
+  };
+}
 
 export function ReleasesPage() {
   usePageTitle('Releases');
   const navigate = useNavigate();
+  const chart = useChartTheme();
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
-  const { data: series, loading } = useJson<ReleaseSeries[]>('/data/releases.json', []);
+  const { data: series, loading, error } = useJson<ReleaseSeries[]>('/data/releases.json', []);
   const { data: community } = useJson<CommunityRun[]>('/data/community.json', []);
   const [params, setParams] = useSearchParams();
+  const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: 'suite', desc: false });
 
   const selectedBench = params.get('bench') || 'all';
   const selectedSf = params.get('sf') || 'all';
@@ -125,195 +176,318 @@ export function ReleasesPage() {
   }, [filteredSeries, metric]);
 
   const activeMetric = METRICS.find((m) => m.key === metric) || METRICS[0];
+  const color = chart.series[activeMetric.series];
+  const fmtVal = (v: number | null | undefined) => (activeMetric.kind === 'time' ? fmtTime(v) : fmtBytes(v));
   const topCommunity = useMemo(() => community.slice(0, 4), [community]);
 
-  return (
-    <div className="space-y-10">
-      {/* Hero */}
-      <section className="relative overflow-hidden rounded-2xl border border-sky-400/20 bg-gradient-to-br from-slate-900 via-sky-950/50 to-slate-900 p-6 sm:p-8 shadow-2xl shadow-sky-950/40">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-          <div className="flex items-start gap-4 max-w-2xl">
-            <SealLogo size={56} />
-            <div>
-              <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-300 bg-sky-500/10 border border-sky-400/20 px-2.5 py-0.5 rounded-full mb-2">
-                Official Engine Version Benchmarks
-              </div>
-              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
-                Trino Performance &amp; Resource Trends
-              </h1>
-              <p className="text-sm sm:text-base text-slate-300 mt-1.5 leading-relaxed">
-                Reproducible benchmarks across official releases on shared Apache Iceberg tables — measuring wall time,
-                CPU seconds, peak memory, storage I/O, query plans, and official answer validation.
-              </p>
-            </div>
-          </div>
+  const rows = useMemo(() => {
+    const xs = filteredSeries.map((s) => statsFor(s, metric)).filter((x): x is SeriesStats => x != null);
+    const dir = sort.desc ? -1 : 1;
+    const num = (v: number | null | undefined) => (v == null ? Infinity : v);
+    xs.sort((a, b) => {
+      if (sort.key === 'latest') return dir * (num(a.lastVal) - num(b.lastVal));
+      if (sort.key === 'change') return dir * (num(a.change) - num(b.change));
+      if (sort.key === 'step') return dir * (num(a.step?.ratio) - num(b.step?.ratio));
+      return (
+        dir *
+        (a.s.benchmark.localeCompare(b.s.benchmark) ||
+          Number(a.s.scale_factor) - Number(b.s.scale_factor) ||
+          a.s.layout.localeCompare(b.s.layout))
+      );
+    });
+    return xs;
+  }, [filteredSeries, metric, sort]);
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-3 shrink-0">
-            <div className="rounded-xl bg-slate-950/70 border border-slate-800 px-4 py-3">
-              <div className="text-2xl font-extrabold text-white">{index?.stats.releases ?? '–'}</div>
-              <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">Versions tracked</div>
+  const toneColor = (ratio: number | null) => {
+    const t = fmtDelta(ratio).tone;
+    return t === 'good' ? chart.good : t === 'bad' ? chart.bad : undefined;
+  };
+  const barRange = useMemo(() => deltaRange(rows.map((r) => r.change)), [rows]);
+
+  const toggleSort = (key: SortKey) =>
+    setSort((cur) => (cur.key === key ? { key, desc: !cur.desc } : { key, desc: false }));
+
+  const versionsRange = useMemo(() => {
+    const vs = series.flatMap((s) => s.points.map((p) => p.version));
+    return vs.length ? [Math.min(...vs), Math.max(...vs)] : null;
+  }, [series]);
+
+  const stats: Array<{ label: string; value: number | string | undefined; hint?: string }> = [
+    { label: 'Versions tracked', value: index?.stats.releases, hint: versionsRange ? `Trino ${versionsRange[0]} to ${versionsRange[1]}` : undefined },
+    { label: 'Verified runs', value: index?.stats.verified, hint: index ? `of ${index.stats.runs} published` : undefined },
+    { label: 'Upstream PRs', value: index?.stats.community_prs ?? (index ? 0 : undefined), hint: index ? `${index.stats.community} community branch runs` : undefined },
+    { label: 'Query diffs', value: index?.stats.queries, hint: 'per-query comparisons' },
+  ];
+
+  return (
+    <div className="space-y-8 sm:space-y-10">
+      {/* Header */}
+      <section className="space-y-5 sm:space-y-6">
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+          <div className="max-w-2xl">
+            <div className="flex items-center gap-2 mb-3">
+              <SealLogo size={22} />
+              <Badge tone="accent">Official engine version benchmarks</Badge>
             </div>
-            <div className="rounded-xl bg-slate-950/70 border border-slate-800 px-4 py-3">
-              <div className="text-2xl font-extrabold text-teal-300">{index?.stats.verified ?? '–'}</div>
-              <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">Verified runs</div>
-            </div>
-            <div className="rounded-xl bg-slate-950/70 border border-slate-800 px-4 py-3">
-              <div className="text-2xl font-extrabold text-sky-300">{index?.stats.community_prs ?? 0}</div>
-              <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">Community PRs</div>
-            </div>
-            <div className="rounded-xl bg-slate-950/70 border border-slate-800 px-4 py-3">
-              <div className="text-2xl font-extrabold text-white">{index?.stats.queries ?? '–'}</div>
-              <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">Query diffs</div>
-            </div>
+            <h1 className="text-[26px] sm:text-[34px] leading-[1.1] font-semibold tracking-[-0.02em] text-fg">
+              Trino performance &amp; resource trends
+            </h1>
+            <p className="text-sm sm:text-[15px] text-muted mt-2 sm:mt-3 leading-relaxed">
+              Reproducible benchmarks across official releases on shared Apache Iceberg tables, measuring wall time,
+              CPU seconds, peak memory, storage I/O, query plans, and official answer validation.
+            </p>
           </div>
         </div>
+
+        <dl className="ld-card grid grid-cols-2 lg:grid-cols-4 gap-px bg-line overflow-hidden">
+          {stats.map((st) => (
+            <div key={st.label} className="bg-surface px-4 sm:px-5 py-3 sm:py-4 min-w-0">
+              <dt className="text-xs text-muted truncate">{st.label}</dt>
+              <dd className="mt-1 text-xl sm:text-[28px] font-semibold tracking-tight text-fg tabular-nums">
+                {st.value == null ? <Skeleton className="h-7 w-14 mt-1" /> : Number(st.value).toLocaleString()}
+              </dd>
+              {st.hint && <dd className="text-[11px] text-faint mt-0.5 truncate">{st.hint}</dd>}
+            </div>
+          ))}
+        </dl>
       </section>
 
-      {/* Filter & Metric Controls */}
-      <section className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={() => setSelectedBench('all')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                selectedBench === 'all'
-                  ? 'bg-sky-500 text-slate-950'
-                  : 'bg-slate-900 text-slate-300 border border-slate-800 hover:border-sky-500/40'
-              }`}
-            >
-              All Benchmarks
+      {/* Filter & metric controls */}
+      <section className="space-y-5" aria-label="Release trends">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <Select value={selectedBench} onChange={(e) => setSelectedBench(e.target.value)} aria-label="Benchmark" className="sm:hidden w-full">
+            <option value="all">All benchmarks</option>
+            {benchmarks.map((b) => (
+              <option key={b} value={b}>
+                {b}
+              </option>
+            ))}
+          </Select>
+          <div className="hidden sm:flex flex-wrap items-center gap-1.5" role="group" aria-label="Benchmark">
+            <button type="button" aria-pressed={selectedBench === 'all'} onClick={() => setSelectedBench('all')} className={chipClass(selectedBench === 'all', 'shrink-0')}>
+              All benchmarks
             </button>
             {benchmarks.map((b) => (
-              <button
-                key={b}
-                onClick={() => setSelectedBench(b)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                  selectedBench === b
-                    ? 'bg-sky-500 text-slate-950'
-                    : 'bg-slate-900 text-slate-300 border border-slate-800 hover:border-sky-500/40'
-                }`}
-              >
+              <button key={b} type="button" aria-pressed={selectedBench === b} onClick={() => setSelectedBench(b)} className={chipClass(selectedBench === b, 'shrink-0')}>
                 {b}
               </button>
             ))}
-
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {scaleFactors.length > 1 && (
-              <select
-                value={selectedSf}
-                onChange={(e) => setSelectedSf(e.target.value)}
-                className="ml-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-slate-200 border border-slate-800"
-              >
-                <option value="all">All Scale Factors</option>
+              <Select value={selectedSf} onChange={(e) => setSelectedSf(e.target.value)} aria-label="Scale factor">
+                <option value="all">All scale factors</option>
                 {scaleFactors.map((sf) => (
                   <option key={sf} value={sf}>
                     SF{sf}
                   </option>
                 ))}
-              </select>
+              </Select>
             )}
-
             {layouts.length > 1 && (
-              <select
-                value={selectedLayout}
-                onChange={(e) => setSelectedLayout(e.target.value)}
-                className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-slate-200 border border-slate-800"
-              >
-                <option value="all">All Layouts</option>
+              <Select value={selectedLayout} onChange={(e) => setSelectedLayout(e.target.value)} aria-label="Layout">
+                <option value="all">All layouts</option>
                 {layouts.map((l) => (
                   <option key={l} value={l}>
                     {l}
                   </option>
                 ))}
-              </select>
+              </Select>
             )}
-
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer ml-1">
-              <input
-                type="checkbox"
-                checked={normalized}
-                onChange={(e) => set({ norm: e.target.checked ? '1' : null })}
-                className="accent-sky-400"
-              />
+            <Checkbox checked={normalized} onChange={(v) => set({ norm: v ? '1' : null })}>
               % vs first
-            </label>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5 bg-slate-900/90 border border-slate-800 p-1 rounded-xl">
-            {METRICS.map(({ key, label, icon: Icon }) => (
-              <button
-                key={key}
-                onClick={() => setMetric(key)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition ${
-                  metric === key
-                    ? 'bg-sky-500/20 text-sky-200 border border-sky-400/30'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                {label}
-              </button>
-            ))}
+            </Checkbox>
           </div>
         </div>
 
-        {/* Notable Release-to-Release Jumps */}
-        {versionJumps.length > 0 && (
-          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3.5 space-y-2">
-            <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-              <Zap className="w-3.5 h-3.5 text-amber-400" />
-              Notable Release-to-Release Shifts ({activeMetric.label})
+        <div>
+          <SegmentedControl
+            ariaLabel="Metric"
+            value={metric}
+            onChange={setMetric}
+            options={METRICS.map(({ key, label, icon: Icon }) => ({ value: key, label, icon: <Icon className="w-3.5 h-3.5" /> }))}
+          />
+        </div>
+
+        {/* Leaderboard */}
+        <div className="ld-card overflow-hidden">
+          <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-line">
+            <div>
+              <h2 className="text-sm font-semibold text-fg">Release leaderboard</h2>
+              <p className="text-xs text-muted mt-0.5">
+                {activeMetric.label} per suite, first to latest release. Lower is better.
+              </p>
             </div>
-            <div className="flex flex-wrap gap-2">
-              {versionJumps.map((j, idx) => {
-                const jd = fmtDelta(j.ratio);
-                return (
-                  <Link
-                    key={idx}
-                    to={`/compare?a=${encodeURIComponent(j.fromRun)}&ca=${encodeURIComponent(j.fromCfg)}&b=${encodeURIComponent(
-                      j.toRun,
-                    )}&cb=${encodeURIComponent(j.toCfg)}`}
-                    className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-950/80 border border-slate-800 hover:border-sky-500/40 text-xs transition"
-                  >
-                    <span className="text-slate-300 font-medium">
-                      {j.benchmark} SF{j.sf}
-                    </span>
-                    <span className="font-mono text-slate-400">
-                      {j.fromV} → {j.toV}
-                    </span>
-                    <span
-                      className={`font-mono font-bold ${
-                        jd.tone === 'good' ? 'text-teal-300' : jd.tone === 'bad' ? 'text-rose-400' : 'text-slate-300'
-                      }`}
-                    >
-                      {jd.text}
-                    </span>
-                  </Link>
-                );
-              })}
+            {!loading && !error && <span className="text-xs text-faint tabular-nums shrink-0">{rows.length} suites</span>}
+          </div>
+          {loading ? (
+            <SkeletonRows rows={5} cols={6} />
+          ) : error ? (
+            <ErrorState detail={error} />
+          ) : rows.length === 0 ? (
+            <EmptyState title="No published release sweeps yet">
+              Run the <code className="text-accent-text">sweep</code> workflow with{' '}
+              <code className="text-accent-text">publish: true</code> to populate official version trends here.
+            </EmptyState>
+          ) : (
+            <>
+              {/* Desktop table */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-[13px]">
+                  <thead className={tableHeadClass}>
+                    <tr>
+                      <SortHeader label="Suite" active={sort.key === 'suite'} desc={sort.desc} onClick={() => toggleSort('suite')} className="pl-4" />
+                      <th scope="col" className="px-3 h-9 font-medium text-muted text-left">Trend</th>
+                      <SortHeader label="Latest" align="right" active={sort.key === 'latest'} desc={sort.desc} onClick={() => toggleSort('latest')} />
+                      <SortHeader label="Change" align="right" active={sort.key === 'change'} desc={sort.desc} onClick={() => toggleSort('change')} title="Latest release vs first release" />
+                      <th scope="col" className="px-3 h-9 font-normal text-faint text-[11px] text-left w-[150px]">
+                        <div className="flex justify-between tabular-nums" title="Bar scale, centered on 0%">
+                          <span>−{barRange}%</span>
+                          <span>0</span>
+                          <span>+{barRange}%</span>
+                        </div>
+                      </th>
+                      <th scope="col" className="px-3 h-9 font-medium text-muted text-right">Best release</th>
+                      <SortHeader label="Biggest step" align="right" active={sort.key === 'step'} desc={sort.desc} onClick={() => toggleSort('step')} className="pr-4" />
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {rows.map((r) => (
+                      <tr key={seriesKey(r.s)} className="group hover:bg-raised/50 transition-colors">
+                        <td className="pl-4 pr-3 py-3">
+                          <a href={`#${anchorId(r.s)}`} className="font-medium text-fg group-hover:text-accent-text transition-colors">
+                            {r.s.benchmark} <span className="text-muted">SF{r.s.scale_factor}</span>
+                          </a>
+                          <div className="text-[11px] text-faint mt-0.5">
+                            {r.s.layout} · {r.s.profile || r.s.machine} · {r.s.common_queries} queries
+                          </div>
+                        </td>
+                        <td className="px-3 py-3">
+                          <Sparkline
+                            values={r.values}
+                            color={color}
+                            endColor={toneColor(r.change)}
+                            width={112}
+                            height={28}
+                            label={`${activeMetric.label} across ${r.values.length} releases`}
+                          />
+                        </td>
+                        <td className="px-3 py-3 text-right text-fg font-medium tabular-nums whitespace-nowrap">
+                          {fmtVal(r.lastVal)}
+                          <div className="text-[11px] text-faint font-normal">Trino {r.last.version}</div>
+                        </td>
+                        <td className="px-3 py-3 text-right">
+                          <Delta ratio={r.change} variant="chip" size="sm" />
+                        </td>
+                        <td className="px-3 py-3">
+                          <DeltaBar ratio={r.change} range={barRange} />
+                        </td>
+                        <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
+                          {r.best ? (
+                            r.best.version === r.last.version ? (
+                              <Badge tone="good">Latest is best</Badge>
+                            ) : (
+                              <>
+                                <span className="text-fg">{r.best.version}</span>
+                                <div className="text-[11px] text-faint">
+                                  {fmtVal(r.best[metric])} · latest{' '}
+                                  {r.lastVal && r.best[metric] ? `+${((r.lastVal / r.best[metric]! - 1) * 100).toFixed(1)}%` : ''}
+                                </div>
+                              </>
+                            )
+                          ) : (
+                            <span className="text-faint">–</span>
+                          )}
+                        </td>
+                        <td className="pl-3 pr-4 py-3 text-right whitespace-nowrap">
+                          {r.step ? (
+                            <Link
+                              to={compareHref(r.step.from, r.step.to)}
+                              className="inline-flex flex-col items-end rounded hover:opacity-80"
+                              title={`Compare Trino ${r.step.from.version} and ${r.step.to.version}`}
+                            >
+                              <Delta ratio={r.step.ratio} size="sm" arrow={false} />
+                              <span className="text-[11px] text-faint tabular-nums inline-flex items-center gap-1">
+                                {r.step.from.version} <Arrow /> {r.step.to.version}
+                              </span>
+                            </Link>
+                          ) : (
+                            <span className="text-faint">–</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {/* Mobile cards */}
+              <ul className="md:hidden divide-y divide-line">
+                {rows.map((r) => (
+                  <li key={seriesKey(r.s)}>
+                    <a href={`#${anchorId(r.s)}`} className="flex items-center gap-3 px-4 py-3 active:bg-raised/60">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13px] font-medium text-fg truncate">
+                          {r.s.benchmark} <span className="text-muted">SF{r.s.scale_factor}</span>
+                        </div>
+                        <div className="text-[11px] text-faint mt-0.5 tabular-nums">
+                          {fmtVal(r.lastVal)} · Trino {r.first.version} to {r.last.version}
+                        </div>
+                      </div>
+                      <Sparkline values={r.values} color={color} endColor={toneColor(r.change)} width={64} height={24} label={`${activeMetric.label} trend`} />
+                      <Delta ratio={r.change} variant="chip" size="xs" className="w-[68px] justify-center" />
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+
+        {/* Notable release-to-release shifts */}
+        {versionJumps.length > 0 && (
+          <div className="space-y-2.5">
+            <h2 className="text-sm font-semibold text-fg flex items-center gap-1.5">
+              <Zap className="w-3.5 h-3.5 text-warn" />
+              Notable release-to-release shifts
+              <span className="font-normal text-muted">({activeMetric.label.toLowerCase()})</span>
+            </h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+              {versionJumps.map((j, idx) => (
+                <Link
+                  key={idx}
+                  to={`/compare?a=${encodeURIComponent(j.fromRun)}&ca=${encodeURIComponent(j.fromCfg)}&b=${encodeURIComponent(
+                    j.toRun,
+                  )}&cb=${encodeURIComponent(j.toCfg)}`}
+                  className="ld-card group px-3.5 py-3 flex items-center justify-between gap-3 hover:border-line-strong hover:bg-surface-2 transition-colors"
+                >
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium text-fg truncate">
+                      {j.benchmark} <span className="text-muted">SF{j.sf}</span>
+                    </div>
+                    <div className="text-[11px] text-faint tabular-nums mt-0.5 inline-flex items-center gap-1">
+                      Trino {j.fromV} <Arrow /> {j.toV}
+                    </div>
+                  </div>
+                  <Delta ratio={j.ratio} variant="chip" size="sm" />
+                </Link>
+              ))}
             </div>
           </div>
         )}
 
-        {/* Release Trend Charts */}
+        {/* Release trend charts */}
         {loading ? (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {Array.from({ length: 2 }).map((_, i) => (
-              <div key={i} className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 animate-pulse space-y-4">
-                <div className="h-5 w-48 rounded bg-slate-800" />
-                <div className="h-60 w-full rounded-xl bg-slate-800/60" />
+              <div key={i} className="ld-card p-5 space-y-4">
+                <Skeleton className="h-4 w-48" />
+                <Skeleton className="h-3 w-64" />
+                <Skeleton className="h-56 w-full" />
               </div>
             ))}
           </div>
-        ) : filteredSeries.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-12 text-center space-y-3">
-            <div className="text-lg font-bold text-white">No published release sweeps yet</div>
-            <p className="text-sm text-slate-400 max-w-md mx-auto">
-              Run the <code className="text-sky-300">sweep</code> workflow with{' '}
-              <code className="text-sky-300">publish: true</code> to populate official version trend charts here.
-            </p>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        ) : rows.length === 0 ? null : (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {filteredSeries.map((s) => {
               if (!s.points.length) return null;
               const first = s.points[0];
@@ -321,65 +495,49 @@ export function ReleasesPage() {
               const firstWithVal = s.points.find((p) => p[metric] != null && p[metric]! > 0);
               const firstVal = firstWithVal?.[metric] ?? null;
               const lastVal = last?.[metric];
-              const d = fmtDelta(firstVal && lastVal ? lastVal / firstVal : null);
-              const fmtVal = (v: number) => (activeMetric.kind === 'time' ? fmtTime(v) : fmtBytes(v));
-              const gradId = `grad-${s.fingerprint}-${s.benchmark_id}-${s.scale_factor}-${s.layout}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-              const firstCfg = first.config_id || `trino-${first.version}`;
-              const lastCfg = last.config_id || `trino-${last.version}`;
+              const change = firstVal && lastVal ? lastVal / firstVal : null;
+              const gradId = `grad-${seriesKey(s)}`.replace(/[^a-zA-Z0-9_-]/g, '_');
 
               return (
-                <div
-                  key={`${s.fingerprint}-${s.benchmark_id}-${s.scale_factor}-${s.layout}`}
-                  className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-5 shadow-lg hover:border-sky-500/30 transition"
+                <article
+                  key={seriesKey(s)}
+                  id={anchorId(s)}
+                  className="ld-card p-4 sm:p-5 scroll-mt-32 hover:border-line-strong transition-colors target:ring-2 target:ring-accent/40"
                 >
                   <div className="flex items-start justify-between gap-3 mb-4">
-                    <div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h3 className="font-bold text-base text-white">
-                          <Link
-                            to={`/benchmarks/${encodeURIComponent(s.benchmark_id)}`}
-                            className="hover:text-sky-300 transition"
-                            title="View benchmark overview, queries & SQL"
-                          >
-                            {s.benchmark}
-                          </Link>{' '}
-                          <span className="text-sky-400">SF{s.scale_factor}</span>
-                        </h3>
-                        <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">
-                          {s.layout}
-                        </span>
+                    <div className="min-w-0">
+                      <h3 className="font-semibold text-[15px] text-fg">
+                        <Link
+                          to={`/benchmarks/${encodeURIComponent(s.benchmark_id)}`}
+                          className="hover:text-accent-text transition-colors"
+                          title="View benchmark overview, queries & SQL"
+                        >
+                          {s.benchmark}
+                        </Link>{' '}
+                        <span className="text-muted font-medium">SF{s.scale_factor}</span>
+                      </h3>
+                      <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                        <Badge>{s.layout}</Badge>
                         {s.same_run && (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300 border border-teal-400/20">
-                            <CheckCircle2 className="w-3 h-3" /> Same-machine sweep
-                          </span>
+                          <Badge tone="good" icon={<CheckCircle2 className="w-3 h-3" />}>
+                            Same-machine sweep
+                          </Badge>
                         )}
                       </div>
-                      <div className="text-xs text-slate-400 mt-1">
-                        {s.profile || s.machine} · {s.common_queries} common queries · Trino {first?.version} →{' '}
-                        {last?.version}
+                      <div className="text-xs text-faint mt-2">
+                        {s.profile || s.machine} · {s.common_queries} common queries
                       </div>
                     </div>
 
                     <div className="text-right shrink-0">
-                      <div
-                        className={`inline-flex items-center gap-1 text-lg font-extrabold ${
-                          d.tone === 'good'
-                            ? 'text-teal-300'
-                            : d.tone === 'bad'
-                              ? 'text-rose-400'
-                              : 'text-slate-300'
-                        }`}
-                      >
-                        {d.tone === 'good' && <TrendingDown className="w-4 h-4" />}
-                        {d.text}
-                      </div>
-                      <div className="text-[11px] text-slate-500">
-                        {first?.version} → {last?.version}
+                      <Delta ratio={change} size="xl" />
+                      <div className="text-[11px] text-faint tabular-nums mt-0.5 inline-flex items-center gap-1">
+                        Trino {first?.version} <Arrow /> {last?.version}
                       </div>
                     </div>
                   </div>
 
-                  <div className="h-60 w-full">
+                  <div className="h-56 sm:h-60 w-full -ml-1">
                     <ResponsiveContainer width="100%" height="100%">
                       <AreaChart
                         data={s.points.map((p) => {
@@ -387,7 +545,7 @@ export function ReleasesPage() {
                           const pct = firstVal && raw != null ? (raw / firstVal - 1) * 100 : null;
                           return { ...p, _norm: pct };
                         })}
-                        margin={{ top: 6, right: 12, left: 4, bottom: 0 }}
+                        margin={{ top: 8, right: 8, left: 0, bottom: 0 }}
                         onClick={(state) => {
                           const payload = (state as { activePayload?: Array<{ payload?: { run_id?: string } }> })?.activePayload?.[0]
                             ?.payload;
@@ -396,29 +554,37 @@ export function ReleasesPage() {
                       >
                         <defs>
                           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor={activeMetric.color} stopOpacity={0.35} />
-                            <stop offset="95%" stopColor={activeMetric.color} stopOpacity={0.02} />
+                            <stop offset="0%" stopColor={color} stopOpacity={0.28} />
+                            <stop offset="100%" stopColor={color} stopOpacity={0} />
                           </linearGradient>
                         </defs>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                        <XAxis dataKey="version" stroke="#64748b" fontSize={12} />
+                        <CartesianGrid stroke={chart.grid} vertical={false} />
+                        <XAxis
+                          dataKey="version"
+                          stroke={chart.grid}
+                          tick={chart.tick}
+                          tickLine={false}
+                          axisLine={{ stroke: chart.grid }}
+                          interval="preserveStartEnd"
+                          minTickGap={8}
+                        />
                         <YAxis
-                          stroke="#64748b"
-                          fontSize={11}
+                          stroke={chart.grid}
+                          tick={chart.tick}
+                          tickLine={false}
+                          axisLine={false}
                           domain={normalized ? ['auto', 'auto'] : undefined}
                           tickFormatter={(v) =>
                             normalized ? `${Number(v) > 0 ? '+' : ''}${Number(v).toFixed(0)}%` : fmtVal(Number(v))
                           }
-                          width={64}
+                          width={58}
                         />
-                        {normalized && <ReferenceLine y={0} stroke="#475569" />}
+                        {normalized && <ReferenceLine y={0} stroke={chart.ref} strokeDasharray="3 3" />}
                         <Tooltip
-                          contentStyle={{
-                            backgroundColor: '#0f172a',
-                            border: '1px solid #334155',
-                            borderRadius: '10px',
-                            fontSize: '12px',
-                          }}
+                          contentStyle={chart.tooltip}
+                          labelStyle={chart.tooltipLabel}
+                          itemStyle={chart.tooltipItem}
+                          cursor={{ stroke: chart.ref, strokeDasharray: '3 3' }}
                           formatter={(value) => {
                             if (value == null) return ['–', activeMetric.label];
                             return normalized
@@ -428,130 +594,99 @@ export function ReleasesPage() {
                                 ]
                               : [fmtVal(Number(value)), activeMetric.label];
                           }}
-                          labelFormatter={(v) => `Trino ${v} (click to open run)`}
+                          labelFormatter={(v) => `Trino ${v} · click to open run`}
                         />
                         <Area
                           type="monotone"
                           dataKey={normalized ? '_norm' : metric}
-                          stroke={activeMetric.color}
-                          strokeWidth={2.5}
+                          stroke={color}
+                          strokeWidth={2}
                           fill={`url(#${gradId})`}
                           isAnimationActive={false}
-                          dot={{ r: 4, fill: activeMetric.color, strokeWidth: 0, cursor: 'pointer' }}
-                          activeDot={{ r: 6, cursor: 'pointer' }}
+                          dot={{ r: 3, fill: chart.tooltipBg, stroke: color, strokeWidth: 1.5, cursor: 'pointer' }}
+                          activeDot={{ r: 5, fill: color, stroke: chart.tooltipBg, strokeWidth: 2, cursor: 'pointer' }}
                         />
                       </AreaChart>
                     </ResponsiveContainer>
                   </div>
 
-                  <div className="mt-3 pt-3 border-t border-slate-800/80 flex items-center justify-between text-xs">
-                    <span className="text-slate-400">
-                      Latest ({last?.version}):{' '}
-                      <span className="text-slate-200 font-semibold">
-                        {lastVal != null ? fmtVal(lastVal) : '–'}
-                      </span>
+                  <div className="mt-3 pt-3 border-t border-line flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-muted tabular-nums">
+                      Latest ({last?.version}): <span className="text-fg font-medium">{lastVal != null ? fmtVal(lastVal) : '–'}</span>
                     </span>
-                    <div className="flex items-center gap-3">
-                      <Link
-                        to={`/compare?a=${encodeURIComponent(first.run_id)}&ca=${encodeURIComponent(firstCfg)}&b=${encodeURIComponent(last.run_id)}&cb=${encodeURIComponent(lastCfg)}`}
-                        className="text-sky-400 hover:text-sky-300 font-medium"
-                      >
+                    <div className="flex items-center gap-1">
+                      <Link to={compareHref(first, last)} className={buttonClass('ghost', 'sm', 'text-accent-text hover:text-accent-text')}>
                         Compare {first.version} vs {last.version}
                       </Link>
-                      <Link
-                        to={`/runs/${encodeURIComponent(last.run_id)}`}
-                        className="text-slate-300 hover:text-white font-medium"
-                      >
-                        Full report →
+                      <Link to={`/runs/${encodeURIComponent(last.run_id)}`} className={buttonClass('ghost', 'sm')}>
+                        Full report <ArrowRight className="w-3.5 h-3.5" />
                       </Link>
                     </div>
                   </div>
-                </div>
+                </article>
               );
             })}
           </div>
         )}
       </section>
 
-      {/* Community Improvements Spotlight */}
+      {/* Community improvements spotlight */}
       <section className="space-y-4">
-        <div className="flex items-center justify-between gap-4">
+        <div className="flex items-end justify-between gap-4">
           <div>
-            <h2 className="text-lg font-bold text-white flex items-center gap-2">
-              <GitPullRequest className="w-5 h-5 text-sky-400" />
-              Community Improvements (PRs &amp; Branches)
+            <h2 className="text-base font-semibold text-fg flex items-center gap-2">
+              <GitPullRequest className="w-4 h-4 text-accent-text" />
+              Community improvements
             </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
+            <p className="text-xs text-muted mt-1">
               Ranked by linked upstream PR, passing upstream CI tests, verified results, and performance impact.
             </p>
           </div>
-          <Link
-            to="/community"
-            className="inline-flex items-center gap-1 text-xs font-semibold text-sky-400 hover:text-sky-300"
-          >
-            View all community PRs <ArrowRight className="w-3.5 h-3.5" />
+          <Link to="/community" className={buttonClass('ghost', 'sm', 'shrink-0')}>
+            View all <ArrowRight className="w-3.5 h-3.5" />
           </Link>
         </div>
 
         {topCommunity.length === 0 ? (
-          <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-            <div className="text-sm text-slate-300">
-              No community PR benchmarks published yet. Open a benchmark request for any Trino PR or fork branch!
+          <div className="ld-card p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div className="text-sm text-fg-2">
+              No community PR benchmarks published yet. Open a benchmark request for any Trino PR or fork branch.
             </div>
-            <Link
-              to="/community"
-              className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-800 text-sky-300 hover:bg-slate-700 transition shrink-0"
-            >
-              Explore Community Page
+            <Link to="/community" className={buttonClass('secondary', 'md', 'shrink-0')}>
+              Explore community page
             </Link>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {topCommunity.map((c) => {
               const d = fmtDelta(c.geomean);
               return (
                 <Link
                   key={c.run_id}
                   to={`/runs/${encodeURIComponent(c.run_id)}`}
-                  className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 hover:border-sky-500/40 transition block"
+                  className="ld-card p-4 hover:border-line-strong hover:bg-surface-2 transition-colors block"
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="font-bold text-sm text-white truncate">{c.pr?.pr_title || c.name}</div>
-                      <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
-                        {c.pr?.pull_request && (
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-400/20">
-                            PR {c.pr.pull_request}
-                          </span>
-                        )}
-                        {c.ci_passed && (
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300">
-                            ✓ Tests Passed
-                          </span>
-                        )}
-                        {c.verified && (
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300">
-                            ✓ Verified
-                          </span>
-                        )}
+                      <div className="font-medium text-[13px] text-fg truncate">{c.pr?.pr_title || c.name}</div>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                        {c.pr?.pull_request && <Badge tone="accent">PR {c.pr.pull_request}</Badge>}
+                        {c.ci_passed && <Badge tone="good">Tests passed</Badge>}
+                        {c.verified && <Badge tone="good">Verified</Badge>}
                       </div>
                     </div>
-                    <div
-                      className={`text-lg font-extrabold shrink-0 ${
-                        d.tone === 'good' ? 'text-teal-300' : d.tone === 'bad' ? 'text-rose-400' : 'text-slate-300'
-                      }`}
-                    >
-                      {d.text}
-                    </div>
+                    <Delta ratio={c.geomean} size="lg" />
                   </div>
-                  <div className="text-xs text-slate-400 mt-3 flex items-center justify-between">
-                    <span>
+                  <DeltaBar ratio={c.geomean} range={60} className="mt-3.5" />
+                  <div className="text-xs text-faint mt-2.5 flex items-center justify-between gap-2 tabular-nums">
+                    <span className="truncate">
                       {c.benchmark} SF{c.scale_factor}
                       {c.profile ? ` · ${c.profile}` : ''}
                     </span>
-                    <span>
-                      <span className="text-teal-300">{c.improvements} faster</span> /{' '}
-                      <span className="text-rose-400">{c.regressions} slower</span>
+                    <span className="shrink-0">
+                      <span className="text-good">{c.improvements} faster</span>
+                      <span className="mx-1">/</span>
+                      <span className={d.tone === 'bad' || c.regressions > 0 ? 'text-bad' : ''}>{c.regressions} slower</span>
                     </span>
                   </div>
                 </Link>
