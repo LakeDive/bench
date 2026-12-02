@@ -226,7 +226,13 @@ export function RunsPage() {
                       <Delta ratio={r.geomean} variant="chip" size="xs" className="shrink-0" />
                     </div>
                     <div className="mt-2 flex items-center gap-2 text-[11px] text-faint">
-                      {r.verified ? <Badge tone="good">Verified</Badge> : <Badge tone="bad">{r.failed} failed</Badge>}
+                      {r.verified ? (
+                        <span className="inline-flex items-center gap-1 text-good" title="Verified: all queries ran and answers matched">
+                          <CheckCircle2 className="w-3 h-3" aria-hidden /> Verified
+                        </span>
+                      ) : (
+                        <Badge tone="bad">{r.failed} failed</Badge>
+                      )}
                       <span>{fmtStarted(r.started_at)}</span>
                       <span className="ml-auto">{fmtTime(r.configs[0]?.total_ms)}</span>
                     </div>

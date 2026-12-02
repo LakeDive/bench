@@ -223,7 +223,7 @@ export function ReleasesPage() {
   ];
 
   return (
-    <div className="space-y-8 sm:space-y-10">
+    <div className="space-y-6 sm:space-y-10">
       {/* Header */}
       <section className="space-y-5 sm:space-y-6">
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
@@ -248,14 +248,14 @@ export function ReleasesPage() {
               <dd className="mt-1 text-xl sm:text-[28px] font-semibold tracking-tight text-fg tabular-nums">
                 {st.value == null ? <Skeleton className="h-7 w-14 mt-1" /> : Number(st.value).toLocaleString()}
               </dd>
-              {st.hint && <dd className="text-[11px] text-faint mt-0.5 truncate">{st.hint}</dd>}
+              {st.hint && <dd className="hidden sm:block text-[11px] text-faint mt-0.5 truncate">{st.hint}</dd>}
             </div>
           ))}
         </dl>
       </section>
 
       {/* Filter & metric controls */}
-      <section className="space-y-5" aria-label="Release trends">
+      <section className="space-y-4 sm:space-y-5" aria-label="Release trends">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <Select value={selectedBench} onChange={(e) => setSelectedBench(e.target.value)} aria-label="Benchmark" className="sm:hidden w-full">
             <option value="all">All benchmarks</option>
