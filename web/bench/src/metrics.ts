@@ -269,10 +269,10 @@ export function geomean(ratios: Array<number | null>): number | null {
 
 /** Tailwind classes for a ratio: green faster/smaller, red slower/larger, muted under 5%. */
 export function toneClass(r: number | null, significant?: boolean | null): string {
-  if (r == null) return 'text-slate-500';
-  if (Math.abs(r - 1) < 0.05) return 'text-slate-400';
+  if (r == null) return 'text-faint';
+  if (Math.abs(r - 1) < 0.05) return 'text-muted';
   const dim = significant === false ? ' opacity-55' : '';
-  return (r < 1 ? 'text-teal-300' : 'text-rose-400') + dim;
+  return (r < 1 ? 'text-good' : 'text-bad') + dim;
 }
 
 export function isPeakMetric(key: MetricKey): boolean {
@@ -290,7 +290,8 @@ export function tintStyle(r: number | null, significant?: boolean | null): CSSPr
   if (r == null || !Number.isFinite(r) || r <= 0 || Math.abs(r - 1) < 0.05) return undefined;
   const s = Math.min(1, Math.abs(Math.log2(r)));
   const alpha = (0.08 + 0.32 * s) * (significant === false ? 0.45 : 1);
-  return { backgroundColor: r < 1 ? `rgba(45,212,191,${alpha})` : `rgba(251,113,133,${alpha})` };
+  const pct = Math.round(alpha * 100);
+  return { backgroundColor: `color-mix(in oklab, var(${r < 1 ? '--ld-good' : '--ld-bad'}) ${pct}%, transparent)` };
 }
 
 export function fmtChange(r: number | null): string {

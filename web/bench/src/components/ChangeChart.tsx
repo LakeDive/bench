@@ -1,5 +1,6 @@
 import { Bar, BarChart, CartesianGrid, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { fmtChange, fmtCiRange, fmtMetricValue, fmtTimes, MetricKey, RatioCi, toneClass } from '../metrics';
+import { useChartTheme } from '../ui/chartTheme';
 
 export interface ChangePoint {
   query: string;
@@ -28,6 +29,7 @@ export function ChangeChart({
   onSelect?: (query: string) => void;
   height?: number;
 }) {
+  const chart = useChartTheme();
   const data = points.map((p) => ({
     ...p,
     v: p.ratio != null && Number.isFinite(p.ratio) && p.ratio > 0 ? Math.max(-3, Math.min(3, Math.log2(p.ratio))) : 0,
@@ -39,7 +41,7 @@ export function ChangeChart({
 
   if (!points.some((p) => p.ratio != null)) {
     return (
-      <div className="flex items-center justify-center text-xs text-slate-500" style={{ height }}>
+      <div className="flex items-center justify-center px-4 text-center text-xs text-muted" style={{ height }}>
         No queries with values on both sides for this metric.
       </div>
     );
@@ -49,39 +51,51 @@ export function ChangeChart({
     <div style={{ height }} className="w-full">
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data} margin={{ top: 8, right: 8, left: 4, bottom: 0 }} barCategoryGap={data.length > 60 ? 1 : 3}>
-          <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
-          <XAxis dataKey="query" stroke="#64748b" fontSize={10} interval="preserveStartEnd" tickLine={false} />
+          <CartesianGrid stroke={chart.grid} vertical={false} />
+          <XAxis
+            dataKey="query"
+            stroke={chart.grid}
+            tick={{ ...chart.tick, fontSize: 10 }}
+            tickLine={false}
+            axisLine={{ stroke: chart.grid }}
+            interval="preserveStartEnd"
+            minTickGap={6}
+          />
           <YAxis
-            stroke="#64748b"
-            fontSize={11}
+            stroke={chart.grid}
+            tick={chart.tick}
+            tickLine={false}
+            axisLine={false}
             width={56}
             domain={[-lim, lim]}
             ticks={ticks}
             tickFormatter={(v) => fmtChange(Math.pow(2, Number(v)))}
           />
-          <ReferenceLine y={0} stroke="#475569" />
+          <ReferenceLine y={0} stroke={chart.ref} />
           <Tooltip
-            cursor={{ fill: 'rgba(148,163,184,0.08)' }}
+            cursor={{ fill: chart.grid }}
             content={({ active, payload }) => {
               if (!active || !payload?.length) return null;
               const d = payload[0].payload as (typeof data)[number];
               const ciStr = fmtCiRange(d.ci);
               return (
-                <div className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs shadow-xl">
-                  <div className="font-mono font-bold text-white mb-1">{d.query}</div>
-                  <div className="text-slate-400">
-                    {labelA}: <span className="font-mono text-slate-200">{fmt(d.a)}</span>
+                <div style={{ ...chart.tooltip, padding: '8px 12px', maxWidth: 280 }}>
+                  <div className="font-mono font-semibold mb-1" style={chart.tooltipItem}>
+                    {d.query}
                   </div>
-                  <div className="text-slate-400">
-                    {labelB}: <span className="font-mono text-slate-200">{fmt(d.b)}</span>
+                  <div style={{ ...chart.tooltipLabel, marginBottom: 0 }}>
+                    {labelA}: <span className="tabular-nums" style={chart.tooltipItem}>{fmt(d.a)}</span>
                   </div>
-                  <div className={`mt-1 font-semibold ${toneClass(d.ratio, d.ci?.significant)}`}>
+                  <div style={{ ...chart.tooltipLabel, marginBottom: 0 }}>
+                    {labelB}: <span className="tabular-nums" style={chart.tooltipItem}>{fmt(d.b)}</span>
+                  </div>
+                  <div className={`mt-1 font-semibold tabular-nums ${toneClass(d.ratio, d.ci?.significant)}`}>
                     {d.ratio == null ? 'no comparison' : `${fmtChange(d.ratio)} · ${fmtTimes(d.ratio, metric)}`}
                   </div>
                   {ciStr && (
-                    <div className="text-[11px] text-slate-400 mt-0.5">
+                    <div className="text-[11px] mt-0.5 tabular-nums" style={{ color: chart.muted }}>
                       95% CI {ciStr}{' '}
-                      <span className={d.ci?.significant ? 'text-sky-300' : 'text-slate-500'}>
+                      <span className={d.ci?.significant ? 'text-accent-text' : 'text-faint'}>
                         ({d.ci?.significant ? 'significant' : 'not significant'})
                       </span>
                     </div>
@@ -103,13 +117,13 @@ export function ChangeChart({
               const sig = d.ci?.significant;
               const fill =
                 d.ratio == null
-                  ? '#334155'
+                  ? chart.ref
                   : Math.abs(d.ratio - 1) < 0.05
-                    ? '#64748b'
+                    ? chart.axis
                     : d.ratio < 1
-                      ? '#2dd4bf'
-                      : '#fb7185';
-              return <Cell key={d.query} fill={fill} fillOpacity={sig === false ? 0.42 : 1} />;
+                      ? chart.good
+                      : chart.bad;
+              return <Cell key={d.query} fill={fill} fillOpacity={sig === false ? 0.42 : 0.9} radius={2} />;
             })}
           </Bar>
         </BarChart>

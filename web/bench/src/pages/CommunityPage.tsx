@@ -1,22 +1,16 @@
 import { useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import {
-  CheckCircle2,
-  XCircle,
-  Clock,
-  GitPullRequest,
-  GitBranch,
-  ExternalLink,
-  Search,
-  Sparkles,
-} from 'lucide-react';
+import { ArrowRight, CheckCircle2, XCircle, Clock, GitPullRequest, GitBranch, ExternalLink, Plus } from 'lucide-react';
 import { CommunityRun } from '../types';
-import { fmtDelta, useJson } from '../utils';
+import { useJson } from '../utils';
 import { usePageTitle } from '../export';
+import { Badge, buttonClass, Checkbox, PageHeader, SearchInput, Select, Toolbar } from '../ui/controls';
+import { Delta, DeltaBar } from '../ui/Delta';
+import { EmptyState, ErrorState, Skeleton } from '../ui/states';
 
 export function CommunityPage() {
   usePageTitle('Community PRs');
-  const { data: items, loading } = useJson<CommunityRun[]>('/data/community.json', []);
+  const { data: items, loading, error } = useJson<CommunityRun[]>('/data/community.json', []);
   const [params, setParams] = useSearchParams();
 
   const query = params.get('q') || '';
@@ -86,306 +80,200 @@ export function CommunityPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-extrabold text-white flex items-center gap-2.5">
-            <GitPullRequest className="w-6 h-6 text-sky-400" />
-            Community Improvements
-          </h1>
-          <p className="text-sm text-slate-400 mt-1 max-w-2xl">
-            Pull requests and community branches benchmarked against their merge base. Linked upstream PRs with passing
-            tests and strong or interesting results are automatically ranked first.
-          </p>
-        </div>
-        <a
-          href="https://github.com/LakeDive/bench/issues/new?template=benchmark.yml"
-          target="_blank"
-          rel="noreferrer"
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-sky-500 text-slate-950 hover:bg-sky-400 transition shrink-0"
-        >
-          <Sparkles className="w-3.5 h-3.5" /> Benchmark a PR / Branch
-        </a>
-      </div>
+      <PageHeader
+        icon={<GitPullRequest />}
+        title="Community improvements"
+        description="Pull requests and community branches benchmarked against their merge base. Linked upstream PRs with passing tests and strong or interesting results are automatically ranked first."
+        actions={
+          <a
+            href="https://github.com/LakeDive/bench/issues/new?template=benchmark.yml"
+            target="_blank"
+            rel="noreferrer"
+            className={buttonClass('primary')}
+          >
+            <Plus className="w-3.5 h-3.5" strokeWidth={2.5} /> Benchmark a PR or branch
+          </a>
+        }
+      />
 
       {/* Filters */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 flex flex-wrap items-center gap-3">
-        <div className="relative flex-1 min-w-[220px]">
-          <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search PR #, title, branch, author…"
-            className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
-          />
-        </div>
-
-        <select
-          value={bench}
-          onChange={(e) => setBench(e.target.value)}
-          className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs font-medium text-slate-200"
-        >
+      <Toolbar>
+        <SearchInput
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Search PR #, title, branch, author…"
+          aria-label="Search community runs"
+          className="flex-1 min-w-[220px]"
+        />
+        <Select value={bench} onChange={(e) => setBench(e.target.value)} aria-label="Benchmark">
           <option value="all">All benchmarks</option>
           {benchmarks.map((b) => (
             <option key={b} value={b}>
               {b}
             </option>
           ))}
-        </select>
-
-        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-          <input type="checkbox" checked={onlyPr} onChange={(e) => setOnlyPr(e.target.checked)} className="accent-sky-400" />
-          Has PR
-        </label>
-        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={onlyCiPassed}
-            onChange={(e) => setOnlyCiPassed(e.target.checked)}
-            className="accent-emerald-400"
-          />
-          Tests passed
-        </label>
-        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={onlyVerified}
-            onChange={(e) => setOnlyVerified(e.target.checked)}
-            className="accent-teal-400"
-          />
-          Verified only
-        </label>
-        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={onlyInteresting}
-            onChange={(e) => setOnlyInteresting(e.target.checked)}
-            className="accent-amber-400"
-          />
-          Notable gains / plan diffs
-        </label>
-        <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={groupByPr}
-            onChange={(e) => setGroupByPr(e.target.checked)}
-            className="accent-sky-400"
-          />
-          Group by PR
-        </label>
-
-        <span className="text-xs text-slate-500 ml-auto">
-          {grouped.length} {groupByPr ? 'PRs/branches' : 'runs'} ({filtered.length} of {items.length})
+        </Select>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-0 px-1">
+          <Checkbox checked={onlyPr} onChange={setOnlyPr}>Has PR</Checkbox>
+          <Checkbox checked={onlyCiPassed} onChange={setOnlyCiPassed}>Tests passed</Checkbox>
+          <Checkbox checked={onlyVerified} onChange={setOnlyVerified}>Verified only</Checkbox>
+          <Checkbox checked={onlyInteresting} onChange={setOnlyInteresting}>Notable gains or plan diffs</Checkbox>
+          <Checkbox checked={groupByPr} onChange={setGroupByPr}>Group by PR</Checkbox>
+        </div>
+        <span className="text-xs text-faint ml-auto px-1 tabular-nums" aria-live="polite">
+          {grouped.length} {groupByPr ? 'PRs or branches' : 'runs'} ({filtered.length} of {items.length})
         </span>
-      </div>
+      </Toolbar>
 
       {/* Cards */}
       {loading ? (
-        <div className="space-y-3">
+        <div className="space-y-3" role="status" aria-label="Loading">
           {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="rounded-xl border border-slate-800 bg-slate-900/75 p-5 animate-pulse space-y-3">
-              <div className="h-4 w-48 rounded bg-slate-800" />
-              <div className="h-5 w-2/3 rounded bg-slate-800" />
-              <div className="h-3 w-1/3 rounded bg-slate-800/70" />
+            <div key={i} className="ld-card p-5 grid gap-4 lg:grid-cols-[1fr_340px]">
+              <div className="space-y-3">
+                <Skeleton className="h-5 w-56" />
+                <Skeleton className="h-4 w-2/3" />
+                <Skeleton className="h-3 w-1/3" />
+              </div>
+              <Skeleton className="h-16 w-full" />
             </div>
           ))}
         </div>
+      ) : error ? (
+        <div className="ld-card">
+          <ErrorState detail={error} />
+        </div>
       ) : grouped.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-12 text-center space-y-2">
-          <div className="text-base font-bold text-white">No matching PR or branch runs yet</div>
-          <p className="text-xs text-slate-400">
-            Generic release/manual runs live under <Link to="/runs" className="text-sky-400 hover:underline">All Runs</Link>.
-            Publish a PR or branch benchmark to showcase it here.
-          </p>
+        <div className="ld-card">
+          <EmptyState title="No matching PR or branch runs yet" icon={<GitBranch className="w-5 h-5" />}>
+            Generic release and manual runs live under{' '}
+            <Link to="/runs" className="text-accent-text hover:underline">
+              all runs
+            </Link>
+            . Publish a PR or branch benchmark to showcase it here.
+          </EmptyState>
         </div>
       ) : (
-        <div className="space-y-3">
+        <ul className="space-y-3">
           {grouped.map(({ primary: item, others }) => {
-            const wall = fmtDelta(item.geomean);
-            const cpu = fmtDelta(item.cpu_ratio);
-            const io = fmtDelta(item.input_ratio);
             const ci = item.pr?.ci_status || 'unknown';
+            const metrics: Array<{ label: string; ratio: number | null | undefined }> = [
+              { label: 'Wall', ratio: item.geomean },
+              { label: 'CPU', ratio: item.cpu_ratio },
+              { label: 'I/O', ratio: item.input_ratio },
+            ];
 
             return (
-              <div
-                key={item.run_id}
-                className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 sm:p-5 hover:border-sky-500/35 transition"
-              >
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                  <div className="min-w-0 space-y-2">
-                    <div className="flex flex-wrap items-center gap-2">
+              <li key={item.run_id} className="ld-card p-4 sm:p-5 hover:border-line-strong transition-colors">
+                <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_360px] lg:items-start">
+                  <div className="min-w-0 space-y-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {item.pr?.pull_request && item.pr.pr_url ? (
                         <a
                           href={item.pr.pr_url}
                           target="_blank"
                           rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-400/25 hover:bg-sky-500/25 transition"
+                          className="inline-flex items-center gap-1 h-5 px-1.5 rounded-md text-[11px] font-medium bg-accent/10 text-accent-text ring-1 ring-inset ring-accent/20 hover:bg-accent/20 transition-colors"
                         >
-                          <GitPullRequest className="w-3.5 h-3.5" />
+                          <GitPullRequest className="w-3 h-3" />
                           {item.pr.pull_request}
                           {item.pr.pr_state && <span className="opacity-75">· {item.pr.pr_state}</span>}
-                          <ExternalLink className="w-3 h-3" />
+                          <ExternalLink className="w-3 h-3 opacity-70" />
                         </a>
                       ) : (
-                        <span className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300">
-                          <GitBranch className="w-3.5 h-3.5" />
-                          {item.pr?.branch || 'Branch'}
-                        </span>
+                        <Badge icon={<GitBranch className="w-3 h-3" />} className="max-w-full">
+                          <span className="truncate">{item.pr?.branch || 'Branch'}</span>
+                        </Badge>
                       )}
-
                       {ci === 'passed' && (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/20">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> Upstream Tests Passed
-                        </span>
+                        <Badge tone="good" icon={<CheckCircle2 className="w-3 h-3" />}>Upstream tests passed</Badge>
                       )}
-                      {ci === 'failed' && (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-400/20">
-                          <XCircle className="w-3.5 h-3.5" /> Upstream Tests Failed
-                        </span>
-                      )}
-                      {ci === 'pending' && (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300">
-                          <Clock className="w-3.5 h-3.5" /> CI Pending
-                        </span>
-                      )}
-
+                      {ci === 'failed' && <Badge tone="bad" icon={<XCircle className="w-3 h-3" />}>Upstream tests failed</Badge>}
+                      {ci === 'pending' && <Badge tone="warn" icon={<Clock className="w-3 h-3" />}>CI pending</Badge>}
                       {item.verified ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-teal-500/15 text-teal-300 border border-teal-400/20">
-                          ✓ Verified
-                        </span>
+                        <Badge tone="good" icon={<CheckCircle2 className="w-3 h-3" />}>Verified</Badge>
                       ) : (
-                        <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-rose-500/15 text-rose-300">
-                          {item.failed} failed
-                        </span>
+                        <Badge tone="bad">{item.failed} failed</Badge>
                       )}
                     </div>
 
                     <Link
                       to={`/runs/${encodeURIComponent(item.run_id)}`}
-                      className="block font-bold text-base text-white hover:text-sky-300 transition truncate"
+                      className="block font-semibold text-[15px] leading-snug text-fg hover:text-accent-text transition-colors line-clamp-2"
                     >
                       {item.pr?.pr_title || item.name}
                     </Link>
 
-                    {item.description && (
-                      <p className="text-xs text-slate-300 line-clamp-2 max-w-2xl">{item.description}</p>
+                    {item.description && item.description !== (item.pr?.pr_title || item.name) && (
+                      <p className="text-[13px] text-muted line-clamp-2 max-w-2xl">{item.description}</p>
                     )}
 
-                    <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <div className="text-xs text-faint flex flex-wrap items-center gap-x-2 gap-y-1">
                       <span>
                         <Link
                           to={`/benchmarks/${encodeURIComponent(item.benchmark_id)}`}
-                          className="text-slate-300 hover:text-sky-300 transition"
+                          className="text-fg-2 hover:text-accent-text transition-colors"
                           title="View benchmark overview & queries"
                         >
                           {item.benchmark}
                         </Link>{' '}
                         SF{item.scale_factor} ({item.layout})
                       </span>
-                      {item.profile && (
-                        <>
-                          <span>·</span>
-                          <span>{item.profile}</span>
-                        </>
-                      )}
-                      {item.pr?.pr_author && (
-                        <>
-                          <span>·</span>
-                          <span>by @{item.pr.pr_author}</span>
-                        </>
-                      )}
-                      {item.started_at && (
-                        <>
-                          <span>·</span>
-                          <span>{item.started_at.slice(0, 10)}</span>
-                        </>
-                      )}
+                      {item.profile && <span>· {item.profile}</span>}
+                      {item.pr?.pr_author && <span>· by @{item.pr.pr_author}</span>}
+                      {item.started_at && <span>· {item.started_at.slice(0, 10)}</span>}
                     </div>
                   </div>
 
-                  {/* Metrics + Actions */}
-                  <div className="flex flex-wrap items-center gap-4 shrink-0">
-                    <div className="grid grid-cols-3 gap-3 text-right">
-                      <div>
-                        <div
-                          className={`text-base font-extrabold ${
-                            wall.tone === 'good' ? 'text-teal-300' : wall.tone === 'bad' ? 'text-rose-400' : 'text-slate-300'
-                          }`}
-                        >
-                          {wall.text}
+                  {/* Metrics + actions */}
+                  <div className="space-y-3">
+                    <dl className="space-y-1.5" aria-label="Change vs merge base">
+                      {metrics.map((m) => (
+                        <div key={m.label} className="grid grid-cols-[36px_1fr_72px] items-center gap-3">
+                          <dt className="text-[11px] text-faint">{m.label}</dt>
+                          <DeltaBar ratio={m.ratio} range={60} />
+                          <dd className="text-right">
+                            <Delta ratio={m.ratio} size="sm" arrow={false} />
+                          </dd>
                         </div>
-                        <div className="text-[10px] uppercase tracking-wider text-slate-500">Wall</div>
-                      </div>
-                      <div>
-                        <div
-                          className={`text-base font-bold ${
-                            cpu.tone === 'good' ? 'text-teal-300' : cpu.tone === 'bad' ? 'text-rose-400' : 'text-slate-300'
-                          }`}
-                        >
-                          {cpu.text}
-                        </div>
-                        <div className="text-[10px] uppercase tracking-wider text-slate-500">CPU</div>
-                      </div>
-                      <div>
-                        <div
-                          className={`text-base font-bold ${
-                            io.tone === 'good' ? 'text-teal-300' : io.tone === 'bad' ? 'text-rose-400' : 'text-slate-300'
-                          }`}
-                        >
-                          {io.text}
-                        </div>
-                        <div className="text-[10px] uppercase tracking-wider text-slate-500">I/O</div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2">
+                      ))}
+                    </dl>
+                    <div className="flex items-center justify-end gap-1.5">
                       <Link
                         to={`/compare?a=${encodeURIComponent(item.run_id)}&b=${encodeURIComponent(item.run_id)}${
                           item.configs[0] ? `&ca=${encodeURIComponent(item.configs[0].id)}` : ''
                         }${item.configs[1] ? `&cb=${encodeURIComponent(item.configs[1].id)}` : ''}`}
-                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 text-slate-200 hover:bg-slate-700 transition"
+                        className={buttonClass('secondary', 'sm')}
                       >
-                        Side-by-Side
+                        Side by side
                       </Link>
-                      <Link
-                        to={`/runs/${encodeURIComponent(item.run_id)}`}
-                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500/20 text-sky-200 border border-sky-400/25 hover:bg-sky-500/30 transition"
-                      >
-                        Report →
+                      <Link to={`/runs/${encodeURIComponent(item.run_id)}`} className={buttonClass('secondary', 'sm')}>
+                        Report <ArrowRight className="w-3.5 h-3.5" />
                       </Link>
                     </div>
                   </div>
                 </div>
                 {others.length > 0 && (
-                  <div className="mt-3 pt-3 border-t border-slate-800/80 flex flex-wrap items-center gap-2 text-xs">
-                    <span className="text-slate-500 text-[11px]">Also benchmarked on:</span>
-                    {others.map((o) => {
-                      const od = fmtDelta(o.geomean);
-                      return (
-                        <Link
-                          key={o.run_id}
-                          to={`/runs/${encodeURIComponent(o.run_id)}`}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/80 border border-slate-800 hover:border-sky-500/40 text-slate-300 transition"
-                        >
-                          <span>
-                            {o.benchmark} SF{o.scale_factor}
-                          </span>
-                          <span
-                            className={`font-mono font-bold ${
-                              od.tone === 'good' ? 'text-teal-300' : od.tone === 'bad' ? 'text-rose-400' : 'text-slate-400'
-                            }`}
-                          >
-                            {od.text}
-                          </span>
-                        </Link>
-                      );
-                    })}
+                  <div className="mt-4 pt-3 border-t border-line flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="text-faint text-[11px] mr-1">Also benchmarked on</span>
+                    {others.map((o) => (
+                      <Link
+                        key={o.run_id}
+                        to={`/runs/${encodeURIComponent(o.run_id)}`}
+                        className="inline-flex items-center gap-2 h-6 px-2 rounded-md bg-raised/60 ring-1 ring-inset ring-line hover:ring-line-strong text-fg-2 transition-colors"
+                      >
+                        <span>
+                          {o.benchmark} SF{o.scale_factor}
+                        </span>
+                        <Delta ratio={o.geomean} size="xs" arrow={false} />
+                      </Link>
+                    ))}
                   </div>
                 )}
-              </div>
+              </li>
             );
           })}
-        </div>
+        </ul>
       )}
     </div>
   );

@@ -44,18 +44,18 @@ export function TagBreakdown({
   if (!items.length) return null;
 
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <div className="text-xs font-bold text-white flex items-center gap-1.5">
-          <Tag className="w-3.5 h-3.5 text-sky-400" />
-          Impact by SQL Tag
-          <span className="font-normal text-slate-500">(geomean; click to filter)</span>
-        </div>
+    <section className="ld-card p-4 space-y-3" aria-label="Impact by SQL tag">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-fg flex items-center gap-1.5">
+          <Tag className="w-3.5 h-3.5 text-accent-text" aria-hidden />
+          Impact by SQL tag
+          <span className="text-xs font-normal text-muted">Geomean, click to filter</span>
+        </h3>
         {selected !== 'all' && (
           <button
             type="button"
             onClick={() => onSelect('all')}
-            className="text-[11px] text-sky-400 hover:underline"
+            className="text-xs font-medium text-accent-text hover:underline"
           >
             Clear tag filter
           </button>
@@ -68,21 +68,22 @@ export function TagBreakdown({
             <button
               key={it.tag}
               type="button"
+              aria-pressed={active}
               onClick={() => onSelect(active ? 'all' : it.tag)}
               title={descriptions?.[it.tag] || it.tag}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition ${
+              className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg text-xs font-medium border transition-colors duration-150 ${
                 active
-                  ? 'bg-sky-500/20 border-sky-400/50 text-white'
-                  : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-600'
+                  ? 'bg-accent/10 border-accent/40 text-fg'
+                  : 'bg-surface border-line text-fg-2 hover:border-line-strong hover:text-fg'
               }`}
             >
               <span>{it.tag}</span>
-              <span className="text-[10px] text-slate-500">({it.count})</span>
-              <span className={`font-mono font-bold ${toneClass(it.gm)}`}>{fmtChange(it.gm)}</span>
+              <span className="text-[11px] font-normal text-faint tabular-nums">{it.count}</span>
+              <span className={`font-semibold tabular-nums ${toneClass(it.gm)}`}>{fmtChange(it.gm)}</span>
             </button>
           );
         })}
       </div>
-    </div>
+    </section>
   );
 }

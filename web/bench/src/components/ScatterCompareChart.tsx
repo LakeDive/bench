@@ -11,6 +11,7 @@ import {
 } from 'recharts';
 import { fmtChange, fmtMetricValue, fmtTimes, MetricKey, toneClass } from '../metrics';
 import { ChangePoint } from './ChangeChart';
+import { useChartTheme } from '../ui/chartTheme';
 
 /**
  * Log-log scatter plot of A (x-axis) vs B (y-axis) with a y = x diagonal.
@@ -31,10 +32,11 @@ export function ScatterCompareChart({
   onSelect?: (query: string) => void;
   height?: number;
 }) {
+  const chart = useChartTheme();
   const valid = points.filter((p): p is ChangePoint & { a: number; b: number } => p.a != null && p.b != null && p.a > 0 && p.b > 0);
   if (!valid.length) {
     return (
-      <div className="flex items-center justify-center text-xs text-slate-500" style={{ height }}>
+      <div className="flex items-center justify-center px-4 text-center text-xs text-muted" style={{ height }}>
         No positive values on both sides for this metric.
       </div>
     );
@@ -50,25 +52,29 @@ export function ScatterCompareChart({
     <div style={{ height }} className="w-full">
       <ResponsiveContainer width="100%" height="100%">
         <ScatterChart margin={{ top: 10, right: 16, left: 8, bottom: 16 }}>
-          <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+          <CartesianGrid stroke={chart.grid} vertical={false} />
           <XAxis
             type="number"
             dataKey="a"
             scale="log"
             domain={[minV, maxV]}
-            stroke="#64748b"
-            fontSize={11}
+            stroke={chart.grid}
+            tick={chart.tick}
+            tickLine={false}
+            axisLine={{ stroke: chart.grid }}
             tickFormatter={(v) => fmt(Number(v))}
             name={labelA}
-            label={{ value: labelA, position: 'insideBottom', offset: -10, fill: '#94a3b8', fontSize: 11 }}
+            label={{ value: labelA, position: 'insideBottom', offset: -10, fill: chart.muted, fontSize: 11 }}
           />
           <YAxis
             type="number"
             dataKey="b"
             scale="log"
             domain={[minV, maxV]}
-            stroke="#64748b"
-            fontSize={11}
+            stroke={chart.grid}
+            tick={chart.tick}
+            tickLine={false}
+            axisLine={{ stroke: chart.grid }}
             width={64}
             tickFormatter={(v) => fmt(Number(v))}
             name={labelB}
@@ -78,24 +84,26 @@ export function ScatterCompareChart({
               { x: minV, y: minV },
               { x: maxV, y: maxV },
             ]}
-            stroke="#475569"
+            stroke={chart.ref}
             strokeDasharray="4 4"
           />
           <Tooltip
-            cursor={{ strokeDasharray: '3 3', stroke: '#475569' }}
+            cursor={{ strokeDasharray: '3 3', stroke: chart.ref }}
             content={({ active, payload }) => {
               if (!active || !payload?.length) return null;
               const d = payload[0].payload as ChangePoint & { a: number; b: number };
               return (
-                <div className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs shadow-xl">
-                  <div className="font-mono font-bold text-white mb-1">{d.query}</div>
-                  <div className="text-slate-400">
-                    {labelA}: <span className="font-mono text-slate-200">{fmt(d.a)}</span>
+                <div style={{ ...chart.tooltip, padding: '8px 12px', maxWidth: 280 }}>
+                  <div className="font-mono font-semibold mb-1" style={chart.tooltipItem}>
+                    {d.query}
                   </div>
-                  <div className="text-slate-400">
-                    {labelB}: <span className="font-mono text-slate-200">{fmt(d.b)}</span>
+                  <div style={{ ...chart.tooltipLabel, marginBottom: 0 }}>
+                    {labelA}: <span className="tabular-nums" style={chart.tooltipItem}>{fmt(d.a)}</span>
                   </div>
-                  <div className={`mt-1 font-semibold ${toneClass(d.ratio, d.ci?.significant)}`}>
+                  <div style={{ ...chart.tooltipLabel, marginBottom: 0 }}>
+                    {labelB}: <span className="tabular-nums" style={chart.tooltipItem}>{fmt(d.b)}</span>
+                  </div>
+                  <div className={`mt-1 font-semibold tabular-nums ${toneClass(d.ratio, d.ci?.significant)}`}>
                     {fmtChange(d.ratio)} · {fmtTimes(d.ratio, metric)}
                   </div>
                 </div>
@@ -116,10 +124,10 @@ export function ScatterCompareChart({
                 key={d.query}
                 fill={
                   d.ratio == null || Math.abs(d.ratio - 1) < 0.05
-                    ? '#94a3b8'
+                    ? chart.axis
                     : d.ratio < 1
-                      ? '#2dd4bf'
-                      : '#fb7185'
+                      ? chart.good
+                      : chart.bad
                 }
                 fillOpacity={d.ci?.significant === false ? 0.45 : 0.85}
               />

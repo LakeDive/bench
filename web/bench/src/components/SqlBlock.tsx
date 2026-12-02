@@ -24,13 +24,13 @@ function highlightSql(sql: string): ReactNode[] {
     if (idx > last) parts.push(sql.slice(last, idx));
     const tok = m[0];
     if (tok.startsWith('--') || tok.startsWith('/*')) {
-      parts.push(<span key={i++} className="text-slate-500 italic">{tok}</span>);
+      parts.push(<span key={i++} className="text-faint italic">{tok}</span>);
     } else if (tok.startsWith("'")) {
-      parts.push(<span key={i++} className="text-amber-300">{tok}</span>);
+      parts.push(<span key={i++} className="text-warn">{tok}</span>);
     } else if (/^\d/.test(tok)) {
-      parts.push(<span key={i++} className="text-teal-300">{tok}</span>);
+      parts.push(<span key={i++} className="text-good">{tok}</span>);
     } else if (SQL_KEYWORDS.has(tok.toUpperCase())) {
-      parts.push(<span key={i++} className="text-sky-400 font-semibold">{tok}</span>);
+      parts.push(<span key={i++} className="text-accent-text font-medium">{tok}</span>);
     } else {
       parts.push(tok);
     }
@@ -44,7 +44,7 @@ export function SqlBlock({ sql, maxHeight = 'max-h-80' }: { sql: string; maxHeig
   const [copied, setCopied] = useState(false);
 
   return (
-    <div className="relative">
+    <div className="group relative min-w-0">
       <button
         type="button"
         onClick={async (e) => {
@@ -54,14 +54,22 @@ export function SqlBlock({ sql, maxHeight = 'max-h-80' }: { sql: string; maxHeig
             setTimeout(() => setCopied(false), 1800);
           }
         }}
-        className="absolute top-2 right-2 inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-slate-900/90 border border-slate-700 text-slate-300 hover:text-white hover:border-sky-500/50"
-        title="Copy SQL"
+        aria-label={copied ? 'SQL copied' : 'Copy SQL'}
+        title={copied ? 'Copied' : 'Copy SQL'}
+        className={`absolute top-2 right-2 z-10 inline-flex items-center justify-center gap-1 h-7 rounded-md border border-line bg-surface text-muted hover:text-fg hover:border-line-strong hover:bg-raised transition-colors duration-150 ${
+          copied ? 'px-2 text-[11px] font-medium text-good hover:text-good' : 'w-7'
+        }`}
       >
-        {copied ? <Check className="w-3 h-3 text-teal-300" /> : <Copy className="w-3 h-3" />}
-        {copied ? 'Copied' : 'Copy'}
+        {copied ? <Check className="w-3.5 h-3.5" aria-hidden /> : <Copy className="w-3.5 h-3.5" aria-hidden />}
+        {copied && <span>Copied</span>}
       </button>
-      <pre className={`p-3 pr-20 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 overflow-auto ${maxHeight} whitespace-pre text-xs font-mono`}>
-        {highlightSql(sql)}
+      <span className="sr-only" aria-live="polite">
+        {copied ? 'SQL copied to clipboard' : ''}
+      </span>
+      <pre
+        className={`p-3.5 pr-12 rounded-lg bg-surface-2 border border-line text-fg-2 overflow-auto ${maxHeight} whitespace-pre font-mono text-[12.5px] leading-relaxed`}
+      >
+        <code>{highlightSql(sql)}</code>
       </pre>
     </div>
   );

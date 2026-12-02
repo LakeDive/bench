@@ -1,13 +1,148 @@
+import { ReactNode, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { BookOpen, Cloud, ShieldCheck, Terminal, GitBranch, Layers, ArrowRight, Bot } from 'lucide-react';
-import { usePageTitle } from '../export';
+import {
+  ArrowRight,
+  BookOpen,
+  Bot,
+  Check,
+  Cloud,
+  Copy,
+  Database,
+  GitBranch,
+  Layers,
+  Lock,
+  ShieldCheck,
+  Terminal,
+} from 'lucide-react';
+import { copyText, usePageTitle } from '../export';
+import { PageHeader, SegmentedControl } from '../ui/controls';
+import { Arrow } from '../ui/Arrow';
+
+type DocsTab = 'hosted' | 'mcp' | 'onprem';
+
+/* ------------------------------------------------------------------ local building blocks */
+
+const inlineCode = 'font-mono text-[0.92em] px-1 py-px rounded bg-raised text-fg';
+
+function C({ children }: { children: ReactNode }) {
+  return <code className={inlineCode}>{children}</code>;
+}
+
+function CodeBlock({ code, label }: { code: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="relative min-w-0">
+      <button
+        type="button"
+        onClick={async () => {
+          if (await copyText(code)) {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1800);
+          }
+        }}
+        aria-label={copied ? 'Copied' : `Copy ${label ?? 'code'}`}
+        title={copied ? 'Copied' : 'Copy'}
+        className={`absolute top-2 right-2 z-10 inline-flex items-center justify-center gap-1 h-7 rounded-md border border-line bg-surface text-muted hover:text-fg hover:border-line-strong hover:bg-raised transition-colors duration-150 ${
+          copied ? 'px-2 text-[11px] font-medium text-good hover:text-good' : 'w-7'
+        }`}
+      >
+        {copied ? <Check className="w-3.5 h-3.5" aria-hidden /> : <Copy className="w-3.5 h-3.5" aria-hidden />}
+        {copied && <span>Copied</span>}
+      </button>
+      <pre className="p-3.5 pr-12 rounded-lg bg-surface-2 border border-line font-mono text-[12.5px] leading-relaxed text-fg-2 overflow-x-auto whitespace-pre">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+function Card({ title, icon, description, children, className = '' }: {
+  title: ReactNode;
+  icon?: ReactNode;
+  description?: ReactNode;
+  children?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <section className={`ld-card p-4 sm:p-5 space-y-3 min-w-0 ${className}`}>
+      <div className="space-y-1">
+        <h2 className="text-[15px] font-semibold text-fg flex items-center gap-2">
+          {icon && <span className="text-muted [&>svg]:w-4 [&>svg]:h-4 shrink-0">{icon}</span>}
+          {title}
+        </h2>
+        {description && <p className="text-[13px] text-muted leading-relaxed">{description}</p>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+/** Vertical stepper for a real ordered procedure. */
+function Steps({ steps }: { steps: Array<{ title: ReactNode; body: ReactNode }> }) {
+  return (
+    <ol className="relative">
+      {steps.map((s, i) => {
+        const last = i === steps.length - 1;
+        return (
+          <li key={i} className="relative flex gap-3.5 min-w-0">
+            <div className="flex flex-col items-center shrink-0">
+              <span
+                className="grid place-items-center w-6 h-6 rounded-full bg-raised text-fg text-xs font-semibold tabular-nums ring-1 ring-inset ring-line-strong"
+                aria-hidden
+              >
+                {i + 1}
+              </span>
+              {!last && <span className="w-px flex-1 bg-line-strong my-1" aria-hidden />}
+            </div>
+            <div className={`min-w-0 flex-1 pt-0.5 ${last ? '' : 'pb-6'}`}>
+              <h3 className="text-sm font-semibold text-fg">
+                <span className="sr-only">Step {i + 1}: </span>
+                {s.title}
+              </h3>
+              <div className="mt-1 text-[13px] text-muted leading-relaxed space-y-3">{s.body}</div>
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function ToolList({ title, icon, tools, note }: {
+  title: string;
+  icon: ReactNode;
+  tools: Array<[string, string]>;
+  note?: ReactNode;
+}) {
+  return (
+    <div className="min-w-0">
+      <div className="flex items-center gap-2 mb-2">
+        <span className="text-muted [&>svg]:w-3.5 [&>svg]:h-3.5">{icon}</span>
+        <h3 className="text-[13px] font-semibold text-fg">{title}</h3>
+        {note}
+      </div>
+      <dl className="rounded-lg border border-line divide-y divide-line overflow-hidden">
+        {tools.map(([tool, desc]) => (
+          <div key={tool} className="grid grid-cols-1 sm:grid-cols-[minmax(0,15rem)_1fr] gap-x-4 gap-y-0.5 px-3 py-2.5 bg-surface-2">
+            <dt className="font-mono text-[12px] text-fg break-all">{tool}</dt>
+            <dd className="text-[13px] text-muted" style={{ fontVariantNumeric: 'normal' }}>
+              {desc}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ page */
 
 export function DocsPage() {
   usePageTitle('Docs');
   const [params, setParams] = useSearchParams();
   const rawTab = params.get('tab');
-  const tab: 'hosted' | 'mcp' | 'onprem' = rawTab === 'mcp' || rawTab === 'onprem' ? rawTab : 'hosted';
-  const setTab = (nextTab: 'hosted' | 'mcp' | 'onprem') => {
+  const tab: DocsTab = rawTab === 'mcp' || rawTab === 'onprem' ? rawTab : 'hosted';
+  const setTab = (nextTab: DocsTab) => {
     const next = new URLSearchParams(params);
     if (nextTab === 'hosted') next.delete('tab');
     else next.set('tab', nextTab);
@@ -15,346 +150,366 @@ export function DocsPage() {
   };
 
   return (
-    <div className="space-y-8 max-w-5xl">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-extrabold text-white flex items-center gap-2.5">
-            <BookOpen className="w-6 h-6 text-sky-400" />
-            Documentation
-          </h1>
-          <p className="text-sm text-slate-400 mt-1">
-            Everything you need to benchmark on <code className="text-sky-300">bench.lakedive.org</code>, connect AI
-            agents via MCP, or deploy LakeDive Bench inside an on-prem / air-gapped network.
-          </p>
-        </div>
+    <div className="space-y-6 max-w-5xl">
+      <PageHeader
+        icon={<BookOpen />}
+        title="Documentation"
+        description={
+          <>
+            Everything you need to benchmark on <C>bench.lakedive.org</C>, connect AI agents via MCP, or deploy
+            LakeDive Bench inside an on-prem or air-gapped network.
+          </>
+        }
+      />
 
-        <div className="inline-flex flex-wrap rounded-xl bg-slate-900 border border-slate-800 p-1 shrink-0 gap-1">
-          <button
-            onClick={() => setTab('hosted')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition ${
-              tab === 'hosted' ? 'bg-sky-500 text-slate-950' : 'text-slate-300 hover:text-white'
-            }`}
-          >
-            <Cloud className="w-3.5 h-3.5" /> Hosted
-          </button>
-          <button
-            onClick={() => setTab('mcp')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition ${
-              tab === 'mcp' ? 'bg-violet-400 text-slate-950' : 'text-slate-300 hover:text-white'
-            }`}
-          >
-            <Bot className="w-3.5 h-3.5" /> AI Agents (MCP)
-          </button>
-          <button
-            onClick={() => setTab('onprem')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition ${
-              tab === 'onprem' ? 'bg-teal-400 text-slate-950' : 'text-slate-300 hover:text-white'
-            }`}
-          >
-            <ShieldCheck className="w-3.5 h-3.5" /> On-Prem &amp; Air-Gapped
-          </button>
-        </div>
+      <div className="ld-scroll-x -mx-4 px-4 sm:mx-0 sm:px-0">
+        <SegmentedControl<DocsTab>
+          ariaLabel="Documentation section"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: 'hosted', label: 'Hosted', icon: <Cloud className="w-3.5 h-3.5" /> },
+            { value: 'mcp', label: 'AI agents (MCP)', icon: <Bot className="w-3.5 h-3.5" /> },
+            { value: 'onprem', label: 'On-prem and air-gapped', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
+          ]}
+        />
       </div>
 
       {tab === 'hosted' ? (
-        <div className="space-y-6">
-          {/* Hosted flow */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
-            <h2 className="text-base font-bold text-white">How Hosted Benchmarking Works</h2>
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
-              {[
-                { step: '1. Open Request', desc: 'Fill the GitHub Issue form (or use our GitHub-SSO MCP tool at bench.lakedive.org/mcp).' },
-                { step: '2. Bot Validates', desc: 'Checks targets, benchmark, SF, profile, and posts exact run plan to the issue.' },
-                { step: '3. Maintainer Approves', desc: 'Adding `benchmark: approved` runs the benchmark and posts results back to the issue.' },
-                { step: '4. Opt-In Publish', desc: 'Only runs with `benchmark: publish` (added by maintainers) appear on bench.lakedive.org.' },
-              ].map((s) => (
-                <div key={s.step} className="rounded-xl bg-slate-950/80 border border-slate-800 p-3.5">
-                  <div className="font-bold text-sky-300 mb-1">{s.step}</div>
-                  <div className="text-slate-400 leading-relaxed">{s.desc}</div>
-                </div>
-              ))}
-            </div>
-          </section>
+        <div className="space-y-4">
+          <Card title="How hosted benchmarking works">
+            <Steps
+              steps={[
+                {
+                  title: 'Open request',
+                  body: <p>Fill the GitHub Issue form (or use our GitHub-SSO MCP tool at <C>bench.lakedive.org/mcp</C>).</p>,
+                },
+                {
+                  title: 'Bot validates',
+                  body: <p>Checks targets, benchmark, SF, profile, and posts the exact run plan to the issue.</p>,
+                },
+                {
+                  title: 'Maintainer approves',
+                  body: (
+                    <p>
+                      Adding <C>benchmark: approved</C> runs the benchmark and posts results back to the issue.
+                    </p>
+                  ),
+                },
+                {
+                  title: 'Opt-in publish',
+                  body: (
+                    <p>
+                      Only runs with <C>benchmark: publish</C> (added by maintainers) appear on bench.lakedive.org.
+                    </p>
+                  ),
+                },
+              ]}
+            />
+          </Card>
 
-          {/* Options reference */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white">Benchmark Options Reference</h2>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="text-slate-400 border-b border-slate-800">
+          <Card title="Benchmark options reference">
+            <div className="overflow-x-auto -mx-4 sm:-mx-5 px-4 sm:px-5">
+              <table className="w-full min-w-[640px] text-left text-[13px]">
+                <thead className="text-xs text-muted border-b border-line">
                   <tr>
-                    <th className="py-2 pr-4">Option</th>
-                    <th className="py-2 pr-4">Accepted Values</th>
-                    <th className="py-2">Guidance</th>
+                    <th scope="col" className="h-9 pr-4 font-medium">Option</th>
+                    <th scope="col" className="h-9 pr-4 font-medium">Accepted values</th>
+                    <th scope="col" className="h-9 font-medium">Guidance</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/70 text-slate-300">
-                  <tr>
-                    <td className="py-2.5 pr-4 font-semibold text-white">Targets</td>
-                    <td className="py-2.5 pr-4 font-mono text-sky-300">484, latest, pr:N, pr-base:N, github:owner/repo@ref, image:host/repo:tag</td>
-                    <td className="py-2.5 text-slate-400">Compare PRs against <code>pr-base:N</code>. Custom registry images work with zero build time.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 pr-4 font-semibold text-white">Benchmarks</td>
-                    <td className="py-2.5 pr-4 font-mono text-sky-300">tpch, tpcds, clickbench, hierarchy, logistics</td>
-                    <td className="py-2.5 text-slate-400">Standard analytical suites plus recursive planning (<code>hierarchy</code>) and OPA auth (<code>logistics</code>).</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 pr-4 font-semibold text-white">Profiles</td>
-                    <td className="py-2.5 pr-4 font-mono text-sky-300">gh-standard, gh-distributed, colab-highmem</td>
-                    <td className="py-2.5 text-slate-400">Use <code>colab-highmem</code> (50 GB RAM) for SF10 and memory-intensive suites.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 pr-4 font-semibold text-white">Repetitions</td>
-                    <td className="py-2.5 pr-4 font-mono text-sky-300">quick, standard, thorough</td>
-                    <td className="py-2.5 text-slate-400"><code>quick</code> (1w/3r) for fast iteration; <code>standard</code> / <code>thorough</code> for publication.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 pr-4 font-semibold text-white">Queries / Filter</td>
-                    <td className="py-2.5 pr-4 font-mono text-sky-300">all, quick, tag:window, q01,q06, -m &apos;avg\s*\(&apos;</td>
-                    <td className="py-2.5 text-slate-400">Target only the queries exercising your change.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 pr-4 font-semibold text-white">Publishing</td>
-                    <td className="py-2.5 pr-4 font-mono text-sky-300">Maintainer label: benchmark: publish</td>
-                    <td className="py-2.5 text-slate-400">Opt-in only. Remove any published run anytime via Actions → <code>unpublish</code>.</td>
-                  </tr>
+                <tbody className="divide-y divide-line align-top">
+                  {(
+                    [
+                      [
+                        'Targets',
+                        '484, latest, pr:N, pr-base:N, github:owner/repo@ref, image:host/repo:tag',
+                        <>Compare PRs against <C>pr-base:N</C>. Custom registry images work with zero build time.</>,
+                      ],
+                      [
+                        'Benchmarks',
+                        'tpch, tpcds, clickbench, hierarchy, logistics',
+                        <>Standard analytical suites plus recursive planning (<C>hierarchy</C>) and OPA auth (<C>logistics</C>).</>,
+                      ],
+                      [
+                        'Profiles',
+                        'gh-standard, gh-distributed, colab-highmem',
+                        <>Use <C>colab-highmem</C> (50 GB RAM) for SF10 and memory-intensive suites.</>,
+                      ],
+                      [
+                        'Repetitions',
+                        'quick, standard, thorough',
+                        <><C>quick</C> (1w/3r) for fast iteration; <C>standard</C> / <C>thorough</C> for publication.</>,
+                      ],
+                      [
+                        'Queries / filter',
+                        "all, quick, tag:window, q01,q06, -m 'avg\\s*\\('",
+                        <>Target only the queries exercising your change.</>,
+                      ],
+                      [
+                        'Publishing',
+                        'Maintainer label: benchmark: publish',
+                        <span className="inline-flex flex-wrap items-center gap-1">
+                          Opt-in only. Remove any published run anytime via Actions <Arrow /> <C>unpublish</C>.
+                        </span>,
+                      ],
+                    ] as Array<[string, string, ReactNode]>
+                  ).map(([opt, values, guide]) => (
+                    <tr key={opt}>
+                      <td className="py-2.5 pr-4 font-medium text-fg whitespace-nowrap">{opt}</td>
+                      <td className="py-2.5 pr-4 font-mono text-[12px] text-fg-2 max-w-[18rem]">{values}</td>
+                      <td className="py-2.5 text-muted">{guide}</td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
-          </section>
+          </Card>
 
-          {/* Local CLI */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white flex items-center gap-2">
-              <Terminal className="w-4 h-4 text-sky-400" /> Run Locally via CLI
-            </h2>
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`git clone https://github.com/LakeDive/bench.git && cd bench
+          <Card title="Run locally via CLI" icon={<Terminal />}>
+            <CodeBlock
+              label="CLI commands"
+              code={`git clone https://github.com/LakeDive/bench.git && cd bench
 uv sync
 uv run ldbench stack up                              # SeaweedFS (S3) + Iceberg REST catalog
 uv run ldbench dataset build -b tpch --sf 1          # generate + load once
-uv run ldbench compare 483 484 -b tpch -q quick -n 3 # compare two releases locally`}</pre>
-          </section>
+uv run ldbench compare 483 484 -b tpch -q quick -n 3 # compare two releases locally`}
+            />
+          </Card>
         </div>
       ) : tab === 'mcp' ? (
-        <div className="space-y-6">
-          <section className="rounded-2xl border border-violet-500/25 bg-slate-900/75 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white flex items-center gap-2">
-              <Bot className="w-4 h-4 text-violet-300" /> LakeDive MCP Server (GitHub &amp; GitLab SSO)
-            </h2>
-            <p className="text-xs text-slate-300 leading-relaxed">
-              Connect your AI coding agent to <code className="text-violet-300">https://bench.lakedive.org/mcp</code> (or
-              your own on-prem MCP container for GitLab). It uses standard <b>OAuth 2.0 + PKCE</b> so you sign in with
-              your own GitHub/GitLab account — your agent can explore every benchmark &amp; query SQL, diagnose query plans
-              and profiling data, inspect <b>your own unpublished runs</b> (strictly scoped to your account), and open new
-              benchmark issues under your real identity.
-            </p>
-            <div className="space-y-3 pt-1 text-xs">
-              <div>
-                <div className="text-[11px] font-bold uppercase tracking-wider text-sky-400 mb-1.5">
-                  1. Benchmarks, Queries &amp; SQL Catalog
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-                  {[
-                    ['list_benchmarks', 'All suites, intros, layouts & 24 SQL tags.'],
-                    ['get_benchmark_details', 'Tables, layouts, subsets, runs & filtered queries.'],
-                    ['get_query_details', 'Explanation, tags, canonical SQL & release history.'],
-                    ['search_queries_catalog', 'Search all 218 queries by tag, text, or SQL.'],
-                  ].map(([tool, desc]) => (
-                    <div key={tool} className="rounded-xl bg-slate-950 border border-slate-800 p-2.5">
-                      <div className="font-mono font-bold text-sky-300">{tool}</div>
-                      <div className="text-slate-400 mt-0.5">{desc}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <div className="text-[11px] font-bold uppercase tracking-wider text-teal-400 mb-1.5">
-                  2. Published Runs, Comparisons &amp; Diagnostics
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-                  {[
-                    ['list_published_runs', 'Filter by benchmark, profile, layout, author, PR, search.'],
-                    ['list_community_prs', 'Ranked Trino PR & branch performance benchmarks.'],
-                    ['get_run_summary', 'Config totals, peak mem, config_diff & executed SQL.'],
-                    ['compare_configs', 'Compare any 2 configs + per-SQL-tag geomean breakdown.'],
-                    ['get_query_plan_diff', 'Fetch & diff Trino EXPLAIN plans for any query.'],
-                    ['get_run_profiling', 'Flame graph URLs, top Trino operators & JMX deltas.'],
-                    ['explore_query_changes', 'Find largest speedups, regressions & plan diffs.'],
-                  ].map(([tool, desc]) => (
-                    <div key={tool} className="rounded-xl bg-slate-950 border border-slate-800 p-2.5">
-                      <div className="font-mono font-bold text-teal-300">{tool}</div>
-                      <div className="text-slate-400 mt-0.5">{desc}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <div className="text-[11px] font-bold uppercase tracking-wider text-violet-400 mb-1.5">
-                  3. Your Unpublished Runs &amp; Submissions (GitHub/GitLab SSO)
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  {[
-                    ['list_my_benchmark_requests', 'List your own pending & unpublished runs only.'],
-                    ['get_my_benchmark_request', 'Read your own unpublished summary.md & bot feedback.'],
-                    ['open_benchmark_issue', 'Open a validated benchmark request under your account.'],
-                  ].map(([tool, desc]) => (
-                    <div key={tool} className="rounded-xl bg-slate-950 border border-violet-500/20 p-2.5">
-                      <div className="font-mono font-bold text-violet-300">{tool}</div>
-                      <div className="text-slate-400 mt-0.5">{desc}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
+        <div className="space-y-4">
+          <Card
+            title="LakeDive MCP server (GitHub and GitLab SSO)"
+            icon={<Bot />}
+            description={
+              <>
+                Connect your AI coding agent to <C>https://bench.lakedive.org/mcp</C> (or your own on-prem MCP
+                container for GitLab). It uses standard <strong className="font-medium text-fg">OAuth 2.0 + PKCE</strong>{' '}
+                so you sign in with your own GitHub/GitLab account. Your agent can explore every benchmark and query SQL,
+                diagnose query plans and profiling data, inspect{' '}
+                <strong className="font-medium text-fg">your own unpublished runs</strong> (strictly scoped to your
+                account), and open new benchmark issues under your real identity.
+              </>
+            }
+          >
+            <div className="space-y-5 pt-1">
+              <ToolList
+                title="Benchmarks, queries and SQL catalog"
+                icon={<Database />}
+                tools={[
+                  ['list_benchmarks', 'All suites, intros, layouts and 24 SQL tags.'],
+                  ['get_benchmark_details', 'Tables, layouts, subsets, runs and filtered queries.'],
+                  ['get_query_details', 'Explanation, tags, canonical SQL and release history.'],
+                  ['search_queries_catalog', 'Search all 218 queries by tag, text, or SQL.'],
+                ]}
+              />
+              <ToolList
+                title="Published runs, comparisons and diagnostics"
+                icon={<Layers />}
+                tools={[
+                  ['list_published_runs', 'Filter by benchmark, profile, layout, author, PR, search.'],
+                  ['list_community_prs', 'Ranked Trino PR and branch performance benchmarks.'],
+                  ['get_run_summary', 'Config totals, peak mem, config_diff and executed SQL.'],
+                  ['compare_configs', 'Compare any 2 configs plus a per-SQL-tag geomean breakdown.'],
+                  ['get_query_plan_diff', 'Fetch and diff Trino EXPLAIN plans for any query.'],
+                  ['get_run_profiling', 'Flame graph URLs, top Trino operators and JMX deltas.'],
+                  ['explore_query_changes', 'Find largest speedups, regressions and plan diffs.'],
+                ]}
+              />
+              <ToolList
+                title="Your unpublished runs and submissions"
+                icon={<Lock />}
+                note={<span className="text-xs text-faint">GitHub/GitLab SSO</span>}
+                tools={[
+                  ['list_my_benchmark_requests', 'List your own pending and unpublished runs only.'],
+                  ['get_my_benchmark_request', 'Read your own unpublished summary.md and bot feedback.'],
+                  ['open_benchmark_issue', 'Open a validated benchmark request under your account.'],
+                ]}
+              />
             </div>
-          </section>
+          </Card>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2.5">
-              <h3 className="text-sm font-bold text-white">Claude Code</h3>
-              <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`claude mcp add --transport http lakedive \\
-  https://bench.lakedive.org/mcp`}</pre>
-            </section>
+            <Card title="Claude Code">
+              <CodeBlock
+                label="Claude Code command"
+                code={`claude mcp add --transport http lakedive \\
+  https://bench.lakedive.org/mcp`}
+              />
+            </Card>
 
-            <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2.5">
-              <h3 className="text-sm font-bold text-white">VS Code / GitHub Copilot (<code className="text-sky-300">.vscode/mcp.json</code>)</h3>
-              <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`{
+            <Card title={<span className="min-w-0">VS Code / GitHub Copilot <C>.vscode/mcp.json</C></span>}>
+              <CodeBlock
+                label="VS Code config"
+                code={`{
   "servers": {
     "lakedive": {
       "type": "http",
       "url": "https://bench.lakedive.org/mcp"
     }
   }
-}`}</pre>
-            </section>
+}`}
+              />
+            </Card>
 
-            <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2.5">
-              <h3 className="text-sm font-bold text-white">Cursor (<code className="text-sky-300">.cursor/mcp.json</code>)</h3>
-              <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`{
+            <Card title={<span className="min-w-0">Cursor <C>.cursor/mcp.json</C></span>}>
+              <CodeBlock
+                label="Cursor config"
+                code={`{
   "mcpServers": {
     "lakedive": {
       "url": "https://bench.lakedive.org/mcp"
     }
   }
-}`}</pre>
-            </section>
+}`}
+              />
+            </Card>
 
-            <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2.5">
-              <h3 className="text-sm font-bold text-white">OpenAI Codex CLI (<code className="text-sky-300">~/.codex/config.toml</code>)</h3>
-              <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`[mcp_servers.lakedive]
-url = "https://bench.lakedive.org/mcp"`}</pre>
-            </section>
+            <Card title={<span className="min-w-0">OpenAI Codex CLI <C>~/.codex/config.toml</C></span>}>
+              <CodeBlock
+                label="Codex config"
+                code={`[mcp_servers.lakedive]
+url = "https://bench.lakedive.org/mcp"`}
+              />
+            </Card>
           </div>
 
-          <section className="rounded-2xl border border-teal-500/25 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white">Running the MCP Server On-Prem with GitLab SSO</h2>
-            <p className="text-xs text-slate-400">
-              The same MCP server runs inside your private network on Node 22 / Docker (`mcp/Dockerfile`) with{' '}
-              <code>PROVIDER=gitlab</code>, authenticating users against your internal GitLab OAuth Application and
-              opening issues directly in your internal GitLab project.
-            </p>
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`docker build -t registry.internal/lakedive/mcp:latest mcp/
+          <Card
+            title="Running the MCP server on-prem with GitLab SSO"
+            icon={<ShieldCheck />}
+            description={
+              <>
+                The same MCP server runs inside your private network on Node 22 / Docker (<C>mcp/Dockerfile</C>) with{' '}
+                <C>PROVIDER=gitlab</C>, authenticating users against your internal GitLab OAuth Application and opening
+                issues directly in your internal GitLab project.
+              </>
+            }
+          >
+            <CodeBlock
+              label="Docker commands"
+              code={`docker build -t registry.internal/lakedive/mcp:latest mcp/
 docker run -p 8787:8787 \\
   -e PROVIDER=gitlab \\
   -e GITLAB_URL=https://gitlab.internal \\
   -e GITLAB_PROJECT=data/lakedive-bench \\
   -e BENCH_SITE_URL=https://bench.internal.company.com \\
   -e OAUTH_CLIENT_ID=... -e OAUTH_CLIENT_SECRET=... -e TOKEN_SECRET=... \\
-  registry.internal/lakedive/mcp:latest`}</pre>
-          </section>
+  registry.internal/lakedive/mcp:latest`}
+            />
+          </Card>
         </div>
       ) : (
-        <div className="space-y-6">
-          {/* Air-gapped architecture diagram */}
-          <section className="rounded-2xl border border-teal-500/25 bg-slate-900/75 p-5 space-y-4">
-            <h2 className="text-base font-bold text-white flex items-center gap-2">
-              <Layers className="w-4 h-4 text-teal-300" /> On-Prem &amp; Air-Gapped Architecture
-            </h2>
-            <p className="text-xs text-slate-400">
-              Runs 100% inside your private network against any existing Trino cluster &amp; writable catalog (Iceberg,
-              Delta, Hive, Hudi). Zero internet access and zero S3 required for TPC-H / TPC-DS.
-            </p>
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-center text-xs">
-              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5">
-                <div className="font-bold text-sky-300">1. Internal Registry</div>
-                <div className="text-slate-400 mt-1"><code>lakedive/runner</code> + <code>lakedive/bench-site</code> + your Trino images</div>
-              </div>
-              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5">
-                <div className="font-bold text-teal-300">2. GitLab / Self-Hosted Runner</div>
-                <div className="text-slate-400 mt-1">Auto-discovers Trino topology &amp; runs 1 query at a time (Basic Auth)</div>
-              </div>
-              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5">
-                <div className="font-bold text-amber-300">3. Internal Git Repo</div>
-                <div className="text-slate-400 mt-1">Stores pure JSON in <code>results</code> branch (GitLab or GitHub)</div>
-              </div>
-              <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5">
-                <div className="font-bold text-purple-300">4. On-Prem Bench UI</div>
-                <div className="text-slate-400 mt-1">Served via <b>GitLab Pages</b> (SSO) or our <b>Helm Chart</b> (~20 MB Nginx)</div>
-              </div>
-            </div>
-          </section>
+        <div className="space-y-4">
+          <Card
+            title="On-prem and air-gapped architecture"
+            icon={<Layers />}
+            description={
+              <>
+                Runs 100% inside your private network against any existing Trino cluster and writable catalog (Iceberg,
+                Delta, Hive, Hudi). Zero internet access and zero S3 required for TPC-H / TPC-DS.
+              </>
+            }
+          >
+            <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px rounded-lg border border-line bg-line overflow-hidden">
+              {(
+                [
+                  ['Internal registry', <><C>lakedive/runner</C> + <C>lakedive/bench-site</C> + your Trino images</>],
+                  ['GitLab / self-hosted runner', <>Auto-discovers Trino topology and runs 1 query at a time (Basic Auth)</>],
+                  ['Internal Git repo', <>Stores pure JSON in the <C>results</C> branch (GitLab or GitHub)</>],
+                  ['On-prem Bench UI', <>Served via GitLab Pages (SSO) or our Helm chart (~20 MB Nginx)</>],
+                ] as Array<[string, ReactNode]>
+              ).map(([title, desc]) => (
+                <div key={title} className="bg-surface-2 p-3.5 min-w-0">
+                  <dt className="text-[13px] font-medium text-fg">{title}</dt>
+                  <dd className="text-[13px] text-muted mt-1 leading-relaxed" style={{ fontVariantNumeric: 'normal' }}>
+                    {desc}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </Card>
 
-          {/* Step 1: Mirror pre-built images */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white">1. Pull (or Mirror) Pre-Built Images — No Build Needed</h2>
-            <p className="text-xs text-slate-400">
-              All LakeDive images are pre-built on GHCR (with Python, <code>lakedive-bench</code> / <code>ldbench</code>, and <code>tpcgen-cli</code>{' '}
-              baked in). For air-gapped networks, just mirror them once to your internal registry:
-            </p>
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`for img in runner bench-site mcp; do
+          <Card title="Set up in three steps" icon={<GitBranch />}>
+            <Steps
+              steps={[
+                {
+                  title: 'Pull (or mirror) pre-built images: no build needed',
+                  body: (
+                    <>
+                      <p>
+                        All LakeDive images are pre-built on GHCR (with Python, <C>lakedive-bench</C> / <C>ldbench</C>,
+                        and <C>tpcgen-cli</C> baked in). For air-gapped networks, just mirror them once to your
+                        internal registry:
+                      </p>
+                      <CodeBlock
+                        label="mirror commands"
+                        code={`for img in runner bench-site mcp; do
   docker pull ghcr.io/lakedive/$img:latest
   docker tag  ghcr.io/lakedive/$img:latest registry.internal/lakedive/$img:latest
   docker push registry.internal/lakedive/$img:latest
-done`}</pre>
-          </section>
-
-          {/* Step 2: Auto-init GitLab or GitHub repo */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white">2. Auto-Init Your Private GitLab or GitHub Repo (1 Command)</h2>
-            <p className="text-xs text-slate-400">
-              Never fork <code>LakeDive/bench</code>. Run <code>init-onprem</code> to scaffold your cluster profile, CI
-              workflow, and issue template automatically for <b>GitLab</b> or <b>GitHub</b>:
-            </p>
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`docker run --rm -v "$PWD":/work -w /work ghcr.io/lakedive/runner:latest init-onprem \\
+done`}
+                      />
+                    </>
+                  ),
+                },
+                {
+                  title: 'Auto-init your private GitLab or GitHub repo (1 command)',
+                  body: (
+                    <>
+                      <p>
+                        Never fork <C>LakeDive/bench</C>. Run <C>init-onprem</C> to scaffold your cluster profile, CI
+                        workflow, and issue template automatically for GitLab or GitHub:
+                      </p>
+                      <CodeBlock
+                        label="init command"
+                        code={`docker run --rm -v "$PWD":/work -w /work ghcr.io/lakedive/runner:latest init-onprem \\
   --provider gitlab \\   # or: --provider github
-  --profile my-trino --host https://trino.internal:8443 --catalog my_iceberg --user bench`}</pre>
-            <p className="text-xs text-slate-300">
-              Push to your internal repo and set CI secrets (<code>TRINO_PASSWORD</code>, <code>GITLAB_TOKEN</code>).
-              Users just open an issue → maintainer adds <code>benchmark: approved</code> → auto-discovers Trino &amp;
-              runs <b>1 query at a time</b>. Upgrading later is a <b>1-line image tag bump</b>.
-            </p>
-          </section>
-
-          {/* Step 3: Deploy UI + MCP via Helm */}
-          <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-            <h2 className="text-base font-bold text-white flex items-center gap-2">
-              <GitBranch className="w-4 h-4 text-teal-300" /> 3. Deploy UI + MCP Together on Kubernetes (1 Helm Command)
-            </h2>
-            <p className="text-xs text-slate-400">
-              One Helm release deploys <b>both</b> the Bench UI (<code>https://bench.internal.company.com</code>) and
-              the GitLab/GitHub-SSO MCP server (<code>https://bench.internal.company.com/mcp</code>) sharing the same
-              Ingress and OpenShift/K8s CA bundle:
-            </p>
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 overflow-x-auto">{`helm upgrade --install lakedive-bench deploy/helm/lakedive-bench \\
+  --profile my-trino --host https://trino.internal:8443 --catalog my_iceberg --user bench`}
+                      />
+                      <p className="text-fg-2">
+                        Push to your internal repo and set CI secrets (<C>TRINO_PASSWORD</C>, <C>GITLAB_TOKEN</C>).
+                        Users just open an issue <Arrow /> maintainer adds <C>benchmark: approved</C> <Arrow />{' '}
+                        auto-discovers Trino and runs 1 query at a time. Upgrading later is a 1-line image tag bump.
+                      </p>
+                    </>
+                  ),
+                },
+                {
+                  title: 'Deploy UI + MCP together on Kubernetes (1 Helm command)',
+                  body: (
+                    <>
+                      <p>
+                        One Helm release deploys both the Bench UI (<C>https://bench.internal.company.com</C>) and the
+                        GitLab/GitHub-SSO MCP server (<C>https://bench.internal.company.com/mcp</C>) sharing the same
+                        Ingress and OpenShift/K8s CA bundle:
+                      </p>
+                      <CodeBlock
+                        label="Helm command"
+                        code={`helm upgrade --install lakedive-bench deploy/helm/lakedive-bench \\
   --namespace lakedive --create-namespace \\
   --set image.repository=registry.internal/lakedive/bench-site \\
   --set ingress.enabled=true --set ingress.hosts[0].host=bench.internal.company.com \\
   --set mcp.enabled=true --set mcp.image.repository=registry.internal/lakedive/mcp \\
-  --set caBundle.openshiftInject=true   # OpenShift auto CA (or caBundle.existingConfigMap=<name> on K8s)`}</pre>
-            <div className="pt-1 text-xs text-slate-400 flex items-center gap-1.5">
+  --set caBundle.openshiftInject=true   # OpenShift auto CA (or caBundle.existingConfigMap=<name> on K8s)`}
+                      />
+                    </>
+                  ),
+                },
+              ]}
+            />
+            <div className="pt-3 border-t border-line text-[13px] text-muted flex flex-wrap items-center gap-1.5">
               Full guide in the repo:
               <a
                 href="https://github.com/LakeDive/bench/blob/main/docs/onprem-airgapped.md"
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 text-sky-400 hover:underline font-medium"
+                className="inline-flex items-center gap-1 text-accent-text hover:underline font-medium break-all"
               >
-                docs/onprem-airgapped.md <ArrowRight className="w-3 h-3" />
+                docs/onprem-airgapped.md <ArrowRight className="w-3.5 h-3.5 shrink-0" />
               </a>
             </div>
-          </section>
+          </Card>
         </div>
       )}
     </div>

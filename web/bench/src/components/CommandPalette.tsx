@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { BarChart3, BookOpen, Columns2, Database, GitPullRequest, History, List, Search, Sparkles } from 'lucide-react';
+import { BarChart3, BookOpen, Columns2, CornerDownLeft, Database, GitPullRequest, History, List, Search, Sparkles } from 'lucide-react';
 import { RunSummary, SiteMeta } from '../types';
 import { useJson } from '../utils';
 
@@ -14,20 +14,29 @@ interface PaletteItem {
 }
 
 const STATIC_PAGES: PaletteItem[] = [
-  { id: 'p-releases', label: 'Releases Overview', sub: 'Official Trino version trends', to: '/', group: 'Pages', icon: BarChart3 },
-  { id: 'p-benchmarks', label: 'Benchmarks & Query Catalog', sub: 'What every benchmark and query examines + SQL', to: '/benchmarks', group: 'Pages', icon: Database },
-  { id: 'p-community', label: 'Community PRs & Branches', sub: 'Ranked upstream PR benchmarks', to: '/community', group: 'Pages', icon: GitPullRequest },
-  { id: 'p-compare', label: 'Compare Configurations', sub: 'Side-by-side run comparison', to: '/compare', group: 'Pages', icon: Columns2 },
-  { id: 'p-runs', label: 'All Published Runs', sub: 'Searchable run archive', to: '/runs', group: 'Pages', icon: List },
-  { id: 'p-explore', label: 'Explore Queries', sub: 'Largest speedups, regressions & plan diffs', to: '/explore', group: 'Pages', icon: Search },
-  { id: 'p-request', label: 'Request a Benchmark', sub: 'Interactive GitHub / CLI / MCP builder', to: '/request', group: 'Pages', icon: Sparkles },
-  { id: 'p-docs', label: 'Documentation', sub: 'Hosted, MCP & On-Prem guides', to: '/docs', group: 'Pages', icon: BookOpen },
+  { id: 'p-releases', label: 'Releases overview', sub: 'Official Trino version trends', to: '/', group: 'Pages', icon: BarChart3 },
+  { id: 'p-benchmarks', label: 'Benchmarks and query catalog', sub: 'What every benchmark and query examines, with SQL', to: '/benchmarks', group: 'Pages', icon: Database },
+  { id: 'p-community', label: 'Community PRs and branches', sub: 'Ranked upstream PR benchmarks', to: '/community', group: 'Pages', icon: GitPullRequest },
+  { id: 'p-compare', label: 'Compare configurations', sub: 'Side-by-side run comparison', to: '/compare', group: 'Pages', icon: Columns2 },
+  { id: 'p-runs', label: 'All published runs', sub: 'Searchable run archive', to: '/runs', group: 'Pages', icon: List },
+  { id: 'p-explore', label: 'Explore queries', sub: 'Largest speedups, regressions and plan diffs', to: '/explore', group: 'Pages', icon: Search },
+  { id: 'p-request', label: 'Request a benchmark', sub: 'Interactive GitHub / CLI / MCP builder', to: '/request', group: 'Pages', icon: Sparkles },
+  { id: 'p-docs', label: 'Documentation', sub: 'Hosted, MCP and on-prem guides', to: '/docs', group: 'Pages', icon: BookOpen },
 ];
 
 export function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void }) {
   const navigate = useNavigate();
   const [term, setTerm] = useState('');
   const [active, setActive] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  // Focus the search input on open and return focus to whatever opened the palette on close.
+  useEffect(() => {
+    if (!open) return;
+    const prev = document.activeElement as HTMLElement | null;
+    inputRef.current?.focus();
+    return () => prev?.focus?.();
+  }, [open]);
 
   // Lazy load runs & meta only once the palette is opened
   const { data: runs } = useJson<RunSummary[]>(open ? '/data/runs.json' : null, []);
@@ -130,6 +139,10 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         e.preventDefault();
         navigate(items[active].to);
         onClose();
+      } else if (e.key === 'Tab') {
+        // Keep focus inside the dialog: the search input is its only tab stop.
+        e.preventDefault();
+        inputRef.current?.focus();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -138,60 +151,104 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
 
   if (!open) return null;
 
+  const activeId = items[active] ? `cp-item-${active}` : undefined;
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Quick search"
-      className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-start justify-center pt-[12vh] px-4"
+      className="fixed inset-0 z-50 bg-canvas/70 backdrop-blur-sm flex items-start justify-center pt-[10vh] sm:pt-[12vh] px-3 sm:px-4 animate-fade-in"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl overflow-hidden"
+        className="w-full max-w-xl rounded-xl border border-line-strong bg-surface shadow-pop overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-2.5 px-4 py-3 border-b border-slate-800">
-          <Search className="w-4 h-4 text-sky-400 shrink-0" />
+        <div className="flex items-center gap-2.5 px-4 h-12 border-b border-line">
+          <Search className="w-4 h-4 text-faint shrink-0" aria-hidden />
           <input
+            ref={inputRef}
             type="search"
-            autoFocus
             value={term}
             onChange={(e) => setTerm(e.target.value)}
             placeholder="Jump to a page, run, PR #, or query (e.g. tpch q09, window)…"
-            className="flex-1 bg-transparent text-sm text-white placeholder:text-slate-500 focus:outline-none"
+            aria-label="Search pages, runs and queries"
+            role="combobox"
+            aria-expanded={items.length > 0}
+            aria-controls="cp-results"
+            aria-activedescendant={activeId}
+            aria-autocomplete="list"
+            className="flex-1 min-w-0 bg-transparent text-[15px] text-fg placeholder:text-faint focus:outline-none focus-visible:outline-none"
           />
-          <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-slate-400">ESC</kbd>
+          <kbd className="hidden sm:inline-flex items-center h-5 px-1.5 rounded border border-line bg-raised text-[10px] font-sans font-medium text-muted shrink-0">
+            Esc
+          </kbd>
         </div>
-        <div className="max-h-96 overflow-y-auto divide-y divide-slate-800/60">
+        <div id="cp-results" role="listbox" aria-label="Results" className="max-h-[min(24rem,60vh)] overflow-y-auto p-1.5">
           {items.length === 0 ? (
-            <div className="p-8 text-center text-xs text-slate-500">No matches for &quot;{term}&quot;</div>
+            <div className="px-4 py-10 text-center text-sm text-muted">
+              No matches for <span className="text-fg font-medium break-all">&quot;{term}&quot;</span>
+            </div>
           ) : (
             items.map((it, i) => {
               const Icon = it.icon;
+              const isActive = i === active;
+              const showGroup = i === 0 || items[i - 1].group !== it.group;
               return (
-                <button
-                  key={it.id}
-                  id={`cp-item-${i}`}
-                  type="button"
-                  onMouseEnter={() => setActive(i)}
-                  onClick={() => {
-                    navigate(it.to);
-                    onClose();
-                  }}
-                  className={`w-full px-4 py-2.5 text-left flex items-center gap-3 transition ${
-                    i === active ? 'bg-sky-500/15 text-white' : 'text-slate-300 hover:bg-slate-800/60'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 text-sky-400 shrink-0" />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-semibold truncate">{it.label}</div>
-                    {it.sub && <div className="text-[11px] text-slate-500 truncate">{it.sub}</div>}
-                  </div>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 shrink-0">{it.group}</span>
-                </button>
+                <div key={it.id}>
+                  {showGroup && (
+                    <div className={`px-2.5 pb-1 text-[11px] font-medium text-faint ${i === 0 ? 'pt-1' : 'pt-3'}`} aria-hidden>
+                      {it.group}
+                    </div>
+                  )}
+                  <button
+                    id={`cp-item-${i}`}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    tabIndex={-1}
+                    onMouseEnter={() => setActive(i)}
+                    onClick={() => {
+                      navigate(it.to);
+                      onClose();
+                    }}
+                    className={`w-full px-2.5 py-2 rounded-lg text-left flex items-center gap-3 transition-colors duration-150 ${
+                      isActive ? 'bg-raised text-fg' : 'text-fg-2'
+                    }`}
+                  >
+                    <span
+                      className={`grid place-items-center w-7 h-7 rounded-md ring-1 ring-inset ring-line shrink-0 ${
+                        isActive ? 'bg-surface text-accent-text' : 'bg-surface-2 text-muted'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" aria-hidden />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-[13px] font-medium truncate">{it.label}</span>
+                      {it.sub && <span className="block text-xs text-faint truncate">{it.sub}</span>}
+                    </span>
+                    {isActive && <CornerDownLeft className="w-3.5 h-3.5 text-faint shrink-0" aria-hidden />}
+                  </button>
+                </div>
               );
             })
           )}
+        </div>
+        <div className="hidden sm:flex items-center gap-4 px-4 h-9 border-t border-line bg-surface-2 text-[11px] text-faint">
+          <span className="inline-flex items-center gap-1.5">
+            <kbd className="inline-flex items-center h-4.5 px-1 rounded border border-line bg-raised font-sans text-muted">↑</kbd>
+            <kbd className="inline-flex items-center h-4.5 px-1 rounded border border-line bg-raised font-sans text-muted">↓</kbd>
+            Navigate
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <kbd className="inline-flex items-center h-4.5 px-1 rounded border border-line bg-raised font-sans text-muted">Enter</kbd>
+            Open
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <kbd className="inline-flex items-center h-4.5 px-1 rounded border border-line bg-raised font-sans text-muted">Esc</kbd>
+            Close
+          </span>
         </div>
       </div>
     </div>

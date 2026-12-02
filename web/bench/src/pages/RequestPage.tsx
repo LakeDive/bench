@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { ReactNode, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Bot, Check, Copy, ExternalLink, Sparkles, Terminal } from 'lucide-react';
+import { ArrowRight, Bot, Check, Copy, ExternalLink, Sparkles, Terminal } from 'lucide-react';
 import { SiteMeta } from '../types';
 import { useJson } from '../utils';
 import { copyText, usePageTitle } from '../export';
+import { Button, PageHeader, SegmentedControl, Select, buttonClass, fieldClass } from '../ui/controls';
 
 const REPO = 'LakeDive/bench';
 
@@ -86,295 +87,299 @@ export function RequestPage() {
 
   const canSubmit = Boolean(effectiveBaseline && effectiveChange);
 
+  const copy = async (which: 'cli' | 'mcp', text: string) => {
+    if (await copyText(text)) {
+      setCopied(which);
+      setTimeout(() => setCopied(null), 1800);
+    }
+  };
+
   return (
     <div className="space-y-6 max-w-4xl">
-      <div>
-        <h1 className="text-2xl font-extrabold text-white flex items-center gap-2.5">
-          <Sparkles className="w-6 h-6 text-sky-400" />
-          Benchmark Request Builder
-        </h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Configure your comparison below to open a pre-filled GitHub benchmark issue, run locally via CLI, or hand off to an AI agent via MCP.
-        </p>
-      </div>
+      <PageHeader
+        icon={<Sparkles />}
+        title="Benchmark request builder"
+        description="Configure your comparison below to open a pre-filled GitHub benchmark issue, run locally via CLI, or hand off to an AI agent via MCP."
+      />
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 space-y-5">
+      <div className="ld-card divide-y divide-line">
         {/* Targets */}
-        <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <label className="text-xs font-bold uppercase tracking-wider text-sky-400">1. Targets to Compare</label>
-            <div className="inline-flex rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setMode('pr')}
-                className={`px-2.5 py-1 rounded-md font-semibold ${
-                  mode === 'pr' ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Trino PR
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('custom')}
-                className={`px-2.5 py-1 rounded-md font-semibold ${
-                  mode === 'custom' ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Releases / Branch / Image
-              </button>
+        <section className="p-4 sm:p-5 space-y-4" aria-labelledby="req-targets">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <SectionTitle n={1} id="req-targets">Targets to compare</SectionTitle>
+            <div className="ld-scroll-x max-w-full">
+              <SegmentedControl<'pr' | 'custom'>
+                ariaLabel="Target type"
+                size="sm"
+                value={mode}
+                onChange={setMode}
+                options={[
+                  { value: 'pr', label: 'Trino PR' },
+                  { value: 'custom', label: 'Releases / branch / image' },
+                ]}
+              />
             </div>
           </div>
 
           {mode === 'pr' ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Trino Pull Request #</label>
+              <Field label="Trino pull request #" htmlFor="req-pr">
                 <input
+                  id="req-pr"
                   type="text"
+                  inputMode="numeric"
                   value={prNumber}
                   onChange={(e) => setPrNumber(e.target.value)}
                   placeholder="e.g. 24123"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 font-mono"
+                  className={`${fieldClass} w-full h-9 px-3 font-mono`}
                 />
-              </div>
-              <div className="flex items-end">
-                <div className="text-xs text-slate-400 bg-slate-950/70 border border-slate-800 rounded-lg px-3 py-2 w-full">
-                  Compares <code className="text-sky-300">{effectiveChange || 'pr:<N>'}</code> against its merge base{' '}
-                  <code className="text-sky-300">{effectiveBaseline || 'pr-base:<N>'}</code>.
+              </Field>
+              <div className="flex items-end min-w-0">
+                <div className="text-xs text-muted bg-surface-2 border border-line rounded-lg px-3 py-2 w-full leading-relaxed">
+                  Compares <code className="font-mono text-fg break-all">{effectiveChange || 'pr:<N>'}</code> against its merge
+                  base <code className="font-mono text-fg break-all">{effectiveBaseline || 'pr-base:<N>'}</code>.
                 </div>
               </div>
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Baseline target</label>
+              <Field label="Baseline target" htmlFor="req-baseline">
                 <input
+                  id="req-baseline"
                   type="text"
                   value={baseline}
                   onChange={(e) => setBaseline(e.target.value)}
                   placeholder="483, latest, github:trinodb/trino@master"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 font-mono"
+                  className={`${fieldClass} w-full h-9 px-3 font-mono`}
                 />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Change target</label>
+              </Field>
+              <Field label="Change target" htmlFor="req-change">
                 <input
+                  id="req-change"
                   type="text"
                   value={change}
                   onChange={(e) => setChange(e.target.value)}
                   placeholder="484, github:you/trino@branch, image:ghcr.io/..."
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 font-mono"
+                  className={`${fieldClass} w-full h-9 px-3 font-mono`}
                 />
-              </div>
+              </Field>
             </div>
           )}
 
-          <div>
-            <label className="block text-xs text-slate-400 mb-1">What are you testing? (optional)</label>
+          <Field label="What are you testing?" hint="Optional" htmlFor="req-desc">
             <input
+              id="req-desc"
               type="text"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="e.g. Push dynamic filter bounds into Iceberg row-group pruning"
-              className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100"
+              className={`${fieldClass} w-full h-9 px-3`}
             />
-          </div>
-        </div>
+          </Field>
+        </section>
 
         {/* Benchmark, SF, Profile, Preset */}
-        <div className="space-y-3 pt-2 border-t border-slate-800">
-          <label className="text-xs font-bold uppercase tracking-wider text-sky-400 block">2. Benchmark &amp; Cluster</label>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Benchmark</label>
-              <select
-                value={benchmark}
-                onChange={(e) => setBenchmark(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-semibold text-slate-100"
-              >
+        <section className="p-4 sm:p-5 space-y-4" aria-labelledby="req-bench">
+          <SectionTitle n={2} id="req-bench">Benchmark and cluster</SectionTitle>
+          <div className="grid grid-cols-1 min-[420px]:grid-cols-2 sm:grid-cols-4 gap-3">
+            <Field label="Benchmark" htmlFor="req-benchmark">
+              <Select id="req-benchmark" className="w-full" value={benchmark} onChange={(e) => setBenchmark(e.target.value)}>
                 {benchmarks.map((b) => (
                   <option key={b} value={b}>
                     {meta?.benchmarks?.[b]?.title || b}
                   </option>
                 ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Scale Factor</label>
-              <select
-                value={effectiveSf}
-                onChange={(e) => setScaleFactor(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-semibold text-slate-100"
-              >
+              </Select>
+            </Field>
+            <Field label="Scale factor" htmlFor="req-sf">
+              <Select id="req-sf" className="w-full" value={effectiveSf} onChange={(e) => setScaleFactor(e.target.value)}>
                 {allowedSfs.map((sf) => (
                   <option key={sf} value={sf}>
                     SF{sf}
                   </option>
                 ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Cluster Profile</label>
-              <select
-                value={profile}
-                onChange={(e) => setProfile(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-semibold text-slate-100"
-              >
+              </Select>
+            </Field>
+            <Field label="Cluster profile" htmlFor="req-profile">
+              <Select id="req-profile" className="w-full" value={profile} onChange={(e) => setProfile(e.target.value)}>
                 {HOSTED_PROFILES.map((p) => (
                   <option key={p} value={p}>
                     {p}
                   </option>
                 ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Repetitions Preset</label>
-              <select
-                value={preset}
-                onChange={(e) => setPreset(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-semibold text-slate-100"
-              >
+              </Select>
+            </Field>
+            <Field label="Repetitions preset" htmlFor="req-preset">
+              <Select id="req-preset" className="w-full" value={preset} onChange={(e) => setPreset(e.target.value)}>
                 {['quick', 'standard', 'thorough'].map((p) => (
                   <option key={p} value={p}>
                     {p}
                   </option>
                 ))}
-              </select>
-            </div>
+              </Select>
+            </Field>
           </div>
-          {meta?.benchmarks?.[benchmark]?.short && (
-            <div className="text-[11px] text-slate-400">
-              {meta.benchmarks[benchmark].short}{' '}
-              <Link to={`/benchmarks/${encodeURIComponent(benchmark)}`} className="text-sky-400 hover:underline">
-                View queries &amp; layouts →
-              </Link>
+          {(meta?.benchmarks?.[benchmark]?.short || meta?.profiles?.[profile]?.description) && (
+            <div className="space-y-1 text-xs text-muted leading-relaxed">
+              {meta?.benchmarks?.[benchmark]?.short && (
+                <p>
+                  {meta.benchmarks[benchmark].short}{' '}
+                  <Link
+                    to={`/benchmarks/${encodeURIComponent(benchmark)}`}
+                    className="inline-flex items-center gap-1 text-accent-text hover:underline font-medium"
+                  >
+                    View queries and layouts <ArrowRight className="w-3 h-3" />
+                  </Link>
+                </p>
+              )}
+              {meta?.profiles?.[profile]?.description && <p>{meta.profiles[profile].description}</p>}
             </div>
           )}
-          {meta?.profiles?.[profile]?.description && (
-            <div className="text-[11px] text-slate-400">{meta.profiles[profile].description}</div>
-          )}
-        </div>
+        </section>
 
         {/* Queries */}
-        <div className="space-y-3 pt-2 border-t border-slate-800">
-          <label className="text-xs font-bold uppercase tracking-wider text-sky-400 block">3. Query Selection</label>
+        <section className="p-4 sm:p-5 space-y-4" aria-labelledby="req-queries">
+          <SectionTitle n={3} id="req-queries">Query selection</SectionTitle>
           <div className="flex flex-wrap items-center gap-2">
-            {(
-              [
-                ['quick', 'Quick subset'],
-                ['all', 'All queries'],
-                ['tag', 'By SQL tag'],
-                ['custom', 'Custom list'],
-              ] as const
-            ).map(([k, lbl]) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setQueryMode(k)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                  queryMode === k ? 'bg-sky-500 text-slate-950' : 'bg-slate-950 border border-slate-800 text-slate-300 hover:border-slate-600'
-                }`}
-              >
-                {lbl}
-              </button>
-            ))}
+            <div className="ld-scroll-x max-w-full">
+              <SegmentedControl<'all' | 'quick' | 'tag' | 'custom'>
+                ariaLabel="Query selection"
+                value={queryMode}
+                onChange={setQueryMode}
+                options={[
+                  { value: 'quick', label: 'Quick subset' },
+                  { value: 'all', label: 'All queries' },
+                  { value: 'tag', label: 'By SQL tag' },
+                  { value: 'custom', label: 'Custom list' },
+                ]}
+              />
+            </div>
             {queryMode === 'tag' && (
-              <select
-                value={selectedTag}
-                onChange={(e) => setSelectedTag(e.target.value)}
-                className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100"
-              >
+              <Select aria-label="SQL tag" value={selectedTag} onChange={(e) => setSelectedTag(e.target.value)}>
                 {allTags.map((t) => (
                   <option key={t} value={t}>
                     tag:{t}
                   </option>
                 ))}
-              </select>
+              </Select>
             )}
             {queryMode === 'custom' && (
               <input
                 type="text"
+                aria-label="Query list"
                 value={customQueries}
                 onChange={(e) => setCustomQueries(e.target.value)}
                 placeholder="q01,q06,q18"
-                className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-slate-100"
+                className={`${fieldClass} px-2.5 font-mono w-full sm:w-56`}
               />
             )}
           </div>
-        </div>
+        </section>
 
         {/* Primary CTA */}
-        <div className="pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs text-slate-400">
-            Opens a pre-filled GitHub issue on <code className="text-sky-300">{REPO}</code> for bot validation &amp; maintainer approval.
-          </div>
+        <div className="p-4 sm:p-5 bg-surface-2 rounded-b-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <p className="text-xs text-muted leading-relaxed">
+            Opens a pre-filled GitHub issue on <code className="font-mono text-fg">{REPO}</code> for bot validation and
+            maintainer approval.
+          </p>
           <a
             href={canSubmit ? githubIssueUrl : undefined}
             target="_blank"
             rel="noreferrer"
-            className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition ${
-              canSubmit
-                ? 'bg-gradient-to-r from-sky-400 to-teal-300 text-slate-950 hover:brightness-110 shadow-lg shadow-sky-500/20'
-                : 'bg-slate-800 text-slate-500 pointer-events-none'
-            }`}
+            aria-disabled={!canSubmit}
+            className={buttonClass(
+              'primary',
+              'md',
+              `shrink-0 ${canSubmit ? '' : 'opacity-45 pointer-events-none'}`,
+            )}
           >
-            <Sparkles className="w-4 h-4" />
-            Open Pre-Filled GitHub Issue
-            <ExternalLink className="w-3.5 h-3.5" />
+            <Sparkles className="w-3.5 h-3.5" />
+            Open pre-filled GitHub issue
+            <ExternalLink className="w-3.5 h-3.5 opacity-80" />
           </a>
         </div>
       </div>
 
       {/* Alternative execution: CLI & MCP */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-white flex items-center gap-1.5">
-              <Terminal className="w-3.5 h-3.5 text-sky-400" /> Run Locally via CLI
-            </span>
-            <button
-              type="button"
-              onClick={async () => {
-                if (await copyText(cliCommand)) {
-                  setCopied('cli');
-                  setTimeout(() => setCopied(null), 1800);
-                }
-              }}
-              className="inline-flex items-center gap-1 text-[11px] text-slate-300 hover:text-white"
+        <div className="ld-card p-4 space-y-2.5 min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-[13px] font-semibold text-fg flex items-center gap-1.5">
+              <Terminal className="w-3.5 h-3.5 text-muted" /> Run locally via CLI
+            </h2>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => copy('cli', cliCommand)}
+              aria-label={copied === 'cli' ? 'Copied CLI command' : 'Copy CLI command'}
+              className={copied === 'cli' ? 'text-good hover:text-good' : ''}
             >
-              {copied === 'cli' ? <Check className="w-3 h-3 text-teal-300" /> : <Copy className="w-3 h-3" />}
+              {copied === 'cli' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               {copied === 'cli' ? 'Copied' : 'Copy'}
-            </button>
+            </Button>
           </div>
-          <pre className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-200 overflow-x-auto">
+          <pre className="p-3 rounded-lg bg-surface-2 border border-line font-mono text-[12.5px] leading-relaxed text-fg-2 overflow-x-auto">
             {cliCommand}
           </pre>
         </div>
 
-        <div className="rounded-xl border border-violet-500/25 bg-slate-900/75 p-4 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-white flex items-center gap-1.5">
-              <Bot className="w-3.5 h-3.5 text-violet-300" /> Prompt for AI Agent (MCP)
-            </span>
-            <button
-              type="button"
-              onClick={async () => {
-                if (await copyText(mcpPrompt)) {
-                  setCopied('mcp');
-                  setTimeout(() => setCopied(null), 1800);
-                }
-              }}
-              className="inline-flex items-center gap-1 text-[11px] text-slate-300 hover:text-white"
+        <div className="ld-card p-4 space-y-2.5 min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-[13px] font-semibold text-fg flex items-center gap-1.5">
+              <Bot className="w-3.5 h-3.5 text-muted" /> Prompt for AI agent (MCP)
+            </h2>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => copy('mcp', mcpPrompt)}
+              aria-label={copied === 'mcp' ? 'Copied MCP prompt' : 'Copy MCP prompt'}
+              className={copied === 'mcp' ? 'text-good hover:text-good' : ''}
             >
-              {copied === 'mcp' ? <Check className="w-3 h-3 text-teal-300" /> : <Copy className="w-3 h-3" />}
+              {copied === 'mcp' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               {copied === 'mcp' ? 'Copied' : 'Copy'}
-            </button>
+            </Button>
           </div>
-          <pre className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-200 whitespace-pre-wrap">
+          <pre className="p-3 rounded-lg bg-surface-2 border border-line font-mono text-[12.5px] leading-relaxed text-fg-2 whitespace-pre-wrap break-words">
             {mcpPrompt}
           </pre>
         </div>
       </div>
+    </div>
+  );
+}
+
+function SectionTitle({ n, id, children }: { n: number; id: string; children: ReactNode }) {
+  return (
+    <h2 id={id} className="flex items-center gap-2.5 text-sm font-semibold text-fg">
+      <span
+        className="grid place-items-center w-5 h-5 rounded-full bg-raised text-[11px] font-semibold text-fg-2 tabular-nums ring-1 ring-inset ring-line-strong"
+        aria-hidden
+      >
+        {n}
+      </span>
+      {children}
+    </h2>
+  );
+}
+
+function Field({
+  label,
+  hint,
+  htmlFor,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  htmlFor: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="min-w-0">
+      <label htmlFor={htmlFor} className="flex items-baseline gap-1.5 text-xs font-medium text-fg-2 mb-1.5">
+        {label}
+        {hint && <span className="font-normal text-faint">{hint}</span>}
+      </label>
+      {children}
     </div>
   );
 }

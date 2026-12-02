@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react';
 import { Check, Copy, GitCompare } from 'lucide-react';
 import { useJson } from '../utils';
 import { copyText } from '../export';
+import { Badge, Button, MonoId, SegmentedControl, Select } from '../ui/controls';
+import { Skeleton } from '../ui/states';
 
 export interface PlanSideRef {
   label: string;
@@ -136,123 +138,109 @@ function PlanViewer({
   }, [textA, textB]);
 
   if (loadA || loadB) {
-    return <div className="p-3 text-slate-400">Loading query plan…</div>;
+    return (
+      <div className="mt-3 space-y-2" role="status" aria-label="Loading query plan">
+        <Skeleton className="h-7 w-72 max-w-full" />
+        <Skeleton className="h-40 w-full" />
+      </div>
+    );
   }
   if (!textA && !textB) {
     return (
-      <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-slate-400">
+      <div className="mt-3 px-3 py-2.5 rounded-lg bg-surface-2 border border-line text-xs text-muted">
         Query plan text is not published for this query.
       </div>
     );
   }
 
   return (
-    <div className="space-y-2.5 mt-2">
+    <div className="space-y-2.5 mt-3">
       <div className="flex flex-wrap items-center gap-2">
         {sides.length > 1 && (
           <>
-            <select
+            <Select
               value={clampedA}
               onChange={(e) => setIdxA(Number(e.target.value))}
-              className="px-2 py-1 rounded-md bg-slate-950 border border-slate-800 text-slate-200"
+              aria-label="Plan side A"
+              className="min-w-0 max-w-full sm:max-w-[16rem]"
             >
               {sides.map((s, i) => (
                 <option key={s.label + i} value={i}>
                   A: {s.label}
                 </option>
               ))}
-            </select>
-            <span className="text-slate-500">vs</span>
-            <select
+            </Select>
+            <span className="text-xs text-faint">vs</span>
+            <Select
               value={clampedB}
               onChange={(e) => setIdxB(Number(e.target.value))}
-              className="px-2 py-1 rounded-md bg-slate-950 border border-slate-800 text-slate-200"
+              aria-label="Plan side B"
+              className="min-w-0 max-w-full sm:max-w-[16rem]"
             >
               {sides.map((s, i) => (
                 <option key={s.label + i} value={i}>
                   B: {s.label}
                 </option>
               ))}
-            </select>
-            <div className="inline-flex rounded-md bg-slate-950 border border-slate-800 p-0.5">
-              <button
-                type="button"
-                onClick={() => setView('diff')}
-                className={`px-2 py-0.5 rounded font-semibold ${
-                  view === 'diff' ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Side-by-side
-              </button>
-              <button
-                type="button"
-                onClick={() => setView('raw')}
-                className={`px-2 py-0.5 rounded font-semibold ${
-                  view === 'raw' ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Single
-              </button>
-            </div>
+            </Select>
+            <SegmentedControl
+              ariaLabel="Plan view"
+              size="sm"
+              value={view}
+              onChange={setView}
+              options={[
+                { value: 'diff', label: 'Side by side' },
+                { value: 'raw', label: 'Single' },
+              ]}
+            />
           </>
         )}
-        {diff?.same && (
-          <span className="px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300">Identical plan</span>
-        )}
-        {diff && !diff.same && (
-          <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300">Plan differs</span>
-        )}
+        {diff?.same && <Badge tone="good">Identical plan</Badge>}
+        {diff && !diff.same && <Badge tone="warn">Plan differs</Badge>}
         {(!textA || !textB) && sides.length > 1 && (
-          <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">
-            Plan only available for {!textA ? sideB?.label : sideA?.label}
-          </span>
+          <Badge className="max-w-full truncate">Plan only available for {!textA ? sideB?.label : sideA?.label}</Badge>
         )}
-        <button
-          type="button"
+        <Button
+          variant="secondary"
+          size="sm"
+          className="ml-auto"
           onClick={async () => {
             if (await copyText(textB || textA || '')) {
               setCopied(true);
               setTimeout(() => setCopied(false), 1800);
             }
           }}
-          className="ml-auto inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 border border-slate-700 text-slate-300 hover:text-white"
         >
-          {copied ? <Check className="w-3 h-3 text-teal-300" /> : <Copy className="w-3 h-3" />}
+          {copied ? <Check className="w-3.5 h-3.5 text-good" aria-hidden /> : <Copy className="w-3.5 h-3.5" aria-hidden />}
           {copied ? 'Copied' : 'Copy plan'}
-        </button>
+        </Button>
       </div>
 
       {view === 'diff' && diff && sides.length > 1 ? (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-          <div className="rounded-lg bg-slate-950 border border-slate-800 overflow-hidden">
-            <div className="px-3 py-1.5 bg-slate-900/80 border-b border-slate-800 text-[11px] font-semibold text-slate-300 flex items-center justify-between">
-              <span>{sideA?.label}</span>
-              {sideA?.planHash && <code className="text-slate-500">{sideA.planHash.slice(0, 10)}</code>}
+          {[
+            { side: sideA, rows: diff.left.map((r) => ({ line: r.line, mark: r.removed })), markClass: 'bg-bad/15 text-bad' },
+            { side: sideB, rows: diff.right.map((r) => ({ line: r.line, mark: r.added })), markClass: 'bg-good/15 text-good' },
+          ].map(({ side, rows, markClass }, k) => (
+            <div key={k} className="min-w-0 rounded-lg bg-surface-2 border border-line overflow-hidden">
+              <div className="px-3 h-8 bg-raised/60 border-b border-line text-xs font-medium text-fg-2 flex items-center justify-between gap-2">
+                <span className="truncate min-w-0" title={side?.label}>
+                  {side?.label}
+                </span>
+                {side?.planHash && <MonoId value={side.planHash} className="text-[11px] text-faint shrink-0" />}
+              </div>
+              <pre className="p-2.5 text-[11px] leading-relaxed overflow-auto max-h-96 font-mono">
+                {rows.map((row, i) => (
+                  <div key={i} className={row.mark ? `${markClass} px-1 -mx-1 rounded-sm` : 'text-fg-2'}>
+                    {row.line || ' '}
+                  </div>
+                ))}
+              </pre>
             </div>
-            <pre className="p-2.5 text-[11px] leading-relaxed overflow-auto max-h-96 font-mono">
-              {diff.left.map((row, i) => (
-                <div key={i} className={row.removed ? 'bg-rose-500/20 text-rose-200 px-1 -mx-1' : 'text-slate-300'}>
-                  {row.line || ' '}
-                </div>
-              ))}
-            </pre>
-          </div>
-          <div className="rounded-lg bg-slate-950 border border-slate-800 overflow-hidden">
-            <div className="px-3 py-1.5 bg-slate-900/80 border-b border-slate-800 text-[11px] font-semibold text-slate-300 flex items-center justify-between">
-              <span>{sideB?.label}</span>
-              {sideB?.planHash && <code className="text-slate-500">{sideB.planHash.slice(0, 10)}</code>}
-            </div>
-            <pre className="p-2.5 text-[11px] leading-relaxed overflow-auto max-h-96 font-mono">
-              {diff.right.map((row, i) => (
-                <div key={i} className={row.added ? 'bg-teal-500/20 text-teal-200 px-1 -mx-1' : 'text-slate-300'}>
-                  {row.line || ' '}
-                </div>
-              ))}
-            </pre>
-          </div>
+          ))}
         </div>
       ) : (
-        <pre className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-200 overflow-auto max-h-96 whitespace-pre font-mono">
+        <pre className="p-3 rounded-lg bg-surface-2 border border-line text-[11px] leading-relaxed text-fg overflow-auto max-h-96 whitespace-pre font-mono">
           {textB || textA}
         </pre>
       )}
@@ -277,10 +265,10 @@ export function PlanDiff({
       open={expanded}
       onToggle={(e) => setExpanded((e.currentTarget as HTMLDetailsElement).open)}
     >
-      <summary className="cursor-pointer text-slate-300 hover:text-white select-none inline-flex items-center gap-1.5 font-medium">
-        <GitCompare className="w-3.5 h-3.5 text-sky-400" />
-        {planDiffers ? 'View Query Plan Diff' : 'View Query Plan'}
-        {planDiffers && <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px]">changed</span>}
+      <summary className="cursor-pointer text-[13px] text-fg-2 hover:text-fg select-none inline-flex items-center gap-1.5 font-medium transition-colors">
+        <GitCompare className="w-3.5 h-3.5 text-accent-text" aria-hidden />
+        {planDiffers ? 'View query plan diff' : 'View query plan'}
+        {planDiffers && <Badge tone="warn">Changed</Badge>}
       </summary>
       {expanded && <PlanViewer query={query} sides={sides} />}
     </details>
