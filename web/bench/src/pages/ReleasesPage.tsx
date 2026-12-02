@@ -484,7 +484,7 @@ export function ReleasesPage() {
 
         {/* Release trend charts */}
         {loading ? (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {Array.from({ length: 2 }).map((_, i) => (
               <div key={i} className="ld-card p-5 space-y-4">
                 <Skeleton className="h-4 w-48" />
@@ -494,7 +494,7 @@ export function ReleasesPage() {
             ))}
           </div>
         ) : rows.length === 0 ? null : (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {filteredSeries.map((s) => {
               if (!s.points.length) return null;
               const first = s.points[0];

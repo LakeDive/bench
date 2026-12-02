@@ -109,7 +109,7 @@ export function RunsPage() {
           aria-label="Search runs"
           className="flex-1 min-w-[220px]"
         />
-        <Select value={bench} onChange={(e) => set({ bench: e.target.value })} aria-label="Benchmark">
+        <Select value={bench} onChange={(e) => set({ bench: e.target.value })} aria-label="Benchmark" className="flex-1 min-w-[140px] sm:flex-none sm:min-w-0">
           <option value="all">All benchmarks</option>
           {benchmarks.map((b) => (
             <option key={b} value={b}>
@@ -117,7 +117,7 @@ export function RunsPage() {
             </option>
           ))}
         </Select>
-        <Select value={profile} onChange={(e) => set({ profile: e.target.value })} aria-label="Profile">
+        <Select value={profile} onChange={(e) => set({ profile: e.target.value })} aria-label="Profile" className="flex-1 min-w-[140px] sm:flex-none sm:min-w-0">
           <option value="all">All profiles</option>
           {profiles.map((p) => (
             <option key={p} value={p}>

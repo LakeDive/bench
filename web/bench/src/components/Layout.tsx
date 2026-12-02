@@ -120,13 +120,13 @@ export function Layout({ children }: { children: ReactNode }) {
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              className="inline-flex items-center justify-center gap-2 w-9 h-9 sm:w-auto sm:h-8 sm:pl-2.5 sm:pr-1.5 rounded-lg text-[13px] text-muted sm:text-faint bg-surface border border-line hover:border-line-strong hover:text-fg transition-colors"
+              className="inline-flex items-center justify-center gap-2 w-9 h-9 sm:w-auto sm:h-8 sm:pl-2.5 sm:pr-1.5 lg:w-8 lg:px-0 xl:w-auto xl:pl-2.5 xl:pr-1.5 rounded-lg text-[13px] text-muted sm:text-faint bg-surface border border-line hover:border-line-strong hover:text-fg transition-colors"
               title={`Quick search (${isMac ? '⌘' : 'Ctrl+'}K)`}
               aria-label="Quick search"
             >
               <Search className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
-              <span className="hidden md:inline pr-6">Search</span>
-              <kbd className="hidden md:inline-flex items-center h-5 px-1.5 rounded border border-line bg-raised text-[10px] font-sans text-muted">
+              <span className="hidden md:inline lg:hidden xl:inline pr-6">Search</span>
+              <kbd className="hidden md:inline-flex lg:hidden xl:inline-flex items-center h-5 px-1.5 rounded border border-line bg-raised text-[10px] font-sans text-muted">
                 {isMac ? '⌘K' : 'Ctrl K'}
               </kbd>
             </button>
@@ -145,7 +145,7 @@ export function Layout({ children }: { children: ReactNode }) {
                   ) : (
                     <User className="w-3.5 h-3.5 text-accent-text" />
                   )}
-                  <span>My runs</span>
+                  <span className="lg:hidden xl:inline">My runs</span>
                 </Link>
                 <button
                   type="button"
@@ -160,11 +160,12 @@ export function Layout({ children }: { children: ReactNode }) {
             ) : available ? (
               <a
                 href={loginUrl(pathname === '/' ? '/my-runs' : pathname)}
+                aria-label="Sign in"
                 title={`Sign in with ${providerName} to view your unpublished runs`}
                 className="hidden sm:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium bg-surface border border-line hover:border-line-strong text-fg transition-colors shrink-0"
               >
                 <LogIn className="w-3.5 h-3.5 text-muted" />
-                <span>Sign in</span>
+                <span className="lg:hidden xl:inline">Sign in</span>
               </a>
             ) : null}
             <Link
@@ -196,7 +197,7 @@ export function Layout({ children }: { children: ReactNode }) {
 
         {/* Tablet & mobile: full-height section menu below the header */}
         {menuOpen && (
-          <div className="lg:hidden absolute inset-x-0 top-full h-[calc(100dvh-3.5rem)] bg-canvas/70 backdrop-blur-sm animate-fade-in">
+          <div className="lg:hidden absolute inset-x-0 top-full h-[calc(100dvh-3.5rem)] bg-black/40 backdrop-blur-[2px] animate-fade-in">
             <div
               ref={menuRef}
               id="mobile-nav"

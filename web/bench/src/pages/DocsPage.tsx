@@ -31,7 +31,9 @@ function C({ children }: { children: ReactNode }) {
 function CodeBlock({ code, label }: { code: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <div className="relative min-w-0">
+    <div className="min-w-0 rounded-lg bg-surface-2 border border-line overflow-hidden">
+      <div className="flex items-center justify-between gap-2 h-9 pl-3.5 pr-1.5 border-b border-line">
+        <span className="text-xs text-muted truncate">{label ?? 'Code'}</span>
       <button
         type="button"
         onClick={async () => {
@@ -42,14 +44,15 @@ function CodeBlock({ code, label }: { code: string; label?: string }) {
         }}
         aria-label={copied ? 'Copied' : `Copy ${label ?? 'code'}`}
         title={copied ? 'Copied' : 'Copy'}
-        className={`absolute top-2 right-2 z-10 inline-flex items-center justify-center gap-1 h-7 rounded-md border border-line bg-surface text-muted hover:text-fg hover:border-line-strong hover:bg-raised transition-colors duration-150 ${
+        className={`inline-flex items-center justify-center gap-1 h-7 rounded-md border border-line bg-surface text-muted hover:text-fg hover:border-line-strong hover:bg-raised transition-colors duration-150 ${
           copied ? 'px-2 text-[11px] font-medium text-good hover:text-good' : 'w-7'
         }`}
       >
         {copied ? <Check className="w-3.5 h-3.5" aria-hidden /> : <Copy className="w-3.5 h-3.5" aria-hidden />}
         {copied && <span>Copied</span>}
       </button>
-      <pre className="p-3.5 pr-12 rounded-lg bg-surface-2 border border-line font-mono text-[12.5px] leading-relaxed text-fg-2 overflow-x-auto whitespace-pre">
+      </div>
+      <pre className="p-3.5 font-mono text-[12.5px] leading-relaxed text-fg-2 overflow-x-auto whitespace-pre">
         <code>{code}</code>
       </pre>
     </div>
@@ -443,7 +446,7 @@ docker run -p 8787:8787 \\
                         internal registry:
                       </p>
                       <CodeBlock
-                        label="mirror commands"
+                        label="Mirror commands"
                         code={`for img in runner bench-site mcp; do
   docker pull ghcr.io/lakedive/$img:latest
   docker tag  ghcr.io/lakedive/$img:latest registry.internal/lakedive/$img:latest
@@ -462,7 +465,7 @@ done`}
                         workflow, and issue template automatically for GitLab or GitHub:
                       </p>
                       <CodeBlock
-                        label="init command"
+                        label="Init command"
                         code={`docker run --rm -v "$PWD":/work -w /work ghcr.io/lakedive/runner:latest init-onprem \\
   --provider gitlab \\   # or: --provider github
   --profile my-trino --host https://trino.internal:8443 --catalog my_iceberg --user bench`}

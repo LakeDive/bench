@@ -172,7 +172,7 @@ export function RequestPage() {
               type="text"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="e.g. Push dynamic filter bounds into Iceberg row-group pruning"
+              placeholder="e.g. Iceberg row-group pruning"
               className={`${fieldClass} w-full h-9 px-3`}
             />
           </Field>
@@ -247,10 +247,10 @@ export function RequestPage() {
                 value={queryMode}
                 onChange={setQueryMode}
                 options={[
-                  { value: 'quick', label: 'Quick subset' },
-                  { value: 'all', label: 'All queries' },
-                  { value: 'tag', label: 'By SQL tag' },
-                  { value: 'custom', label: 'Custom list' },
+                  { value: 'quick', label: <>Quick<span className="hidden sm:inline">&nbsp;subset</span></>, title: 'Quick subset' },
+                  { value: 'all', label: <>All<span className="hidden sm:inline">&nbsp;queries</span></>, title: 'All queries' },
+                  { value: 'tag', label: <>By<span className="hidden sm:inline">&nbsp;SQL</span>&nbsp;tag</>, title: 'By SQL tag' },
+                  { value: 'custom', label: <>Custom<span className="hidden sm:inline">&nbsp;list</span></>, title: 'Custom list' },
                 ]}
               />
             </div>
@@ -296,7 +296,7 @@ export function RequestPage() {
             className={buttonClass(
               'primary',
               'md',
-              `shrink-0 ${canSubmit ? '' : 'opacity-45 pointer-events-none'}`,
+              `shrink-0 ${canSubmit ? '' : '!bg-raised-2 !text-muted !shadow-none pointer-events-none'}`,
             )}
           >
             <Sparkles className="w-3.5 h-3.5" />

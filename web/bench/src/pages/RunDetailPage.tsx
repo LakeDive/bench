@@ -63,6 +63,8 @@ import {
 import { Delta } from '../ui/Delta';
 import { EmptyState, ErrorState, Skeleton, SkeletonRows } from '../ui/states';
 
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
 export function RunDetailPage() {
   const { runId, token } = useParams();
   const isUnlisted = Boolean(token);
@@ -392,7 +394,7 @@ export function RunDetailPage() {
                   to={`/compare?a=${encodeURIComponent(isUnlisted ? `u:${token}` : ready.run_id)}&ca=${encodeURIComponent(baseId)}&b=${encodeURIComponent(
                     isUnlisted ? `u:${token}` : ready.run_id,
                   )}&cb=${encodeURIComponent(baseId === lastId ? configs[0].id : lastId)}&m=${metric}`}
-                  className={buttonClass('primary', 'sm')}
+                  className={buttonClass('primary', 'sm', 'order-first sm:order-none')}
                 >
                   <Columns2 className="w-3.5 h-3.5" aria-hidden /> Compare two
                 </Link>
@@ -424,7 +426,7 @@ export function RunDetailPage() {
             </Badge>
             {ready.settings?.repetitions != null && (
               <Badge>
-                {ready.settings.repetitions} runs · {ready.settings.warmup ?? 0} warmup · {ready.settings.rounds ?? 1} round(s)
+                {plural(ready.settings.repetitions, 'run')} · {ready.settings.warmup ?? 0} warmup · {plural(ready.settings.rounds ?? 1, 'round')}
               </Badge>
             )}
             {reqInfo?.issue && (
@@ -504,7 +506,7 @@ export function RunDetailPage() {
                     </a>
                   )}
                   {t.ci_status === 'passed' && <Badge tone="good">Upstream tests passed</Badge>}
-                  {t.ahead_by != null && <Badge>{t.ahead_by} commit(s) ahead</Badge>}
+                  {t.ahead_by != null && <Badge>{plural(t.ahead_by, 'commit')} ahead</Badge>}
                   {t.behind_by != null && t.behind_by > 0 && <Badge tone="warn">{t.behind_by} behind baseline</Badge>}
                 </div>
                 {t.pr_title && <div className="text-muted break-words">{t.pr_title}</div>}
