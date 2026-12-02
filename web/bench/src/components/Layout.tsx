@@ -130,7 +130,7 @@ export function Layout({ children }: { children: ReactNode }) {
                 {isMac ? '⌘K' : 'Ctrl K'}
               </kbd>
             </button>
-            <div className="hidden lg:block">
+            <div className="hidden md:block">
               <ThemeToggle />
             </div>
             {user ? (
@@ -203,7 +203,7 @@ export function Layout({ children }: { children: ReactNode }) {
               id="mobile-nav"
               className="max-h-full overflow-y-auto border-b border-line bg-canvas shadow-pop"
             >
-              <nav aria-label="Primary" className="max-w-7xl mx-auto px-3 sm:px-6 pt-3 pb-2 grid sm:grid-cols-2 gap-1">
+              <nav aria-label="Primary" className="max-w-7xl mx-auto px-3 sm:px-6 pt-3 pb-2 md:pb-4 grid sm:grid-cols-2 gap-1">
                 {NAV.map(({ to, label, hint, icon: Icon, end }) => {
                   const active = isActive(to, end);
                   return (
@@ -233,7 +233,7 @@ export function Layout({ children }: { children: ReactNode }) {
                   );
                 })}
               </nav>
-              <div className="max-w-7xl mx-auto px-3 sm:px-6 pb-4">
+              <div className="md:hidden max-w-7xl mx-auto px-3 sm:px-6 pb-4">
                 <div className="border-t border-line pt-3 px-3 flex flex-col gap-3">
                   {user ? (
                     <div className="sm:hidden flex items-center justify-between gap-3">
@@ -264,7 +264,7 @@ export function Layout({ children }: { children: ReactNode }) {
                       Sign in with {providerName}
                     </a>
                   ) : null}
-                  <div className="flex items-center justify-between h-9">
+                  <div className="md:hidden flex items-center justify-between h-9">
                     <span className="text-sm text-muted">Theme</span>
                     <ThemeToggle />
                   </div>

@@ -387,10 +387,7 @@ export function ReleasesPage() {
                         <td className="hidden lg:table-cell px-3 py-3 text-right tabular-nums whitespace-nowrap">
                           {r.best ? (
                             r.best.version === r.last.version ? (
-                              <>
-                                <Badge tone="good">Latest is best</Badge>
-                                <div className="text-[11px] text-faint mt-0.5">Trino {r.best.version}</div>
-                              </>
+                              <Badge tone="good">Latest is best</Badge>
                             ) : (
                               <>
                                 <span className="text-fg font-medium">Trino {r.best.version}</span>

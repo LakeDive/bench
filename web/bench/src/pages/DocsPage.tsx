@@ -252,9 +252,13 @@ export function DocsPage() {
                       [
                         'Publishing',
                         'Maintainer label: benchmark: publish',
-                        <span className="inline-flex flex-wrap items-center gap-1">
-                          Opt-in only. Remove any published run anytime via Actions <Arrow /> <C>unpublish</C>.
-                        </span>,
+                        <>
+                          Opt-in only. Remove any published run anytime with the{' '}
+                          <span className="whitespace-nowrap">
+                            <C>unpublish</C> workflow
+                          </span>{' '}
+                          under Actions.
+                        </>,
                       ],
                     ] as Array<[string, string, ReactNode]>
                   ).map(([opt, values, guide]) => (

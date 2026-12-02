@@ -244,13 +244,14 @@ export function RequestPage() {
             <div className="ld-scroll-x max-w-full">
               <SegmentedControl<'all' | 'quick' | 'tag' | 'custom'>
                 ariaLabel="Query selection"
+                size="sm"
                 value={queryMode}
                 onChange={setQueryMode}
                 options={[
-                  { value: 'quick', label: <>Quick<span className="hidden sm:inline">&nbsp;subset</span></>, title: 'Quick subset' },
-                  { value: 'all', label: <>All<span className="hidden sm:inline">&nbsp;queries</span></>, title: 'All queries' },
-                  { value: 'tag', label: <>By<span className="hidden sm:inline">&nbsp;SQL</span>&nbsp;tag</>, title: 'By SQL tag' },
-                  { value: 'custom', label: <>Custom<span className="hidden sm:inline">&nbsp;list</span></>, title: 'Custom list' },
+                  { value: 'quick', label: 'Quick subset' },
+                  { value: 'all', label: 'All queries' },
+                  { value: 'tag', label: 'By SQL tag' },
+                  { value: 'custom', label: 'Custom list' },
                 ]}
               />
             </div>
@@ -324,7 +325,7 @@ export function RequestPage() {
               {copied === 'cli' ? 'Copied' : 'Copy'}
             </Button>
           </div>
-          <pre className="p-3 rounded-lg bg-surface-2 border border-line font-mono text-[12.5px] leading-relaxed text-fg-2 overflow-x-auto">
+          <pre className="p-3 rounded-lg bg-surface-2 border border-line font-mono text-[12.5px] leading-relaxed text-fg-2 whitespace-pre-wrap break-words">
             {cliCommand}
           </pre>
         </div>

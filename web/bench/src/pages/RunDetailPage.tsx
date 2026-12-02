@@ -542,7 +542,7 @@ export function RunDetailPage() {
         <MetricPicker metrics={availMetrics} value={metric} onChange={(m) => set({ m })} />
         {configs.length > 1 && (
           <span className="text-xs text-muted min-w-0">
-            Baseline: <MonoId value={baseId} className="font-medium text-fg" /> (click a column header to change)
+            Baseline: <MonoId value={baseId} className="font-medium text-fg" /> (click a configuration row to change it)
           </span>
         )}
       </div>
