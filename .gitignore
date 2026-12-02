@@ -15,3 +15,5 @@ web/bench/public/runs/
 web/bench/public/u/
 mcp/node_modules/
 .claude/
+/cook/
+/cook-archive/

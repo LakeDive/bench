@@ -209,8 +209,8 @@ description.
 |---|---|---|
 | `cook` | long visual builds that must match reference images or videos (site UI, charts, launch videos): an intake, then build, render, side-by-side compare and fresh-context critique rounds against a numeric bar | [Leonxlnx/cook](https://github.com/Leonxlnx/cook) at `b23cac6`, MIT, vendored unchanged |
 
-`cook` keeps its run state in `cook/` at the project root; do not commit it. Its
-`scripts/side-by-side.mjs` needs Node 18+ and ffmpeg. To update a vendored skill, copy the new upstream files
+`cook` keeps its run state in `cook/` at the project root and moves shipped runs to `cook-archive/`; both
+folders are ignored by `.gitignore`. Its `scripts/side-by-side.mjs` needs Node 18+ and ffmpeg. To update a vendored skill, copy the new upstream files
 over it unchanged and record the new commit here.
 
 ## Changing documentation
