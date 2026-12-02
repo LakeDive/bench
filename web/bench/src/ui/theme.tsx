@@ -100,7 +100,7 @@ export function ThemeToggle({ className = '' }: { className?: string }) {
             data-value={value}
             tabIndex={active ? 0 : -1}
             onClick={() => setPref(value)}
-            className={`grid place-items-center w-6 h-6 rounded-md transition-colors duration-150 ${
+            className={`grid place-items-center w-8 h-8 lg:w-6 lg:h-6 rounded-md transition-colors duration-150 ${
               active ? 'bg-raised-2 text-fg' : 'text-faint hover:text-fg'
             }`}
           >

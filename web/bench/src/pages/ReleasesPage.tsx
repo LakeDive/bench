@@ -14,7 +14,6 @@ import { ArrowRight, CheckCircle2, Clock, Cpu, GitPullRequest, HardDrive, Memory
 import { CommunityRun, ReleasePoint, ReleaseSeries, SiteIndex } from '../types';
 import { fmtBytes, fmtDelta, fmtTime, useJson } from '../utils';
 import { usePageTitle } from '../export';
-import { SealLogo } from '../components/SealLogo';
 import { useChartTheme } from '../ui/chartTheme';
 import { Badge, Checkbox, chipClass, Select, SegmentedControl, SortHeader, buttonClass, tableHeadClass } from '../ui/controls';
 import { Delta, DeltaBar, deltaRange } from '../ui/Delta';
@@ -225,8 +224,7 @@ export function ReleasesPage() {
       <section className="space-y-5 sm:space-y-6">
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
           <div className="max-w-2xl">
-            <div className="flex items-center gap-2 mb-3">
-              <SealLogo size={22} />
+            <div className="mb-3">
               <Badge tone="accent">Official engine version benchmarks</Badge>
             </div>
             <h1 className="text-[26px] sm:text-[34px] leading-[1.1] font-semibold tracking-[-0.02em] text-fg">
@@ -505,8 +503,8 @@ export function ReleasesPage() {
                   className="ld-card p-4 sm:p-5 scroll-mt-32 hover:border-line-strong transition-colors target:ring-2 target:ring-accent/40"
                 >
                   <div className="flex items-start justify-between gap-3 mb-4">
-                    <div className="min-w-0">
-                      <h3 className="font-semibold text-[15px] text-fg">
+                    <div className="min-w-0 flex-1">
+                      <h3 className="font-semibold text-[15px] leading-snug text-fg">
                         <Link
                           to={`/benchmarks/${encodeURIComponent(s.benchmark_id)}`}
                           className="hover:text-accent-text transition-colors"
@@ -529,15 +527,15 @@ export function ReleasesPage() {
                       </div>
                     </div>
 
-                    <div className="text-right shrink-0">
+                    <div className="flex flex-col items-end shrink-0">
                       <Delta ratio={change} size="xl" />
-                      <div className="text-[11px] text-faint tabular-nums mt-0.5 inline-flex items-center gap-1">
+                      <div className="text-[11px] text-faint tabular-nums mt-1 flex items-center gap-1 whitespace-nowrap">
                         Trino {first?.version} <Arrow /> {last?.version}
                       </div>
                     </div>
                   </div>
 
-                  <div className="h-56 sm:h-60 w-full -ml-1">
+                  <div className="h-44 sm:h-60 w-full -ml-1">
                     <ResponsiveContainer width="100%" height="100%">
                       <AreaChart
                         data={s.points.map((p) => {
