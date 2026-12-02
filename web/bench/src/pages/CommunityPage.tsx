@@ -117,11 +117,11 @@ export function CommunityPage() {
           <Checkbox checked={onlyPr} onChange={setOnlyPr}>Has PR</Checkbox>
           <Checkbox checked={onlyCiPassed} onChange={setOnlyCiPassed}>Tests passed</Checkbox>
           <Checkbox checked={onlyVerified} onChange={setOnlyVerified}>Verified only</Checkbox>
-          <Checkbox checked={onlyInteresting} onChange={setOnlyInteresting}>Notable gains or plan diffs</Checkbox>
+          <Checkbox checked={onlyInteresting} onChange={setOnlyInteresting}><span title="Notable gains or plan changes">Notable changes</span></Checkbox>
           <Checkbox checked={groupByPr} onChange={setGroupByPr}>Group by PR</Checkbox>
         </div>
         <span className="text-xs text-faint ml-auto px-1 tabular-nums" aria-live="polite">
-          {grouped.length} {groupByPr ? 'PRs or branches' : 'runs'} ({filtered.length} of {items.length})
+          {groupByPr ? `${grouped.length} PRs or branches · ${filtered.length} of ${items.length} runs` : `${filtered.length} of ${items.length} runs`}
         </span>
       </Toolbar>
 

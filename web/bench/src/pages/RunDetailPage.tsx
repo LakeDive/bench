@@ -81,6 +81,7 @@ export function RunDetailPage() {
   const [chartView, setChartView] = useState<'bar' | 'scatter'>('bar');
   const [chartSorted, setChartSorted] = useState(false);
   const [copied, setCopied] = useState<'md' | 'link' | null>(null);
+  const [showAllQueries, setShowAllQueries] = useState(false);
 
   // Prevent search engines from indexing unlisted share links
   useEffect(() => {
@@ -224,6 +225,14 @@ export function RunDetailPage() {
       return true;
     });
   }, [queries, qFilter, selectedTag, queryMeta]);
+
+  // Long suites (TPC-DS has 99 queries) start with the first rows; filters, a selected query or
+  // "Show all" lift the limit.
+  const QUERY_LIMIT = 25;
+  const selectedQueryIndex = shown.indexOf(params.get('q') || '');
+  const limitQueries =
+    !showAllQueries && !qFilter.trim() && selectedTag === 'all' && shown.length > QUERY_LIMIT + 5 && selectedQueryIndex < QUERY_LIMIT;
+  const visibleQueries = limitQueries ? shown.slice(0, QUERY_LIMIT) : shown;
 
   if (loading)
     return (
@@ -777,7 +786,7 @@ export function RunDetailPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
-                  {shown.map((q) => {
+                  {visibleQueries.map((q) => {
                     const baseEntry = index.get(baseId)?.get(q);
                     const base = metricValue(baseEntry, metric);
                     const isOpen = open === q;
@@ -902,6 +911,17 @@ export function RunDetailPage() {
                   })}
                 </tbody>
               </table>
+            </div>
+          )}
+          {limitQueries && (
+            <div className="border-t border-line p-2">
+              <button
+                type="button"
+                onClick={() => setShowAllQueries(true)}
+                className="w-full h-10 rounded-lg text-[13px] font-medium text-accent-text hover:bg-raised/60 transition-colors"
+              >
+                Show all {shown.length} queries
+              </button>
             </div>
           )}
         </div>
