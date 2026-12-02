@@ -52,7 +52,7 @@ function CodeBlock({ code, label }: { code: string; label?: string }) {
         {copied && <span>Copied</span>}
       </button>
       </div>
-      <pre className="p-3.5 font-mono text-[12.5px] leading-relaxed text-fg-2 overflow-x-auto whitespace-pre">
+      <pre className="p-3.5 font-mono text-[12.5px] leading-relaxed text-fg-2 overflow-x-auto whitespace-pre-wrap break-words sm:whitespace-pre">
         <code>{code}</code>
       </pre>
     </div>

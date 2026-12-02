@@ -286,7 +286,7 @@ export function RequestPage() {
                 and maintainer approval.
               </>
             ) : (
-              <span className="text-warn">{mode === 'pr' ? 'Enter a Trino pull request number above to continue.' : 'Enter a baseline and a change target above to continue.'}</span>
+              <span className="text-fg-2">{mode === 'pr' ? 'Enter a Trino pull request number above to continue.' : 'Enter a baseline and a change target above to continue.'}</span>
             )}
           </p>
           <a
