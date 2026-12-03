@@ -13,10 +13,12 @@
     { "pattern": "bench.lakedive.org/mcp*", "zone_name": "lakedive.org" },
     { "pattern": "bench.lakedive.org/api/*", "zone_name": "lakedive.org" },
     { "pattern": "bench.lakedive.org/.well-known/*", "zone_name": "lakedive.org" },
-    { "pattern": "bench.lakedive.org/register", "zone_name": "lakedive.org" },
-    { "pattern": "bench.lakedive.org/authorize", "zone_name": "lakedive.org" },
-    { "pattern": "bench.lakedive.org/callback", "zone_name": "lakedive.org" },
-    { "pattern": "bench.lakedive.org/token", "zone_name": "lakedive.org" }
+    // Exact-path patterns do not match URLs with a query string (e.g. /callback?code=...),
+    // so the OAuth endpoints need a trailing wildcard.
+    { "pattern": "bench.lakedive.org/register*", "zone_name": "lakedive.org" },
+    { "pattern": "bench.lakedive.org/authorize*", "zone_name": "lakedive.org" },
+    { "pattern": "bench.lakedive.org/callback*", "zone_name": "lakedive.org" },
+    { "pattern": "bench.lakedive.org/token*", "zone_name": "lakedive.org" }
   ],
   "vars": {
     "GITHUB_REPO": "LakeDive/bench",
