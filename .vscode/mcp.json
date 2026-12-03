@@ -1,0 +1,8 @@
+{
+  "servers": {
+    "lakedive": {
+      "type": "http",
+      "url": "https://bench.lakedive.org/mcp"
+    }
+  }
+}
