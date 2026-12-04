@@ -69,15 +69,17 @@ docs/                    how-to.md, benchmarks.md (generated), funding.md, resea
 
 ```bash
 uv sync --extra dev                          # Python deps + ruff/pytest
-uv run ruff check src scripts                # lint (line length 110); must pass
+uv run ruff check src scripts tests          # lint (line length 110); must pass
+uv run pytest -q                             # the small unit tests in tests/
 uv run ldbench profiles check              # workflow and issue form choices match the profiles
 uv run python scripts/make_docs.py           # regenerate docs/benchmarks.md after benchmark changes
 uv run python scripts/make_generated_schemas.py   # after changing hiergen.py / loggen.py tables
 uv run ldbench check-sql -b <benchmark> -t latest [--access-control opa-batched]
 ```
 
-There is no unit test suite; CI runs lint, `profiles check` and `check-sql` for every benchmark (and logistics
-with access control). Verify behavior changes by running the affected benchmark on a real Trino (below) and
+`tests/` holds a few unit tests (feature manifest, process runtime); most behavior has none. CI runs lint, the unit
+tests, `profiles check`, the docs check and `check-sql` for every benchmark (and logistics with access control).
+Verify behavior changes by running the affected benchmark on a real Trino (below) and
 reading `summary.md` and `result.json`.
 
 ### Running locally without touching shared state
@@ -205,6 +207,24 @@ small wall-time differences; a change counts only when its 95% interval excludes
   Docker Hub.
 - **Image pulls** can hang on slow networks; `LDBENCH_TRINO_BASE_IMAGE` makes source and JMH builds use an image
   that is already local (only its JDK is used).
+
+## Changing the repository
+
+`main` is protected: every change, also from maintainers and agents, goes through a pull request.
+
+1. Branch from an up-to-date `main` (`git switch -c <topic> origin/main`). Never commit to `main` directly.
+2. Keep a pull request to one topic. Stage files by name; do not commit `.ldbench/`, results, `.kiro/settings/`
+   or other local state.
+3. Run the checks above that the change touches (at least `ruff`, `pytest`, `profiles check`; `make_docs.py` after
+   benchmark changes; `actionlint` on changed workflows if you have it).
+4. Open the pull request with what changed, why, and how it was verified (commands run, a benchmark run and its
+   result). Say what was not tested.
+5. The required checks (`lint` and every `sql-check` job) must pass. Merge with **squash**; the pull request title
+   becomes the commit subject.
+6. Changes to workflows, profiles (`src/ldbench/profiles/`) or anything that runs fork code get a second look at
+   permissions and secrets: code nobody reviewed must not reach a job with write access (principle 4).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
 
 ## Changing documentation
 
