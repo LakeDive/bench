@@ -189,16 +189,22 @@ From an issue: pick a **Load test** (`quick`: 1 and 4 users, 1 minute per level;
 
 ```bash
 uv run ldbench load 484 -b tpcds --sf 1 -q quick --users 1,4,8 --duration 3m --ramp 15s \
-    --mix 'tag:point-lookup=80,tag:aggregation=20' --label baseline --notes "default settings"
+    --mix 'tag:point-lookup=80,q03+q07=20' --label baseline --notes "default settings"
 uv run ldbench load 484 -b tpch --users 4 --variants src/ldbench/profiles/variants/resource-groups.yaml
 ```
 
 Every configuration (target x variant) gets a fresh cluster, one warmup pass of every query, then the user levels
 in increasing order. Each user runs its own seeded sequence of queries; without `--mix` a shuffled order of every
-selected query. Queries made of several statements with DDL (a `CREATE VIEW` first) are left out, because
-concurrent users would create the same view. Against your own cluster use a config with
+selected query. A mix selector is a tag, a named subset or query ids joined with `+`; one that matches none of the
+selected queries is an error. Queries made of several statements with DDL (a `CREATE VIEW` first) are left out,
+because concurrent users would create the same view. Requests are rejected when the load test would not fit in a
+job (about 300 minutes for targets x variants x layouts x rounds); the request comment shows the estimate.
+
+Against your own cluster use a config with
 `cluster: {type: external, url: ..., catalog: iceberg, schema: ..., password_env: TRINO_PASSWORD}` and
-`targets: [external]` (`ldbench run load.yaml`).
+`targets: [external]` (`ldbench run load.yaml`). An existing cluster keeps its own settings: only session properties
+apply, and settings the benchmark needs (e.g. hierarchy's `query.max-stage-count`) are listed in the report as not
+applied. Run configs never hold a password, only `password_env`: they are copied into `result.json`.
 
 ### Replay of a production window (on-prem)
 
@@ -274,6 +280,8 @@ What it does:
 - **Side by side**: runs with the same `workload_id` did the same work. `ldbench report --workload <id>
   --results-dir results --label rg-v2` (or `--same-as <run>`) compares them and lists the cluster profile fields
   that differ. `ldbench runs annotate <run> --label x --add-notes "..."` adds labels and notes later.
+- **Publishing a replay**: a replay holds production user names, resource groups and SQL templates;
+  `ldbench publish` refuses it unless you pass `--allow-replay`, for a results repository on your own network.
 - **Downloads for agents and notebooks**: every load and replay run directory has `load.json` (everything the
   report shows) and `events.csv`, `telemetry.csv`, `resource_groups.csv`, `sql_groups.csv`
   (`ldbench runs export <run> [--workload <id> --out DIR]`). Published runs serve the same files; the MCP tools

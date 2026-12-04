@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import __version__, benchmarks, dataset, machine, stack, validate
+from . import __version__, benchmarks, dataset, machine, runconfig, stack, validate
 from .engines import get as get_engine
 from .engines.base import ResolvedTarget
 from .plans import plan_hash
@@ -200,6 +200,12 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
     engine = get_engine(t.engine)
     if telemetry and "jmx" not in catalogs:
         catalogs = (*catalogs, "jmx")
+    not_applied: dict = {}
+    if (cluster or {}).get("type") == "external":
+        # an existing cluster keeps its own config, catalogs, JVM and resource groups: only session properties
+        # apply; what the benchmark or variant would have set is recorded instead of failing the run
+        not_applied = {k: v for k, v in ov.as_dict().items() if k != "session"}
+        ov = runconfig.Overrides(session=ov.session)
     running = engine.start(target, ov.as_dict(), resources, catalogs=catalogs, label=label or config_id,
                            cluster=cluster, access_control=access_settings(bench, access_mode))
     props = {"query_max_execution_time": timeout, **ov.session, **(extra_session or {})}
@@ -215,6 +221,8 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
         "session": props, "access_control": access_mode,
         "effective_config": running.effective_config,
     }
+    if not_applied:
+        record["overrides_not_applied"] = not_applied
     conf = Configuration(config_id, running, schema, props, access_mode, record)
     sampler = None
     try:

@@ -47,7 +47,7 @@ MAX_WINDOW = timedelta(hours=1)
 READ_TYPES = ("SELECT", "EXPLAIN", "DESCRIBE")
 REPLAY_TAG = "ldbench-replay"
 _READ_START = {"SELECT", "WITH", "VALUES", "TABLE", "SHOW", "DESCRIBE", "EXPLAIN"}
-_PASS_THROUGH = re.compile(r"\btable\s*\(\s*[\w.\"]*\b(query|raw_query)\s*\(", re.IGNORECASE)
+_PASS_THROUGH = re.compile(r"\btable\s*\(\s*[\w.]*\b(query|raw_query)\s*\(", re.IGNORECASE)
 _WRITE_NODES = tuple(getattr(exp, n) for n in ("Insert", "Create", "Delete", "Update", "Merge", "Drop", "Alter",
                                                "Command", "TruncateTable", "Set", "Use") if hasattr(exp, n))
 
@@ -113,6 +113,20 @@ def _levels(v: Any, kind: type, lo: float, hi: float, what: str) -> list:
 
 
 # ---------------------------------------------------------------- read-only check
+def _pass_through_in_tree(sql: str) -> bool:
+    """Any call of a function named query / raw_query (JDBC connectors' pass-through table functions)."""
+    try:
+        trees = sqlglot.parse(sql, read="trino")
+    except Exception:  # noqa: BLE001
+        return False
+    for t in trees:
+        for n in (t.walk() if t is not None else []):
+            if isinstance(n, (exp.Anonymous, exp.Func)) and str(getattr(n, "name", "") or "").lower() in (
+                    "query", "raw_query"):
+                return True
+    return False
+
+
 def read_only_problem(sql: str) -> str | None:
     """None if the statement only reads, else the reason it is not replayed."""
     s = re.sub(r"--[^\n]*|/\*.*?\*/", " ", sql, flags=re.DOTALL).strip().lstrip("(").strip()
@@ -124,7 +138,9 @@ def read_only_problem(sql: str) -> str | None:
         return "prepared statement (EXECUTE)"
     if kw not in _READ_START:
         return f"not read-only ({kw or '?'})"
-    if _PASS_THROUGH.search(s):
+    # quoted or spaced names (TABLE(pg . system . "query"(...))) must not hide a pass-through function
+    flat = re.sub(r"\s*\.\s*", ".", re.sub(r'["`]', "", s))
+    if _PASS_THROUGH.search(flat) or _pass_through_in_tree(s):
         return "pass-through table function"
     if kw == "EXPLAIN":
         inner = re.sub(r"^EXPLAIN\s+(ANALYZE\s+(VERBOSE\s+)?)?(\([^)]*\)\s*)?", "", s, flags=re.IGNORECASE)
@@ -176,6 +192,8 @@ class ReplaySpec:
         src = d.get("source") or {}
         if isinstance(src, str):
             src = {"table": src}
+        if isinstance(src.get("cluster"), dict) and "password" in src["cluster"]:
+            raise ReplayError("replay.source.cluster: give `password_env`, never `password` (copied into results)")
         fmt = FORMATS.get(src.get("format", "lakedive-events"))
         if fmt is None:
             raise ReplayError(f"unknown source format {src.get('format')!r}; known: {', '.join(FORMATS)}")
@@ -389,12 +407,18 @@ def _job(row: dict, sql: str, gid: str, spec: ReplaySpec) -> load.Job:
                     meta={k: v for k, v in meta.items() if v is not None})
 
 
+def _utc(v: Any) -> datetime | None:
+    if isinstance(v, datetime):
+        return v if v.tzinfo else v.replace(tzinfo=UTC)
+    return None
+
+
 def concurrency_curve(rows: list[dict], start: datetime, bucket_s: int = 60) -> list[dict]:
     """Original arrivals and peak concurrency per bucket (from create and end times)."""
     pts = []
     for r in rows:
-        c = r.get("create_time")
-        e = r.get("end_time")
+        c = _utc(r.get("create_time"))
+        e = _utc(r.get("end_time"))
         if isinstance(c, datetime):
             pts.append(((c - start).total_seconds(), 1))
             if isinstance(e, datetime):
@@ -583,7 +607,7 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
                 if window is None:
                     src = source_running or conf.running
                     s = src.session(None, {}, None, query_info=False,
-                                    identity=Identity(source="ldbench-replay-reader"))
+                                    identity=Identity(source="ldbench-replay-reader", timezone="UTC"))
                     try:
                         window = read_window(s, spec)
                     finally:
@@ -669,7 +693,7 @@ def plan(cfg_dict: dict) -> dict:
         raise ReplayError("replay plan reads from an external cluster (replay.source.cluster or cluster)")
     eng = get_engine("trino")
     running = eng.start(eng.resolve("external"), {}, {}, cluster={**cluster, "type": "external"})
-    s = running.session(None, {}, None, query_info=False, identity=Identity(source="ldbench-replay-reader"))
+    s = running.session(None, {}, None, query_info=False, identity=Identity(source="ldbench-replay-reader", timezone="UTC"))
     try:
         w = read_window(s, spec)
     finally:

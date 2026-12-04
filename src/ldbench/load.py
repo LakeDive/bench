@@ -18,6 +18,7 @@ sequences, so runs and configurations are comparable. Telemetry and the cluster 
 
 from __future__ import annotations
 
+import os
 import random
 import re
 import threading
@@ -78,6 +79,8 @@ class Driver:
         self._lock = threading.Lock()
         self._local = threading.local()
         self._active: set = set()
+        self._sessions: list = []          # every session of the current level, closed when the level ends
+        self._stop = threading.Event()     # set after the drain timeout: jobs that have not started are skipped
         self._in_flight = 0
         if conf.sampler is not None:
             conf.sampler.in_flight = self.in_flight
@@ -97,9 +100,22 @@ class Driver:
             ident = replace(ident, client_tags=tuple(dict.fromkeys((*ident.client_tags, *self.extra_tags))))
         key = (job.user, ident.key() if ident is not None else None)
         if key not in cache:
-            cache[key] = self.conf.new_session(job.user, identity=ident, impersonate=self.impersonate,
-                                               query_info=self.query_info)
+            cache[key] = self.conf.running.session(self.conf.schema, self.conf.props, job.user, identity=ident,
+                                                   impersonate=self.impersonate, query_info=self.query_info)
+            with self._lock:
+                self._sessions.append(cache[key])
         return cache[key]
+
+    def _end_level(self) -> None:
+        """Close the level's sessions (worker threads are gone; their caches with them)."""
+        with self._lock:
+            sessions, self._sessions = self._sessions, []
+        for s in sessions:
+            try:
+                s.close()
+            except Exception as e:  # noqa: BLE001
+                log.debug("session close: %s", e)
+        self._stop.clear()
 
     def execute(self, job: Job, level: str, scheduled: float | None = None) -> dict:
         start = time.time()
@@ -109,6 +125,12 @@ class Driver:
         if scheduled is not None:
             ev["lag_ms"] = round((start - scheduled) * 1000, 1)
         ev.update(job.meta)
+        if self._stop.is_set():   # the level's drain timeout passed before this job could start
+            ev.update({"status": "not_started", "end": ev["start"]})
+            with self._lock:
+                if len(self.events) < MAX_EVENTS:
+                    self.events.append({k: v for k, v in ev.items() if v is not None})
+            return ev
         with self._lock:
             self._in_flight += 1
         session = None
@@ -188,10 +210,12 @@ class Driver:
                     log.debug("drain: %s", e)
             unfinished = sum(1 for f in futures if not f.done())
             if unfinished:
-                log.warning("level %s: %d queries still running after the drain timeout: cancelling", level, unfinished)
+                log.warning("level %s: %d queries not finished after the drain timeout: cancelling", level, unfinished)
+                self._stop.set()     # queued jobs record `not_started` instead of running
                 self.cancel_all()
         finally:
-            pool.shutdown(wait=True, cancel_futures=True)
+            pool.shutdown(wait=True)
+            self._end_level()
         return {"name": level, "start": round(t0, 3), "end": round(time.time(), 3), "jobs": len(jobs),
                 "speed": speed, "drain_timeout_s": drain_timeout}
 
@@ -206,7 +230,7 @@ class Driver:
         def user(i: int, stream: list[Job]) -> None:
             time.sleep(ramp * i / n if n else 0)
             k = 0
-            while time.time() < end and stream:
+            while time.time() < end and stream and not self._stop.is_set():
                 self.execute(stream[k % len(stream)], level, None)
                 k += 1
                 if think_time:
@@ -220,9 +244,11 @@ class Driver:
             t.join(timeout=max(0.0, end + drain_timeout - time.time()))
         if any(t.is_alive() for t in threads):
             log.warning("level %s: queries still running after the drain timeout: cancelling", level)
+            self._stop.set()
             self.cancel_all()
             for t in threads:
                 t.join(timeout=60)
+        self._end_level()
         return {"name": level, "users": n, "start": round(t0, 3), "measure_start": round(t0 + ramp, 3),
                 "end": round(time.time(), 3), "duration_s": duration, "ramp_s": ramp, "think_time_s": think_time}
 
@@ -304,18 +330,23 @@ def _load_jobs(bench: benchmarks.Benchmark, sf: str, qids: list[str], engine: st
 
 
 def user_streams(jobs: list[Job], users: int, seed: int, mix: dict[str, float], bench_name: str,
-                 length: int = 500) -> list[list[Job]]:
+                 subsets: dict | None = None, length: int = 500) -> list[list[Job]]:
     """Per virtual user a seeded sequence of jobs: without a mix a shuffled permutation of every query
-    (repeated), with a mix weighted picks per selector (`tag:point-lookup: 80`, a subset or a query id)."""
+    (repeated), with a mix weighted picks per selector: a tag (`tag:point-lookup: 80`), a named subset (`quick`)
+    or query ids joined with `+` (`q01+q06`). A selector that matches none of the selected queries is an error."""
     by_id = {j.key: j for j in jobs}
     pools: list[tuple[float, list[Job]]] = []
     for sel, weight in mix.items():
         if sel.startswith("tag:"):
             ids = tags.tagged(bench_name, sel[4:])
+        elif sel in (subsets or {}):
+            ids = list(subsets[sel]["queries"])
         else:
-            ids = [x.strip() for x in sel.split(",")]
+            ids = [x.strip() for x in re.split(r"[+,]", sel) if x.strip()]
         pool = [by_id[i] for i in ids if i in by_id]
-        if pool and weight > 0:
+        if not pool:
+            raise ValueError(f"load mix selector {sel!r} matches none of the selected queries {sorted(by_id)}")
+        if weight > 0:
             pools.append((weight, pool))
     streams = []
     for u in range(users):
@@ -342,7 +373,9 @@ def _external_datasets(cfg, bench) -> tuple[dict, dict]:
 
     cl = cfg.cluster
     acc = external_access(cl)
-    host = cl.get("url") or ""
+    host = cl.get("url") or os.environ.get(cl.get("url_env") or "TRINO_HOST", "")
+    if not host:
+        raise ValueError("an external cluster needs `url` (or `url_env`)")
     catalog = cl.get("catalog") or "iceberg"
     disc = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify)
     manifests = {}
@@ -373,6 +406,9 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                "queries": cfg.queries, "mix": spec.mix, "users": spec.users,
                                "duration": spec.duration, "ramp": spec.ramp, "think": spec.think_time,
                                "seed": spec.seed})
+    for t, v in cfg.configurations():   # a mix that selects nothing fails before any cluster starts
+        user_streams(_load_jobs(bench, cfg.scale_factor, cfg.queries, t.engine, cfg.access_of(v)), 1, spec.seed,
+                     spec.mix, bench.name, bench.subsets, length=1)
     configurations: dict[str, dict] = {}
     per_config: dict[str, dict] = {}
     multi_layout = len(cfg.layouts) > 1
@@ -394,21 +430,24 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                     configurations[config_id] = conf.record
                     out = per_config.setdefault(config_id, {"levels": [], "events": [], "warmup_errors": {}})
                     driver = Driver(conf, max_in_flight=spec.max_in_flight)
-                    for _ in range(spec.warmup):   # JIT, caches, metadata: not recorded
-                        for j in jobs:
-                            ev = driver.execute(j, "warmup")
-                            if ev.get("status") != "ok":
-                                out["warmup_errors"][j.key] = ev.get("error")
-                    driver.events = [e for e in driver.events if e["level"] != "warmup"]
-                    for users in spec.users:
-                        name = f"r{rnd}-u{users}" if cfg.rounds > 1 else f"u{users}"
-                        streams = user_streams(jobs, users, spec.seed, spec.mix, bench.name)
-                        log.info("  level %s: %d users", name, users)
-                        level = driver.run_closed(streams, name, spec.duration, spec.ramp, spec.think_time,
-                                                  spec.drain_timeout)
-                        level["round"] = rnd
-                        out["levels"].append(level)
-                    out["events"] += driver.events
+                    try:
+                        for _ in range(spec.warmup):   # JIT, caches, metadata: not recorded
+                            for j in jobs:
+                                ev = driver.execute(j, "warmup")
+                                if ev.get("status") != "ok":
+                                    out["warmup_errors"][j.key] = ev.get("error")
+                        driver._end_level()
+                        driver.events = [e for e in driver.events if e["level"] != "warmup"]
+                        for users in spec.users:
+                            name = f"r{rnd}-u{users}" if cfg.rounds > 1 else f"u{users}"
+                            streams = user_streams(jobs, users, spec.seed, spec.mix, bench.name, bench.subsets)
+                            log.info("  level %s: %d users", name, users)
+                            level = driver.run_closed(streams, name, spec.duration, spec.ramp, spec.think_time,
+                                                      spec.drain_timeout)
+                            level["round"] = rnd
+                            out["levels"].append(level)
+                    finally:   # finished levels keep their events when a later one fails
+                        out["events"] += driver.events
             except Exception:  # noqa: BLE001
                 log.error("load of %s failed:\n%s", config_id, traceback.format_exc())
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,

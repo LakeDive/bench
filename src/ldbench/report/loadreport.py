@@ -110,6 +110,9 @@ def verdict(s: dict, compare: dict | None = None) -> list[str]:
         notes.append(f"{st['rejected']} rejected (queue full or out of memory)")
     if st.get("timeout"):
         notes.append(f"{st['timeout']} timed out")
+    if st.get("not_started") or st.get("cancelled"):
+        notes.append(f"{st.get('not_started', 0)} never started and {st.get('cancelled', 0)} were cancelled at the "
+                     "drain timeout (the cluster or the harness, see lag and max_in_flight, could not keep up)")
     lag = (s.get("lag_ms") or {}).get("p95")
     if lag is not None and lag > 1000:
         notes.append(f"harness start lag p95 {fmt_ms(lag)}: the load generator was the limit, not the cluster")
@@ -390,9 +393,12 @@ def markdown(results: list[dict]) -> str:
     if len(wids) > 1:
         lines += ["> **Warning:** these runs have different workloads; levels are not comparable.", ""]
     for e in es:
+        missing = (e.get("config") or {}).get("overrides_not_applied")
         meta = [f"Trino {e['version']}" if e.get("version") else None,
                 f"labels: {', '.join(e['labels'])}" if e["labels"] else None,
-                f"notes: {e['notes']}" if e.get("notes") else None]
+                f"notes: {e['notes']}" if e.get("notes") else None,
+                ("**settings the benchmark needs that this cluster does not get** (an existing cluster keeps its "
+                 f"own): `{json.dumps(missing)}`") if missing else None]
         lines.append(f"- **{_md(e['label'])}**: " + "; ".join(m for m in meta if m) if any(meta) else
                      f"- **{_md(e['label'])}**")
     lines.append("")

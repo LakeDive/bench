@@ -235,12 +235,19 @@ def _finish(result_path: Path) -> None:
 def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> None:
     from . import runner
 
-    if cfg_dict.get("replay"):
-        from . import replay
+    try:
+        if cfg_dict.get("replay"):
+            from . import replay
 
-        _finish(replay.run_replay(cfg_dict, output))
-        return
-    cfg = runconfig.from_dict(cfg_dict)
+            _finish(replay.run_replay(cfg_dict, output))
+            return
+        cfg = runconfig.from_dict(cfg_dict)
+        if cfg_dict.get("load"):   # check the load section before anything is pulled or built
+            from . import load as load_mod
+
+            load_mod.LoadSpec.from_dict(cfg_dict["load"])
+    except ValueError as e:   # a config problem (run config, load, replay): a message, not a traceback
+        raise click.ClickException(str(e)) from e
     # Preparation (pulling or building every target, building datasets) runs in parallel; it
     # finishes before the first measurement, so it cannot affect the results.
     # Source builds need most of the CPU and memory, so they run alone and one at a time;
@@ -264,7 +271,10 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> None:
     if cfg_dict.get("load"):
         from . import load
 
-        _finish(load.run_load(cfg_dict, output))
+        try:
+            _finish(load.run_load(cfg_dict, output))
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
         return
     _finish(runner.run_benchmark(cfg, output))
 
@@ -415,7 +425,9 @@ def _annotations(kw: dict, name: str | None = None) -> dict:
 @click.option("--duration", default="2m", show_default=True, help="Measured time per level.")
 @click.option("--ramp", default="10s", show_default=True, help="Users start spread over this time per level.")
 @click.option("--think-time", default="0s", show_default=True, help="Pause of a user between queries.")
-@click.option("--mix", default=None, help="Weighted query selectors, e.g. 'tag:point-lookup=80,tag:aggregation=20'.")
+@click.option("--mix", default=None,
+              help="Weighted query selectors: tags, subsets or ids joined with +, e.g. "
+                   "'tag:point-lookup=80,q01+q06=20'.")
 @click.option("--seed", type=int, default=1, show_default=True, help="Seed of the users' query sequences.")
 @click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
 @click.option("--queries", "-q", default=None, help="Selection: all, a subset (quick), tag:x, ids.")
@@ -939,11 +951,19 @@ def report_cmd(results, out_html, out_md, baseline, workload, same_as, results_d
               help="Publish as an unlisted run with a secret share_token (excluded from public feeds).")
 @click.option("--token-out", type=click.Path(path_type=Path), default=None,
               help="Optional file path to write the generated share_token.")
-def publish(run_dir: Path, results_repo: Path, unlisted: bool, token_out: Path | None) -> None:
+@click.option("--allow-replay", is_flag=True,
+              help="Publish a replay run: it holds production user names, resource groups and SQL templates; only "
+                   "for a results repository on your own network.")
+def publish(run_dir: Path, results_repo: Path, unlisted: bool, token_out: Path | None, allow_replay: bool) -> None:
     """Copy a run (result.json + summary.md + profiles) into a results repository checkout."""
     import secrets
 
     from .util import read_json, write_json
+
+    if (run_dir / "result.json").exists() and not allow_replay and \
+            (read_json(run_dir / "result.json").get("run_config") or {}).get("kind") == "replay":
+        raise click.ClickException("this is a replay of production queries (user names, resource groups, SQL "
+                                   "templates); publish it only to an internal results repository, with --allow-replay")
 
     subdir = "unlisted" if unlisted else "runs"
     dest = results_repo / subdir / run_dir.name

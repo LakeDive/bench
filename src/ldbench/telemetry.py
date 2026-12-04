@@ -68,6 +68,11 @@ def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def _literal(s: str) -> str:
+    """Text inside a SQL string literal (group names come from templates like ${USER}: client controlled)."""
+    return s.replace("'", "''")
+
+
 def _num(v: Any) -> float | None:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
@@ -264,7 +269,7 @@ class Sampler:
             groups: dict[str, list] = {}
             try:
                 sql = " UNION ALL ".join(
-                    f"SELECT '{group_name(g)}' AS g, runningqueries, queuedqueries FROM jmx.current.{_quote(g)}"
+                    f"SELECT '{_literal(group_name(g))}' AS g, runningqueries, queuedqueries FROM jmx.current.{_quote(g)}"
                     for g in t["groups"])
                 _, rows = self._rows(sql)
                 for g, running, queued in rows:

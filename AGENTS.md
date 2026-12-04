@@ -256,6 +256,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
 - **Replay statistics units.** The `lakedive-events` table stores `statistics_*` durations as doubles; they are
   read as seconds (`java.time.Duration` as Jackson writes it). Set `time_unit: ms` for a listener that writes
   milliseconds.
+- **External clusters keep their settings.** Benchmark or variant `config` / `jvm` / `catalog` /
+  `resource_groups` overrides cannot be applied to `cluster.type: external`; `open_configuration` keeps the session
+  properties and records the rest as `overrides_not_applied` (hierarchy then fails with QUERY_HAS_TOO_MANY_STAGES
+  unless the cluster allows more stages).
+- **Drain timeout.** Open-loop jobs still queued in the pool when the drain timeout passes are recorded as
+  `not_started` (Driver stop flag), running ones are cancelled; every scheduled job has an event.
 - **Concurrent DDL.** Benchmark queries that start with a `CREATE VIEW` (several statements) are left out of load
   tests: concurrent users would create the same view.
 - **Parameters of the trino client.** `cursor.execute(sql, params)` binds `?` in text order; in a query that

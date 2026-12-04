@@ -75,8 +75,9 @@ def quantile_ci(sorted_vals: Sequence[float], p: float, level: float = 0.95) -> 
     q = p / 100
     z = statistics.NormalDist().inv_cdf((1 + level) / 2)
     half = z * math.sqrt(n * q * (1 - q))
-    lo = max(0, math.floor(n * q - half) - 1)
-    hi = min(n - 1, math.ceil(n * q + half))
+    lo, hi = math.floor(n * q - half) - 1, math.ceil(n * q + half)
+    if lo < 0 or hi > n - 1:
+        return None   # too few values for this percentile: the interval would be cut at the min or max
     return sorted_vals[lo], sorted_vals[hi]
 
 

@@ -31,7 +31,9 @@ import yaml
 from .telemetry import group_name
 from .util import log
 
-SECRET = re.compile(r"(secret|password|passwd|token|access-key|credential|private-key)", re.IGNORECASE)
+SECRET = re.compile(r"(secret|password|passwd|pwd|token|key|credential|auth)", re.IGNORECASE)
+_URL_SECRET = re.compile(r"((?:password|passwd|pwd|secret|token)=)[^&;\s\"']+", re.IGNORECASE)
+_URL_USERINFO = re.compile(r"(://[^:/@\s]+:)[^@/\s]+@")
 _RG_LIVE = {"runningqueries", "queuedqueries", "node", "object_name", "memoryusage", "cpuusage",
             "waitingqueuedqueries", "eligiblesubgroups"}
 CACHE_KINDS = {
@@ -49,6 +51,8 @@ def mask(text: str) -> str:
         m = re.match(r"^(\s*\"?([A-Za-z0-9_.\-]+)\"?\s*[=:]\s*)(.*)$", line)
         if m and SECRET.search(m.group(2)) and m.group(3).strip():
             line = m.group(1) + "***"
+        # credentials inside values, e.g. jdbc:...?password=x or https://user:pw@host
+        line = _URL_USERINFO.sub(r"\1***@", _URL_SECRET.sub(r"\1***", line))
         out.append(line)
     return "\n".join(out)
 

@@ -259,6 +259,10 @@ def markdown(result: dict, a: dict) -> str:
     for c in a["failed_configs"]:
         lines.append(f"| {c['id']} | – | failed to start | | | | | | | |")
     lines.append("")
+    for c in a["configs"]:
+        if c.get("overrides_not_applied"):
+            lines += [(f"> **{c['id']}** runs on an existing cluster that keeps its own settings; not applied: "
+                      f"`{json.dumps(c['overrides_not_applied'])}`"), ""]
     features = feature_manifest.markdown(result.get("manifest"))
     if features:
         lines += [features]

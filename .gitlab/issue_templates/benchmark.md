@@ -54,4 +54,8 @@ defaults
 
 no
 
+### Load test
+
+no
+
 /label ~benchmark

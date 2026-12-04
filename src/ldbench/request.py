@@ -138,6 +138,11 @@ def validate(req: Request) -> Request:
                 pass
         if req.profile_mode:
             errs.append("profile mode and a load test cannot be combined")
+        minutes = load_minutes(req)
+        if minutes and minutes > MAX_LOAD_MINUTES:
+            errs.append(f"this load test would take about {minutes:.0f} minutes ({len(req.targets)} targets x variants "
+                        f"x layouts x rounds of preset `{req.preset}`), more than the {MAX_LOAD_MINUTES} minutes a job "
+                        "may run; use fewer targets or variants, preset `quick` or a shorter load test")
     if req.preset not in profiles.presets():
         errs.append(f"unknown preset `{req.preset}`; choose one of {', '.join(profiles.presets())}")
     if req.variants and req.variants not in profiles.variants():
@@ -197,6 +202,22 @@ def validate(req: Request) -> Request:
     if req.auto_approved and not errs and auto_approve_blocker(req):
         req.errors = [f"cannot run without a maintainer's approval: {auto_approve_blocker(req)}"]
     return req
+
+
+MAX_LOAD_MINUTES = 300   # bench-job.yml allows 350 minutes; the rest is preparation (builds, datasets)
+
+
+def load_minutes(req: Request) -> float | None:
+    """Estimated minutes of a load request: per configuration the cluster start, the warmup pass and every level."""
+    from .telemetry import seconds
+
+    p = profiles.load_presets().get(req.load_preset or "")
+    if not p or req.preset not in profiles.presets():
+        return None
+    variants = len(profiles.variants()[req.variants]["variants"]) if req.variants in profiles.variants() else 1
+    configurations = len(req.targets) * variants * max(1, len(req.layouts or [])) * profiles.presets()[req.preset]["rounds"]
+    level = seconds(p.get("duration", "1m")) + seconds(p.get("ramp", "0s")) + 30   # + drain
+    return configurations * (2 + 3 + len(p["users"]) * level / 60)   # start, warmup pass, levels
 
 
 def auto_approve_blocker(req: Request) -> str | None:
@@ -368,8 +389,10 @@ def describe(req: Request) -> str:
     if req.profile_mode:
         lines.append("| profile mode | yes: after the measurements, one more profiled pass per configuration |")
     if req.load_preset and req.load_preset in profiles.load_presets():
+        minutes = load_minutes(req)
         lines.append(f"| load test | `{req.load_preset}`: {profiles.load_presets()[req.load_preset]['title']}; "
-                     "concurrent users instead of one query at a time, with cluster telemetry |")
+                     "concurrent users instead of one query at a time, with cluster telemetry"
+                     + (f"; about {minutes:.0f} minutes" if minutes else "") + " |")
     lines.append(f"| publish | {'yes' if req.publish else 'no (results only in the workflow artifact)'} |")
     if not req.errors and req.kind == "request" and req.issue:
         blocker = auto_approve_blocker(req)
