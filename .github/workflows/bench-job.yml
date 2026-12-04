@@ -1,0 +1,153 @@
+# The measurement job of benchmark.yml: builds the targets (code from forks), writes or restores the
+# datasets, runs the request and uploads the `results` artifact. benchmark.yml calls it twice under
+# different permissions:
+#
+#   trusted (maintainer-approved, workflow form, releases, sweeps): may push source builds to the image
+#     cache, save the Maven and dataset caches, delete superseded caches and use the Colab credential;
+#   untrusted (auto-approved issue requests): a read-only token, no secrets, pulls only from the image
+#     cache and restores the shared caches without ever saving them, so nothing it builds or writes can
+#     reach a later run.
+#
+# Never add a step that writes to the repository, issues or the site here: results leave this job only as
+# the artifact, which the publish and report jobs of benchmark.yml treat as untrusted data.
+name: bench-job
+
+on:
+  workflow_call:
+    inputs:
+      # the validated request itself comes from the `request` artifact of the plan job
+      runner: {type: string, required: true}
+      remote: {type: string, default: ""}
+      dataset_key: {type: string, required: true}
+      dataset_prefix: {type: string, required: true}
+      dataset_save: {type: boolean, default: true}
+      untrusted: {type: boolean, default: true}
+    outputs:
+      run_id:
+        value: ${{ jobs.bench.outputs.run_id }}
+    secrets:
+      COLAB_ADC_JSON:
+        required: false
+
+jobs:
+  bench:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 350   # keep LDBENCH_JOB_MINUTES below in sync
+    outputs:
+      run_id: ${{ steps.run.outputs.run_id }}
+    env:
+      LDBENCH_HOME: ${{ github.workspace }}/.ldbench
+      LDBENCH_MACHINE_LABEL: ${{ inputs.runner }}
+      # read-only in untrusted runs (the caller's job permissions); used for GitHub API reads and GHCR
+      GITHUB_TOKEN: ${{ github.token }}
+      # Source builds are pulled from here by commit (src/ldbench/engines/trino/target.py); trusted runs push too
+      LDBENCH_IMAGE_CACHE: ghcr.io/${{ github.repository_owner }}/ldbench-trino
+      LDBENCH_IMAGE_CACHE_PUSH: ${{ inputs.untrusted && 'false' || 'true' }}
+      LDBENCH_JOB_MINUTES: 350   # a remote (Colab) run is given the time left in the job
+    steps:
+      - run: echo "LDBENCH_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: astral-sh/setup-uv@v6
+      - name: Free disk space
+        if: runner.environment == 'github-hosted'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+      - run: uv sync
+      - uses: actions/download-artifact@v4
+        with: {name: request, path: request}
+      # Datasets are written once per benchmark and scale factor and shared by all jobs
+      # through the cache, so every run reads the same Iceberg snapshot.
+      # Exact key: same benchmark, scale factor, layouts and definitions. Otherwise the newest
+      # dataset of the same benchmark and scale factor is restored and only missing or
+      # changed layouts are rebuilt (dataset manifests record the layout they were built with).
+      # A remote (Colab) run builds its dataset on the remote machine; the caches below are for this runner.
+      - name: Restore dataset
+        id: cache
+        if: inputs.remote == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: dataset-state.tar
+          key: ${{ inputs.dataset_key }}-${{ hashFiles('src/ldbench/benchmarks/**/benchmark.yaml', 'src/ldbench/dataset.py', 'src/ldbench/stack.py') }}
+          restore-keys: ${{ inputs.dataset_prefix }}
+      - name: Import dataset
+        if: inputs.remote == '' && steps.cache.outputs.cache-matched-key != ''
+        run: uv run ldbench stack import dataset-state.tar
+      # Restored always, saved only by trusted runs that built something from source (a run that
+      # pulls every image from GHCR leaves the repository unchanged), so ~1 GB Maven caches do
+      # not pile up and evict the dataset caches under the repository's 10 GB cache limit.
+      - name: Restore Maven repository and mvnd (source builds)
+        id: m2
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .ldbench/cache/trino/m2
+            .ldbench/cache/trino/mvnd
+          key: m2-${{ github.run_id }}
+          restore-keys: m2-
+      # Colab cannot build: pull-request and branch targets are built here and pushed to the image cache, in a
+      # step of their own so the code under test never runs while the Colab credential is present.
+      - name: Build targets for the Colab run
+        if: inputs.remote == 'colab' && !inputs.untrusted
+        run: uv run ldbench colab prepare request/request.json --out request/resolved.json
+      - name: Run
+        id: run
+        env:
+          # Colab profiles only: the owner's Google credentials for the Colab CLI (allocate, run, release)
+          COLAB_ADC_JSON: ${{ inputs.remote == 'colab' && !inputs.untrusted && secrets.COLAB_ADC_JSON || '' }}
+          LDBENCH_COLAB_RESOLVED: ${{ inputs.remote == 'colab' && 'request/resolved.json' || '' }}
+        run: uv run ldbench request run request/request.json -o results
+      # The driver releases the Colab runtime itself; this covers a cancelled or timed-out job, where the
+      # driver is killed before it can (a runtime that was already released makes this a no-op).
+      - name: Release the Colab runtime
+        if: always() && inputs.remote == 'colab' && !inputs.untrusted
+        env:
+          COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}
+        run: |
+          umask 077; printf '%s' "$COLAB_ADC_JSON" > "$RUNNER_TEMP/adc.json"
+          GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/adc.json" uvx --from google-colab-cli==0.8.0 colab --auth adc \
+            stop -s "ldbench-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" || true
+          rm -f "$RUNNER_TEMP/adc.json"
+      - name: Profile summary
+        if: always() && steps.run.outputs.run_id != ''
+        env:
+          RUN_ID: ${{ steps.run.outputs.run_id }}
+        run: |
+          f="results/$RUN_ID/profile.md"
+          if [ -f "$f" ]; then head -c 500000 "$f" >> "$GITHUB_STEP_SUMMARY"; fi
+      # Only trusted runs save caches: an untrusted run's engine and build could have changed the dataset or the
+      # Maven repository, and later runs restore these caches.
+      - name: Save dataset
+        if: ${{ !inputs.untrusted && inputs.remote == '' && steps.cache.outputs.cache-hit != 'true' && inputs.dataset_save && success() }}
+        run: uv run ldbench stack export dataset-state.tar
+      - uses: actions/cache/save@v4
+        if: ${{ !inputs.untrusted && inputs.remote == '' && steps.cache.outputs.cache-hit != 'true' && inputs.dataset_save && success() }}
+        with:
+          path: dataset-state.tar
+          key: ${{ inputs.dataset_key }}-${{ hashFiles('src/ldbench/benchmarks/**/benchmark.yaml', 'src/ldbench/dataset.py', 'src/ldbench/stack.py') }}
+      - name: Check for source builds
+        id: built
+        if: always() && !inputs.untrusted
+        run: if ls .ldbench/cache/trino/overlay/* >/dev/null 2>&1; then echo "built=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/cache/save@v4
+        if: always() && !inputs.untrusted && steps.built.outputs.built == 'true'
+        with:
+          path: |
+            .ldbench/cache/trino/m2
+            .ldbench/cache/trino/mvnd
+          key: m2-${{ github.run_id }}
+      - name: Drop older Maven caches
+        if: always() && !inputs.untrusted && steps.built.outputs.built == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list -R "$GITHUB_REPOSITORY" --key m2- -L 100 --json key --jq '.[].key' \
+            | grep -vx "m2-$GITHUB_RUN_ID" | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results
+          path: |
+            results/
+            colab-logs/
+            .ldbench/engines/*/*.log
+          if-no-files-found: ignore

@@ -164,3 +164,15 @@ body:
         - opa
         - opa-batched
       default: 0
+  - type: dropdown
+    id: profile_mode
+    attributes:
+      label: Profile mode
+      description: >
+        After all timed runs (so timings are unaffected), run every query once more per configuration on a fresh
+        cluster with async-profiler and JMX: CPU and allocation flame graphs, top operators by CPU, GC and S3
+        counters. Makes the run longer.
+      options:
+        - "no"
+        - "yes"
+      default: 0

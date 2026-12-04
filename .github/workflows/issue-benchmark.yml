@@ -2,10 +2,14 @@
 #
 #  1. Someone opens an issue with the form. This workflow parses and validates it and
 #     comments what would run (or what is wrong).
-#  2. A maintainer (write access) adds the label "benchmark: approved".
+#  2. Requests on a cluster profile with `auto_approve: true` (the free GitHub runner profiles) start at once,
+#     at most LDBENCH_AUTO_APPROVE_MAX_OPEN (repository variable, default 3) per author at a time. They run
+#     as untrusted code: read-only token, no secrets, nothing saved to the shared caches or the image cache
+#     (bench-job.yml). Everything else waits until a maintainer (write access) adds "benchmark: approved".
 #  3. The benchmark runs; the results are posted to the issue and published on the site.
 #
-# Approval is required because non-release targets build and run code from forks.
+# Issues opened through the API by people without write access lose their labels, so the marker
+# <!-- ldbench:benchmark --> in the body (the MCP server writes it) counts like the label.
 name: issue-benchmark
 
 on:
@@ -25,16 +29,24 @@ concurrency:
 
 jobs:
   parse:
-    if: contains(github.event.issue.labels.*.name, 'benchmark')
+    if: >-
+      contains(github.event.issue.labels.*.name, 'benchmark') ||
+      (github.event.action != 'labeled' && contains(github.event.issue.body, '<!-- ldbench:benchmark -->'))
     runs-on: ubuntu-24.04
     outputs:
       status: ${{ steps.req.outputs.status }}
-      request: ${{ steps.approve.outputs.request || steps.req.outputs.request }}
-      approved: ${{ steps.approve.outputs.approved }}
+      request: ${{ steps.approve.outputs.request || steps.auto.outputs.request || steps.req.outputs.request }}
+      approved: ${{ steps.approve.outputs.approved || steps.auto.outputs.approved }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
+      - name: Label marker issues
+        if: "!contains(github.event.issue.labels.*.name, 'benchmark')"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --add-label "benchmark" || true
       - name: Parse issue form
         id: req
         continue-on-error: true
@@ -51,12 +63,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.issue.number }}
           STATUS: ${{ steps.req.outputs.status }}
+          AUTO: ${{ steps.req.outputs.auto_approve }}
         run: |
           {
             echo "<!-- ldbench-request -->"
             if [ "$STATUS" = "valid" ]; then
               echo "### Benchmark request"; echo; cat request/request.md; echo
-              echo "A maintainer can start it by adding the label **\`benchmark: approved\`**. Results will be posted here."
+              if [ "$AUTO" = "true" ]; then
+                echo "It starts automatically on a free GitHub runner (unless you have too many requests running). Results will be posted here."
+              else
+                echo "A maintainer can start it by adding the label **\`benchmark: approved\`**. Results will be posted here."
+              fi
             else
               echo "### This request cannot run yet"; echo; cat request/request.md; echo
               echo "Edit the issue to fix the problems above; it is checked again on every edit."
@@ -77,6 +94,31 @@ jobs:
           if [ "${{ github.event.action }}" = "edited" ]; then
             gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --remove-label "benchmark: approved" || true
           fi
+      # Free-runner requests start without a maintainer, a few per author at a time (their issues carry the label
+      # "benchmark: auto-approved" until the report job removes it). The run is marked untrusted.
+      - name: Auto-approve
+        id: auto
+        if: github.event.action != 'labeled' && steps.req.outputs.status == 'valid' && steps.req.outputs.auto_approve == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHOR: ${{ github.event.issue.user.login }}
+          NUMBER: ${{ github.event.issue.number }}
+          MAX_OPEN: ${{ vars.LDBENCH_AUTO_APPROVE_MAX_OPEN || '3' }}
+        run: |
+          [[ "$NUMBER" =~ ^[0-9]+$ && "$MAX_OPEN" =~ ^[0-9]+$ ]] || exit 1
+          open=$(gh issue list -R "$GITHUB_REPOSITORY" --author "$AUTHOR" --label "benchmark: auto-approved" --state open \
+                   -L 100 --json number --jq "[.[] | select(.number != $NUMBER)] | length")
+          if [ "${open:-0}" -ge "$MAX_OPEN" ]; then
+            gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body "Not started yet: you have $open requests running (at most $MAX_OPEN at a time start automatically). Edit this issue after one finishes to start it, or ask a maintainer to approve it."
+            exit 0
+          fi
+          # the label is what the limit counts: without it the request does not start (fail closed)
+          gh label create "benchmark: auto-approved" -R "$GITHUB_REPOSITORY" --color FBCA04 \
+            --description "started without a maintainer; counts towards the per-person limit" 2>/dev/null || true
+          gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --add-label "benchmark: auto-approved"
+          echo "approved=true" >> "$GITHUB_OUTPUT"
+          jq -c '.auto_approved = true | .publish = false' request/request.json > request/request.tmp && mv request/request.tmp request/request.json
+          { echo "request<<__EOF__"; cat request/request.json; echo "__EOF__"; } >> "$GITHUB_OUTPUT"
       - name: Check approval
         id: approve
         if: "github.event.action == 'labeled' && github.event.label.name == 'benchmark: approved'"

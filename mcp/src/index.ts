@@ -49,6 +49,7 @@ const ACCESS_CONTROLS = ["defaults", "opa", "opa-batched"] as const;
 
 const AUTH_REQUIRED_TOOLS = new Set([
   "open_benchmark_issue",
+  "open_jmh_issue",
   "list_my_benchmark_requests",
   "get_my_benchmark_request",
 ]);
@@ -255,6 +256,23 @@ function safeSegment(s: unknown): string {
   return String(s || "").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+|\.+$/g, "");
 }
 
+const SHARE_TOKEN_RX = /^[A-Za-z0-9_-]{12,64}$/;
+
+/**
+ * Site path of a run: `/runs/<run_id>` for a published run, `/u/<share_token>` for an unlisted one
+ * (same files: result.json, plans/, profile.json, profiles/). A share token wins over a run id.
+ */
+function runBasePath(runId: unknown, shareToken: unknown): { path: string; label: string } | { error: string } {
+  const tok = String(shareToken || "").trim();
+  if (tok) {
+    if (!SHARE_TOKEN_RX.test(tok)) return { error: "Invalid share_token" };
+    return { path: `/u/${encodeURIComponent(tok)}`, label: "unlisted run" };
+  }
+  const id = safeSegment(runId);
+  if (!id) return { error: "run_id or share_token is required" };
+  return { path: `/runs/${encodeURIComponent(id)}`, label: `run ${id}` };
+}
+
 function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
 }
@@ -446,15 +464,28 @@ function extractReportLinks(
 
 function deriveIssueStatus(labels: string[], state: string): string {
   const set = new Set(labels.map((l) => l.toLowerCase()));
-  if (set.has("benchmark: failed")) return "failed";
+  // running first: an edited request that failed before runs again with the old "failed" label still on
   if (set.has("benchmark: running")) return "running";
+  if (set.has("benchmark: failed")) return "failed";
   if (set.has("benchmark: done")) return set.has("benchmark: publish") ? "done_published" : "done_unpublished";
   if (set.has("benchmark: invalid")) return "invalid";
-  if (set.has("benchmark: approved")) return "approved_queued";
+  if (set.has("benchmark: approved") || set.has("benchmark: auto-approved")) return "approved_queued";
   return state === "closed" ? "closed" : "pending_approval";
 }
 
-// --- MCP Tools (14 tools) ---
+/** "jmh" for JMH micro-benchmark requests, "benchmark" for query benchmark requests, null for other issues. */
+function issueKind(labels: string[], body = ""): "benchmark" | "jmh" | null {
+  const set = new Set(labels.map((l) => l.toLowerCase()));
+  if (set.has("jmh") || body.includes("<!-- ldbench:jmh -->")) return "jmh";
+  if (set.has("benchmark") || body.includes("<!-- ldbench:benchmark -->")) return "benchmark";
+  return null;
+}
+
+const STATUS_HINT =
+  "Requests on gh-standard / gh-distributed and all JMH requests start automatically (a few per person at a time); " +
+  "poll with get_my_benchmark_request until status is done_* or failed, and keep working meanwhile.";
+
+// --- MCP Tools (16 tools) ---
 
 const TOOLS = [
   // 1. Discovery & Catalog
@@ -568,14 +599,16 @@ const TOOLS = [
   {
     name: "compare_configs",
     description:
-      "Compare any two configurations (from the same run or two different runs) on wall, CPU, input bytes, peak memory, or any Trino metric (e.g. planning_ms, scan_data_files, opa_requests). Returns geomean, totals/peaks, per-SQL-tag impact breakdown, top improvements, top regressions, plan diffs, and a shareable compare URL.",
+      "Compare any two configurations (from the same run or two different runs, published or unlisted) on wall, CPU, input bytes, peak memory, or any Trino metric (e.g. planning_ms, scan_data_files, opa_requests). Returns geomean, totals/peaks, per-SQL-tag impact breakdown, top improvements, top regressions, plan diffs, and a shareable compare URL (published runs only).",
     inputSchema: {
       type: "object",
-      required: ["run_a", "config_a", "run_b", "config_b"],
+      required: ["config_a", "config_b"],
       properties: {
-        run_a: { type: "string", description: "Baseline run ID." },
+        run_a: { type: "string", description: "Baseline run ID (or give share_token_a for an unlisted run)." },
+        share_token_a: { type: "string", description: "Share token of an unlisted baseline run (instead of run_a)." },
         config_a: { type: "string", description: "Baseline configuration ID in run_a." },
-        run_b: { type: "string", description: "Target run ID (can be same as run_a)." },
+        run_b: { type: "string", description: "Target run ID (can be same as run_a; defaults to side A's run when neither run_b nor share_token_b is given)." },
+        share_token_b: { type: "string", description: "Share token of an unlisted target run (instead of run_b)." },
         config_b: { type: "string", description: "Target configuration ID in run_b." },
         metric: { type: "string", default: "wall", description: "Metric key: wall, cpu, input, mem, or any Trino summary key (e.g. planning_ms, scan_data_files)." },
         tag: { type: "string", description: "Optional SQL tag filter." },
@@ -587,14 +620,16 @@ const TOOLS = [
   {
     name: "get_query_plan_diff",
     description:
-      "Fetch the actual Trino EXPLAIN query plan(s) for a specific query from one or two published runs and return a line diff showing exactly how the plan changed (join order, broadcast vs partitioned, dynamic filters, pushdowns).",
+      "Fetch the actual Trino EXPLAIN query plan(s) for a specific query from one or two runs (published or unlisted) and return a line diff showing exactly how the plan changed (join order, broadcast vs partitioned, dynamic filters, pushdowns).",
     inputSchema: {
       type: "object",
-      required: ["run_a", "config_a", "query"],
+      required: ["config_a", "query"],
       properties: {
-        run_a: { type: "string", description: "Run ID for side A." },
+        run_a: { type: "string", description: "Run ID for side A (or give share_token_a for an unlisted run)." },
+        share_token_a: { type: "string", description: "Share token of an unlisted run for side A (instead of run_a)." },
         config_a: { type: "string", description: "Configuration ID for side A." },
-        run_b: { type: "string", description: "Optional Run ID for side B (defaults to run_a)." },
+        run_b: { type: "string", description: "Optional Run ID for side B (defaults to side A's run)." },
+        share_token_b: { type: "string", description: "Optional share token of an unlisted run for side B." },
         config_b: { type: "string", description: "Optional Configuration ID for side B." },
         query: { type: "string", description: "Query ID (e.g. q01, q00)." },
         include_full_plans: { type: "boolean", default: false, description: "Include full raw plan text for both sides (otherwise returns compact diff)." },
@@ -604,12 +639,12 @@ const TOOLS = [
   {
     name: "get_run_profiling",
     description:
-      "Fetch async-profiler CPU/allocation flame graph URLs, top Trino operators by CPU time, and JMX GC/storage counter deltas for a profiled run (where has_profile is true).",
+      "Fetch async-profiler CPU/allocation flame graph URLs, top Trino operators by CPU time, and JMX GC/storage counter deltas for a profiled run (where has_profile is true), published (run_id) or unlisted (share_token). Request profiling with open_benchmark_issue(profile_mode=true).",
     inputSchema: {
       type: "object",
-      required: ["run_id"],
       properties: {
-        run_id: { type: "string", description: "Run ID." },
+        run_id: { type: "string", description: "Run ID of a published run." },
+        share_token: { type: "string", description: "Share token of an unlisted run (instead of run_id)." },
         config_id: { type: "string", description: "Optional configuration ID filter." },
       },
     },
@@ -637,7 +672,7 @@ const TOOLS = [
   {
     name: "list_my_benchmark_requests",
     description:
-      "List benchmark requests and UNPUBLISHED runs submitted by the authenticated user (GitHub/GitLab SSO). Strictly scoped to the signed-in user's own issues — never exposes other users' unpublished runs.",
+      "List benchmark and JMH requests and UNPUBLISHED runs submitted by the authenticated user (GitHub/GitLab SSO), each with kind and status (pending_approval, approved_queued, running, done_*, failed, invalid). Strictly scoped to the signed-in user's own issues — never exposes other users' unpublished runs.",
     inputSchema: {
       type: "object",
       properties: {
@@ -677,7 +712,7 @@ const TOOLS = [
   {
     name: "open_benchmark_issue",
     description:
-      "Open a validated benchmark request issue on LakeDive/bench under the authenticated user's GitHub/GitLab account. Publishing to bench.lakedive.org is controlled by maintainers via the `benchmark: publish` label.",
+      "Open a validated benchmark request issue on LakeDive/bench under the authenticated user's GitHub/GitLab account. Requests on gh-standard or gh-distributed start automatically on a free GitHub runner (a few per person at a time, run as untrusted code); colab-highmem waits for a maintainer. Results arrive as an unlisted run: poll get_my_benchmark_request (status done_unpublished/failed) and read it with get_unlisted_run_summary / compare_configs / get_query_plan_diff / get_run_profiling using its unlisted_token. Publishing to bench.lakedive.org is controlled by maintainers via the `benchmark: publish` label.",
     inputSchema: {
       type: "object",
       required: ["baseline", "change", "benchmark", "description"],
@@ -696,10 +731,61 @@ const TOOLS = [
         match: { type: "string", description: "Optional regex filter over canonical SQL." },
         variants: { type: "string", enum: [...VARIANTS], default: "defaults" },
         access_control: { type: "string", enum: [...ACCESS_CONTROLS], default: "defaults" },
+        profile_mode: {
+          type: "boolean",
+          default: false,
+          description:
+            "After the timed runs, profile one more pass per configuration (async-profiler flame graphs, top operators by CPU, JMX GC/S3 counters). Read it with get_run_profiling(share_token=...). Makes the run longer.",
+        },
+      },
+    },
+  },
+  {
+    name: "open_jmh_issue",
+    description:
+      "Open a JMH micro-benchmark request issue on LakeDive/bench under the authenticated user's GitHub account: one JMH benchmark from Trino's test sources (e.g. BenchmarkBlockSerDe) is built from both targets and run alternately on a free GitHub runner; it starts automatically (a few requests per person at a time). The results (per benchmark and parameter: medians and change with a 95% interval) are posted to the issue: read them with get_my_benchmark_request. Use it for function/operator-level checks that are much faster and less noisy than a query benchmark.",
+    inputSchema: {
+      type: "object",
+      required: ["baseline", "change", "module", "benchmark", "description"],
+      properties: {
+        title: { type: "string", description: "Short issue title." },
+        description: { type: "string", description: "What the change does (shown in the issue)." },
+        baseline: { type: "string", description: "Baseline target built from source: release (484), pr-base:N, or github:owner/repo@ref (prefer a commit SHA)." },
+        change: { type: "string", description: "Change target built from source: pr:N or github:owner/repo@ref (prefer a commit SHA)." },
+        module: { type: "string", description: "Maven artifactId of the module whose test sources contain the benchmark, e.g. trino-main, trino-spi, trino-parquet." },
+        benchmark: { type: "string", description: "JMH include regex, e.g. BenchmarkBlockSerDe.deserialize." },
+        params: { type: "string", description: "Optional JMH parameters, space separated, e.g. 'type=BIGINT,VARCHAR nullRate=0.0'." },
+        warmup: { type: "integer", minimum: 0, maximum: 50, default: 5, description: "Warmup iterations per fork." },
+        iterations: { type: "integer", minimum: 1, maximum: 50, default: 8, description: "Measurement iterations per fork." },
+        rounds: { type: "integer", minimum: 1, maximum: 10, default: 3, description: "Forks per build, alternating between the builds." },
+        iteration_time: { type: "string", default: "1s", description: "Length of one iteration, e.g. 1s or 500ms." },
+        benchmark_source: { type: "string", enum: ["change", "own"], default: "change", description: "change: both builds run the change's benchmark classes; own: each its own." },
       },
     },
   },
 ];
+
+function renderJmhIssueBody(args: Record<string, unknown>): string {
+  const val = (k: string, fallback = "_No response_") => {
+    const v = args[k];
+    return v === undefined || v === null || String(v).trim() === "" ? fallback : String(v).trim();
+  };
+  const sections: Array<[string, string]> = [
+    ["What are you testing?", val("description")],
+    ["Baseline", val("baseline")],
+    ["Change", val("change")],
+    ["Module", val("module")],
+    ["Benchmark", val("benchmark")],
+    ["Parameters", val("params")],
+    ["Warmup iterations", val("warmup", "5")],
+    ["Measurement iterations", val("iterations", "8")],
+    ["Rounds", val("rounds", "3")],
+    ["Iteration time", val("iteration_time", "1s")],
+    ["Benchmark source", val("benchmark_source", "change")],
+  ];
+  // the marker lets issue-jmh.yml pick up issues whose labels GitHub dropped (opened by people without write access)
+  return ["<!-- ldbench:jmh -->", "", ...sections.flatMap(([h, v]) => [`### ${h}`, "", v, ""])].join("\n");
+}
 
 function renderIssueBody(args: Record<string, unknown>): string {
   const val = (k: string, fallback = "_No response_") => {
@@ -707,6 +793,9 @@ function renderIssueBody(args: Record<string, unknown>): string {
     return v === undefined || v === null || String(v).trim() === "" ? fallback : String(v).trim();
   };
   return [
+    // the marker lets issue-benchmark.yml pick up issues whose labels GitHub dropped (opened without write access)
+    "<!-- ldbench:benchmark -->",
+    "",
     "### Baseline",
     "",
     val("baseline"),
@@ -754,6 +843,10 @@ function renderIssueBody(args: Record<string, unknown>): string {
     "### Access control",
     "",
     val("access_control", "defaults"),
+    "",
+    "### Profile mode",
+    "",
+    args.profile_mode === true ? "yes" : "no",
     "",
     "### Publish results",
     "",
@@ -1196,8 +1289,15 @@ async function handleToolCall(
 
   // --- 8. compare_configs ---
   if (name === "compare_configs") {
-    const runA = safeSegment(args.run_a);
-    const runB = safeSegment(args.run_b);
+    const refA = runBasePath(args.run_a, args.share_token_a);
+    if ("error" in refA) return err(refA.error);
+    const bGiven = Boolean(String(args.run_b || "").trim() || String(args.share_token_b || "").trim());
+    const refB = bGiven ? runBasePath(args.run_b, args.share_token_b) : refA;
+    if ("error" in refB) return err(refB.error);
+    const sameRun = refA.path === refB.path;
+    const anyUnlisted = refA.path.startsWith("/u/") || refB.path.startsWith("/u/");
+    const runA = refA.path.startsWith("/u/") ? "unlisted" : safeSegment(args.run_a);
+    const runB = refB.path.startsWith("/u/") ? "unlisted" : sameRun ? runA : safeSegment(args.run_b);
     const cfgA = String(args.config_a || "");
     const cfgB = String(args.config_b || "");
     const metric = String(args.metric || "wall");
@@ -1206,16 +1306,16 @@ async function handleToolCall(
     const limit = Math.min(Math.max(Number(args.limit) || 30, 1), 100);
 
     const [resA, resB, metaRes] = await Promise.all([
-      fetchSiteJson<RawResult>(siteUrl, `/runs/${encodeURIComponent(runA)}/result.json`),
-      runB === runA
+      fetchSiteJson<RawResult>(siteUrl, `${refA.path}/result.json`),
+      sameRun
         ? Promise.resolve({ data: undefined as RawResult | undefined, status: 200 })
-        : fetchSiteJson<RawResult>(siteUrl, `/runs/${encodeURIComponent(runB)}/result.json`),
+        : fetchSiteJson<RawResult>(siteUrl, `${refB.path}/result.json`),
       fetchSiteJson<MetaPayload>(siteUrl, "/data/meta.json"),
     ]);
-    if (!resA.data) return err(`Run ${runA} not found (${resA.status})`);
+    if (!resA.data) return err(`${refA.label} not found (${resA.status})`);
     const dataA = resA.data;
-    const dataB = runB === runA ? dataA : resB.data;
-    if (!dataB) return err(`Run ${runB} not found (${resB.status})`);
+    const dataB = sameRun ? dataA : resB.data;
+    if (!dataB) return err(`${refB.label} not found (${resB.status})`);
 
     const mapA = new Map<string, RawQueryEntry>();
     for (const q of dataA.queries || []) if (q.config_id === cfgA) mapA.set(q.query, q);
@@ -1292,8 +1392,8 @@ async function handleToolCall(
         dataA.benchmark?.name === dataB.benchmark?.name &&
         String(dataA.benchmark?.scale_factor) === String(dataB.benchmark?.scale_factor),
       metric,
-      side_a: { run_id: runA, config: cfgA, aggregate: Math.round(agg(valsA)) },
-      side_b: { run_id: runB, config: cfgB, aggregate: Math.round(agg(valsB)) },
+      side_a: { run_id: runA, config: cfgA, aggregate: Math.round(agg(valsA)), report_url: `${siteUrl}${refA.path}` },
+      side_b: { run_id: runB, config: cfgB, aggregate: Math.round(agg(valsB)), report_url: `${siteUrl}${refB.path}` },
       geomean: gm ? Number(gm.toFixed(4)) : null,
       geomean_change: pctChange(gm),
       faster_5pct: ratios.filter((r) => r <= 0.95).length,
@@ -1304,29 +1404,38 @@ async function handleToolCall(
       top_improvements: sortedByChange.filter((r) => (r.ratio || 1) < 0.95).slice(0, 10),
       top_regressions: [...sortedByChange].reverse().filter((r) => (r.ratio || 1) > 1.05).slice(0, 10),
       queries: rows.slice(0, limit),
-      compare_url: `${siteUrl}/compare?a=${encodeURIComponent(runA)}&ca=${encodeURIComponent(cfgA)}&b=${encodeURIComponent(runB)}&cb=${encodeURIComponent(cfgB)}&m=${encodeURIComponent(metric)}`,
+      compare_url: anyUnlisted
+        ? null
+        : `${siteUrl}/compare?a=${encodeURIComponent(runA)}&ca=${encodeURIComponent(cfgA)}&b=${encodeURIComponent(runB)}&cb=${encodeURIComponent(cfgB)}&m=${encodeURIComponent(metric)}`,
     });
   }
 
   // --- 9. get_query_plan_diff ---
   if (name === "get_query_plan_diff") {
-    const runA = safeSegment(args.run_a);
-    const runB = safeSegment(args.run_b || args.run_a);
+    const refA = runBasePath(args.run_a, args.share_token_a);
+    if ("error" in refA) return err(refA.error);
+    const bGiven = Boolean(String(args.run_b || "").trim() || String(args.share_token_b || "").trim());
+    const refB = bGiven ? runBasePath(args.run_b, args.share_token_b) : refA;
+    if ("error" in refB) return err(refB.error);
+    const sameRun = refA.path === refB.path;
     const cfgA = String(args.config_a || "");
     const cfgB = String(args.config_b || "");
     const qSafe = safeSegment(args.query);
-    if (!runA || !cfgA || !qSafe) return err("run_a, config_a, and query are required");
+    if (!cfgA || !qSafe) return err("config_a and query are required");
 
     const [pA, pB] = await Promise.all([
-      fetchSiteJson<Record<string, string>>(siteUrl, `/runs/${encodeURIComponent(runA)}/plans/${encodeURIComponent(qSafe)}.json`),
-      runB === runA
+      fetchSiteJson<Record<string, string>>(siteUrl, `${refA.path}/plans/${encodeURIComponent(qSafe)}.json`),
+      sameRun
         ? Promise.resolve({ data: undefined as Record<string, string> | undefined, status: 200 })
-        : fetchSiteJson<Record<string, string>>(siteUrl, `/runs/${encodeURIComponent(runB)}/plans/${encodeURIComponent(qSafe)}.json`),
+        : fetchSiteJson<Record<string, string>>(siteUrl, `${refB.path}/plans/${encodeURIComponent(qSafe)}.json`),
     ]);
     const textA = pA.data?.[cfgA] || null;
-    const textB = cfgB ? (runB === runA ? pA.data?.[cfgB] : pB.data?.[cfgB]) || null : null;
+    const textB = cfgB ? (sameRun ? pA.data?.[cfgB] : pB.data?.[cfgB]) || null : null;
     if (!textA && !textB) return err(`No published query plan found for ${qSafe}`);
 
+    const sideRun = (ref: { path: string }, id: unknown) => (ref.path.startsWith("/u/") ? "unlisted" : safeSegment(id));
+    const runA = sideRun(refA, args.run_a);
+    const runB = sameRun ? runA : sideRun(refB, args.run_b);
     const includeFull = args.include_full_plans === true || !cfgB;
     return ok({
       query: args.query,
@@ -1340,15 +1449,16 @@ async function handleToolCall(
 
   // --- 10. get_run_profiling ---
   if (name === "get_run_profiling") {
-    const runId = safeSegment(args.run_id);
-    if (!runId) return err("Invalid run_id");
+    const ref = runBasePath(args.run_id, args.share_token);
+    if ("error" in ref) return err(ref.error);
+    const runId = ref.path.startsWith("/u/") ? "unlisted" : safeSegment(args.run_id);
     const res = await fetchSiteJson<Record<string, {
       dir?: string;
       files?: string[];
       errors?: string[];
       queries?: Record<string, { operators?: Array<{ operatorType?: string; operator?: string; cpu_ms?: number; blocked_ms?: number; input_bytes?: number }>; counters?: Record<string, number> }>;
-    }>>(siteUrl, `/runs/${encodeURIComponent(runId)}/profile.json`);
-    if (!res.data) return err(`No profiling data published for run ${runId} (${res.status})`);
+    }>>(siteUrl, `${ref.path}/profile.json`);
+    if (!res.data) return err(`No profiling data published for ${ref.label} (${res.status}); was it run with profile_mode?`);
 
     const cfgFilter = args.config_id ? String(args.config_id) : null;
     const configs = Object.entries(res.data)
@@ -1374,7 +1484,7 @@ async function handleToolCall(
           config_id: cid,
           flame_graphs: (p.files || [])
             .filter((f) => f.endsWith(".html"))
-            .map((f) => ({ name: f, url: `${siteUrl}/runs/${encodeURIComponent(runId)}/${encodedDir}/${encodeURIComponent(f)}` })),
+            .map((f) => ({ name: f, url: `${siteUrl}${ref.path}/${encodedDir}/${encodeURIComponent(f)}` })),
           top_operators: [...ops.entries()]
             .map(([operator, v]) => ({ operator, ...v }))
             .sort((a, b) => b.cpu_ms - a.cpu_ms)
@@ -1470,7 +1580,8 @@ async function handleToolCall(
       });
     }
 
-    const url = `https://api.github.com/repos/${cfg.githubRepo}/issues?labels=benchmark&creator=${encodeURIComponent(user.login)}&state=${state}&per_page=${limit}`;
+    // no label filter: benchmark and JMH requests have different labels (GitHub ANDs label filters)
+    const url = `https://api.github.com/repos/${cfg.githubRepo}/issues?creator=${encodeURIComponent(user.login)}&state=${state}&per_page=100`;
     const res = await fetch(url, {
       headers: {
         Authorization: `Bearer ${githubToken}`,
@@ -1489,17 +1600,25 @@ async function handleToolCall(
       html_url: string;
       user?: { login?: string };
       pull_request?: unknown;
+      body?: string | null;
     }>;
-    const mine = issues.filter(
-      (i) => !i.pull_request && (i.user?.login || "").toLowerCase() === user.login.toLowerCase(),
-    );
+    const mine = issues
+      .filter(
+        (i) =>
+          !i.pull_request &&
+          (i.user?.login || "").toLowerCase() === user.login.toLowerCase() &&
+          issueKind((i.labels || []).map((l) => l.name), i.body || "") !== null,
+      )
+      .slice(0, limit);
     return ok({
       authenticated_as: user.login,
       count: mine.length,
+      hint: STATUS_HINT,
       requests: mine.map((i) => {
         const lbls = (i.labels || []).map((l) => l.name);
         return {
           issue_number: i.number,
+          kind: issueKind(lbls, i.body || ""),
           title: i.title,
           state: i.state,
           status: deriveIssueStatus(lbls, i.state),
@@ -1601,9 +1720,11 @@ async function handleToolCall(
     return ok({
       authenticated_as: user.login,
       issue_number: issue.number,
+      kind: issueKind(lbls, issue.body || ""),
       title: issue.title,
       state: issue.state,
       status: deriveIssueStatus(lbls, issue.state),
+      hint: STATUS_HINT,
       labels: lbls,
       url: issue.html_url,
       ...links,
@@ -1661,6 +1782,33 @@ async function handleToolCall(
       url: ghData.html_url,
       title: ghData.title,
       note: "Issue opened under your GitHub account. The LakeDive bot will validate it in a few seconds; track its unpublished results anytime with get_my_benchmark_request.",
+    });
+  }
+
+  // --- 15. open_jmh_issue (SSO required, GitHub only) ---
+  if (name === "open_jmh_issue") {
+    if (!githubToken) return err("SSO authentication (GitHub) is required to open JMH requests.");
+    if (cfg.isGitLab) return err("JMH requests are only available on GitHub (issue-jmh.yml).");
+    const title = String(args.title || `JMH: ${args.benchmark} ${args.change} vs ${args.baseline}`).slice(0, 150);
+    const ghRes = await fetch(`https://api.github.com/repos/${cfg.githubRepo}/issues`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${githubToken}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "lakedive-mcp/0.2",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ title, body: renderJmhIssueBody(args), labels: ["jmh"] }),
+    });
+    const ghData = (await ghRes.json()) as Record<string, unknown>;
+    if (!ghRes.ok) return err(`GitHub API error (${ghRes.status}): ${JSON.stringify(ghData)}`);
+    return ok({
+      issue_number: ghData.number,
+      url: ghData.html_url,
+      title: ghData.title,
+      note: "JMH request opened under your GitHub account. The bot validates it and starts it on a free runner; " +
+        "poll get_my_benchmark_request(issue_number) until status is done_unpublished or failed (builds take a while), " +
+        "and do other work meanwhile. The results table is in `results`.",
     });
   }
 

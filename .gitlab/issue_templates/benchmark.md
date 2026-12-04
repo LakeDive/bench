@@ -50,4 +50,8 @@ defaults
 
 defaults
 
+### Profile mode
+
+no
+
 /label ~benchmark

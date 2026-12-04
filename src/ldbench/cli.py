@@ -549,6 +549,92 @@ def jmh_cmd(baseline, change, module, benchmark, params, warmup, iterations, rou
 
 
 # ---------------------------------------------------------------- reports & site
+@main.group("jmh-request")
+def jmh_request_cmd() -> None:
+    """Validated JMH requests (issue form, workflow form): how shared JMH runs are started."""
+
+
+def _finish_jmh_request(req, errors: list[str], out: Path) -> None:
+    from . import jmh
+
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "jmh.json").write_text(req.to_json())
+    comment = jmh.describe(req, errors)
+    (out / "jmh.md").write_text(comment + "\n")
+    # JMH always runs on the free GitHub runner, so every valid request may start without a maintainer
+    _gh_output(status="invalid" if errors else "valid", request=req.to_json(),
+               auto_approve="false" if errors else "true", untrusted="true" if req.auto_approved else "false")
+    click.echo(comment)
+    if errors:
+        sys.exit(2)
+
+
+@jmh_request_cmd.command("from-issue")
+@click.option("--out", type=click.Path(path_type=Path), default=Path("request"), show_default=True)
+def jmh_request_from_issue(out: Path) -> None:
+    """Parse the JMH issue form from ISSUE_BODY / ISSUE_NUMBER / ISSUE_AUTHOR."""
+    from . import jmh
+
+    e = os.environ
+    req, errors = jmh.parse_issue(e.get("ISSUE_BODY", ""), int(e.get("ISSUE_NUMBER") or 0) or None,
+                                  e.get("ISSUE_AUTHOR"))
+    _finish_jmh_request(req, errors, out)
+
+
+@jmh_request_cmd.command("from-inputs")
+@click.option("--out", type=click.Path(path_type=Path), default=Path("request"), show_default=True)
+def jmh_request_from_inputs(out: Path) -> None:
+    """Build a JMH request from the jmh workflow form (BASELINE, CHANGE, MODULE, BENCH, PARAMS, WARMUP, ITERATIONS,
+    ROUNDS, SOURCE environment variables)."""
+    from . import jmh
+
+    e = os.environ
+    errors: list[str] = []
+    ints = {}
+    for key, var, default in (("warmup", "WARMUP", 5), ("iterations", "ITERATIONS", 8), ("rounds", "ROUNDS", 3)):
+        try:
+            ints[key] = int(e.get(var) or default)
+        except ValueError:
+            errors.append(f"{key} must be a whole number")
+            ints[key] = default
+    req = jmh.JmhRequest(e.get("BASELINE", ""), e.get("CHANGE", ""), e.get("MODULE", ""), e.get("BENCH", ""),
+                         (e.get("PARAMS") or "").split(), **ints, benchmark_source=e.get("SOURCE") or "change",
+                         requested_by=e.get("GITHUB_ACTOR"))
+    _finish_jmh_request(req, errors + req.errors(), out)
+
+
+@jmh_request_cmd.command("from-json")
+@click.option("--out", type=click.Path(path_type=Path), default=Path("request"), show_default=True)
+def jmh_request_from_json(out: Path) -> None:
+    """Validate a JMH request passed as JSON in REQ_JSON (issue-jmh.yml calling jmh.yml)."""
+    from . import jmh
+
+    d = json.loads(os.environ["REQ_JSON"])
+    try:
+        req = jmh.JmhRequest(**{k: v for k, v in d.items() if k in jmh.JmhRequest.__dataclass_fields__})
+        errors = req.errors()
+    except (TypeError, ValueError) as ex:
+        raise click.ClickException(f"malformed JMH request: {ex}") from ex
+    _finish_jmh_request(req, errors, out)
+
+
+@jmh_request_cmd.command("run")
+@click.argument("request_file", type=click.Path(exists=True, path_type=Path))
+@click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
+def jmh_request_run(request_file: Path, output: Path) -> None:
+    """Run a validated JMH request (writes results/<run>/result.json and summary.md)."""
+    from . import jmh
+
+    req = jmh.load(request_file)
+    result = jmh.compare(req, output)
+    summary = (result.parent / "summary.md").read_text()
+    click.echo(summary)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(summary + "\n")
+    _gh_output(run_dir=result.parent, run_id=result.parent.name)
+
+
 @main.command("report")
 @click.argument("results", nargs=-1, required=True, type=click.Path(exists=True, path_type=Path))
 @click.option("--html", "out_html", type=click.Path(path_type=Path), default=Path("report.html"), show_default=True)
@@ -677,6 +763,10 @@ def _finish_request(req, out: Path) -> None:
         runner = profiles.cluster(req.profile)["runner"]
         remote = (profiles.cluster(req.profile).get("remote") or {}).get("kind", "")
     _gh_output(status=status, runner=runner or "", remote=remote, request=req.to_json(),
+               # may start without a maintainer (issue-benchmark.yml still applies the per-author limit)
+               auto_approve="true" if rq.auto_approve_blocker(req) is None else "false",
+               # auto-approved runs execute untrusted code: read-only token, no secrets, caches of their own
+               untrusted="true" if req.auto_approved else "false",
                dataset_key=f"dataset-{req.benchmark}-sf{req.scale_factor}-{'+'.join(sorted(req.layouts))}",
                dataset_prefix=f"dataset-{req.benchmark}-sf{req.scale_factor}-",
                # copies written by targets under test are rebuilt every run and stay out of the shared cache

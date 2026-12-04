@@ -42,7 +42,10 @@ JMH micro-benchmarks from Trino's test sources can be compared between two build
    list), an optional query filter (regular expression, e.g. `avg\s*\(`), settings variants and
    access control (`opa`, `opa-batched`).
 2. A bot checks the request and comments what will run.
-3. A maintainer adds the label `benchmark: approved` (and optionally `benchmark: publish` to publish to `bench.lakedive.org`).
+3. Requests on the free GitHub runner profiles (`gh-standard`, `gh-distributed`) start at once, a few per person
+   at a time, as untrusted code (read-only token, no secrets, nothing saved to shared caches). Others (`colab-highmem`)
+   wait until a maintainer adds `benchmark: approved`; only a maintainer's `benchmark: publish` puts a run on
+   `bench.lakedive.org`, all others become unlisted runs with a share link.
 4. The run happens on GitHub / Colab; the bot posts the summary and a link to the report, and closes the issue.
 
 ### 2. From the Actions tab (maintainers)
@@ -178,7 +181,8 @@ image, runs JMH for both builds alternately (one fork per run, `--rounds` times)
 parameter combination with a bootstrap 95% interval over all measurement iterations. By default both builds run
 the change's benchmark classes (`--benchmark-source change`): pull requests often add or fix the benchmark itself,
 and the same benchmark code then measures both builds' main code. Results:
-`results/<run>/{summary.md,result.json,jmh.json}`.
+`results/<run>/{summary.md,result.json,jmh.json}`. Anyone can request one with the
+[JMH issue form](https://github.com/LakeDive/bench/issues/new?template=jmh.yml) or the MCP tool `open_jmh_issue`.
 
 ## Making runs faster without changing the results
 
@@ -204,12 +208,14 @@ and the same benchmark code then measures both builds' main code. Results:
 
 | workflow | trigger | what |
 |---|---|---|
-| `issue-benchmark.yml` | issue opened / edited / labeled | parse and validate the form, comment, run after approval |
+| `issue-benchmark.yml` | issue opened / edited / labeled | parse and validate the form, comment, start free-runner requests at once (untrusted), others after approval |
+| `issue-jmh.yml` | issue opened / edited / labeled | the same for [JMH requests](https://github.com/LakeDive/bench/issues/new?template=jmh.yml); they always start at once |
+| `bench-job.yml` | called by `benchmark.yml` | the measurement job, once with trusted and once with read-only permissions |
 | `benchmark.yml` | form (maintainers) / called | validate, prepare, run on the profile's runner (or a Google Colab runtime for `colab-highmem`), publish, report back |
 | `release-watch.yml` | daily | new Trino release vs previous, TPC-H + TPC-DS |
 | `sweep.yml` | form (maintainers) | releases every N versions in one job, so they are comparable |
 | `by-tag.yml` | form (maintainers) | the queries with given tags from every benchmark that has them, one run each |
-| `jmh.yml` | form (maintainers) | a JMH benchmark of Trino's test sources, two builds on one runner |
+| `jmh.yml` | form (maintainers) / called by `issue-jmh.yml` | a JMH benchmark of Trino's test sources, two builds on one runner, read-only token |
 | `site.yml` | after publishing / template changes | build the site from the `results` branch and deploy Pages |
 | `ci.yml` | push / PR | lint, profile choices, plan every query on the latest Trino |
 

@@ -1,0 +1,96 @@
+name: ⏱️ JMH micro-benchmark request
+description: Compare one JMH benchmark from Trino's test sources between two builds. Starts automatically on a free GitHub runner and posts the results here.
+title: "JMH: "
+labels: ["jmh"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## How it works
+        1. **Fill in the form** and submit. A bot checks the request and comments exactly what will run (or what to fix).
+        2. **It starts on its own** on a free GitHub runner (a few requests per person at a time). Both builds are
+           compiled from source with their test classes, then JMH runs them alternately, one fork per run.
+        3. **The results are posted here**: per benchmark and parameter, the median of both builds and the change
+           with a bootstrap 95% interval, and the issue is closed.
+
+        Use it to check one function or operator (for example `BenchmarkBlockSerDe`); use a
+        [benchmark request](?template=benchmark.yml) to see what a change does to whole queries.
+  - type: textarea
+    id: description
+    attributes:
+      label: What are you testing?
+      placeholder: e.g. Faster null handling in BlockSerDe
+    validations:
+      required: true
+  - type: input
+    id: baseline
+    attributes:
+      label: Baseline
+      description: The build you compare against. For a pull request use its merge base.
+      placeholder: "pr-base:12345  or  github:trinodb/trino@<commit>  or  484"
+    validations:
+      required: true
+  - type: input
+    id: change
+    attributes:
+      label: Change
+      placeholder: "pr:12345  or  github:you/trino@my-branch"
+    validations:
+      required: true
+  - type: input
+    id: module
+    attributes:
+      label: Module
+      description: Maven artifactId of the module whose test sources contain the benchmark.
+      placeholder: trino-main
+    validations:
+      required: true
+  - type: input
+    id: benchmark
+    attributes:
+      label: Benchmark
+      description: JMH include regex (class, or class.method).
+      placeholder: BenchmarkBlockSerDe.deserialize
+    validations:
+      required: true
+  - type: input
+    id: params
+    attributes:
+      label: Parameters
+      description: Optional JMH parameters, space separated.
+      placeholder: type=BIGINT,VARCHAR nullRate=0.0
+  - type: input
+    id: warmup
+    attributes:
+      label: Warmup iterations
+      description: Per fork, 0 to 50.
+      value: "5"
+  - type: input
+    id: iterations
+    attributes:
+      label: Measurement iterations
+      description: Per fork, 1 to 50.
+      value: "8"
+  - type: input
+    id: rounds
+    attributes:
+      label: Rounds
+      description: Forks per build, alternating between the builds, 1 to 10.
+      value: "3"
+  - type: input
+    id: iteration_time
+    attributes:
+      label: Iteration time
+      description: Length of one iteration, e.g. 1s or 500ms.
+      value: 1s
+  - type: dropdown
+    id: benchmark_source
+    attributes:
+      label: Benchmark source
+      description: >
+        change: both builds run the change's benchmark classes (pull requests often add or fix the benchmark);
+        own: each build runs its own.
+      options:
+        - change
+        - own
+      default: 0
