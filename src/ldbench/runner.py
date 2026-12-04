@@ -288,9 +288,12 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
 
 
 def prepare(cfg: RunConfig) -> tuple[benchmarks.Benchmark, dict[str, ResolvedTarget], dict[str, dict]]:
-    """Benchmark, resolved targets and dataset manifests of a run (the datasets must be built); starts the
-    storage stack."""
+    """Benchmark, resolved targets and dataset manifests of a run. On clusters ldbench starts the datasets must be
+    built (shared Iceberg catalog; starts the storage stack). On an existing cluster (`cluster.type: external`)
+    the tables live in `cluster.catalog`.`cluster.schema` there and are loaded once if missing."""
     bench = benchmarks.load(cfg.benchmark)
+    if (cfg.cluster or {}).get("type") == "external":
+        return bench, *_external_datasets(cfg, bench)
     resolved: dict[str, ResolvedTarget] = {}
     for t in cfg.targets:
         log.info("resolving target %s = %s", t.name, t.source)
@@ -304,6 +307,42 @@ def prepare(cfg: RunConfig) -> tuple[benchmarks.Benchmark, dict[str, ResolvedTar
                                f"{bench.name} --sf {cfg.scale_factor} --layout {ds.layout}` first")
     stack.ensure_up()
     return bench, resolved, manifests
+
+
+def external_schema(cluster: dict, bench: str, sf: str, layout: str) -> str:
+    return cluster.get("schema") or f"lakedive_{bench}_sf{sf}_{layout}".replace("-", "_").replace(".", "_")
+
+
+def _external_datasets(cfg: RunConfig, bench: benchmarks.Benchmark) -> tuple[dict, dict]:
+    import os
+
+    from . import external
+    from .engines.trino import external_access
+
+    cl = cfg.cluster
+    bad = [t.name for t in cfg.targets if t.source != "external"]
+    if bad:
+        raise ValueError(f"an existing (external) cluster runs one version: targets must be `external`, not {bad}")
+    acc = external_access(cl)
+    host = cl.get("url") or os.environ.get(cl.get("url_env") or "TRINO_HOST", "")
+    if not host:
+        raise ValueError("an external cluster needs `url` (or `url_env`)")
+    catalog = cl.get("catalog") or "iceberg"
+    disc = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify)
+    if disc.get("cluster_busy"):
+        log.warning("the cluster reports %s running queries; timings may be noisy", disc.get("running_queries_at_start"))
+    manifests = {}
+    for lay in cfg.layouts:
+        schema = external_schema(cl, bench.name, cfg.scale_factor, lay)
+        external.ensure_external_dataset(host, catalog, schema, bench, cfg.scale_factor, lay, disc, acc.user,
+                                         password=acc.password, verify=acc.verify, no_load=bool(cl.get("no_load")),
+                                         staging_uri=cl.get("staging_uri") or os.environ.get("LDBENCH_STAGING_URI"),
+                                         staging_catalog=cl.get("staging_catalog")
+                                         or os.environ.get("LDBENCH_STAGING_CATALOG"))
+        manifests[lay] = {"id": f"{catalog}.{schema}", "schema": schema, "catalog": catalog, "external": True,
+                          "layout": {"name": lay, "description": f"tables of {catalog}.{schema} on the cluster"},
+                          "tables": {}, "generator": {}, "loader": {}}
+    return {t.name: get_engine(t.engine).resolve("external") for t in cfg.targets}, manifests
 
 
 def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
@@ -386,7 +425,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
         "duration_seconds": round(time.time() - started, 1),
         "harness": _harness_info(),
-        "machine": describe_machine(cfg),
+        "machine": describe_machine(cfg, next((c for c in configurations.values() if "start_error" not in c), None)),
         "benchmark": {"name": bench.name, "title": bench.title, "scale_factor": cfg.scale_factor,
                       "layout": ", ".join(cfg.layouts), "layouts": cfg.layouts},
         "dataset": _dataset_summary(manifests[cfg.layouts[0]]),

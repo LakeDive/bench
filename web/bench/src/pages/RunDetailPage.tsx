@@ -16,7 +16,8 @@ import {
   History,
   Link2,
 } from 'lucide-react';
-import { RawResult, SiteMeta } from '../types';
+import { isLoadKind, RawResult, SiteMeta } from '../types';
+import { LoadRunPage } from './LoadRunPage';
 import { useJson } from '../utils';
 import {
   aggregateMetric,
@@ -65,7 +66,19 @@ import { EmptyState, ErrorState, Skeleton, SkeletonRows } from '../ui/states';
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
+/** A run page: load tests and replays have levels of concurrent queries instead of per-query repetitions. */
 export function RunDetailPage() {
+  const { runId, token } = useParams();
+  const basePath = token ? `/u/${encodeURIComponent(token)}` : runId ? `/runs/${encodeURIComponent(runId)}` : null;
+  const { data: res, loading } = useJson<RawResult | null>(basePath ? `${basePath}/result.json` : null, null);
+  const ready = !loading && res && (token || res.run_id === runId) ? res : null;
+  if (ready && basePath && isLoadKind(ready.run_config?.kind)) {
+    return <LoadRunPage res={ready} basePath={basePath} unlisted={Boolean(token)} />;
+  }
+  return <BenchmarkRunDetail />;
+}
+
+function BenchmarkRunDetail() {
   const { runId, token } = useParams();
   const isUnlisted = Boolean(token);
   const basePath = token ? `/u/${encodeURIComponent(token)}` : runId ? `/runs/${encodeURIComponent(runId)}` : null;

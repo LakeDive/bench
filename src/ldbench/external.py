@@ -10,8 +10,6 @@ import hashlib
 import os
 import shutil
 import tempfile
-import time
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -19,8 +17,8 @@ from urllib.parse import urlparse
 import requests
 import trino
 
-from . import benchmarks, dataset, report, runner
-from .util import log, run, write_json
+from . import benchmarks, dataset, runner
+from .util import log
 
 
 def resolve_verify(insecure: bool = False) -> bool | str:
@@ -297,41 +295,6 @@ def ensure_external_dataset(host: str, catalog: str, schema: str, bench: benchma
     conn.close()
 
 
-def push_to_remote_repo(run_dir: Path, repo_url: str, branch: str = "results") -> None:
-    """Commit runs/<run_id>/result.json to a remote GitHub or GitLab repository's results branch."""
-    with tempfile.TemporaryDirectory(prefix="lakedive-publish-") as tmp:
-        dest = Path(tmp) / "repo"
-        clone = run(["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(dest)],
-                    capture=True, check=False)
-        if clone.returncode != 0:
-            run(["git", "init", "-q", str(dest)])
-            run(["git", "-C", str(dest), "checkout", "-q", "--orphan", branch])
-            run(["git", "-C", str(dest), "remote", "add", "origin", repo_url])
-        target_dir = dest / "runs" / run_dir.name
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for fname in ("result.json", "summary.md"):
-            if (run_dir / fname).exists():
-                shutil.copy(run_dir / fname, target_dir / fname)
-        run(["git", "-C", str(dest), "config", "user.name", "lakedive-bot"])
-        run(["git", "-C", str(dest), "config", "user.email", "maintainers@lakedive.org"])
-        run(["git", "-C", str(dest), "add", "runs"])
-        run(["git", "-C", str(dest), "commit", "-m", f"Add external run {run_dir.name}"])
-        for attempt in range(1, 6):
-            if run(["git", "-C", str(dest), "push", "origin", f"HEAD:{branch}"], capture=True, check=False).returncode == 0:
-                log.info("published %s to %s (%s)", run_dir.name, repo_url, branch)
-                return
-            run(["git", "-C", str(dest), "pull", "--rebase", "origin", branch], capture=True, check=False)
-            time.sleep(attempt * 3)
-        raise RuntimeError(f"failed to push {run_dir.name} to {repo_url} ({branch})")
-
-
-def external_cluster(host: str, catalog: str, user: str, password: str | None, verify: bool | str) -> dict:
-    """Cluster section of an external cluster (engines/trino `external`); the password stays in memory and is
-    never written to results."""
-    return {"type": "external", "url": host.rstrip("/"), "catalog": catalog, "user": user,
-            "password": password, "verify": verify}
-
-
 def run_external(
     host: str,
     catalog: str,
@@ -340,8 +303,8 @@ def run_external(
     layout: str | None = None,
     schema: str | None = None,
     user: str = "ldbench",
-    password: str | None = None,
-    verify: bool | str = True,
+    password_env: str | None = "TRINO_PASSWORD",
+    insecure: bool = False,
     queries_spec: str = "all",
     match: str | None = None,
     warmup: int = 1,
@@ -353,108 +316,20 @@ def run_external(
     staging_catalog: str | None = None,
     name: str | None = None,
     description: str | None = None,
-    profile_name: str | None = None,
     output: Path = Path("results"),
-    results_repo: str | None = None,
-    publish: bool = False,
-    timeout: str = "10m",
-    telemetry: dict | None = None,
-    annotations: dict | None = None,
 ) -> Path:
-    """Discover an existing Trino cluster, load data if needed, run benchmark variants (session properties only)
-    with the same measurement code as managed runs (runner.measure_query: one query at a time, variants
-    alternating across rounds), and save/publish."""
-    from .engines import get as get_engine
-    from .runconfig import Overrides, TargetSpec, Variant, select_queries
+    """`ldbench external`: a benchmark run on an existing cluster, as a run config with `cluster.type: external`
+    through the same runner as every other run (runner.prepare loads the tables if they are missing)."""
+    cluster = {"type": "external", "url": host.rstrip("/"), "catalog": catalog, "user": user,
+               "password_env": password_env, "insecure": insecure, "no_load": no_load,
+               **({"schema": schema} if schema else {}),
+               **({"staging_uri": staging_uri, "staging_catalog": staging_catalog} if staging_uri else {})}
+    d: dict[str, Any] = {"name": name, "kind": "external", "description": description, "benchmark": benchmark_name,
+                         "scale_factor": sf, "layout": layout, "queries": queries_spec, "match": match,
+                         "warmup": warmup, "repetitions": repetitions, "rounds": rounds, "cluster": cluster,
+                         "targets": [{"name": "cluster", "source": "external"}]}
+    if variants:
+        d["variants"] = variants
+    from . import runconfig
 
-    bench = benchmarks.load(benchmark_name)
-    layout_name = layout or bench.default_layout
-    if layout_name not in bench.layouts:
-        raise ValueError(f"unknown layout {layout_name!r} for {benchmark_name}")
-    sf = benchmarks.format_sf(sf)
-
-    discovery = discover_cluster(host, catalog, user, password, verify=verify)
-    if profile_name:
-        discovery["machine"]["profile"] = profile_name
-    log.info("discovered: %s (Trino %s)", discovery["machine"]["display"], discovery["version"])
-    if discovery["cluster_busy"]:
-        log.warning("cluster reports %s running queries; wall timings may be noisy", discovery["running_queries_at_start"])
-
-    target_schema = schema or f"lakedive_{benchmark_name}_sf{sf}_{layout_name}".replace("-", "_").replace(".", "_")
-    ensure_external_dataset(host, catalog, target_schema, bench, sf, layout_name, discovery, user,
-                            password=password, verify=verify, no_load=no_load,
-                            staging_uri=staging_uri, staging_catalog=staging_catalog)
-
-    qids = select_queries(bench, sf, queries_spec, match)
-    variant_list = [Variant(str(v.get("name", "default")), Overrides.from_dict(v), v.get("description", ""))
-                    for v in (variants or [{"name": "default"}])]
-    cluster = external_cluster(host, catalog, user, password, verify)
-    version = discovery["version"]
-    target_spec = TargetSpec(name=f"trino-{version}", source="external", engine="trino", overrides=Overrides(),
-                             cluster=cluster)
-    resolved = get_engine("trino").resolve("external")
-    started_at = datetime.now(UTC).isoformat(timespec="seconds")
-    t_start = time.monotonic()
-    run_id = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{hashlib.sha256(os.urandom(8)).hexdigest()[:6]}"
-    run_dir = output / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    configs_out: dict[str, dict] = {}
-    records: dict[tuple[str, str], runner.QueryRecord] = {}
-    telemetry_out: dict[str, list] = {}
-    for rnd in range(max(1, rounds)):
-        for v in variant_list:
-            cid = target_spec.name if len(variant_list) == 1 else f"{target_spec.name}__{v.name}"
-            with runner.open_configuration(cid, target_spec, v, resolved, bench, cluster, {}, timeout,
-                                           target_schema, None, layout=layout_name, telemetry=telemetry) as conf:
-                record = configs_out.setdefault(cid, conf.record)
-                record.update({"target_spec": f"external:{discovery['environment']}",
-                               "source": {"kind": "external", "host": discovery["host"], "catalog": catalog}})
-                record["effective_config"] = {**(record.get("effective_config") or {}),
-                                              "session": conf.props,
-                                              "cluster": discovery["machine"]["discovered_cluster"]}
-                for qid in qids:
-                    q = bench.query(qid, sf, "trino")
-                    if q.requires:
-                        continue  # access control of an external cluster is its own
-                    rec = records.setdefault((cid, qid), runner.QueryRecord(cid, qid, q.sql, q.override))
-                    if rec.status == "error":
-                        continue
-                    runner.measure_query(conf, bench, q, rec, rnd, warmup, repetitions, rnd == 0, sf)
-            if conf.telemetry:
-                telemetry_out.setdefault(cid, []).append({"round": rnd, "info": conf.telemetry_info,
-                                                          "samples": conf.telemetry})
-
-    result_obj = {
-        "schema_version": runner.RESULTS_SCHEMA_VERSION,
-        "run_id": run_id,
-        "name": name or f"External {discovery['environment']} ({catalog}) · {bench.title} SF{sf}",
-        "started_at": started_at,
-        "duration_seconds": round(time.monotonic() - t_start, 2),
-        "harness": runner._harness_info(),
-        "machine": discovery["machine"],
-        "benchmark": {"name": bench.name, "title": bench.title, "scale_factor": sf, "layout": layout_name,
-                      "layouts": [layout_name], "catalog": catalog, "schema": target_schema},
-        "settings": {"warmup": warmup, "repetitions": repetitions, "rounds": max(1, rounds), "timeout": timeout,
-                     "queries": qids, "match": match, "cluster": {"type": "external"}},
-        "run_config": {
-            "kind": "external",
-            "description": description,
-            "profile": discovery["machine"]["profile"],
-            "warmup": warmup,
-            "repetitions": repetitions,
-        },
-        "configurations": list(configs_out.values()),
-        "queries": [r.as_dict() for r in records.values()],
-    }
-    if telemetry_out:
-        result_obj["telemetry"] = telemetry_out
-    if annotations:
-        result_obj["annotations"] = annotations
-    result_path = run_dir / "result.json"
-    write_json(result_path, result_obj)
-    report.write_report([result_path], run_dir / "report.html", run_dir / "summary.md")
-
-    if publish and results_repo:
-        push_to_remote_repo(run_dir, results_repo)
-    return result_path
+    return runner.run_benchmark(runconfig.from_dict({k: v for k, v in d.items() if v is not None}), output)

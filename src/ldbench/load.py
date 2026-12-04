@@ -18,7 +18,6 @@ sequences, so runs and configurations are comparable. Telemetry and the cluster 
 
 from __future__ import annotations
 
-import os
 import random
 import re
 import threading
@@ -364,41 +363,13 @@ def user_streams(jobs: list[Job], users: int, seed: int, mix: dict[str, float], 
     return streams
 
 
-def _external_datasets(cfg, bench) -> tuple[dict, dict]:
-    """Targets and dataset "manifests" of a load on an already running cluster (`cluster.type: external`): the
-    benchmark tables live in `cluster.catalog`.`cluster.schema` there (loaded like `ldbench external` does)."""
-    from . import external
-    from .engines import get as get_engine
-    from .engines.trino import external_access
-
-    cl = cfg.cluster
-    acc = external_access(cl)
-    host = cl.get("url") or os.environ.get(cl.get("url_env") or "TRINO_HOST", "")
-    if not host:
-        raise ValueError("an external cluster needs `url` (or `url_env`)")
-    catalog = cl.get("catalog") or "iceberg"
-    disc = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify)
-    manifests = {}
-    for lay in cfg.layouts:
-        schema = cl.get("schema") or f"lakedive_{bench.name}_sf{cfg.scale_factor}_{lay}".replace("-", "_").replace(".", "_")
-        external.ensure_external_dataset(host, catalog, schema, bench, cfg.scale_factor, lay, disc, acc.user,
-                                         password=acc.password, verify=acc.verify, no_load=bool(cl.get("no_load")),
-                                         staging_uri=cl.get("staging_uri"), staging_catalog=cl.get("staging_catalog"))
-        manifests[lay] = {"schema": schema, "catalog": catalog, "external": True}
-    return {t.name: get_engine(t.engine).resolve("external") for t in cfg.targets}, manifests
-
-
 def run_load(cfg_dict: dict, output: Path) -> Path:
     from . import runner
     from .util import write_json
 
     cfg = runconfig.from_dict(cfg_dict)
     spec = LoadSpec.from_dict(cfg.raw.get("load") or {})
-    if (cfg.cluster or {}).get("type") == "external":
-        bench = benchmarks.load(cfg.benchmark)
-        resolved, manifests = _external_datasets(cfg, bench)
-    else:
-        bench, resolved, manifests = runner.prepare(cfg)
+    bench, resolved, manifests = runner.prepare(cfg)
     started = time.time()
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started)) + "-" + stable_hash(cfg.raw, 6)
     tele = runner._telemetry_setting(cfg.raw.get("telemetry", True)) or {"interval": "5s"}

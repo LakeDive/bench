@@ -23,8 +23,8 @@ on:
         required: true
         default: "483"
       change:
-        description: "Change: github:<you>/trino@<branch>, pr:<n>, image:<ref> or another release"
-        required: true
+        description: "Change: github:<you>/trino@<branch>, pr:<n>, image:<ref> or another release (empty: one target, e.g. `external`)"
+        required: false
         default: "484"
       more_targets:
         description: Optional extra targets, space separated
@@ -79,6 +79,12 @@ on:
         type: choice
         options: ["no", quick, standard, capacity]
         default: "no"
+      replay:
+        description: "Replay (profiles with a replay section): table=<catalog.schema.table>; from=<time>; to=<time>; speed=1,2; multiplier=1; identity=impersonate; then filters, e.g. sources=superset; !users=svc"
+        default: ""
+      run_labels:
+        description: "Labels of the run, comma separated, to find and compare runs by (e.g. rg-v2)"
+        default: ""
       loaders:
         description: "Who writes the datasets, comma separated: default (pinned release), baseline, change, target2. Each writes its own copy of every layout"
         default: ""
@@ -122,6 +128,7 @@ jobs:
       dataset_prefix: ${{ steps.req.outputs.dataset_prefix }}
       dataset_save: ${{ steps.req.outputs.dataset_save }}
       untrusted: ${{ steps.req.outputs.untrusted }}
+      cluster_type: ${{ steps.req.outputs.cluster_type }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -145,6 +152,8 @@ jobs:
           REQ_PUBLISH: ${{ inputs.publish }}
           REQ_PROFILE_MODE: ${{ inputs.profile_mode }}
           REQ_LOAD_PRESET: ${{ inputs.load_preset }}
+          REQ_REPLAY: ${{ inputs.replay }}
+          REQ_RUN_LABELS: ${{ inputs.run_labels }}
           REQ_LOADERS: ${{ inputs.loaders }}
           REQ_LABELS: ${{ inputs.labels }}
           # read-only GitHub API calls: commits of each target on top of the baseline (feature manifest)
@@ -188,9 +197,12 @@ jobs:
       dataset_key: ${{ needs.plan.outputs.dataset_key }}
       dataset_prefix: ${{ needs.plan.outputs.dataset_prefix }}
       dataset_save: ${{ needs.plan.outputs.dataset_save != 'false' }}
+      cluster_type: ${{ needs.plan.outputs.cluster_type }}
       untrusted: false
     secrets:
       COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}
+      # existing clusters (profiles with cluster.type external, e.g. on-prem): the harness login's password
+      TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}
     permissions:
       contents: read
       packages: write   # image cache of source builds (GHCR)
@@ -207,6 +219,7 @@ jobs:
       dataset_key: ${{ needs.plan.outputs.dataset_key }}
       dataset_prefix: ${{ needs.plan.outputs.dataset_prefix }}
       dataset_save: false
+      cluster_type: ${{ needs.plan.outputs.cluster_type }}
       untrusted: true
     permissions:
       contents: read

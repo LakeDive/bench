@@ -25,7 +25,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import benchmarks, profiles, report, tags
+from . import benchmarks, profiles, replay, report, tags
 from .plans import query_plan_hash
 from .util import read_json
 
@@ -44,8 +44,12 @@ def _sf_sort_key(sf) -> tuple[int, float, str]:
         return (1, 0.0, str(sf))
 
 
-def _runs(results_dir: Path, subdir: str = "runs", load: bool = False) -> list[tuple[Path, dict]]:
-    """Result files of one kind: benchmark runs, or (`load`) load and replay runs."""
+def _is_load(r: dict) -> bool:
+    """Load tests and replays: their measurements are levels of concurrent queries, not per-query repetitions."""
+    return (r.get("run_config") or {}).get("kind") in ("load", "replay")
+
+
+def _runs(results_dir: Path, subdir: str = "runs") -> list[tuple[Path, dict]]:
     out = []
     base = results_dir / subdir
     if not base.is_dir():
@@ -55,8 +59,6 @@ def _runs(results_dir: Path, subdir: str = "runs", load: bool = False) -> list[t
             r = read_json(p)
         except (OSError, ValueError):
             continue
-        if ((r.get("run_config") or {}).get("kind") in ("load", "replay")) != load:
-            continue   # load and replay runs have no per-query measurements: their own data (_write_load_run)
         out.append((p, r))
     out.sort(key=lambda x: x[1].get("started_at") or "", reverse=True)
     return out
@@ -571,9 +573,20 @@ def _build_meta(out: Path | None = None) -> dict:
     prof_map: dict[str, dict] = {}
     for pname, p in profiles.clusters().items():
         if isinstance(p, dict):
+            rp = p.get("replay") or {}
             prof_map[pname] = {
+                "title": p.get("title") or pname,
                 "description": p.get("description") or "",
+                "status": p.get("status"),
                 "scale_factors": p.get("scale_factors") or {},
+                "cluster_type": (p.get("cluster") or {}).get("type", "docker"),
+                "auto_approve": bool(p.get("auto_approve")),
+                "max_targets": p.get("max_targets", 3),
+                "access_control": p.get("access_control") or [],
+                "load": p.get("load") or None,
+                # what a replay request may choose on this profile (never the cluster's address or credentials)
+                "replay": {"tables": rp.get("tables") or [], "identity": rp.get("identity") or
+                           ["impersonate", "single-user"]} if rp else None,
             }
     preset_map: dict[str, dict] = {}
     for k, v in profiles.presets().items():
@@ -589,7 +602,44 @@ def _build_meta(out: Path | None = None) -> dict:
         "benchmarks": benches,
         "profiles": prof_map,
         "presets": preset_map,
+        "load_presets": {k: {"title": v.get("title") or k, "users": v.get("users"), "duration": v.get("duration"),
+                             "ramp": v.get("ramp"), "think_time": v.get("think_time")}
+                         for k, v in profiles.load_presets().items()},
+        "variants": {k: {"title": v.get("title") or k, "description": v.get("description") or "",
+                         "variants": [x.get("name") for x in v.get("variants") or []]}
+                     for k, v in profiles.variants().items()},
+        "access_controls": {k: {"title": v.get("title") or k} for k, v in profiles.access_controls().items()},
+        "replay_filters": sorted(replay.FILTERS) + ["min_wall_time"],
+        "form_options": _form_options(),
     }
+
+
+def _form_options() -> dict[str, list[str]]:
+    """Option texts of the benchmark issue form's dropdowns by field id: a prefilled GitHub issue link must use the
+    exact text (the site maps a chosen value to the option whose first word it is)."""
+    form = Path(__file__).resolve().parents[2] / ".github" / "ISSUE_TEMPLATE" / "benchmark.yml"
+    if not form.exists():
+        return {}
+    import yaml
+
+    out = {}
+    for b in yaml.safe_load(form.read_text()).get("body") or []:
+        if b.get("type") == "dropdown" and b.get("id"):
+            out[b["id"]] = [str(o) for o in (b.get("attributes") or {}).get("options") or []]
+    return out
+
+
+def _forge() -> dict:
+    """Where requests are opened: provider (github | gitlab), repository URL and new-issue link for the site's
+    request page (GitHub Actions and GitLab CI set these; LDBENCH_REPO_URL / LDBENCH_PROVIDER override)."""
+    if os.environ.get("CI_PROJECT_URL") or os.environ.get("LDBENCH_PROVIDER") == "gitlab":
+        url = os.environ.get("LDBENCH_REPO_URL") or os.environ.get("CI_PROJECT_URL") or ""
+        return {"provider": "gitlab", "repo_url": url,
+                "new_issue": f"{url}/-/issues/new?issuable_template=benchmark" if url else None}
+    server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
+    repo = os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
+    url = os.environ.get("LDBENCH_REPO_URL") or f"{server}/{repo}"
+    return {"provider": "github", "repo_url": url, "new_issue": f"{url}/issues/new?template=benchmark.yml"}
 
 
 def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
@@ -661,9 +711,12 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
     (out / "data").mkdir(exist_ok=True)
     summaries, qrows = [], []
     for path, r in runs:
+        run_dir = out / "runs" / _safe_name(r["run_id"])
+        if _is_load(r):
+            summaries.append(_write_load_run(path, r, run_dir))
+            continue
         r = {**r, "comparable": True}
         a = report.analyze(r)
-        run_dir = out / "runs" / _safe_name(r["run_id"])
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "result.json").write_text(json.dumps(_compact_result(r, a), separators=(",", ":")))
         _write_lazy_plans(r, run_dir)
@@ -675,19 +728,17 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
         token = r.get("share_token")
         if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", token):
             continue
-        r = {**r, "comparable": True, "visibility": "unlisted"}
-        a = report.analyze(r)
         u_dir = out / "u" / token
+        r = {**r, "comparable": True, "visibility": "unlisted"}
+        if _is_load(r):
+            _write_load_run(path, r, u_dir)
+            continue
+        a = report.analyze(r)
         u_dir.mkdir(parents=True, exist_ok=True)
         (u_dir / "result.json").write_text(json.dumps(_compact_result(r, a), separators=(",", ":")))
         _write_lazy_plans(r, u_dir)
         _write_profile_assets(path.parent, r, u_dir)
-    load_index = [_write_load_run(p, r, out / "runs" / _safe_name(r["run_id"])) for p, r in _runs(results_dir, load=True)]
-    for p, r in _runs(results_dir, "unlisted", load=True):
-        token = r.get("share_token")
-        if isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{12,64}", token):
-            _write_load_run(p, r, out / "u" / token)   # not in any index
-    (out / "data" / "load_runs.json").write_text(json.dumps(load_index, indent=2))
+    runs = [(p, r) for p, r in runs if not _is_load(r)]   # release series and query histories: per-query runs
     series = _series(runs)
     community = _community_entries(summaries)
     _write_query_histories(runs, out)
@@ -718,6 +769,7 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
         "schema_version": 2,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "repo": repo,
+        "forge": _forge(),
         "stats": stats,
         "query_shards": sorted(q_by_bench.keys()),
         "endpoints": {
@@ -729,7 +781,7 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
             "queries_shard_template": "data/queries/{benchmark}.json",
             "query_history_template": "data/query-history/{benchmark}.json",
             "run_result_template": "runs/{run_id}/result.json",
-            "load_runs": "data/load_runs.json",
+            # load tests and replays (kind load / replay in runs.json) also have these files
             "load_run_template": "runs/{run_id}/load.json",
             "load_events_template": "runs/{run_id}/events.csv",
         },
@@ -741,30 +793,68 @@ MAX_PUBLISHED_EVENTS = 200_000   # events.csv of a published load run stays well
 
 
 def _write_load_run(path: Path, r: dict, run_dir: Path) -> dict:
-    """runs/<id>/: result.json (without raw events), load.json (report data) and the CSV downloads; returns the
-    index entry of data/load_runs.json."""
+    """runs/<id>/ (or u/<token>/) of a load test or replay: result.json (compact: everything but the raw events and
+    telemetry, which are in the CSV files), load.json (what the run page shows), summary.md and the CSV downloads.
+    Returns its entry of data/runs.json, the same index as every other run."""
     from .report import loadreport
 
     run_dir.mkdir(parents=True, exist_ok=True)
     loadreport.export([path], run_dir, max_events=MAX_PUBLISHED_EVENTS)
-    slim = {**r, "load_results": {cid: {k: v for k, v in res.items() if k not in ("events", "telemetry")}
-                                  for cid, res in (r.get("load_results") or {}).items()}}
-    slim.pop("sql_text", None)
+    slim = {k: v for k, v in r.items() if k not in ("sql_text",)}
+    slim["load_results"] = {cid: {k: v for k, v in res.items() if k not in ("events", "telemetry")}
+                            for cid, res in (r.get("load_results") or {}).items()}
+    slim["queries"] = []
+    slim["visibility"] = r.get("visibility") or "public"
     (run_dir / "result.json").write_text(json.dumps(slim, separators=(",", ":"), default=str))
     (run_dir / "summary.md").write_text(loadreport.markdown([r]))
+    return _load_summary(r)
+
+
+def _load_summary(r: dict) -> dict:
+    rc = r.get("run_config") or {}
     ann = r.get("annotations") or {}
-    levels = []
-    for cid, res in (r.get("load_results") or {}).items():
+    b = r.get("benchmark") or {}
+    configs, levels = [], []
+    starts = {c["id"]: c for c in r.get("configurations") or []}
+    for c in r.get("configurations") or []:
+        res = (r.get("load_results") or {}).get(c["id"]) or {}
+        configs.append({"id": c["id"], "version": c.get("version"), "spec": c.get("target_spec"),
+                        "layout": c.get("layout"), "variant": c.get("variant"),
+                        "failed": 1 if c.get("start_error") else 0})
         for sm in res.get("summary") or []:
-            levels.append({"config_id": cid, "level": sm["level"], "qps": sm.get("qps"),
-                           "success_rate": sm.get("success_rate"), "p95_ms": (sm.get("wall_ms") or {}).get("p95"),
-                           "queued_p95_ms": (sm.get("queued_ms") or {}).get("p95")})
-    return {"run_id": r["run_id"], "name": r.get("name"), "kind": (r.get("run_config") or {}).get("kind"),
-            "workload_id": r.get("workload_id"), "started_at": r.get("started_at"),
-            "benchmark": (r.get("benchmark") or {}).get("name"), "labels": ann.get("labels") or [],
-            "notes": ann.get("notes"), "machine": (r.get("machine") or {}).get("display"),
-            "versions": sorted({str(c.get("version")) for c in r.get("configurations") or [] if c.get("version")}),
-            "levels": levels}
+            cl = sm.get("cluster") or {}
+            levels.append({"config_id": c["id"], "level": sm["level"], "users": sm.get("users"),
+                           "speed": sm.get("speed"), "multiplier": sm.get("multiplier"),
+                           "executions": sm.get("executions"), "qps": sm.get("qps"),
+                           "success_rate": sm.get("success_rate"),
+                           "p50_ms": (sm.get("wall_ms") or {}).get("p50"), "p95_ms": (sm.get("wall_ms") or {}).get("p95"),
+                           "queued_p95_ms": (sm.get("queued_ms") or {}).get("p95"),
+                           "peak_running": cl.get("peak_running"), "peak_queued": cl.get("peak_queued"),
+                           "peak_cpu": cl.get("peak_cpu_load")})
+    groups = {g["group"] for res in (r.get("load_results") or {}).values() for g in res.get("groups") or []}
+    failed = sum(c["failed"] for c in configs)
+    rp = r.get("replay") or {}
+    return {
+        "run_id": r["run_id"], "name": r["name"], "description": rc.get("description") or ann.get("notes"),
+        "started_at": r["started_at"], "kind": rc.get("kind"),
+        "profile": (r.get("machine") or {}).get("profile") or rc.get("profile"),
+        "benchmark": b.get("title") or "Replay", "benchmark_id": b.get("name") or "replay",
+        "scale_factor": b.get("scale_factor") or "-", "layout": b.get("layout") or "-",
+        "machine": (r.get("machine") or {}).get("display"), "fingerprint": (r.get("machine") or {}).get("fingerprint"),
+        "queries": len(groups), "baseline": configs[0]["id"] if configs else None, "configs": configs,
+        "geomean": None, "cpu_ratio": None, "input_ratio": None, "mem_ratio": None,
+        "improvements": 0, "regressions": 0, "plan_changes": 0, "failed": failed,
+        # a load run counts as complete when every configuration started and ran its levels
+        "verified": bool(configs) and failed == 0 and all(
+            any(lv["config_id"] == c for lv in levels) for c in starts),
+        "pr": None, "issue": (rc.get("request") or {}).get("issue"),
+        "requested_by": (rc.get("request") or {}).get("requested_by"),
+        "duration_seconds": r.get("duration_seconds"),
+        "workload_id": r.get("workload_id"), "labels": ann.get("labels") or [],
+        "load": {"levels": levels, "users": (r.get("load") or {}).get("users"),
+                 **({"replay": {"table": rp.get("table"), "from": rp.get("from"), "to": rp.get("to"),
+                                "selected": rp.get("selected")}} if rp else {})},
+    }
 
 
 def build(results_dir: Path, out: Path, repo: str | None = None) -> Path:

@@ -553,7 +553,9 @@ const TOOLS = [
         benchmark: { type: "string", enum: [...BENCHMARKS], description: "Filter by benchmark ID." },
         profile: { type: "string", description: "Filter by cluster profile (e.g. gh-standard, colab-highmem)." },
         layout: { type: "string", description: "Filter by table layout (e.g. unpartitioned, date-partitioned)." },
-        kind: { type: "string", description: "Filter by run kind (sweep, pr, release, manual)." },
+        kind: { type: "string", description: "Filter by run kind (sweep, pr, release, manual, request, external, load = load tests with concurrent users, replay = replays of a cluster's audit table)." },
+        workload_id: { type: "string", description: "Load tests and replays: only runs of this workload (the same work, comparable side by side)." },
+        label: { type: "string", description: "Only runs with this run label." },
         author: { type: "string", description: "Filter by PR author or requested_by username (substring, case-insensitive)." },
         pr: { type: "string", description: "Filter by PR number or ref (e.g. '24123' or 'trinodb/trino#24123')." },
         search: { type: "string", description: "Free-text search across run name, description, configs, and PR title." },
@@ -584,7 +586,7 @@ const TOOLS = [
   {
     name: "get_run_summary",
     description:
-      "Get detailed results for a published run: configuration totals (wall, CPU, input bytes, peak memory), geomean deltas, plan changes, config_diff (differing Trino settings), dataset layout, commit manifest, and optionally per-query results and actual executed SQL.",
+      "Get detailed results for a published run: configuration totals (wall, CPU, input bytes, peak memory), geomean deltas, plan changes, config_diff (differing Trino settings), dataset layout, commit manifest, and optionally per-query results and actual executed SQL. For load tests and replays (kind load / replay): per configuration and level the throughput, latency percentiles, queued time, failures, harness lag, cluster peaks and a verdict; how every resource group behaved (limits, running / queued, time at its limit, queued and wall percentiles, rejections); a replay's comparison with the original executions; the costliest SQL groups; the cluster profile; and download URLs of load.json and the events / telemetry / resource_groups / sql_groups CSV files.",
     inputSchema: {
       type: "object",
       required: ["run_id"],
@@ -594,16 +596,21 @@ const TOOLS = [
         include_queries: { type: "boolean", default: false, description: "Include per-query metrics, ratios, and status." },
         query: { type: "string", description: "Optional single query ID (or comma-separated list) to inspect in detail with executed SQL." },
         only_changed: { type: "boolean", default: false, description: "When include_queries is true, only return queries with >=5% change, plan change, or error." },
+        level: { type: "string", description: "Load tests and replays: only this level (e.g. u4, s1-m1)." },
+        sections: {
+          type: "array",
+          items: { type: "string", enum: ["summary", "resource_groups", "compare", "sql_groups", "timeline", "profile"] },
+          description: "Load tests and replays: what to return (default summary, resource_groups, compare, sql_groups).",
+        },
       },
     },
   },
   {
     name: "compare_configs",
     description:
-      "Compare any two configurations (from the same run or two different runs, published or unlisted) on wall, CPU, input bytes, peak memory, or any Trino metric (e.g. planning_ms, scan_data_files, opa_requests). Returns geomean, totals/peaks, per-SQL-tag impact breakdown, top improvements, top regressions, plan diffs, and a shareable compare URL (published runs only).",
+      "Compare any two configurations (from the same run or two different runs, published or unlisted) on wall, CPU, input bytes, peak memory, or any Trino metric (e.g. planning_ms, scan_data_files, opa_requests). Returns geomean, totals/peaks, per-SQL-tag impact breakdown, top improvements, top regressions, plan diffs, and a shareable compare URL (published runs only). For load tests and replays (ideally of the same workload_id) it returns every level of both runs side by side with resource groups and the cluster profile fields that differ; config_a / config_b are not needed then.",
     inputSchema: {
       type: "object",
-      required: ["config_a", "config_b"],
       properties: {
         run_a: { type: "string", description: "Baseline run ID (or give share_token_a for an unlisted run)." },
         share_token_a: { type: "string", description: "Share token of an unlisted baseline run (instead of run_a)." },
@@ -669,54 +676,6 @@ const TOOLS = [
     },
   },
 
-  // Load tests and workload replays (kind load / replay)
-  {
-    name: "list_load_runs",
-    description:
-      "List published load-test and workload-replay runs (concurrent users or replayed production windows) with their workload_id (runs with the same workload_id ran the same work and can be compared), labels, notes, Trino versions and per-level throughput / p95 / queued p95. Filter by kind, workload_id, label, benchmark or text.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        kind: { type: "string", enum: ["all", "load", "replay"], default: "all" },
-        workload_id: { type: "string", description: "Only runs of this workload." },
-        label: { type: "string", description: "Only runs with this label." },
-        benchmark: { type: "string", description: "Benchmark of load runs (tpch, tpcds, ...)." },
-        search: { type: "string", description: "Search run id, name or notes." },
-        limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
-      },
-    },
-  },
-  {
-    name: "get_load_run",
-    description:
-      "Results of one load or replay run (published run_id or unlisted share_token): per configuration and level the throughput, latency percentiles with intervals, queued time, failures, harness lag, cluster peaks (CPU, heap, GC, spill) and a verdict; how every resource group behaved (configured limits, peak/mean running and queued, share of time at its limit and with a queue, queued/wall percentiles, rejections); replay comparison with the original executions; the costliest SQL groups; the cluster profile. Also returns download URLs of load.json and events/telemetry/resource_groups/sql_groups CSV files for your own analysis.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        run_id: { type: "string" },
-        share_token: { type: "string", description: "Share token of an unlisted run (instead of run_id)." },
-        level: { type: "string", description: "Only this level (e.g. u4, s1-m1)." },
-        sections: {
-          type: "array",
-          items: { type: "string", enum: ["summary", "resource_groups", "compare", "sql_groups", "timeline", "profile"] },
-          description: "Default: summary, resource_groups, compare, sql_groups. timeline adds downsampled time series; profile the cluster profile.",
-        },
-      },
-    },
-  },
-  {
-    name: "compare_load_runs",
-    description:
-      "Put 2-6 load or replay runs side by side (published run_ids and/or unlisted share_tokens), ideally of the same workload_id: per level and configuration the throughput, p50/p95, queued p95, success rate and cluster peaks, per resource group the running/queued behavior, and the cluster profile fields that differ (resource group limits, session defaults, JVM flags, caches, provided notes).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        run_ids: { type: "array", items: { type: "string" }, maxItems: 6 },
-        share_tokens: { type: "array", items: { type: "string" }, maxItems: 6 },
-      },
-    },
-  },
-
   // 3. Authenticated User's Own Unpublished Runs & Submissions (SSO Required)
   {
     name: "list_my_benchmark_requests",
@@ -745,7 +704,7 @@ const TOOLS = [
   {
     name: "get_unlisted_run_summary",
     description:
-      "Fetch full structured results (config totals, peak memory, geomean deltas, config_diff, and optional per-query metrics + executed SQL) for an unlisted run using its secret share_token (from get_my_benchmark_request or a /u/<token> link).",
+      "Fetch full structured results (config totals, peak memory, geomean deltas, config_diff, and optional per-query metrics + executed SQL; for load tests and replays the level results as in get_run_summary) for an unlisted run using its secret share_token (from get_my_benchmark_request or a /u/<token> link).",
     inputSchema: {
       type: "object",
       required: ["share_token"],
@@ -755,6 +714,12 @@ const TOOLS = [
         include_queries: { type: "boolean", default: false },
         query: { type: "string", description: "Optional query ID(s) to inspect with executed SQL." },
         only_changed: { type: "boolean", default: false },
+        level: { type: "string", description: "Load tests and replays: only this level (e.g. u4, s1-m1)." },
+        sections: {
+          type: "array",
+          items: { type: "string", enum: ["summary", "resource_groups", "compare", "sql_groups", "timeline", "profile"] },
+          description: "Load tests and replays: what to return (default summary, resource_groups, compare, sql_groups).",
+        },
       },
     },
   },
@@ -764,16 +729,20 @@ const TOOLS = [
       "Open a validated benchmark request issue on LakeDive/bench under the authenticated user's GitHub/GitLab account. Requests on gh-standard or gh-distributed start automatically on a free GitHub runner (a few per person at a time, run as untrusted code); colab-highmem waits for a maintainer. Results arrive as an unlisted run: poll get_my_benchmark_request (status done_unpublished/failed) and read it with get_unlisted_run_summary / compare_configs / get_query_plan_diff / get_run_profiling using its unlisted_token. Publishing to bench.lakedive.org is controlled by maintainers via the `benchmark: publish` label.",
     inputSchema: {
       type: "object",
-      required: ["baseline", "change", "benchmark", "description"],
+      required: ["baseline", "description"],
       properties: {
         title: { type: "string", description: "Short issue title (e.g. 'Trino PR 24512: Iceberg pruning speedup')." },
         description: { type: "string", description: "Short description of what the change or optimization does (shown in reports)." },
         baseline: { type: "string", description: "Baseline target: release (484), pr-base:N, image:..., or github:owner/repo@ref." },
-        change: { type: "string", description: "Change target: pr:N, github:owner/repo@branch, image:..., or release." },
+        change: { type: "string", description: "Change target: pr:N, github:owner/repo@branch, image:..., or release. Leave empty for one target (an existing cluster: baseline `external`)." },
         more_targets: { type: "string", description: "Optional space-separated extra targets." },
         benchmark: { type: "string", enum: [...BENCHMARKS], default: "tpch" },
         scale_factor: { type: "string", enum: ["1", "10", "100"], default: "1" },
-        profile: { type: "string", enum: [...PROFILES], default: "gh-standard" },
+        profile: {
+          type: "string",
+          default: "gh-standard",
+          description: `Cluster profile of this deployment (see the site's /data/meta.json \`profiles\`; hosted: ${PROFILES.join(", ")}). Profiles of an existing cluster (cluster_type external) run baseline \`external\`; those with a \`replay\` section can replay their audit tables.`,
+        },
         preset: { type: "string", enum: [...PRESETS], default: "standard" },
         layouts: { type: "string", description: "Comma-separated layouts (empty = benchmark default)." },
         queries: { type: "string", default: "all", description: "all, quick, tag:<name>, or comma-separated query ids." },
@@ -791,8 +760,18 @@ const TOOLS = [
           enum: [...LOAD_PRESETS],
           default: "no",
           description:
-            "Load test instead of one query at a time: concurrent users in levels (quick: 1 and 4 users; standard: 1-8; capacity: up to 16, larger profiles) with cluster telemetry and per-resource-group behavior. Combine with variants=resource-groups to compare resource group settings. Read it with get_load_run(share_token=...).",
+            "Load test instead of one query at a time: concurrent users in levels (quick: 1 and 4 users; standard: 1-8; capacity: up to 16, larger profiles) with cluster telemetry and per-resource-group behavior. Combine with variants=resource-groups to compare resource group settings. Read it with get_unlisted_run_summary(share_token=...).",
         },
+        run_labels: { type: "string", description: "Optional labels of the run, comma separated (find and compare runs by them)." },
+        resource_groups_config: { type: "string", description: "Optional, existing clusters: the cluster's resource group JSON, stored with the run." },
+        caching: { type: "string", description: "Optional, existing clusters: the cluster's caching, e.g. 'alluxio fs cache 200GB/worker'." },
+        replay_table: { type: "string", description: "Replay instead of a benchmark: catalog.schema.table of the audit table (one the profile's replay section lists; baseline `external`)." },
+        replay_from: { type: "string", description: "Replay window start, e.g. 2026-11-29T10:00:00Z." },
+        replay_to: { type: "string", description: "Replay window end, at most one hour after the start." },
+        replay_filters: { type: "string", description: "Replay filters, one per line or `;` separated: field=values keeps, !field=values leaves out (users, sources, query_types, states, error_types, error_names, catalogs, client_tags, resource_groups, trinonames, environments, server_addresses; min_wall_time=1s)." },
+        replay_speed: { type: "string", default: "1", description: "Replay speed levels, comma separated, >= 1." },
+        replay_multiplier: { type: "string", default: "1", description: "Replay multiplier levels (copies of every query), comma separated." },
+        replay_identity: { type: "string", enum: ["impersonate", "single-user"], default: "impersonate" },
       },
     },
   },
@@ -908,6 +887,46 @@ function renderIssueBody(args: Record<string, unknown>): string {
     "",
     val("load_preset", "no"),
     "",
+    "### Run labels",
+    "",
+    val("run_labels"),
+    "",
+    "### Resource groups configuration",
+    "",
+    val("resource_groups_config"),
+    "",
+    "### Caching",
+    "",
+    val("caching"),
+    "",
+    "### Replay audit table",
+    "",
+    val("replay_table"),
+    "",
+    "### Replay from",
+    "",
+    val("replay_from"),
+    "",
+    "### Replay to",
+    "",
+    val("replay_to"),
+    "",
+    "### Replay filters",
+    "",
+    val("replay_filters"),
+    "",
+    "### Replay speed",
+    "",
+    val("replay_speed", "1"),
+    "",
+    "### Replay multiplier",
+    "",
+    val("replay_multiplier", "1"),
+    "",
+    "### Replay identity",
+    "",
+    val("replay_identity", "impersonate"),
+    "",
     "### Publish results",
     "",
     args.publish === true ? "yes" : "no",
@@ -916,6 +935,70 @@ function renderIssueBody(args: Record<string, unknown>): string {
     "",
     val("description"),
   ].join("\n");
+}
+
+/* Load tests and replays (run kinds `load` / `replay`) are runs like any other: list_published_runs lists them,
+ * get_run_summary / get_unlisted_run_summary and compare_configs return their level results from load.json. */
+type LoadEntryJson = Record<string, unknown> & { label: string; levels: Array<Record<string, unknown>>; cluster_profile_flat?: Record<string, string> };
+type LoadJson = Record<string, unknown> & { entries: LoadEntryJson[]; workload_id?: string };
+
+const LOAD_KINDS = new Set(["load", "replay"]);
+
+async function loadRunsView(
+  siteUrl: string,
+  refs: Array<{ path: string; label: string }>,
+  args: Record<string, unknown>,
+): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
+  const loaded: Array<{ ref: { path: string; label: string }; data: LoadJson }> = [];
+  for (const ref of refs) {
+    const res = await fetchSiteJson<LoadJson>(siteUrl, `${ref.path}/load.json`);
+    if (!res.data) return err(`No load data for ${ref.label} (${res.status})`);
+    loaded.push({ ref, data: res.data });
+  }
+  const downloads = (path: string) => Object.fromEntries(
+    ["load.json", "events.csv", "telemetry.csv", "resource_groups.csv", "sql_groups.csv", "result.json"]
+      .map((f) => [f.replace(/\.(json|csv)$/, ""), `${siteUrl}${path}/${f}`]));
+  const levelFilter = args.level ? String(args.level) : null;
+  const want = new Set<string>(Array.isArray(args.sections) && args.sections.length
+    ? args.sections.map(String) : ["summary", "resource_groups", "compare", "sql_groups"]);
+  const shape = (e: LoadEntryJson) => ({
+    label: e.label, run_id: e.run_id, config_id: e.config_id, version: e.version, labels: e.labels, notes: e.notes,
+    levels: e.levels.filter((lv) => !levelFilter || lv.name === levelFilter).map((lv) => ({
+      name: lv.name, users: lv.users, speed: lv.speed, multiplier: lv.multiplier,
+      ...(want.has("summary") ? { summary: lv.summary, verdict: lv.verdict } : {}),
+      ...(want.has("resource_groups") ? { resource_groups: lv.resource_groups } : {}),
+      ...(want.has("compare") && lv.compare ? { compare: lv.compare } : {}),
+      ...(want.has("timeline") ? { timeline: lv.timeline } : {}),
+    })),
+    ...(want.has("resource_groups") ? { resource_group_limits: e.resource_group_limits } : {}),
+    ...(want.has("sql_groups") ? { sql_groups: (e.sql_groups as unknown[] | undefined)?.slice(0, 20) } : {}),
+    ...(want.has("profile") ? { cluster_profile: e.cluster_profile } : {}),
+    ...(e.skipped ? { skipped: e.skipped } : {}),
+  });
+  if (loaded.length === 1) {
+    const { ref, data } = loaded[0];
+    return ok({
+      kind: data.kind, workload_id: data.workload_id, names: data.names, benchmark: data.benchmark, load: data.load,
+      replay: data.replay, machine: data.machine, profile_diff: data.profile_diff,
+      ...(want.has("sql_groups") ? { sql_templates: data.sql_templates } : {}),
+      entries: data.entries.map(shape),
+      downloads: downloads(ref.path),
+      hint: "Runs with the same workload_id ran the same work: compare them with compare_configs (run_a, run_b).",
+    });
+  }
+  const workloads = [...new Set(loaded.map((l) => l.data.workload_id))];
+  const entries = loaded.flatMap((l) => l.data.entries.map((e) => ({ ...e, label: `${l.ref.label} ${e.label}` })));
+  const flat = entries.map((e) => e.cluster_profile_flat || {});
+  const keys = [...new Set(flat.flatMap((f) => Object.keys(f)))].sort();
+  const profileDiff = keys
+    .map((k) => ({ key: k, values: Object.fromEntries(entries.map((e, i) => [e.label, flat[i][k] ?? null])) }))
+    .filter((row) => new Set(Object.values(row.values)).size > 1)
+    .slice(0, 100);
+  return ok({
+    same_workload: workloads.length === 1, workload_ids: workloads,
+    entries: entries.map(shape), profile_diff: profileDiff,
+    downloads: Object.fromEntries(loaded.map((l) => [l.ref.label, downloads(l.ref.path)])),
+  });
 }
 
 async function handleToolCall(
@@ -1139,6 +1222,8 @@ async function handleToolCall(
     if (args.profile) runs = runs.filter((r) => r.profile === args.profile);
     if (args.layout) runs = runs.filter((r) => r.layout === args.layout);
     if (args.kind) runs = runs.filter((r) => r.kind === args.kind);
+    if (args.workload_id) runs = runs.filter((r) => (r as { workload_id?: string }).workload_id === String(args.workload_id));
+    if (args.label) runs = runs.filter((r) => ((r as { labels?: string[] }).labels || []).includes(String(args.label)));
     if (args.verified_only !== false) runs = runs.filter((r) => r.verified === true);
     if (args.author) {
       const a = String(args.author).toLowerCase();
@@ -1221,6 +1306,9 @@ async function handleToolCall(
     const res = await fetchSiteJson<RawResult>(siteUrl, `${basePath}/result.json`);
     if (!res.data) return err(`${isUnlisted ? "Unlisted run" : "Run"} ${idSeg} not found (${res.status})`);
     const data = res.data;
+    if (LOAD_KINDS.has(String((data as { run_config?: { kind?: string } }).run_config?.kind || ""))) {
+      return loadRunsView(siteUrl, [{ path: basePath, label: isUnlisted ? "unlisted run" : `run ${idSeg}` }], args);
+    }
     const configs = data.configurations || [];
     const baseId =
       args.baseline && configs.some((c) => c.id === args.baseline) ? String(args.baseline) : configs[0]?.id || "";
@@ -1376,6 +1464,12 @@ async function handleToolCall(
     const dataA = resA.data;
     const dataB = sameRun ? dataA : resB.data;
     if (!dataB) return err(`${refB.label} not found (${resB.status})`);
+    const kindOf = (d: RawResult) => String((d as { run_config?: { kind?: string } }).run_config?.kind || "");
+    if (LOAD_KINDS.has(kindOf(dataA)) || LOAD_KINDS.has(kindOf(dataB))) {
+      // load tests and replays: every level of both runs side by side (config_a / config_b are not needed)
+      return loadRunsView(siteUrl, sameRun ? [refA] : [refA, refB], args);
+    }
+    if (!cfgA || !cfgB) return err("config_a and config_b are required (configuration ids of run_a and run_b)");
 
     const mapA = new Map<string, RawQueryEntry>();
     for (const q of dataA.queries || []) if (q.config_id === cfgA) mapA.set(q.query, q);
@@ -1599,97 +1693,6 @@ async function handleToolCall(
     });
   }
 
-  // --- load and replay runs ---
-  if (name === "list_load_runs") {
-    const res = await fetchSiteJson<Array<Record<string, unknown>>>(siteUrl, "/data/load_runs.json");
-    if (!res.data) return err(`No load runs published (${res.status})`);
-    let rows = res.data;
-    const kind = String(args.kind || "all");
-    if (kind !== "all") rows = rows.filter((r) => r.kind === kind);
-    if (args.workload_id) rows = rows.filter((r) => r.workload_id === String(args.workload_id));
-    if (args.label) rows = rows.filter((r) => Array.isArray(r.labels) && r.labels.includes(String(args.label)));
-    if (args.benchmark) rows = rows.filter((r) => r.benchmark === String(args.benchmark));
-    if (args.search) {
-      const q = String(args.search).toLowerCase();
-      rows = rows.filter((r) => [r.run_id, r.name, r.notes].some((v) => String(v || "").toLowerCase().includes(q)));
-    }
-    const limit = Math.min(100, Math.max(1, Number(args.limit) || 20));
-    return ok({ total: rows.length, runs: rows.slice(0, limit).map((r) => ({ ...r, load_json: `${siteUrl}/runs/${encodeURIComponent(String(r.run_id))}/load.json` })) });
-  }
-
-  if (name === "get_load_run" || name === "compare_load_runs") {
-    type LoadEntry = Record<string, unknown> & { label: string; levels: Array<Record<string, unknown>>; cluster_profile_flat?: Record<string, string> };
-    type LoadData = Record<string, unknown> & { entries: LoadEntry[]; workload_id?: string };
-    const refs: Array<{ path: string; label: string }> = [];
-    if (name === "get_load_run") {
-      const ref = runBasePath(args.run_id, args.share_token);
-      if ("error" in ref) return err(ref.error);
-      refs.push(ref);
-    } else {
-      for (const id of (Array.isArray(args.run_ids) ? args.run_ids : []).slice(0, 6)) {
-        const ref = runBasePath(id, undefined);
-        if ("error" in ref) return err(ref.error);
-        refs.push(ref);
-      }
-      for (const tok of (Array.isArray(args.share_tokens) ? args.share_tokens : []).slice(0, 6)) {
-        const ref = runBasePath(undefined, tok);
-        if ("error" in ref) return err(ref.error);
-        refs.push(ref);
-      }
-      if (refs.length < 2 || refs.length > 6) return err("give 2 to 6 runs (run_ids and/or share_tokens)");
-    }
-    const loaded: Array<{ ref: { path: string; label: string }; data: LoadData }> = [];
-    for (const ref of refs) {
-      const res = await fetchSiteJson<LoadData>(siteUrl, `${ref.path}/load.json`);
-      if (!res.data) return err(`No load data for ${ref.label} (${res.status}); is it a load or replay run?`);
-      loaded.push({ ref, data: res.data });
-    }
-    const downloads = (path: string) => Object.fromEntries(
-      ["load.json", "events.csv", "telemetry.csv", "resource_groups.csv", "sql_groups.csv", "result.json"]
-        .map((f) => [f.replace(/\.(json|csv)$/, "").replace(".", "_"), `${siteUrl}${path}/${f}`]));
-    const levelFilter = args.level ? String(args.level) : null;
-    const want = new Set<string>(Array.isArray(args.sections) && args.sections.length
-      ? args.sections.map(String) : ["summary", "resource_groups", "compare", "sql_groups"]);
-    const shapeEntry = (e: LoadEntry, sections: Set<string>) => ({
-      label: e.label, run_id: e.run_id, config_id: e.config_id, version: e.version, labels: e.labels, notes: e.notes,
-      levels: e.levels.filter((lv) => !levelFilter || lv.name === levelFilter).map((lv) => ({
-        name: lv.name, users: lv.users, speed: lv.speed, multiplier: lv.multiplier,
-        ...(sections.has("summary") ? { summary: lv.summary, verdict: lv.verdict } : {}),
-        ...(sections.has("resource_groups") ? { resource_groups: lv.resource_groups } : {}),
-        ...(sections.has("compare") && lv.compare ? { compare: lv.compare } : {}),
-        ...(sections.has("timeline") ? { timeline: lv.timeline } : {}),
-      })),
-      ...(sections.has("resource_groups") ? { resource_group_limits: e.resource_group_limits } : {}),
-      ...(sections.has("sql_groups") ? { sql_groups: (e.sql_groups as unknown[] | undefined)?.slice(0, 20) } : {}),
-      ...(sections.has("profile") ? { cluster_profile: e.cluster_profile } : {}),
-      ...(e.skipped ? { skipped: e.skipped } : {}),
-    });
-    if (name === "get_load_run") {
-      const { ref, data } = loaded[0];
-      return ok({
-        kind: data.kind, workload_id: data.workload_id, names: data.names, benchmark: data.benchmark, load: data.load,
-        replay: data.replay, machine: data.machine, profile_diff: data.profile_diff,
-        ...(want.has("sql_groups") ? { sql_templates: data.sql_templates } : {}),
-        entries: data.entries.map((e) => shapeEntry(e, want)),
-        downloads: downloads(ref.path),
-      });
-    }
-    const workloads = [...new Set(loaded.map((l) => l.data.workload_id))];
-    const entries = loaded.flatMap((l) => l.data.entries.map((e) => ({ ...e, label: `${l.ref.label} ${e.label}` })));
-    const flat = entries.map((e) => e.cluster_profile_flat || {});
-    const keys = [...new Set(flat.flatMap((f) => Object.keys(f)))].sort();
-    const profileDiff = keys
-      .map((k) => ({ key: k, values: Object.fromEntries(entries.map((e, i) => [e.label, flat[i][k] ?? null])) }))
-      .filter((row) => new Set(Object.values(row.values)).size > 1)
-      .slice(0, 100);
-    return ok({
-      same_workload: workloads.length === 1, workload_ids: workloads,
-      entries: entries.map((e) => shapeEntry(e, new Set(["summary", "resource_groups", "compare"]))),
-      profile_diff: profileDiff,
-      downloads: Object.fromEntries(loaded.map((l) => [l.ref.label, downloads(l.ref.path)])),
-    });
-  }
-
   // --- 12. list_my_benchmark_requests (SSO required, strictly own issues) ---
   if (name === "list_my_benchmark_requests") {
     if (!githubToken) return err("SSO authentication (GitHub/GitLab) is required to view your unpublished benchmark requests.");
@@ -1890,7 +1893,9 @@ async function handleToolCall(
     if (!githubToken) {
       return err("SSO authentication (GitHub/GitLab) is required to open benchmark issues.");
     }
-    const title = String(args.title || `Benchmark: ${args.change} vs ${args.baseline} (${args.benchmark || "tpch"})`).slice(0, 150);
+    const title = String(args.title || (args.replay_table
+      ? `Replay: ${args.replay_table} ${args.replay_from || ""} on ${args.profile || ""}`
+      : `${args.load_preset && args.load_preset !== "no" ? `Load test ${args.load_preset}` : "Benchmark"}: ${args.change || ""} vs ${args.baseline} (${args.benchmark || "tpch"})`)).slice(0, 150);
     const body = renderIssueBody(args);
 
     if (cfg.isGitLab) {

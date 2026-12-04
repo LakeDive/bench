@@ -56,7 +56,8 @@ src/ldbench/
   jmh.py                 JMH comparisons of two builds
   validate.py stats.py   answer checks, fingerprints, bootstrap ratios
   report/ site.py        Markdown + HTML reports (report/loadreport.py: load and replay, resource groups, load.json
-                         and CSV exports), results site (data/load_runs.json, runs/<id>/load.json)
+                         and CSV exports), results site (load runs in data/runs.json, runs/<id>/load.json + CSV)
+  publishing.py          publish a run into the results branch (listed or unlisted): GitHub workflow and GitLab bot
   sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
   stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack
   images.py procs.py     process runtime: images unpacked without docker, run as processes (no-container hosts)
@@ -150,6 +151,10 @@ its join count), `descriptions.yaml` (from the comments), `schema.yaml` (columns
   optionally `access_control` (`none` or a profile), e.g. `access-control.yaml`.
 - `profiles/access/<name>.yaml`: `family` (what queries name in `requires:`), `engines`, and the Trino
   `access-control.properties` with `{opa_url}`.
+- Profiles of an existing cluster (`cluster.type: external`) run the target `external`; `password_env` names the
+  variable of the login's password (the workflow passes the `TRINO_PASSWORD` secret to trusted jobs only). A
+  `replay:` section (`tables`, `format`, `identity`, `timeout`, `drain_timeout`, `store_sql`, optional `cluster` of the
+  audit table) lets requests replay those audit tables.
 - `profiles/load/<name>.yaml`: a load test requests can pick (`load_preset`): `users` levels, `duration`, `ramp`,
   `think_time`. A cluster profile allows load tests only with a `load:` section (`max_users`,
   `max_users_by_benchmark`). Variants may set `resource_groups` (the JSON of the file-based manager; docker and
@@ -186,9 +191,9 @@ access control and JMH are Trino-only.
 | many releases | `ldbench sweep --every 10` |
 | behavior under concurrent users | `ldbench load 484 -b tpcds --users 1,4,16`; issue form **Load test**; MCP `open_benchmark_issue(load_preset=...)` |
 | resource group tuning | `ldbench load ... --variants profiles/variants/resource-groups.yaml`; replay with `--resource-groups-file` |
-| a production window (on-prem) | `ldbench replay plan` then `replay run --config replay.yaml --speed 1,2` |
-| runs of the same work side by side | `ldbench report --workload <id> [--label L]`; MCP `compare_load_runs` |
-| raw data for your own analysis | `load.json` and `*.csv` in the run directory (`ldbench runs export`); MCP `get_load_run` |
+| a window of a cluster's queries | a request with **Replay audit table** on a profile with `replay:`; `ldbench replay plan` / `run --profile` |
+| runs of the same work side by side | site: Runs of this workload; `ldbench report --workload <id> [--label L]`; MCP `compare_configs` |
+| raw data for your own analysis | `load.json` and `*.csv` next to `result.json` (`ldbench runs export`); MCP `get_run_summary` |
 
 Reading results: on shared runners trust CPU time, input bytes, plan changes and the CPU-change list more than
 small wall-time differences; a change counts only when its 95% interval excludes no change and it is at least

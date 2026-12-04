@@ -2,7 +2,7 @@
 
 Stateless MCP server with **GitHub or GitLab OAuth (SSO) + PKCE**. Gives AI coding agents end-to-end access to LakeDive Bench so developers can research benchmarks & SQL queries, diagnose regressions & query plans, inspect their own unpublished runs, and submit new benchmark PR comparisons.
 
-## Available MCP Tools (19)
+## Available MCP Tools (16)
 
 ### Benchmarks, Queries & SQL Catalog
 - `list_benchmarks` — All benchmarks (`tpch`, `tpcds`, `clickbench`, `hierarchy`, `logistics`), plain-English intros, layouts, run counts, and all 24 SQL tags with meanings.
@@ -20,9 +20,11 @@ Stateless MCP server with **GitHub or GitLab OAuth (SSO) + PKCE**. Gives AI codi
 - `explore_query_changes` — Search all published per-query comparisons for largest speedups, regressions, and plan changes.
 
 ### Load Tests & Workload Replays
-- `list_load_runs` — Published load and replay runs with `workload_id` (same id = same work, comparable), labels, notes, versions and per-level throughput / p95 / queued p95.
-- `get_load_run` — One load or replay run (`run_id` or unlisted `share_token`): per level throughput, latency percentiles, queued time, failures, harness lag, cluster peaks and verdict; per resource group limits, running/queued behavior, time at limit, queued and wall percentiles, rejections; replay comparison with the original executions; costliest SQL groups; cluster profile; download URLs of `load.json` and the `events` / `telemetry` / `resource_groups` / `sql_groups` CSV files.
-- `compare_load_runs` — 2-6 load or replay runs side by side, with the cluster profile fields that differ.
+Load tests (`kind: load`) and replays of a cluster's audit table (`kind: replay`) are runs like any other:
+- `list_published_runs(kind="load" | "replay", workload_id=..., label=...)` lists them; runs with the same `workload_id` did the same work.
+- `get_run_summary` / `get_unlisted_run_summary` return their levels (throughput, latency percentiles, queued time, failures, harness lag, cluster peaks, verdict), resource groups (limits, running/queued, time at limit, queued and wall percentiles, rejections), a replay's comparison with the original executions, the costliest SQL groups, the cluster profile and download URLs of `load.json` and the `events` / `telemetry` / `resource_groups` / `sql_groups` CSV files (`sections`, `level` narrow it).
+- `compare_configs(run_a, run_b)` puts two load or replay runs side by side, with the cluster profile fields that differ.
+- `open_benchmark_issue` requests them (`load_preset`; `replay_table`, `replay_from`, `replay_to`, `replay_filters`, `replay_speed`, `replay_multiplier`, `replay_identity` on a profile that can replay).
 
 ### Authenticated User's Unpublished Runs & Submissions (SSO Required)
 - `list_my_benchmark_requests` — Lists **only** the signed-in user's own benchmark requests (including pending and unpublished runs).

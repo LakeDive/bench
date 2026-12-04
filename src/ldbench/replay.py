@@ -84,6 +84,49 @@ class ReplayError(ValueError):
     pass
 
 
+def parse_filters(text: str | None) -> dict:
+    """Filters written as text (issue forms, workflow inputs, CLI): entries separated by new lines or `;`, each
+    `field=v1,v2` (include), `!field=v1,v2` or `field!=v1,v2` (exclude) or `min_wall_time=1s`; a value starting
+    with `^` or `re:` is a regex. E.g. `sources=superset,tableau; !users=svc_backup; states=FINISHED`."""
+    out: dict[str, Any] = {}
+    for raw in re.split(r"[\n;]+", text or ""):
+        item = raw.strip()
+        if not item or item.startswith("#") or item == "_No response_":
+            continue
+        neg = item.startswith("!")
+        item = item.lstrip("!").strip()
+        m = re.match(r"^([a-z_]+)\s*(!?=)\s*(.*)$", item)
+        if not m:
+            raise ReplayError(f"replay filter `{raw.strip()[:80]}` is not `field=values` or `!field=values`")
+        name, op, values = m.group(1), m.group(2), m.group(3).strip()
+        if name == "min_wall_time":
+            out["min_wall_time"] = values
+            continue
+        if name not in FILTERS:
+            raise ReplayError(f"unknown replay filter `{name}`; known: {', '.join(sorted(FILTERS))}, min_wall_time")
+        mode = "exclude" if neg or op == "!=" else "include"
+        vals = [v.strip() for v in values.split(",") if v.strip()]
+        cur = out.setdefault(name, {})
+        cur.setdefault(mode, []).extend(vals)
+    return out
+
+
+def filters_text(filters: dict | None) -> str:
+    """The text form of a filters dict (for request descriptions)."""
+    parts = []
+    for name, v in (filters or {}).items():
+        if name == "min_wall_time":
+            parts.append(f"min_wall_time={v}")
+            continue
+        v = v if isinstance(v, dict) else {"include": v}
+        for mode in ("include", "exclude"):
+            vals = v.get(mode) or []
+            vals = vals if isinstance(vals, list) else [vals]
+            if vals:
+                parts.append(("!" if mode == "exclude" else "") + f"{name}={','.join(map(str, vals))}")
+    return "; ".join(parts)
+
+
 def _quote(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
@@ -209,12 +252,31 @@ class ReplaySpec:
         unit = {"s": 1.0, "ms": 0.001}.get(str(src.get("time_unit", fmt["time_unit"])))
         if unit is None:
             raise ReplayError("source.time_unit must be s or ms")
-        filters = dict(d.get("filters") or {})
+        filters = d.get("filters") or {}
+        filters = parse_filters(filters) if isinstance(filters, str) else dict(filters)
         unknown = set(filters) - set(FILTERS) - {"min_wall_time"}
         if unknown:
             raise ReplayError(f"unknown filters {sorted(unknown)}; known: {sorted(FILTERS)} and min_wall_time")
+        for name, v in filters.items():
+            if name == "min_wall_time":
+                continue
+            for mode, vals in (v if isinstance(v, dict) else {"include": v}).items():
+                if mode not in ("include", "exclude"):
+                    raise ReplayError(f"filter {name}: use include / exclude, not {mode}")
+                for x in (vals if isinstance(vals, list) else [vals]):
+                    if len(str(x)) > 200:
+                        raise ReplayError(f"filter {name}: a value is longer than 200 characters")
+                    if str(x).startswith(("^", "re:")):
+                        try:
+                            re.compile(str(x).removeprefix("re:"))
+                        except re.error as e:
+                            raise ReplayError(f"filter {name}: {x!r} is not a valid regex: {e}") from e
         qt = filters.get("query_types")
         if qt is not None:
+            if isinstance(qt, dict):   # include only: an exclude list is turned into the read types it leaves
+                inc = qt.get("include") or list(READ_TYPES)
+                exc = {str(x).upper() for x in (qt.get("exclude") or [])}
+                qt = [x for x in (inc if isinstance(inc, list) else [inc]) if str(x).upper() not in exc]
             types = [str(x).upper() for x in (qt if isinstance(qt, list) else [qt])]
             if set(types) - set(READ_TYPES):
                 raise ReplayError(f"query_types can only narrow {list(READ_TYPES)}: {types} would write")

@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { ArrowRight, ChevronRight, Clock, Code2, Cpu, Database, GitCompare, HardDrive, History, List, MemoryStick, Tag } from 'lucide-react';
-import { QueryHistorySeries, RunSummary, SiteMeta } from '../types';
+import { QueryHistorySeries, RunSummary, SiteMeta, isLoadKind } from '../types';
 import { fmtBytes, fmtTime, useJson } from '../utils';
 import { usePageTitle } from '../export';
 import { SqlBlock } from '../components/SqlBlock';
@@ -45,7 +45,7 @@ export function QueryTimelinePage() {
   const benchMeta = benchmark ? meta?.benchmarks?.[benchmark] : undefined;
   const qMeta = query ? benchMeta?.queries?.[query] : undefined;
   const seriesList = useMemo(() => (query && historyMap ? historyMap[query] || [] : []), [historyMap, query]);
-  const benchRuns = useMemo(() => runs.filter((r) => r.benchmark_id === benchmark), [runs, benchmark]);
+  const benchRuns = useMemo(() => runs.filter((r) => r.benchmark_id === benchmark && !isLoadKind(r.kind)), [runs, benchmark]);
   const activeMetric = METRICS.find((m) => m.key === metric) || METRICS[0];
   const color = chart.series[activeMetric.series];
   const fmtVal = (v?: number | null) => (activeMetric.kind === 'time' ? fmtTime(v) : fmtBytes(v));

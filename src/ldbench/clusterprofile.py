@@ -189,15 +189,21 @@ def provided(annotations: dict | None, base: Path | None = None) -> dict[str, An
     base = base or Path(".")
 
     def read(p) -> dict:
-        path = (base / str(p)).expanduser()
-        text = mask(path.read_text())
+        """A file path (CLI), or the text itself (a request's form field): JSON / YAML is also kept parsed."""
+        value = str(p)
+        inline = "\n" in value or value.lstrip().startswith(("{", "["))
+        path = None if inline else (base / value).expanduser()
+        text = mask(value if inline else path.read_text())
         parsed = None
         try:
-            parsed = json.loads(text) if path.suffix == ".json" else (
-                yaml.safe_load(text) if path.suffix in (".yaml", ".yml") else None)
-        except (ValueError, yaml.YAMLError):
+            if inline or path.suffix in (".json", ".yaml", ".yml"):
+                parsed = yaml.safe_load(text)   # YAML is a superset of JSON
+        except yaml.YAMLError:
             parsed = None
-        return {"file": path.name, "text": text[:200_000], **({"parsed": parsed} if parsed is not None else {})}
+        if not isinstance(parsed, (dict, list)):
+            parsed = None
+        return {"file": None if inline else path.name, "text": text[:200_000],
+                **({"parsed": parsed} if parsed is not None else {})}
 
     for key in ("resource_groups", "config_properties", "jvm_config"):
         if a.get(key):

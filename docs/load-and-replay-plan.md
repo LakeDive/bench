@@ -4,9 +4,13 @@
 
 Implemented: phases 0 to 3, the cross-run report of phase 4, a resource group view (limits, running and queued
 over time, time at the limit, queued and wall percentiles per group), `load.json` and CSV downloads, publishing
-of load and replay runs on the results site (`data/load_runs.json`, `runs/<id>/load.json`) and the MCP tools
-`list_load_runs`, `get_load_run`, `compare_load_runs`. The interactive charts of the web/bench frontend are not part
-of this repository; the self-contained HTML report (`report.html`) has the timelines and resource group charts.
+of load and replay runs on the results site (in `data/runs.json`, with `runs/<id>/load.json` and CSV files), and the
+MCP tools (`get_run_summary`, `compare_configs` and `list_published_runs` handle load and replay runs).
+
+Load tests and replays are requested, validated, run, published and shown like every other run, hosted or on-prem
+(GitHub workflow or GitLab bot): the issue form and the site's request page have the load test and replay fields, a
+cluster profile allows replays with a `replay:` section listing its audit tables, and the web/bench site shows them
+in Runs, on the run page and in Compare. This replaces the earlier "replay only from the CLI" decision below.
 
 Verified on Trino 484: load runs on tpch and logistics (OPA user queries), resource groups vs none, load and
 benchmark runs on an external cluster, profile mode with telemetry, and replays of a local audit table in the
@@ -198,7 +202,7 @@ stores full SQL.
 | mode | hosted (issue form, shared runners) | on-prem (CLI, GitLab bot, self-hosted) |
 |---|---|---|
 | load | yes: reviewed presets in `profiles/load/*.yaml`; cluster profiles set `max_users` | yes |
-| replay | no: rejected by request validation | yes; credentials only through `password_env` |
+| replay | on profiles with a `replay:` section (none on the public site today) | yes; credentials only through `password_env` |
 
 ## Phases
 

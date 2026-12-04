@@ -54,7 +54,37 @@ export interface RunSummary {
   issue?: number | null;
   requested_by?: string | null;
   duration_seconds?: number | null;
+  // load tests and replays (kind 'load' / 'replay'): runs with the same workload_id did the same work
+  workload_id?: string | null;
+  labels?: string[];
+  load?: LoadRunSummary | null;
 }
+
+export interface LoadLevelSummary {
+  config_id: string;
+  level: string;
+  users?: number | null;
+  speed?: number | null;
+  multiplier?: number | null;
+  executions?: number | null;
+  qps?: number | null;
+  success_rate?: number | null;
+  p50_ms?: number | null;
+  p95_ms?: number | null;
+  queued_p95_ms?: number | null;
+  peak_running?: number | null;
+  peak_queued?: number | null;
+  peak_cpu?: number | null;
+}
+
+export interface LoadRunSummary {
+  levels: LoadLevelSummary[];
+  users?: number[] | null;
+  replay?: { table?: string; from?: string; to?: string; selected?: number } | null;
+}
+
+export const LOAD_KINDS = ['load', 'replay'];
+export const isLoadKind = (kind?: string | null) => LOAD_KINDS.includes(kind || '');
 
 export interface CommunityRun extends RunSummary {
   has_pr: boolean;
@@ -128,11 +158,29 @@ export interface BenchmarkMeta {
   queries: Record<string, { tags: string[]; about?: string }>;
 }
 
+export interface ProfileMeta {
+  title?: string;
+  description: string;
+  status?: string;
+  scale_factors: Record<string, Array<number | string>> | Array<number | string>;
+  cluster_type?: string;
+  auto_approve?: boolean;
+  max_targets?: number;
+  access_control?: string[];
+  load?: { max_users?: number; max_users_by_benchmark?: Record<string, number> } | null;
+  replay?: { tables: string[]; identity: string[] } | null;
+}
+
 export interface SiteMeta {
   tags: Record<string, string>;
   benchmarks: Record<string, BenchmarkMeta>;
-  profiles: Record<string, { description: string; scale_factors: Record<string, Array<number | string>> }>;
+  profiles: Record<string, ProfileMeta>;
   presets: Record<string, { description: string; warmup?: number; repetitions?: number; rounds?: number }>;
+  load_presets?: Record<string, { title: string; users: number[]; duration?: string; ramp?: string; think_time?: string }>;
+  variants?: Record<string, { title: string; description?: string; variants: string[] }>;
+  access_controls?: Record<string, { title: string }>;
+  replay_filters?: string[];
+  form_options?: Record<string, string[]>;
 }
 
 export interface QueryHistoryPoint {
@@ -160,6 +208,7 @@ export interface SiteIndex {
   schema_version: number;
   generated_at: string;
   repo: string;
+  forge?: { provider: 'github' | 'gitlab'; repo_url: string; new_issue?: string | null };
   query_shards?: string[];
   stats: {
     runs: number;
@@ -243,7 +292,10 @@ export interface RawResult {
   }>;
   config_diff?: ConfigDiffRow[];
   has_profile?: boolean;
+  visibility?: string;
   queries: RawQueryEntry[];
+  workload_id?: string | null;
+  annotations?: { name?: string; notes?: string; labels?: string[]; caching?: string } | null;
   run_config?: {
     kind?: string;
     description?: string | null;
@@ -272,4 +324,145 @@ export interface RawResult {
       }>;
     };
   };
+}
+
+/* ------------------------------------------------------------------ load tests and replays (load.json) */
+
+export interface Latency {
+  n: number;
+  mean?: number;
+  max?: number;
+  p50?: number;
+  p90?: number;
+  p95?: number;
+  p99?: number;
+  p50_ci?: [number, number];
+  p95_ci?: [number, number];
+}
+
+export interface LoadLevelStats {
+  level: string;
+  executions: number;
+  ok: number;
+  status: Record<string, number>;
+  success_rate?: number;
+  qps: number;
+  wall_ms?: Latency;
+  queued_ms?: Latency;
+  lag_ms?: Latency;
+  cpu_ms_total?: number;
+  users?: number;
+  speed?: number;
+  multiplier?: number;
+  cluster?: Record<string, number | Record<string, { peak_running: number; peak_queued: number }>>;
+}
+
+export interface ResourceGroupRow {
+  group: string;
+  limits?: Record<string, string | number>;
+  samples?: number;
+  peak_running?: number;
+  mean_running?: number;
+  peak_queued?: number;
+  mean_queued?: number;
+  time_with_queue?: number;
+  time_at_limit?: number;
+  queries: number;
+  ok: number;
+  rejected?: number;
+  queued_ms?: Latency;
+  wall_ms?: Latency;
+  cpu_ms?: number;
+  from_other_group?: number;
+}
+
+export interface ReplayCompare {
+  events: number;
+  matched: number;
+  slower_2x: number;
+  newly_failed: number;
+  still_failing: number;
+  rows_differ: number;
+  resource_group_differs?: number;
+  wall_ratio?: { p50?: number; p95?: number; geomean?: number };
+  note?: string;
+}
+
+export interface TimelinePoint {
+  t: number;
+  running?: number | null;
+  queued?: number | null;
+  cpu?: number | null;
+  heap?: number | null;
+  pool?: number | null;
+}
+
+export interface LoadLevel {
+  name: string;
+  start: number;
+  end: number;
+  users?: number;
+  speed?: number;
+  multiplier?: number;
+  summary?: LoadLevelStats | null;
+  verdict?: string[];
+  resource_groups?: ResourceGroupRow[];
+  compare?: ReplayCompare | null;
+  timeline?: {
+    telemetry: TimelinePoint[];
+    latency: Array<{ t: number; done: number; p95?: number | null }>;
+    groups: Record<string, Array<{ t: number; running: number; queued: number }>>;
+  };
+}
+
+export interface SqlGroupRow {
+  group: string;
+  count: number;
+  errors: number;
+  cpu_ms: number;
+  cpu_share: number;
+  wall_ms_total?: number;
+  wall_ms_p50?: number | null;
+  wall_ms_p95?: number | null;
+  peak_mem?: number;
+  input_bytes?: number;
+  spilled?: number;
+  queued_ms?: number;
+  orig_cpu_ms?: number;
+  orig_cpu_share?: number;
+  orig_count?: number;
+}
+
+export interface LoadEntry {
+  label: string;
+  run_id: string;
+  config_id: string;
+  version?: string | null;
+  labels: string[];
+  notes?: string | null;
+  started_at: string;
+  levels: LoadLevel[];
+  resource_group_limits?: Record<string, Record<string, string | number>>;
+  sql_groups: SqlGroupRow[];
+  skipped?: Record<string, number> | null;
+  warmup_errors?: Record<string, string> | null;
+  cluster_profile?: { discovered?: Record<string, unknown>; provided?: Record<string, unknown> } | null;
+  cluster_profile_flat?: Record<string, string>;
+  effective_config?: Record<string, unknown> | null;
+}
+
+export interface LoadAnalysis {
+  schema: string;
+  kind: 'load' | 'replay';
+  workload_id?: string | null;
+  runs: string[];
+  names: string[];
+  benchmark?: { name?: string; title?: string; scale_factor?: string; layout?: string } | null;
+  load?: { users?: number[]; duration?: number; ramp?: number; think_time?: number; seed?: number; mix?: Record<string, number> } | null;
+  replay?: { table?: string; from?: string; to?: string; selected?: number; window_queries?: number; identity?: string; speeds?: number[]; multipliers?: number[]; removed_by_filters?: Record<string, number> } | null;
+  machine?: { display?: string } | null;
+  entries: LoadEntry[];
+  profile_diff: ConfigDiffRow[];
+  sql_templates: Record<string, string>;
+  files: Record<string, string>;
 }
