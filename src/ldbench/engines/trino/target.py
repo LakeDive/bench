@@ -169,6 +169,8 @@ def resolve(spec: str) -> ResolvedTarget:
     pre = _preresolved(s)
     if pre:
         return pre
+    if s == "external":   # an already running cluster (cluster.type external): its version is discovered
+        return ResolvedTarget("trino", spec, "", "external", None, {"kind": "external"})
     if s.startswith(("pr:", "pr-base:")):
         repo, num = _pull_request(s)
         pr = _github_get(f"repos/{repo}/pulls/{num}")

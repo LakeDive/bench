@@ -6,6 +6,7 @@ Requests from the GitHub/GitLab form or an issue can only pick names defined her
 * ``presets.yaml``          how many warmups / repetitions / rounds
 * ``variants/<name>.yaml``  sets of settings to run every target with
 * ``access/<name>.yaml``    access control the engines run with (e.g. OPA with or without batch endpoints)
+* ``load/<name>.yaml``      concurrent-user load tests (user levels, duration per level)
 
 Set ``LDBENCH_PROFILES_DIR`` to overlay private on-prem profiles on top of the built-in ones
 without forking or modifying this repository (zero-conflict upstream upgrades).
@@ -82,6 +83,21 @@ def access_controls() -> dict[str, dict]:
                 raise ValueError(f"{p}: name must match the file name")
             out[d["name"]] = d
     return dict(sorted(out.items()))
+
+
+@cache
+def load_presets() -> dict[str, dict]:
+    out = {}
+    for base in _dirs():
+        sub = base / "load"
+        if not sub.is_dir():
+            continue
+        for p in sorted(sub.glob("*.yaml")):
+            d = yaml.safe_load(p.read_text())
+            if d["name"] != p.stem:
+                raise ValueError(f"{p}: name must match the file name")
+            out[d["name"]] = d
+    return dict(sorted(out.items(), key=lambda kv: max(kv[1]["users"])))
 
 
 def access_control(name: str) -> dict:

@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { CheckCircle2, List } from 'lucide-react';
-import { RunSummary } from '../types';
+import { isLoadKind, RunSummary } from '../types';
 import { fmtTime, useJson } from '../utils';
 import { usePageTitle } from '../export';
 import { Badge, buttonClass, Checkbox, PageHeader, SearchInput, Select, SortHeader, tableHeadClass, Toolbar, shortId } from '../ui/controls';
@@ -18,6 +18,7 @@ export function RunsPage() {
   const q = params.get('q') || '';
   const bench = params.get('bench') || 'all';
   const profile = params.get('profile') || 'all';
+  const kind = params.get('kind') || 'all';
   const onlyVerified = params.get('verified') !== '0';
   const sortKey: SortKey = (['started_at', 'name', 'geomean', 'total'].includes(params.get('sort') || '')
     ? params.get('sort')
@@ -41,6 +42,8 @@ export function RunsPage() {
     const xs = runs.filter((r) => {
       if (bench !== 'all' && r.benchmark !== bench) return false;
       if (profile !== 'all' && r.profile !== profile) return false;
+      if (kind === 'benchmark' && isLoadKind(r.kind)) return false;
+      if ((kind === 'load' || kind === 'replay') && r.kind !== kind) return false;
       if (onlyVerified && !r.verified) return false;
       if (term) {
         const hay = [
@@ -53,6 +56,8 @@ export function RunsPage() {
           r.profile,
           r.kind,
           r.requested_by,
+          r.workload_id,
+          ...(r.labels || []),
           ...r.configs.map((c) => `${c.id} ${c.version || ''}`),
         ]
           .filter(Boolean)
@@ -78,7 +83,7 @@ export function RunsPage() {
       return sortAsc ? cmp : -cmp;
     });
     return xs;
-  }, [runs, q, bench, profile, onlyVerified, sortKey, sortAsc]);
+  }, [runs, q, bench, profile, kind, onlyVerified, sortKey, sortAsc]);
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) set({ asc: sortAsc ? null : '1' });
@@ -124,6 +129,12 @@ export function RunsPage() {
               {p}
             </option>
           ))}
+        </Select>
+        <Select value={kind} onChange={(e) => set({ kind: e.target.value })} aria-label="Kind" className="flex-1 min-w-[140px] sm:flex-none sm:min-w-0">
+          <option value="all">All kinds</option>
+          <option value="benchmark">Benchmarks</option>
+          <option value="load">Load tests</option>
+          <option value="replay">Replays</option>
         </Select>
         <Checkbox checked={onlyVerified} onChange={(v) => set({ verified: v ? null : '0' })} className="px-1">
           Verified only
@@ -179,28 +190,42 @@ export function RunsPage() {
                           )}
                           <span>{r.kind}</span>
                           {r.requested_by && <span>· {r.requested_by}</span>}
+                          {(r.labels || []).map((l) => (
+                            <Badge key={l} tone="info">
+                              {l}
+                            </Badge>
+                          ))}
                         </div>
                       </td>
                       <td className="px-3 py-3 align-top">
                         <Link
-                          to={`/benchmarks/${encodeURIComponent(r.benchmark_id)}`}
+                          to={r.kind === 'replay' ? runHref(r) : `/benchmarks/${encodeURIComponent(r.benchmark_id)}`}
                           className="text-fg-2 hover:text-accent-text transition-colors whitespace-nowrap"
                           title="View benchmark overview & queries"
                         >
-                          {r.benchmark} <span className="text-muted">SF{r.scale_factor}</span>
+                          {r.kind === 'replay' ? 'Replay' : r.benchmark}{' '}
+                          <span className="text-muted">{r.kind === 'replay' ? r.load?.replay?.table : `SF${r.scale_factor}`}</span>
                         </Link>
                         <div className="text-[11px] text-faint mt-0.5 whitespace-nowrap">
-                          {r.layout}
+                          {r.kind === 'replay' ? `${(r.load?.replay?.from || '').replace('T', ' ').slice(0, 16)} · ${r.load?.replay?.selected ?? '?'} queries` : r.layout}
                           {r.profile ? ` · ${r.profile}` : ''}
                         </div>
                       </td>
-                      <td className="px-3 py-3 text-right align-top">
-                        <Delta ratio={r.geomean} variant="chip" size="xs" />
-                      </td>
-                      <td className="px-3 py-3 align-top pt-[19px]">
-                        <DeltaBar ratio={r.geomean} range={barRange} />
-                      </td>
-                      <td className="px-3 py-3 text-right text-fg-2 align-top">{fmtTime(r.configs[0]?.total_ms)}</td>
+                      {isLoadKind(r.kind) ? (
+                        <td colSpan={3} className="px-3 py-3 text-right text-fg-2 align-top whitespace-nowrap" title="Peak throughput and p95 wall time over the levels">
+                          {loadLine(r)}
+                        </td>
+                      ) : (
+                        <>
+                          <td className="px-3 py-3 text-right align-top">
+                            <Delta ratio={r.geomean} variant="chip" size="xs" />
+                          </td>
+                          <td className="px-3 py-3 align-top pt-[19px]">
+                            <DeltaBar ratio={r.geomean} range={barRange} />
+                          </td>
+                          <td className="px-3 py-3 text-right text-fg-2 align-top">{fmtTime(r.configs[0]?.total_ms)}</td>
+                        </>
+                      )}
                       <td className="pr-4 pl-3 py-3 text-right whitespace-nowrap align-top">
                         <Link to={`/compare?a=${encodeURIComponent(r.run_id)}`} className={buttonClass('secondary', 'sm', 'opacity-80 group-hover:opacity-100')}>
                           Compare
@@ -220,7 +245,7 @@ export function RunsPage() {
                       <div className="min-w-0">
                         <div className="text-[13px] font-medium text-fg line-clamp-2">{shortId(r.name)}</div>
                         <div className="text-[11px] text-faint mt-1">
-                          {r.benchmark} SF{r.scale_factor} · {r.profile || r.layout}
+                          {r.kind === 'replay' ? `Replay ${r.load?.replay?.table || ''}` : `${r.benchmark} SF${r.scale_factor}`} · {r.profile || r.layout}
                         </div>
                       </div>
                       <Delta ratio={r.geomean} variant="chip" size="xs" className="shrink-0" />
@@ -234,7 +259,7 @@ export function RunsPage() {
                         <Badge tone="bad">{r.failed} failed</Badge>
                       )}
                       <span>{fmtStarted(r.started_at)}</span>
-                      <span className="ml-auto">{fmtTime(r.configs[0]?.total_ms)}</span>
+                      <span className="ml-auto">{isLoadKind(r.kind) ? loadLine(r) : fmtTime(r.configs[0]?.total_ms)}</span>
                     </div>
                   </Link>
                 </li>
@@ -245,4 +270,12 @@ export function RunsPage() {
       </div>
     </div>
   );
+}
+
+/** A load test or replay in one line: peak queries per second and the p95 wall time of that level. */
+function loadLine(r: RunSummary): string {
+  const levels = r.load?.levels || [];
+  if (!levels.length) return '–';
+  const best = levels.reduce((a, b) => ((b.qps || 0) > (a.qps || 0) ? b : a));
+  return `${(best.qps || 0).toFixed(2)} QPS at ${best.level} · p95 ${fmtTime(best.p95_ms)}`;
 }

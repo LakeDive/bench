@@ -22,10 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from . import benchmarks
-from .engines import get as get_engine
 from .engines.trino import extract_stats
 from .engines.trino.profiler import AsyncProfiler, JmxCounters, operator_summary
-from .runconfig import RunConfig, access_family, access_settings, merged_overrides
+from .runconfig import RunConfig, access_family
 from .util import log
 
 TOP_FRAMES = 30
@@ -76,21 +75,19 @@ def _profile_queries(sessions, bench, cfg: RunConfig, engine: str, counters, rec
 
 
 def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label: str, dest: Path) -> dict:
-    engine = get_engine(t.engine)
-    ov = merged_overrides(t, v, bench.overrides)
-    session_props = {"query_max_execution_time": cfg.timeout, **ov.session}
+    from .runner import open_configuration
+
     res: dict[str, Any] = {"errors": []}
-    running = engine.start(target, ov.as_dict(), cfg.resources, catalogs=("iceberg", "jmx"),
-                           access_control=access_settings(bench, cfg.access_of(v)),
-                           label=label, cluster=t.cluster or cfg.cluster)
-    session = running.session(manifest["schema"], session_props)
-    by_user = {None: session}
+    with open_configuration(label, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources, cfg.timeout,
+                            manifest["schema"], cfg.access_of(v), catalogs=("iceberg", "jmx"), label=label) as conf:
+        _profile_with(conf, cfg, bench, t, v, res, dest)
+    return res
 
-    def sessions(user):
-        if user not in by_user:
-            by_user[user] = running.session(manifest["schema"], session_props, user)
-        return by_user[user]
 
+def _profile_with(conf, cfg: RunConfig, bench, t, v, res: dict, dest: Path) -> None:
+    running = conf.running
+    session = conf.session()
+    sessions = conf.session
     profiler = None
     try:
         try:
@@ -127,10 +124,6 @@ def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label:
     finally:
         if profiler:
             profiler.close()
-        for s in by_user.values():
-            s.close()
-        running.stop()
-    return res
 
 
 def run_profile_pass(cfg: RunConfig, bench: benchmarks.Benchmark, resolved: dict, manifests: dict,

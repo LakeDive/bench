@@ -46,8 +46,8 @@
   <div class="tablewrap"><table class="t" id="queryTable"><thead></thead><tbody></tbody></table></div>
 
   <div id="settingsSection"></div>
-  <h2>Datasets <span class="hint">written once; every configuration reads the same Iceberg snapshot</span></h2>
-  {% set dss = r.datasets if r.datasets else {r.dataset.layout.name: r.dataset} %}
+  {% set dss = r.datasets if r.datasets else ({r.dataset.layout.name: r.dataset} if r.dataset else {}) %}
+  {% if dss %}<h2>Datasets <span class="hint">written once; every configuration reads the same Iceberg snapshot</span></h2>{% endif %}
   <div class="grid">
   {% for lname, ds in dss.items() %}
   <div class="card">

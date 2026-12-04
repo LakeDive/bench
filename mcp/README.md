@@ -19,10 +19,17 @@ Stateless MCP server with **GitHub or GitLab OAuth (SSO) + PKCE**. Gives AI codi
 - `get_run_profiling` — Async-profiler flame graph URLs, top Trino operators by CPU, and JMX GC/storage counter deltas, for a published (`run_id`) or unlisted (`share_token`) run that ran with profile mode.
 - `explore_query_changes` — Search all published per-query comparisons for largest speedups, regressions, and plan changes.
 
+### Load Tests & Workload Replays
+Load tests (`kind: load`) and replays of a cluster's audit table (`kind: replay`) are runs like any other:
+- `list_published_runs(kind="load" | "replay", workload_id=..., label=...)` lists them; runs with the same `workload_id` did the same work.
+- `get_run_summary` / `get_unlisted_run_summary` return their levels (throughput, latency percentiles, queued time, failures, harness lag, cluster peaks, verdict), resource groups (limits, running/queued, time at limit, queued and wall percentiles, rejections), a replay's comparison with the original executions, the costliest SQL groups, the cluster profile and download URLs of `load.json` and the `events` / `telemetry` / `resource_groups` / `sql_groups` CSV files (`sections`, `level` narrow it).
+- `compare_configs(run_a, run_b)` puts two load or replay runs side by side, with the cluster profile fields that differ.
+- `open_benchmark_issue` requests them (`load_preset`; `replay_table`, `replay_from`, `replay_to`, `replay_filters`, `replay_speed`, `replay_multiplier`, `replay_identity` on a profile that can replay).
+
 ### Authenticated User's Unpublished Runs & Submissions (SSO Required)
 - `list_my_benchmark_requests` — Lists **only** the signed-in user's own benchmark requests (including pending and unpublished runs).
 - `get_my_benchmark_request` — Returns full bot validation feedback and unpublished `summary.md` results for an issue created by the signed-in user (rejects issues created by other users).
-- `open_benchmark_issue` — Opens a validated benchmark request issue under the user's own GitHub/GitLab identity (`profile_mode: true` adds the profiled pass). Requests on `gh-standard` / `gh-distributed` start automatically.
+- `open_benchmark_issue` — Opens a validated benchmark request issue under the user's own GitHub/GitLab identity (`profile_mode: true` adds the profiled pass, `load_preset` runs a load test). Requests on `gh-standard` / `gh-distributed` start automatically.
 - `open_jmh_issue` — Opens a JMH micro-benchmark request (GitHub only); it starts automatically and the results table is posted to the issue (read it with `get_my_benchmark_request`).
 
 ## Hosted Deploy (Cloudflare Workers on `bench.lakedive.org/mcp`)

@@ -41,14 +41,23 @@ src/ldbench/
   cli.py                 click commands (ldbench ...)
   request.py             request model + validation (issue form, workflow form, JSON)
   runconfig.py           run config model: targets, variants, overrides, access control, query selection
-  runner.py              measurement loop, per-user sessions, plan capture (plan_joins), result.json
+  runner.py              open_configuration() (one fresh cluster per configuration, sessions per user, telemetry,
+                         cluster profile; shared by every run kind), measure_query(), plan capture, result.json
   profiling.py           optional profile pass (async-profiler, JMX)
+  telemetry.py           background sampler (jmx catalog, system.runtime.queries) -> telemetry[] in result.json
+  clusterprofile.py      what a cluster shows about itself (+ what the user provides), diffs between runs
+  load.py                concurrent executor (closed loop: users; open loop: replay), load mode, level summaries
+  replay.py              audit-table window -> read-only jobs (filters, SQL check, impersonation), replay runs
+  sqlgroups.py           literal-free SQL templates and per-group cost
+  external.py            discovery and data loading of an existing cluster; runs through runner.measure_query
   dataset.py             generate / download raw Parquet -> staging -> Iceberg CTAS, empty tables, manifest
   hiergen.py loggen.py   data of the hierarchy and logistics benchmarks
   tags.py                query tags derived from the SQL (sqlglot) + manual tags from benchmark.yaml
   jmh.py                 JMH comparisons of two builds
   validate.py stats.py   answer checks, fingerprints, bootstrap ratios
-  report/ site.py        Markdown + HTML reports, results site
+  report/ site.py        Markdown + HTML reports (report/loadreport.py: load and replay, resource groups, load.json
+                         and CSV exports), results site (load runs in data/runs.json, runs/<id>/load.json + CSV)
+  publishing.py          publish a run into the results branch (listed or unlisted): GitHub workflow and GitLab bot
   sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
   stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack
   images.py procs.py     process runtime: images unpacked without docker, run as processes (no-container hosts)
@@ -58,7 +67,7 @@ src/ldbench/
                          config.py), engine start incl. OPA (__init__.py), profiler, opa/default.rego
   benchmarks/<name>/     benchmark.yaml, queries/{any,sfN}/, answers/, overrides/<engine>/, variants/,
                          descriptions.yaml, schema.yaml, opa/ (policy)
-  profiles/              clusters/*.yaml, presets.yaml, variants/*.yaml, access/*.yaml
+  profiles/              clusters/*.yaml, presets.yaml, variants/*.yaml, access/*.yaml, load/*.yaml
 scripts/                 make_docs.py, make_generated_schemas.py, query generation, ClickBench import
 .github/workflows/       ci, benchmark (+ bench-job), issue-benchmark, issue-jmh, sweep, by-tag, jmh, release-watch,
                          site, source-build
@@ -142,6 +151,14 @@ its join count), `descriptions.yaml` (from the comments), `schema.yaml` (columns
   optionally `access_control` (`none` or a profile), e.g. `access-control.yaml`.
 - `profiles/access/<name>.yaml`: `family` (what queries name in `requires:`), `engines`, and the Trino
   `access-control.properties` with `{opa_url}`.
+- Profiles of an existing cluster (`cluster.type: external`) run the target `external`; `password_env` names the
+  variable of the login's password (the workflow passes the `TRINO_PASSWORD` secret to trusted jobs only). A
+  `replay:` section (`tables`, `format`, `identity`, `timeout`, `drain_timeout`, `store_sql`, optional `cluster` of the
+  audit table) lets requests replay those audit tables.
+- `profiles/load/<name>.yaml`: a load test requests can pick (`load_preset`): `users` levels, `duration`, `ramp`,
+  `think_time`. A cluster profile allows load tests only with a `load:` section (`max_users`,
+  `max_users_by_benchmark`). Variants may set `resource_groups` (the JSON of the file-based manager; docker and
+  process clusters only).
 
 After adding one, update the choices in `.github/workflows/benchmark.yml` and the issue form and run
 `ldbench profiles check`.
@@ -172,6 +189,11 @@ access control and JMH are Trino-only.
 | a function or operator | `ldbench jmh BASE HEAD -m <module> -b <JMH regex>`; anyone: JMH issue form or MCP `open_jmh_issue` |
 | where time goes | `profile_mode: true` (flame graphs, operator summaries); issue form **Profile mode**; MCP `open_benchmark_issue(profile_mode=true)` then `get_run_profiling(share_token=...)` |
 | many releases | `ldbench sweep --every 10` |
+| behavior under concurrent users | `ldbench load 484 -b tpcds --users 1,4,16`; issue form **Load test**; MCP `open_benchmark_issue(load_preset=...)` |
+| resource group tuning | `ldbench load ... --variants profiles/variants/resource-groups.yaml`; replay with `--resource-groups-file` |
+| a window of a cluster's queries | a request with **Replay audit table** on a profile with `replay:`; `ldbench replay plan` / `run --profile` |
+| runs of the same work side by side | site: Runs of this workload; `ldbench report --workload <id> [--label L]`; MCP `compare_configs` |
+| raw data for your own analysis | `load.json` and `*.csv` next to `result.json` (`ldbench runs export`); MCP `get_run_summary` |
 
 Reading results: on shared runners trust CPU time, input bytes, plan changes and the CPU-change list more than
 small wall-time differences; a change counts only when its 95% interval excludes no change and it is at least
@@ -225,6 +247,30 @@ small wall-time differences; a change counts only when its 95% interval excludes
    permissions and secrets: code nobody reviewed must not reach a job with write access (principle 4).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
+
+- **Cluster stats endpoint.** `/v1/cluster` moved to `/ui/api/stats`, which needs Web UI authentication (401 with
+  plain Basic auth or a header user). Telemetry reads the `jmx` catalog and `system.runtime.queries` instead.
+- **Resource groups in JMX.** File-based groups export their limits and counters as
+  `trino.execution.resourcegroups:name=<group>,type=internalresourcegroup` only with `jmxExport: true`. Running and
+  queued per group come from `system.runtime.queries.resource_group_id`, which always works.
+- **The sampler is a client too.** Its queries (source `ldbench-telemetry`) pass through resource groups and can
+  take a slot of a group limited to 2; route them to a group of their own with a selector on the source.
+  QueryManager's `runningqueries` includes the sampler's own query (subtracted).
+- **JVM flags order.** `java.lang:type=Runtime` reports `inputarguments` in any order; the cluster profile sorts
+  them, otherwise every run differs.
+- **Replay statistics units.** The `lakedive-events` table stores `statistics_*` durations as doubles; they are
+  read as seconds (`java.time.Duration` as Jackson writes it). Set `time_unit: ms` for a listener that writes
+  milliseconds.
+- **External clusters keep their settings.** Benchmark or variant `config` / `jvm` / `catalog` /
+  `resource_groups` overrides cannot be applied to `cluster.type: external`; `open_configuration` keeps the session
+  properties and records the rest as `overrides_not_applied` (hierarchy then fails with QUERY_HAS_TOO_MANY_STAGES
+  unless the cluster allows more stages).
+- **Drain timeout.** Open-loop jobs still queued in the pool when the drain timeout passes are recorded as
+  `not_started` (Driver stop flag), running ones are cancelled; every scheduled job has an event.
+- **Concurrent DDL.** Benchmark queries that start with a `CREATE VIEW` (several statements) are left out of load
+  tests: concurrent users would create the same view.
+- **Parameters of the trino client.** `cursor.execute(sql, params)` binds `?` in text order; in a query that
+  wraps a parameterized sub-query the outer conditions' parameters come first (replay.build_queries).
 
 ## Changing documentation
 

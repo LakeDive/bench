@@ -15,3 +15,7 @@ max_targets: 3
 # (.github/workflows/issue-benchmark.yml, docs/how-to.md "Auto-approved requests")
 auto_approve: true
 hardware: {vcpus: 4, memory_gb: 16, kind: shared cloud VM}
+load:                 # concurrent-user load tests (profiles/load/) on this profile
+  max_users: 8
+  # the hierarchy benchmark runs thousands of threads per query (AGENTS.md, pitfalls)
+  max_users_by_benchmark: {hierarchy: 2}

@@ -7,20 +7,19 @@ Works on-prem / air-gapped with zero extra servers via a scheduled GitLab CI job
 2. The bot parses & validates the form via `request.parse_issue` and posts/updates a comment.
 3. A maintainer adds label `benchmark: approved` -> bot executes the benchmark on the GitLab Runner,
    posts `summary.md` back to the issue, and closes it on success.
-4. Only if a maintainer ALSO adds `benchmark: publish` -> commits `runs/<run_id>/result.json`
-   to the `results` branch of `--results-repo`.
+4. The run is published to the `results` branch of `--results-repo` like on GitHub: unlisted with a share link
+   (`/u/<token>`), or listed under `runs/<run_id>/` when a maintainer ALSO adds `benchmark: publish`.
+   Approval and publish labels count only when a member with Developer access or more added them.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import requests
 
-from . import external, profiles
 from . import request as rq
 from .util import log
 
@@ -59,6 +58,22 @@ class GitLabClient:
 
     def add_comment(self, iid: int, body: str) -> None:
         self._req("POST", f"/issues/{iid}/notes", json={"body": body})
+
+    def label_added_by(self, iid: int, label: str) -> dict | None:
+        """The user who last added `label` to the issue (resource label events), None if unknown."""
+        events = self._req("GET", f"/issues/{iid}/resource_label_events", params={"per_page": 100}) or []
+        added = [e for e in events if e.get("action") == "add" and (e.get("label") or {}).get("name") == label]
+        return (added[-1].get("user") if added else None) or None
+
+    def can_approve(self, user: dict | None) -> bool:
+        """At least Developer access (30) in the project, inherited memberships included."""
+        if not user or not user.get("id"):
+            return False
+        try:
+            member = self._req("GET", f"/members/all/{int(user['id'])}")
+        except requests.HTTPError:
+            return False
+        return int((member or {}).get("access_level") or 0) >= 30
 
     def update_issue(self, iid: int, add_labels: list[str] | None = None,
                      remove_labels: list[str] | None = None, state_event: str | None = None) -> None:
@@ -103,48 +118,36 @@ def handle_issue(gl: GitLabClient, issue: dict, output: Path, results_repo: str 
 
     if "benchmark: approved" not in labels:
         return
+    approver = gl.label_added_by(iid, "benchmark: approved")
+    if not approver or not gl.can_approve(approver):
+        # as on GitHub: only members with at least Developer access start runs (their label is the approval)
+        log.warning("issue #%d: `benchmark: approved` was not added by a project member with Developer access", iid)
+        gl.update_issue(iid, remove_labels=["benchmark: approved"])
+        gl.add_comment(iid, f"{MARKER}-approval\nOnly project members with Developer access or more can approve a run.")
+        return
 
-    should_publish = "benchmark: publish" in labels
+    should_publish = "benchmark: publish" in labels and gl.can_approve(gl.label_added_by(iid, "benchmark: publish"))
     gl.update_issue(iid, add_labels=["benchmark: running"], remove_labels=["benchmark: failed"])
-    log.info("starting approved GitLab issue #%d (publish=%s)", iid, should_publish)
+    log.info("starting approved GitLab issue #%d (approved by %s, publish=%s)", iid, approver, should_publish)
 
     try:
-        prof = profiles.cluster(req.profile)
-        cl = prof.get("cluster") or {}
-        if cl.get("type") == "external":
-            host = cl.get("url") or os.environ.get(cl.get("url_env", "TRINO_HOST"), "")
-            catalog = cl.get("catalog") or os.environ.get(cl.get("catalog_env", "TRINO_CATALOG"), "iceberg")
-            user = cl.get("user") or os.environ.get(cl.get("user_env", "TRINO_USER"), "ldbench")
-            pw = os.environ.get(cl.get("password_env", "TRINO_PASSWORD")) or None
-            preset = profiles.presets()[req.preset]
-            vlist = profiles.variants()[req.variants]["variants"] if req.variants else None
-            result_path = external.run_external(
-                host=host, catalog=catalog, benchmark_name=req.benchmark, sf=req.scale_factor,
-                layout=req.layouts[0] if req.layouts else None, schema=cl.get("schema"),
-                user=user, password=pw, verify=not bool(cl.get("insecure", False)),
-                queries_spec=req.queries or "all", match=req.match,
-                warmup=preset["warmup"], repetitions=preset["repetitions"], rounds=preset["rounds"],
-                variants=vlist, no_load=bool(cl.get("no_load", False)),
-                staging_uri=cl.get("staging_uri") or os.environ.get("LDBENCH_STAGING_URI"),
-                staging_catalog=cl.get("staging_catalog") or os.environ.get("LDBENCH_STAGING_CATALOG"),
-                name=req.title, description=req.description, profile_name=req.profile,
-                output=output, results_repo=results_repo if should_publish else None, publish=should_publish,
-            )
-            run_dir = result_path.parent
-        else:
-            from . import cli as _cli
+        from . import cli as _cli
+        from .publishing import push_results
 
-            req_file = output / f"issue-{iid}-request.json"
-            req_file.parent.mkdir(parents=True, exist_ok=True)
-            req_file.write_text(req.to_json())
-            _cli._execute(rq.to_run_config(req), output, build_dataset=True)
-            run_dir = max(output.glob("*/result.json")).parent
-            if should_publish and results_repo:
-                external.push_to_remote_repo(run_dir, results_repo)
-
+        req.auto_approved = False
+        req.publish = should_publish
+        req_file = output / f"issue-{iid}-request.json"
+        req_file.parent.mkdir(parents=True, exist_ok=True)
+        req_file.write_text(req.to_json())
+        run_dir = _cli.run_request(req_file, output)   # the same entry point as the GitHub workflow
+        link = ""
+        if results_repo:   # listed when a maintainer added `benchmark: publish`, else unlisted with a share link
+            token = push_results(run_dir, results_repo, unlisted=not should_publish)
+            if site_url:
+                link = (f"\n\n**Report:** {site_url.rstrip('/')}/runs/{run_dir.name}" if should_publish
+                        else f"\n\n**Unlisted report (share link):** {site_url.rstrip('/')}/u/{token}")
         summary = (run_dir / "summary.md").read_text() if (run_dir / "summary.md").exists() else "Run completed."
-        extra = f"\n\n**Published report:** {site_url.rstrip('/')}/runs/{run_dir.name}" if (should_publish and site_url) else ""
-        gl.add_comment(iid, f"<!-- ldbench-result -->\n{summary}{extra}")
+        gl.add_comment(iid, f"<!-- ldbench-result -->\n{summary}{link}")
         gl.update_issue(iid, add_labels=["benchmark: done"], remove_labels=["benchmark: running"], state_event="close")
     except Exception as e:  # noqa: BLE001
         log.error("GitLab issue #%d failed: %s", iid, e)

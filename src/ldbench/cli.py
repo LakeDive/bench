@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import sys
+import time
 from pathlib import Path
 
 import click
@@ -216,6 +216,10 @@ def check_sql(benchmark, target, engine, access_control) -> None:
 def _finish(result_path: Path) -> None:
     run_dir = result_path.parent
     report.write_report([result_path], run_dir / "report.html", run_dir / "summary.md")
+    from .report import loadreport
+
+    if loadreport.is_load(json.loads(result_path.read_text())):
+        loadreport.export([result_path], run_dir)   # load.json + CSV files for agents and notebooks
     summary = (run_dir / "summary.md").read_text()
     click.echo(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -227,10 +231,24 @@ def _finish(result_path: Path) -> None:
     click.echo(f"report: {run_dir / 'report.html'}")
 
 
-def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> None:
+def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
+    """Run a run config (benchmark, load or replay, on any cluster type); returns its result.json."""
     from . import runner
 
-    cfg = runconfig.from_dict(cfg_dict)
+    try:
+        if cfg_dict.get("replay"):
+            from . import replay
+
+            path = replay.run_replay(cfg_dict, output)
+            _finish(path)
+            return path
+        cfg = runconfig.from_dict(cfg_dict)
+        if cfg_dict.get("load"):   # check the load section before anything is pulled or built
+            from . import load as load_mod
+
+            load_mod.LoadSpec.from_dict(cfg_dict["load"])
+    except ValueError as e:   # a config problem (run config, load, replay): a message, not a traceback
+        raise click.ClickException(str(e)) from e
     # Preparation (pulling or building every target, building datasets) runs in parallel; it
     # finishes before the first measurement, so it cannot affect the results.
     # Source builds need most of the CPU and memory, so they run alone and one at a time;
@@ -246,12 +264,22 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> None:
             get_engine(t.engine).resolve(t.source)
     with ThreadPoolExecutor(max_workers=len(cfg.targets) + 1) as pool:
         jobs = [pool.submit(get_engine(t.engine).resolve, t.source) for t in cfg.targets if is_pull(t)]
-        if build_dataset:
+        if build_dataset and (cfg.cluster or {}).get("type") != "external":   # existing clusters: runner.prepare
             loaders = {key: t.source for key in cfg.layouts if (t := cfg.dataset_loader(key))}
             jobs.append(pool.submit(dataset.build_many, cfg.benchmark, cfg.scale_factor, cfg.layouts, loaders))
         for j in jobs:
             j.result()
-    _finish(runner.run_benchmark(cfg, output))
+    if cfg_dict.get("load"):
+        from . import load
+
+        try:
+            path = load.run_load(cfg_dict, output)
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
+    else:
+        path = runner.run_benchmark(cfg, output)
+    _finish(path)
+    return path
 
 
 _run_options = [
@@ -362,6 +390,245 @@ for _opt in reversed(_compare_options):
     sweep_cmd = _opt(sweep_cmd)
 
 
+# ---------------------------------------------------------------- load and replay
+_annotation_options = [
+    click.option("--notes", default=None, help="What this run tests or changed (stored with the run)."),
+    click.option("--label", "labels", multiple=True, help="Label of the run (repeatable), e.g. rg-v2."),
+    click.option("--resource-groups-file", default=None, type=click.Path(exists=True),
+                 help="Resource group configuration of the cluster (file stored with the run)."),
+    click.option("--catalog-config", multiple=True, type=click.Path(exists=True),
+                 help="Catalog properties file(s) of the cluster (secret-looking keys are masked)."),
+    click.option("--config-properties", default=None, type=click.Path(exists=True),
+                 help="config.properties of the cluster (secret-looking keys are masked)."),
+    click.option("--caching", default=None, help="Caching of the cluster, e.g. 'alluxio fs cache 200GB/worker'."),
+    click.option("--resource-groups-db", default=None,
+                 help="catalog.schema of the database-backed resource group manager's tables (read and stored)."),
+    click.option("--telemetry-interval", default="5s", show_default=True, help="Cluster sampling interval."),
+]
+
+
+def annotation_options(f):
+    for opt in reversed(_annotation_options):
+        f = opt(f)
+    return f
+
+
+def _annotations(kw: dict, name: str | None = None) -> dict:
+    a = {"name": name, "notes": kw.pop("notes", None), "labels": list(kw.pop("labels", ()) or []),
+         "resource_groups": kw.pop("resource_groups_file", None),
+         "catalog_config": list(kw.pop("catalog_config", ()) or []) or None,
+         "config_properties": kw.pop("config_properties", None), "caching": kw.pop("caching", None),
+         "resource_groups_db": kw.pop("resource_groups_db", None)}
+    return {k: v for k, v in a.items() if v}
+
+
+@main.command("load")
+@click.argument("targets", nargs=-1, required=True)
+@click.option("--users", default="1,4,8", show_default=True, help="Concurrent users per level, e.g. 1,4,16,32.")
+@click.option("--duration", default="2m", show_default=True, help="Measured time per level.")
+@click.option("--ramp", default="10s", show_default=True, help="Users start spread over this time per level.")
+@click.option("--think-time", default="0s", show_default=True, help="Pause of a user between queries.")
+@click.option("--mix", default=None,
+              help="Weighted query selectors: tags, subsets or ids joined with +, e.g. "
+                   "'tag:point-lookup=80,q01+q06=20'.")
+@click.option("--seed", type=int, default=1, show_default=True, help="Seed of the users' query sequences.")
+@click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
+@click.option("--queries", "-q", default=None, help="Selection: all, a subset (quick), tag:x, ids.")
+@click.option("--match", "-m", default=None, help="Only queries whose canonical SQL matches this regex.")
+@click.option("--warmup", type=int, default=1, show_default=True, help="Sequential passes before the levels.")
+@click.option("--rounds", type=int, default=None, help="Repeat everything, alternating configurations.")
+@click.option("--timeout", default="10m", show_default=True, help="Per-query limit.")
+@click.option("--build-dataset", is_flag=True, help="Build the dataset first if it is missing.")
+@annotation_options
+def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, queries, match, warmup, rounds, timeout,
+             build_dataset, **kw) -> None:
+    """Concurrent users running benchmark queries, one level of users after the other, on a fresh cluster per
+    target x variant, e.g. `ldbench load 484 -b tpcds --users 1,4,16 --duration 5m`."""
+    ann = _annotations(kw, kw.get("name"))
+    interval = kw.pop("telemetry_interval")
+    d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"], kw["variants"],
+                      kw["name"] or f"load {' vs '.join(targets)}", "load", kw["workers"], kw["cluster_file"])
+    d["access_control"] = kw["access_control"]
+    d["timeout"] = timeout
+    d["telemetry"] = {"interval": interval}
+    d["annotations"] = ann
+    weights = {}
+    for part in (mix or "").split(","):
+        if part.strip():
+            sel, _, w = part.rpartition("=")
+            weights[sel.strip()] = float(w)
+    d["load"] = {"users": users, "duration": duration, "ramp": ramp, "think_time": think_time, "mix": weights,
+                 "seed": seed, "warmup": warmup}
+    _execute(_apply(d, queries, None, None, rounds, match), output, build_dataset)
+
+
+for _opt in reversed(_compare_options):
+    load_cmd = _opt(load_cmd)
+
+
+@main.group("replay")
+def replay_cmd() -> None:
+    """Replay a window (at most 1 hour) of real read queries from a cluster's audit table: the same request as a
+    `Replay` issue or the site's request page, run from this machine."""
+
+
+_replay_options = [
+    click.option("--profile", default=None,
+                 help="Cluster profile of an existing cluster whose `replay:` section lists the audit table."),
+    click.option("--config", "config_file", type=click.Path(exists=True, path_type=Path), default=None,
+                 help="Instead of --profile: a run config with `cluster` and `replay:` sections (as `ldbench run`)."),
+    click.option("--table", default=None, help="Audit table, catalog.schema.table."),
+    click.option("--from", "from_", default=None, help="Window start, e.g. 2026-11-29T10:00:00Z."),
+    click.option("--to", default=None, help="Window end (at most 1 hour after --from)."),
+    click.option("--filter", "filters", multiple=True,
+                 help="Filters as on the request form, e.g. 'sources=superset,tableau; !users=svc; min_wall_time=1s' "
+                      "(repeatable; ^regex or re:regex allowed)."),
+    click.option("--speed", default="1", show_default=True, help="Levels of speed, e.g. 1,1.5,2 (>= 1)."),
+    click.option("--multiplier", default="1", show_default=True, help="Levels of copies of every query, e.g. 1,2."),
+    click.option("--identity", type=click.Choice(["impersonate", "single-user"]), default="impersonate",
+                 show_default=True),
+]
+
+
+def replay_options(f):
+    for opt in reversed(_replay_options):
+        f = opt(f)
+    return f
+
+
+def _replay_dict(kw: dict, description: str | None = None, labels=(), resource_groups: str | None = None,
+                 caching: str | None = None, name: str | None = None) -> dict:
+    """The run config of a replay: from a cluster profile through the same request validation as a hosted request
+    (`--profile`), or from a run config file (`--config`)."""
+    from . import replay
+    from . import request as rq
+
+    filters = "; ".join(kw.get("filters") or ())
+    if kw.get("profile"):
+        req = rq.validate(rq.Request(
+            targets=["external"], profile=kw["profile"], replay_table=kw.get("table"), replay_from=kw.get("from_"),
+            replay_to=kw.get("to"), replay_filters=filters or None, replay_speed=kw.get("speed") or "1",
+            replay_multiplier=kw.get("multiplier") or "1", replay_identity=kw.get("identity") or "impersonate",
+            description=description, title=name, run_labels=list(labels or []),
+            resource_groups_config=Path(resource_groups).read_text() if resource_groups else None, caching=caching,
+            kind="manual"))
+        if req.errors:
+            raise click.ClickException("; ".join(req.errors))
+        return rq.to_run_config(req)
+    if not kw.get("config_file"):
+        raise click.UsageError("give --profile (a cluster profile that can replay) or --config")
+    d = yaml.safe_load(kw["config_file"].read_text())
+    rp = d.setdefault("replay", {})
+    src = rp.setdefault("source", {})
+    if kw.get("table"):
+        src["table"] = kw["table"]
+    for key, val in (("from", kw.get("from_")), ("to", kw.get("to"))):
+        if val:
+            rp[key] = val
+    if filters:
+        base = rp.get("filters") or {}
+        rp["filters"] = {**(replay.parse_filters(base) if isinstance(base, str) else base),
+                         **replay.parse_filters(filters)}
+    rp.setdefault("speed", kw.get("speed") or "1")
+    rp.setdefault("multiplier", kw.get("multiplier") or "1")
+    rp.setdefault("identity", kw.get("identity") or "impersonate")
+    ann = {k: v for k, v in (("notes", description), ("labels", list(labels or [])),
+                             ("resource_groups", resource_groups), ("caching", caching)) if v}
+    if ann:
+        d["annotations"] = {**(d.get("annotations") or {}), **ann}
+    if name:
+        d["name"] = name
+    return d
+
+
+@replay_cmd.command("plan")
+@replay_options
+@click.option("--json-out", type=click.Path(path_type=Path), default=None, help="Write the plan as JSON.")
+def replay_plan(json_out, **kw) -> None:
+    """Dry run: what a replay of the window would run (counts, filters, read-only check, original concurrency,
+    costly SQL groups). Runs nothing."""
+    from . import replay
+
+    try:
+        p = replay.plan(_replay_dict(kw))
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    click.echo(replay.plan_markdown(p))
+    if json_out:
+        json_out.write_text(json.dumps(p, indent=2, default=str))
+
+
+@replay_cmd.command("run")
+@replay_options
+@click.option("--name", default=None, help="Title of the run.")
+@click.option("--notes", default=None, help="What this run tests or changed (stored with the run).")
+@click.option("--label", "labels", multiple=True, help="Label of the run (repeatable), e.g. rg-v2.")
+@click.option("--resource-groups-file", default=None, type=click.Path(exists=True),
+              help="Resource group configuration of the cluster (stored with the run).")
+@click.option("--caching", default=None, help="Caching of the cluster, e.g. 'alluxio fs cache 200GB/worker'.")
+@click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
+def replay_run(name, notes, labels, resource_groups_file, caching, output, **kw) -> None:
+    """Replay the window at its original arrival times (open loop) and compare with the original executions."""
+    _execute(_replay_dict(kw, notes, labels, resource_groups_file, caching, name), output, False)
+
+
+@main.group("runs")
+def runs_cmd() -> None:
+    """Result files of earlier runs."""
+
+
+@runs_cmd.command("export")
+@click.argument("runs", nargs=-1, type=click.Path(exists=True, path_type=Path))
+@click.option("--out", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="Directory (default: the run directory of a single run).")
+@click.option("--workload", default=None, help="Every run of this load / replay workload.")
+@click.option("--results-dir", type=click.Path(file_okay=False, path_type=Path), default=Path("results"),
+              show_default=True)
+def runs_export(runs, out, workload, results_dir) -> None:
+    """Write load.json (everything the report shows, as JSON) and events / telemetry / resource_groups /
+    sql_groups CSV files of load and replay runs, for agents, notebooks and spreadsheets."""
+    from .report import loadreport
+
+    paths = [p if p.is_file() else p / "result.json" for p in runs]
+    if workload:
+        paths += loadreport.same_workload(results_dir, workload)
+    if not paths:
+        raise click.UsageError("give run directories or --workload")
+    if out is None:
+        if len(paths) > 1:
+            raise click.UsageError("several runs: give --out")
+        out = paths[0].parent
+    for f in loadreport.export(paths, out):
+        click.echo(f"wrote {f}")
+
+
+@runs_cmd.command("annotate")
+@click.argument("run", type=click.Path(exists=True, path_type=Path))
+@click.option("--notes", default=None, help="Replace the notes.")
+@click.option("--add-notes", default=None, help="Append to the notes.")
+@click.option("--label", "labels", multiple=True, help="Add a label (repeatable).")
+@click.option("--remove-label", "removed", multiple=True, help="Remove a label (repeatable).")
+@click.option("--name", default=None, help="Display name of the run in reports.")
+def runs_annotate(run, notes, add_notes, labels, removed, name) -> None:
+    """Edit the notes and labels of a run (a run directory or its result.json) and render its report again."""
+    from .util import read_json, write_json
+
+    path = run if run.is_file() else run / "result.json"
+    r = read_json(path)
+    a = r.setdefault("annotations", {})
+    if notes is not None:
+        a["notes"] = notes
+    if add_notes:
+        a["notes"] = (a.get("notes", "") + "\n" + add_notes).strip()
+    if name:
+        a["name"] = name
+    a["labels"] = [x for x in dict.fromkeys([*(a.get("labels") or []), *labels]) if x not in removed]
+    a["edited_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    write_json(path, r)
+    _finish(path)
+    click.echo(f"{path}: labels {a['labels']}, notes {a.get('notes', '')!r}")
+
+
 @main.command("discover")
 @click.option("--host", required=True, help="Remote Trino coordinator URL, e.g. https://trino.internal:8443.")
 @click.option("--catalog", required=True, help="Target writable Trino catalog (Iceberg, Delta, Hive, etc.).")
@@ -409,20 +676,21 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
     """Benchmark an existing remote/on-prem Trino cluster with auto-discovery and optional Git publish."""
     from . import external
 
-    pw = os.environ.get(password_env) or None
     vlist = None
     if variants:
         extra = yaml.safe_load(Path(variants).read_text())
         vlist = extra["variants"] if isinstance(extra, dict) else extra
     result_path = external.run_external(
         host=host, catalog=catalog, benchmark_name=benchmark, sf=sf, layout=layout, schema=schema,
-        user=user, password=pw, verify=external.resolve_verify(insecure), queries_spec=queries, match=match,
+        user=user, password_env=password_env, insecure=insecure, queries_spec=queries, match=match,
         warmup=warmup, repetitions=repetitions, variants=vlist, no_load=no_load,
-        staging_uri=staging_uri, staging_catalog=staging_catalog,
-        name=name, description=description, output=output, results_repo=results_repo, publish=publish,
+        staging_uri=staging_uri, staging_catalog=staging_catalog, name=name, description=description, output=output,
     )
-    click.echo((result_path.parent / "summary.md").read_text())
-    click.echo(f"result: {result_path}")
+    _finish(result_path)
+    if publish and results_repo:
+        from .publishing import push_results
+
+        push_results(result_path.parent, results_repo, unlisted=False)
 
 
 @main.command("init-onprem")
@@ -455,12 +723,14 @@ def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> Non
         f"resources: {{}}\n"
         f"scale_factors: {{tpch: [1, 10, 100], tpcds: [1, 10, 100]}}\n"
         f"max_targets: 1\n"
+        f"load: {{max_users: 32}}\n"
+        f"# replay: {{tables: [lake.audit.trino_events], format: lakedive-events, identity: [impersonate, single-user]}}\n"
     )
     if provider == "gitlab":
         (out / ".gitlab" / "issue_templates").mkdir(parents=True, exist_ok=True)
         (out / ".gitlab" / "issue_templates" / "benchmark.md").write_text(
             "### What are you testing?\n\n<!-- Short description -->\n\n"
-            f"### Baseline\n\nexternal\n\n### Change\n\nexternal\n\n### Benchmark\n\ntpch\n\n"
+            f"### Baseline\n\nexternal\n\n### Change\n\n_No response_\n\n### Benchmark\n\ntpch\n\n"
             f"### Scale factor\n\n10\n\n### Cluster profile\n\n{profile}\n\n"
             "### Repetitions\n\nstandard\n\n### Queries\n\nall\n\n/label ~benchmark\n"
         )
@@ -474,20 +744,29 @@ def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> Non
         )
     else:
         (out / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        # the same request flow as the hosted workflows: inputs reach Python only through env and are validated there
         (out / ".github" / "workflows" / "benchmark.yml").write_text(
             "name: onprem-benchmark\non:\n  workflow_dispatch:\n    inputs:\n"
-            "      benchmark: {type: choice, options: [tpch, tpcds], default: tpch}\n"
+            "      benchmark: {type: choice, options: [tpch, tpcds, clickbench, hierarchy, logistics], default: tpch}\n"
             "      scale_factor: {type: choice, options: ['1', '10', '100'], default: '10'}\n"
+            "      preset: {type: choice, options: [quick, standard, thorough], default: standard}\n"
+            "      load_preset: {type: choice, options: ['no', quick, standard, capacity], default: 'no'}\n"
+            "      replay: {type: string, default: '', description: 'table=...; from=...; to=...; speed=1; filters'}\n"
+            "      run_labels: {type: string, default: ''}\n"
             "      description: {type: string, required: true}\n"
-            "      publish: {type: boolean, default: false}\n"
             "jobs:\n  run:\n    runs-on: onprem-runner\n"
             f"    container: {image}\n"
             "    env:\n      LDBENCH_PROFILES_DIR: ${{ github.workspace }}/profiles\n"
             "      TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n"
+            f"      REQ_BASELINE: external\n      REQ_PROFILE: {profile}\n"
+            "      REQ_BENCHMARK: ${{ inputs.benchmark }}\n      REQ_SCALE_FACTOR: ${{ inputs.scale_factor }}\n"
+            "      REQ_PRESET: ${{ inputs.preset }}\n      REQ_LOAD_PRESET: ${{ inputs.load_preset }}\n"
+            "      REQ_REPLAY: ${{ inputs.replay }}\n      REQ_RUN_LABELS: ${{ inputs.run_labels }}\n"
+            "      REQ_DESCRIPTION: ${{ inputs.description }}\n"
             "    steps:\n      - uses: actions/checkout@v4\n"
-            f"      - run: ldbench external --host {host} --catalog {catalog} --user {user} "
-            "-b \"${{ inputs.benchmark }}\" --sf \"${{ inputs.scale_factor }}\" "
-            "--description \"${{ inputs.description }}\"\n"
+            "      - run: ldbench request from-inputs --out request\n"
+            "      - run: ldbench request run request/request.json -o results\n"
+            "      - uses: actions/upload-artifact@v4\n        with: {name: results, path: results/}\n"
         )
     click.echo(f"Initialized on-prem {provider} repo in {out.resolve()} (profile: {profile}, image: {image})")
 
@@ -636,13 +915,29 @@ def jmh_request_run(request_file: Path, output: Path) -> None:
 
 
 @main.command("report")
-@click.argument("results", nargs=-1, required=True, type=click.Path(exists=True, path_type=Path))
+@click.argument("results", nargs=-1, type=click.Path(exists=True, path_type=Path))
 @click.option("--html", "out_html", type=click.Path(path_type=Path), default=Path("report.html"), show_default=True)
 @click.option("--markdown", "out_md", type=click.Path(path_type=Path), default=None)
 @click.option("--baseline", default=None, help="Configuration id to compare against (default: first).")
-def report_cmd(results, out_html, out_md, baseline) -> None:
-    """Render one result file, or several merged for comparison."""
-    report.write_report(list(results), out_html, out_md, baseline)
+@click.option("--workload", default=None, help="Every load or replay run of this workload id, side by side.")
+@click.option("--same-as", type=click.Path(exists=True, path_type=Path), default=None,
+              help="Every run of the same workload as this run (directory or result.json).")
+@click.option("--results-dir", type=click.Path(file_okay=False, path_type=Path), default=Path("results"),
+              show_default=True, help="Where --workload / --same-as look for result files.")
+@click.option("--label", "labels", multiple=True, help="With --workload / --same-as: only runs with these labels.")
+def report_cmd(results, out_html, out_md, baseline, workload, same_as, results_dir, labels) -> None:
+    """Render one result file, or several merged for comparison; or every run of a load / replay workload."""
+    paths = list(results)
+    if workload or same_as:
+        from .report import loadreport
+
+        paths += [p for p in loadreport.same_workload(results_dir, workload, same_as, labels) if p not in paths]
+        click.echo(f"{len(paths)} runs of the workload")
+    if not paths:
+        raise click.UsageError("no result files (give files, --workload or --same-as)")
+    report.write_report(paths, out_html, out_md, baseline)
+    if out_md:
+        click.echo(out_md.read_text())
     click.echo(f"wrote {out_html}" + (f" and {out_md}" if out_md else ""))
 
 
@@ -655,40 +950,13 @@ def report_cmd(results, out_html, out_md, baseline) -> None:
 @click.option("--token-out", type=click.Path(path_type=Path), default=None,
               help="Optional file path to write the generated share_token.")
 def publish(run_dir: Path, results_repo: Path, unlisted: bool, token_out: Path | None) -> None:
-    """Copy a run (result.json + summary.md + profiles) into a results repository checkout."""
-    import secrets
+    """Copy a run (result.json, summary.md, load-test files, profiles) into a results repository checkout."""
+    from .publishing import publish_run
 
-    from .util import read_json, write_json
-
-    subdir = "unlisted" if unlisted else "runs"
-    dest = results_repo / subdir / run_dir.name
-    dest.mkdir(parents=True, exist_ok=True)
-    share_token: str | None = None
-    res_src = run_dir / "result.json"
-    if res_src.exists():
-        if unlisted:
-            data = read_json(res_src)
-            existing_token: str | None = None
-            dest_res = dest / "result.json"
-            if dest_res.exists():
-                try:
-                    existing_token = read_json(dest_res).get("share_token")
-                except (OSError, ValueError):
-                    existing_token = None
-            share_token = str(data.get("share_token") or existing_token or secrets.token_urlsafe(16))
-            data["share_token"] = share_token
-            data["visibility"] = "unlisted"
-            write_json(dest_res, data)
-        else:
-            shutil.copy(res_src, dest / "result.json")
-    if (run_dir / "summary.md").exists():
-        shutil.copy(run_dir / "summary.md", dest / "summary.md")
-    if (run_dir / "profiles").is_dir():
-        shutil.copytree(run_dir / "profiles", dest / "profiles", dirs_exist_ok=True)
-    if token_out and share_token:
-        token_out.write_text(share_token)
-    suffix = " (unlisted)" if unlisted else ""
-    click.echo(f"published {run_dir.name} to {dest}{suffix}")
+    dest, token = publish_run(run_dir, results_repo, unlisted)
+    if token_out and token:
+        token_out.write_text(token)
+    click.echo(f"published {run_dir.name} to {dest}{' (unlisted)' if unlisted else ''}")
 
 
 @main.group("data")
@@ -744,7 +1012,7 @@ def _finish_request(req, out: Path) -> None:
     from . import request as rq
 
     out.mkdir(parents=True, exist_ok=True)
-    if not req.errors and req.manifest is None and req.kind != "sweep":
+    if not req.errors and req.manifest is None and req.kind != "sweep" and req.targets != ["external"]:
         from . import manifest
 
         # what each target adds on top of the baseline; informational, never fails the request
@@ -758,11 +1026,12 @@ def _finish_request(req, out: Path) -> None:
     if req.errors:
         comment += "\n\n**Problems:**\n" + "\n".join(f"- {e}" for e in req.errors)
     (out / "request.md").write_text(comment + "\n")
-    runner, remote = None, ""
+    runner, remote, cluster_type = None, "", ""
     if not req.errors:
         runner = profiles.cluster(req.profile)["runner"]
         remote = (profiles.cluster(req.profile).get("remote") or {}).get("kind", "")
-    _gh_output(status=status, runner=runner or "", remote=remote, request=req.to_json(),
+        cluster_type = (profiles.cluster(req.profile).get("cluster") or {}).get("type", "docker")
+    _gh_output(status=status, runner=runner or "", remote=remote, cluster_type=cluster_type, request=req.to_json(),
                # may start without a maintainer (issue-benchmark.yml still applies the per-author limit)
                auto_approve="true" if rq.auto_approve_blocker(req) is None else "false",
                # auto-approved runs execute untrusted code: read-only token, no secrets, caches of their own
@@ -792,7 +1061,8 @@ def request_from_inputs(out: Path) -> None:
         match=e.get("REQ_MATCH") or None,
         variants=None if e.get("REQ_VARIANTS", "none") in ("", "none") else e["REQ_VARIANTS"],
         publish=e.get("REQ_PUBLISH", "false") == "true", profile_mode=e.get("REQ_PROFILE_MODE") == "true",
-        access_control=e.get("REQ_ACCESS_CONTROL") or None,
+        access_control=e.get("REQ_ACCESS_CONTROL") or None, load_preset=e.get("REQ_LOAD_PRESET") or None,
+        run_labels=e.get("REQ_RUN_LABELS", ""), **rq.replay_fields_from_text(e.get("REQ_REPLAY")),
         title=(e.get("REQ_TITLE") or e.get("REQ_DESCRIPTION") or "")[:150] or None,
         description=(e.get("REQ_DESCRIPTION") or "")[:2000] or None,
         kind=e.get("REQ_KIND", "request"), requested_by=e.get("GITHUB_ACTOR"),
@@ -893,35 +1163,19 @@ def request_from_issue(out: Path) -> None:
 @click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
 def request_run(request_file: Path, output: Path) -> None:
     """Run a validated request (builds the dataset if needed)."""
+    run_request(request_file, output)
+
+
+def run_request(request_file: Path, output: Path) -> Path:
+    """Run a validated request file, wherever its cluster profile runs (this machine, a cluster it deploys or an
+    existing cluster, or a remote Colab runtime); returns the run directory. Used by the GitHub workflow and the
+    GitLab bot alike."""
     from . import request as rq
 
     req = rq.load(request_file)
     if req.errors:
         raise click.ClickException("; ".join(req.errors))
     prof = profiles.cluster(req.profile)
-    if (prof.get("cluster") or {}).get("type") == "external":
-        from . import external
-
-        cl = prof["cluster"]
-        host = cl.get("url") or os.environ.get(cl.get("url_env", "TRINO_HOST"), "")
-        if not host:
-            raise click.ClickException(f"profile `{req.profile}` needs cluster.url or ${cl.get('url_env', 'TRINO_HOST')}")
-        catalog = cl.get("catalog") or os.environ.get(cl.get("catalog_env", "TRINO_CATALOG"), "iceberg")
-        user = cl.get("user") or os.environ.get(cl.get("user_env", "TRINO_USER"), "ldbench")
-        pw = os.environ.get(cl.get("password_env", "TRINO_PASSWORD")) or None
-        preset = profiles.presets()[req.preset]
-        vlist = profiles.variants()[req.variants]["variants"] if req.variants else None
-        result_path = external.run_external(
-            host=host, catalog=catalog, benchmark_name=req.benchmark, sf=req.scale_factor,
-            layout=req.layouts[0] if req.layouts else None, schema=cl.get("schema"),
-            user=user, password=pw, verify=external.resolve_verify(bool(cl.get("insecure", False))),
-            queries_spec=req.queries or "all", match=req.match,
-            warmup=preset["warmup"], repetitions=preset["repetitions"], rounds=preset["rounds"],
-            variants=vlist, no_load=bool(cl.get("no_load", False)),
-            name=req.title, description=req.description, profile_name=req.profile, output=output,
-        )
-        _finish(result_path)
-        return
     if prof.get("remote") and not os.environ.get("LDBENCH_ON_REMOTE"):
         # the profile's machine is elsewhere (a Colab runtime): run the request there and fetch the results
         from . import colab
@@ -935,8 +1189,8 @@ def request_run(request_file: Path, output: Path) -> None:
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
                 f.write(summary + "\n")
         _gh_output(run_dir=run_dir, run_id=run_dir.name)
-        return
-    _execute(rq.to_run_config(req), output, build_dataset=True)
+        return run_dir
+    return _execute(rq.to_run_config(req), output, build_dataset=True).parent
 
 
 @main.group("colab")
@@ -972,6 +1226,7 @@ def profiles_list() -> None:
     click.echo("presets: " + ", ".join(profiles.presets()))
     click.echo("variants: " + ", ".join(profiles.variants()))
     click.echo("access control: none, " + ", ".join(profiles.access_controls()))
+    click.echo("load tests: " + ", ".join(profiles.load_presets()))
 
 
 @profiles_cmd.command("check")
@@ -985,7 +1240,9 @@ def profiles_check(repo_root: Path) -> None:
         "preset": list(profiles.presets()),
         "variants": ["none", *profiles.variants()],
         "access_control": ["none", *profiles.access_controls()],
+        "load_preset": ["no", *profiles.load_presets()],
     }
+    form_only = {"replay_identity": ["impersonate", "single-user"]}   # replay.ReplaySpec identity modes
     wf = yaml.safe_load((repo_root / ".github/workflows/benchmark.yml").read_text())
     inputs = wf.get("on", wf.get(True))["workflow_dispatch"]["inputs"]
     form = yaml.safe_load((repo_root / ".github/ISSUE_TEMPLATE/benchmark.yml").read_text())
@@ -999,6 +1256,21 @@ def profiles_check(repo_root: Path) -> None:
         form_want = ["defaults" if w == "none" else w for w in want]
         if form_opts.get(key) != form_want:
             problems.append(f"issue form {key}: {form_opts.get(key)} != {form_want}")
+    for key, want in form_only.items():
+        if form_opts.get(key) != want:
+            problems.append(f"issue form {key}: {form_opts.get(key)} != {want}")
+    mcp = repo_root / "mcp" / "src" / "index.ts"
+    if mcp.exists():   # the MCP server's choice lists (open_benchmark_issue) must offer the same names
+        import re as _re
+
+        text = mcp.read_text()
+        for const, key in (("PRESETS", "preset"), ("VARIANTS", "variants"), ("ACCESS_CONTROLS", "access_control"),
+                           ("LOAD_PRESETS", "load_preset")):
+            m = _re.search(rf"const {const} = \[([^\]]*)\]", text)
+            got = _re.findall(r'"([^"]+)"', m.group(1)) if m else None
+            want = ["defaults" if w == "none" else w for w in expected[key]]
+            if got != want:
+                problems.append(f"mcp/src/index.ts {const}: {got} != {want}")
     for b in form["body"]:
         for o in (b.get("attributes") or {}).get("options", []) or []:
             if str(o).strip().lower() == "none":

@@ -21,3 +21,15 @@ cluster:
 resources: {}
 scale_factors: {tpch: [1, 10, 100], tpcds: [1, 10, 100]}
 max_targets: 1
+load:                                  # concurrent-user load tests on this cluster (profiles/load/)
+  max_users: 32
+  max_users_by_benchmark: {hierarchy: 2}
+replay:                                # replays of this cluster's audit table (ldbench replay; docs/how-to.md)
+  tables: [lake.audit.trino_events]    # the audit tables requests may read: reviewed like every other choice
+  format: lakedive-events              # column mapping (replay.FORMATS) or `columns:` below
+  # time_unit: s                       # unit of the statistics_* durations
+  # cluster: {url: ..., user: ..., password_env: ...}   # the audit table is on another cluster
+  identity: [impersonate, single-user]
+  timeout: 30m                         # per replayed query
+  drain_timeout: 10m
+  store_sql: hash                      # none | hash | text

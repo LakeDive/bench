@@ -31,6 +31,7 @@ class StatementResult:
     query_id: str | None
     wall_ms: float
     engine_stats: dict[str, Any]
+    row_count: int | None = None   # rows returned (also when they were not kept)
 
 
 class EngineSession(Protocol):

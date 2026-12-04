@@ -22,11 +22,15 @@ on:
       dataset_prefix: {type: string, required: true}
       dataset_save: {type: boolean, default: true}
       untrusted: {type: boolean, default: true}
+      # external: an existing cluster (on-prem): its tables live there, no dataset cache here
+      cluster_type: {type: string, default: docker}
     outputs:
       run_id:
         value: ${{ jobs.bench.outputs.run_id }}
     secrets:
       COLAB_ADC_JSON:
+        required: false
+      TRINO_PASSWORD:
         required: false
 
 jobs:
@@ -63,14 +67,14 @@ jobs:
       # A remote (Colab) run builds its dataset on the remote machine; the caches below are for this runner.
       - name: Restore dataset
         id: cache
-        if: inputs.remote == ''
+        if: inputs.remote == '' && inputs.cluster_type != 'external'
         uses: actions/cache/restore@v4
         with:
           path: dataset-state.tar
           key: ${{ inputs.dataset_key }}-${{ hashFiles('src/ldbench/benchmarks/**/benchmark.yaml', 'src/ldbench/dataset.py', 'src/ldbench/stack.py') }}
           restore-keys: ${{ inputs.dataset_prefix }}
       - name: Import dataset
-        if: inputs.remote == '' && steps.cache.outputs.cache-matched-key != ''
+        if: inputs.remote == '' && inputs.cluster_type != 'external' && steps.cache.outputs.cache-matched-key != ''
         run: uv run ldbench stack import dataset-state.tar
       # Restored always, saved only by trusted runs that built something from source (a run that
       # pulls every image from GHCR leaves the repository unchanged), so ~1 GB Maven caches do
@@ -95,6 +99,8 @@ jobs:
           # Colab profiles only: the owner's Google credentials for the Colab CLI (allocate, run, release)
           COLAB_ADC_JSON: ${{ inputs.remote == 'colab' && !inputs.untrusted && secrets.COLAB_ADC_JSON || '' }}
           LDBENCH_COLAB_RESOLVED: ${{ inputs.remote == 'colab' && 'request/resolved.json' || '' }}
+          # existing clusters only, and never to untrusted runs (profiles name it in cluster.password_env)
+          TRINO_PASSWORD: ${{ !inputs.untrusted && inputs.cluster_type == 'external' && secrets.TRINO_PASSWORD || '' }}
         run: uv run ldbench request run request/request.json -o results
       # The driver releases the Colab runtime itself; this covers a cancelled or timed-out job, where the
       # driver is killed before it can (a runtime that was already released makes this a no-op).
@@ -117,10 +123,10 @@ jobs:
       # Only trusted runs save caches: an untrusted run's engine and build could have changed the dataset or the
       # Maven repository, and later runs restore these caches.
       - name: Save dataset
-        if: ${{ !inputs.untrusted && inputs.remote == '' && steps.cache.outputs.cache-hit != 'true' && inputs.dataset_save && success() }}
+        if: ${{ !inputs.untrusted && inputs.remote == '' && inputs.cluster_type != 'external' && steps.cache.outputs.cache-hit != 'true' && inputs.dataset_save && success() }}
         run: uv run ldbench stack export dataset-state.tar
       - uses: actions/cache/save@v4
-        if: ${{ !inputs.untrusted && inputs.remote == '' && steps.cache.outputs.cache-hit != 'true' && inputs.dataset_save && success() }}
+        if: ${{ !inputs.untrusted && inputs.remote == '' && inputs.cluster_type != 'external' && steps.cache.outputs.cache-hit != 'true' && inputs.dataset_save && success() }}
         with:
           path: dataset-state.tar
           key: ${{ inputs.dataset_key }}-${{ hashFiles('src/ldbench/benchmarks/**/benchmark.yaml', 'src/ldbench/dataset.py', 'src/ldbench/stack.py') }}

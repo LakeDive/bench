@@ -14,7 +14,8 @@ import {
   History,
   Link2,
 } from 'lucide-react';
-import { RawResult, RunSummary, SiteMeta } from '../types';
+import { isLoadKind, RawResult, RunSummary, SiteMeta } from '../types';
+import { LoadComparePage } from './LoadComparePage';
 import { useJson } from '../utils';
 import {
   aggregateMetric,
@@ -110,8 +111,21 @@ function Side({
   );
 }
 
+/** Two benchmark configurations; load tests and replays (a `w=` workload, or a load run as `a`) compare by level. */
 export function ComparePage() {
-  const { data: runs, loading: runsLoading } = useJson<RunSummary[]>('/data/runs.json', []);
+  const { data: runs } = useJson<RunSummary[]>('/data/runs.json', []);
+  const [params] = useSearchParams();
+  const a = params.get('a') || '';
+  const token = a.startsWith('u:') ? a.slice(2) : null;
+  const { data: res } = useJson<{ run_config?: { kind?: string } } | null>(token ? `/u/${encodeURIComponent(token)}/result.json` : null, null);
+  const kindA = token ? res?.run_config?.kind : runs.find((r) => r.run_id === a)?.kind;
+  if (params.get('w') || isLoadKind(kindA)) return <LoadComparePage />;
+  return <BenchmarkCompare />;
+}
+
+function BenchmarkCompare() {
+  const { data: allRuns, loading: runsLoading } = useJson<RunSummary[]>('/data/runs.json', []);
+  const runs = useMemo(() => allRuns.filter((r) => !isLoadKind(r.kind)), [allRuns]);
   const { data: meta } = useJson<SiteMeta | null>('/data/meta.json', null);
   const [params, setParams] = useSearchParams();
   const [qFilter, setQFilter] = useState('');

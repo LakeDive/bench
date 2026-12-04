@@ -1,0 +1,7 @@
+# About 12 minutes per configuration after the warmup pass: where throughput stops growing.
+name: standard
+title: "1, 2, 4 and 8 users, 3 minutes per level"
+users: [1, 2, 4, 8]
+duration: 3m
+ramp: 15s
+think_time: 0s

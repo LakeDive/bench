@@ -54,6 +54,20 @@ class Request:
     access_control: str | None = None
     publish: bool = False
     profile_mode: bool = False
+    # a load test preset (profiles/load/): concurrent users instead of one query at a time; None: no load test
+    load_preset: str | None = None
+    # replay of a window of the cluster's audit table (cluster profiles with a `replay:` section); None: no replay
+    replay_table: str | None = None
+    replay_from: str | None = None
+    replay_to: str | None = None
+    replay_filters: str | None = None     # text: `sources=a,b; !users=c; min_wall_time=1s` (replay.parse_filters)
+    replay_speed: str = "1"               # levels, e.g. "1,1.5,2"
+    replay_multiplier: str = "1"          # levels, e.g. "1,2"
+    replay_identity: str = "impersonate"  # or single-user
+    # recorded with the run (`annotations`): labels to find and compare runs by, and what the cluster does not show
+    run_labels: list[str] = field(default_factory=list)
+    resource_groups_config: str | None = None   # the resource group JSON of the cluster (text)
+    caching: str | None = None
     # which engines write the datasets: "default" (the pinned loader) and/or target roles
     # ("baseline", "change", "target2", ...); each one writes its own copy of every layout
     loaders: list[str] = field(default_factory=list)
@@ -93,6 +107,10 @@ def validate(req: Request) -> Request:
         if len(t) > 200 or not _TARGET_RX.match(t):
             errs.append(f"target `{t[:80]}` is not an accepted form (release number, `image:...`, "
                         "`github:owner/repo@ref`, a GitHub tree/commit URL, `pr:N`, `pr-base:N`)")
+    req.load_preset = None if (req.load_preset or "no").strip().lower() in ("", "no", "none") else req.load_preset.strip()
+    req.replay_table = (req.replay_table or "").strip() or None
+    if req.replay_table in ("_No response_",):
+        req.replay_table = None
     req.benchmark = BENCHMARK_LABELS.get((req.benchmark or "").strip().lower().split(" ")[0], req.benchmark)
     if req.benchmark not in benchmarks.available():
         errs.append(f"unknown benchmark `{req.benchmark}`")
@@ -102,7 +120,7 @@ def validate(req: Request) -> Request:
             errs.append(f"cluster profile `{req.profile}` is {prof.get('status')}: it has no hardware yet")
         req.scale_factor = benchmarks.format_sf(req.scale_factor)
         allowed = profiles.scale_factors(prof, req.benchmark)
-        if req.scale_factor not in allowed:
+        if req.scale_factor not in allowed and not req.replay_table:   # a replay reads no benchmark data
             errs.append(f"profile `{req.profile}` supports scale factors {allowed} for {req.benchmark}, "
                         f"not {req.scale_factor}")
         req.access_control = runconfig.access_control_mode(req.access_control)
@@ -111,8 +129,39 @@ def validate(req: Request) -> Request:
                         f"{', '.join(prof.get('access_control') or []) or 'none'}")
         if req.kind != "sweep" and len(req.targets) > prof.get("max_targets", 3):
             errs.append(f"profile `{req.profile}` allows at most {prof['max_targets']} targets")
+        external = (prof.get("cluster") or {}).get("type") == "external"
+        if external and req.targets != ["external"]:
+            errs.append(f"profile `{req.profile}` is an existing cluster: the target is `external` (the version it "
+                        "runs), not " + ", ".join(f"`{t[:40]}`" for t in req.targets))
+        if not external and "external" in req.targets:
+            errs.append(f"target `external` needs a profile of an existing cluster; `{req.profile}` starts its own")
     except (ValueError, TypeError) as e:
         errs.append(str(e))
+    errs += _replay_errors(req)
+    if req.load_preset:
+        presets = profiles.load_presets()
+        if req.load_preset not in presets:
+            errs.append(f"unknown load test `{req.load_preset[:40]}`; choose one of no, {', '.join(presets)}")
+        else:
+            try:
+                limits = profiles.cluster(req.profile).get("load")
+                users = max(presets[req.load_preset]["users"])
+                if not limits:
+                    errs.append(f"profile `{req.profile}` cannot run load tests")
+                else:
+                    cap = (limits.get("max_users_by_benchmark") or {}).get(req.benchmark, limits.get("max_users", 1))
+                    if users > cap:
+                        errs.append(f"load test `{req.load_preset}` runs {users} users; profile `{req.profile}` "
+                                    f"allows {cap} for {req.benchmark}")
+            except ValueError:
+                pass
+        if req.profile_mode:
+            errs.append("profile mode and a load test cannot be combined")
+        minutes = load_minutes(req)
+        if minutes and minutes > MAX_LOAD_MINUTES:
+            errs.append(f"this load test would take about {minutes:.0f} minutes ({len(req.targets)} targets x variants "
+                        f"x layouts x rounds of preset `{req.preset}`), more than the {MAX_LOAD_MINUTES} minutes a job "
+                        "may run; use fewer targets or variants, preset `quick` or a shorter load test")
     if req.preset not in profiles.presets():
         errs.append(f"unknown preset `{req.preset}`; choose one of {', '.join(profiles.presets())}")
     if req.variants and req.variants not in profiles.variants():
@@ -159,9 +208,17 @@ def validate(req: Request) -> Request:
         errs.append("at most 3 loaders per request")
     if len(req.layouts or []) * max(1, len(req.loaders)) > 6:
         errs.append("at most 6 datasets (layouts x loaders) per request")
+    if isinstance(req.run_labels, str):
+        req.run_labels = [x for x in re.split(r"[,\s]+", req.run_labels) if x]
+    req.run_labels = list(dict.fromkeys(req.run_labels or []))
+    bad = [x for x in req.run_labels if not re.fullmatch(r"[A-Za-z0-9._:/-]{1,40}", x)]
+    if bad or len(req.run_labels) > 10:
+        errs.append("run labels: at most 10, each 1-40 characters of letters, digits and . _ : / -")
+    if len(req.resource_groups_config or "") > 100_000 or len(req.caching or "") > 2000:
+        errs.append("the resource group configuration is limited to 100 kB and caching to 2000 characters")
     req.labels = feature_manifest.parse_labels(req.labels)
     errs += feature_manifest.label_errors(req.labels, len(req.targets))
-    if not errs:
+    if not errs and not req.replay_table:
         try:
             bench = benchmarks.load(req.benchmark)
             runconfig.select_queries(bench, req.scale_factor, req.queries or "all", req.match,
@@ -172,6 +229,89 @@ def validate(req: Request) -> Request:
     if req.auto_approved and not errs and auto_approve_blocker(req):
         req.errors = [f"cannot run without a maintainer's approval: {auto_approve_blocker(req)}"]
     return req
+
+
+MAX_LOAD_MINUTES = 300   # bench-job.yml allows 350 minutes; the rest is preparation (builds, datasets)
+
+
+def replay_section(req: Request) -> dict:
+    """The `replay:` section of the run config of a replay request (the profile supplies source format, limits)."""
+    rp = profiles.cluster(req.profile).get("replay") or {}
+    from . import replay
+
+    src = {"table": req.replay_table, "format": rp.get("format", "lakedive-events")}
+    for k in ("time_unit", "columns", "cluster"):
+        if rp.get(k):
+            src[k] = rp[k]
+    return {"source": src, "from": (req.replay_from or "").strip(), "to": (req.replay_to or "").strip(),
+            "filters": replay.parse_filters(req.replay_filters), "speed": req.replay_speed or "1",
+            "multiplier": req.replay_multiplier or "1", "identity": req.replay_identity or "impersonate",
+            "drain_timeout": rp.get("drain_timeout", "10m"), "store_sql": rp.get("store_sql", "hash"),
+            "max_in_flight": int(rp.get("max_in_flight", 512)), "strict_identity": bool(rp.get("strict_identity"))}
+
+
+def replay_minutes(req: Request) -> float | None:
+    from . import replay
+
+    try:
+        spec = replay.ReplaySpec.from_dict(replay_section(req))
+    except (ValueError, TypeError):
+        return None
+    window = (spec.end - spec.start).total_seconds()
+    return sum(window / s + spec.drain_timeout for s in spec.speeds for _ in spec.multipliers) / 60 + 5
+
+
+def _replay_errors(req: Request) -> list[str]:
+    """A replay needs a profile that allows it (a `replay:` section listing the audit tables that may be read: the
+    reviewed choice, as every other one) and a valid window, filters and levels; it is not combined with a load
+    test or profile mode."""
+    if not req.replay_table:
+        return []
+    from . import replay
+
+    errs = []
+    try:
+        prof = profiles.cluster(req.profile)
+    except ValueError as e:
+        return [str(e)]
+    rp = prof.get("replay")
+    if not rp or (prof.get("cluster") or {}).get("type") != "external":
+        return [(f"profile `{req.profile}` cannot replay: a replay runs on an existing cluster whose profile lists its "
+                "audit tables (`replay: {tables: [...]}`)")]
+    if req.replay_table not in (rp.get("tables") or []):
+        errs.append(f"profile `{req.profile}` replays from {', '.join(f'`{t}`' for t in rp.get('tables') or [])}, "
+                    f"not `{req.replay_table[:80]}`")
+    identities = rp.get("identity") or ["impersonate", "single-user"]
+    if (req.replay_identity or "impersonate") not in identities:
+        errs.append(f"profile `{req.profile}` replays with identity {', '.join(identities)}")
+    if len(req.replay_filters or "") > 2000:
+        errs.append("replay filters are longer than 2000 characters")
+    try:
+        replay.ReplaySpec.from_dict(replay_section(req))
+    except (ValueError, TypeError) as e:
+        errs.append(f"replay: {e}")
+    if req.load_preset:
+        errs.append("a replay and a load test cannot be combined")
+    if req.profile_mode:
+        errs.append("profile mode and a replay cannot be combined")
+    minutes = replay_minutes(req)
+    if minutes and minutes > MAX_LOAD_MINUTES:
+        errs.append(f"this replay would take about {minutes:.0f} minutes (window / speed plus the drain, per level), "
+                    f"more than {MAX_LOAD_MINUTES}; use fewer or higher speed levels or fewer multipliers")
+    return errs
+
+
+def load_minutes(req: Request) -> float | None:
+    """Estimated minutes of a load request: per configuration the cluster start, the warmup pass and every level."""
+    from .telemetry import seconds
+
+    p = profiles.load_presets().get(req.load_preset or "")
+    if not p or req.preset not in profiles.presets():
+        return None
+    variants = len(profiles.variants()[req.variants]["variants"]) if req.variants in profiles.variants() else 1
+    configurations = len(req.targets) * variants * max(1, len(req.layouts or [])) * profiles.presets()[req.preset]["rounds"]
+    level = seconds(p.get("duration", "1m")) + seconds(p.get("ramp", "0s")) + 30   # + drain
+    return configurations * (2 + 3 + len(p["users"]) * level / 60)   # start, warmup pass, levels
 
 
 def auto_approve_blocker(req: Request) -> str | None:
@@ -247,6 +387,22 @@ def to_run_config(req: Request) -> dict:
     }
     if req.variants:
         d["variants"] = profiles.variants()[req.variants]["variants"]
+    ann = {k: v for k, v in (("notes", req.description), ("labels", req.run_labels),
+                             ("resource_groups", req.resource_groups_config), ("caching", req.caching)) if v}
+    if ann:
+        d["annotations"] = ann
+    if req.replay_table:
+        d["replay"] = replay_section(req)
+        d["telemetry"] = {"interval": "5s"}
+        d["timeout"] = (prof.get("replay") or {}).get("timeout", "30m")
+        d["targets"] = [{"name": "cluster", "source": "external"}]
+        d["rounds"] = 1   # the levels are the repetitions: every speed x multiplier once
+        d.pop("variants", None)
+    if req.load_preset:
+        p = profiles.load_presets()[req.load_preset]
+        d["load"] = {k: p[k] for k in ("users", "duration", "ramp", "think_time") if k in p}
+        d["load"]["preset"] = req.load_preset
+        d["telemetry"] = {"interval": "5s"}
     return d
 
 
@@ -257,7 +413,40 @@ ISSUE_FIELDS = {
     "repetitions": "preset", "queries": "queries", "query filter": "match",
     "settings variants": "variants", "publish results": "publish", "what are you testing?": "description",
     "table layouts": "layouts", "profile mode": "profile_mode", "access control": "access_control",
+    "load test": "load_preset",
+    "replay audit table": "replay_table", "replay from": "replay_from", "replay to": "replay_to",
+    "replay filters": "replay_filters", "replay speed": "replay_speed", "replay multiplier": "replay_multiplier",
+    "replay identity": "replay_identity",
+    "run labels": "run_labels", "resource groups configuration": "resource_groups_config", "caching": "caching",
 }
+
+
+REPLAY_KEYS = {"table": "replay_table", "from": "replay_from", "to": "replay_to", "speed": "replay_speed",
+               "multiplier": "replay_multiplier", "identity": "replay_identity"}
+
+
+def replay_fields_from_text(text: str | None) -> dict:
+    """The one-line replay of the workflow form: `table=...; from=...; to=...; speed=1,2; multiplier=1;
+    identity=impersonate`, the other entries are filters (replay.parse_filters)."""
+    out: dict = {}
+    filters = []
+    for item in re.split(r"[\n;]+", text or ""):
+        key, sep, value = item.strip().partition("=")
+        if sep and key.strip() in REPLAY_KEYS:
+            out[REPLAY_KEYS[key.strip()]] = value.strip()
+        elif item.strip():
+            filters.append(item.strip())
+    if filters:
+        out["replay_filters"] = "; ".join(filters)
+    return out
+
+
+def _strip_fence(text: str | None) -> str | None:
+    """Issue forms with `render: json` wrap a textarea in a code fence."""
+    if not text:
+        return None
+    t = re.sub(r"^```[a-z]*\n|\n?```\s*$", "", text.strip())
+    return t.strip() or None
 
 
 def parse_issue(body: str, title: str | None = None, number: int | None = None,
@@ -290,6 +479,13 @@ def parse_issue(body: str, title: str | None = None, number: int | None = None,
         publish=False,
         profile_mode=(v["profile_mode"] or "no").lower().startswith(("yes", "true")),
         access_control=first_word(v["access_control"], "none"),
+        load_preset=first_word(v["load_preset"], "no"),
+        replay_table=v["replay_table"], replay_from=v["replay_from"], replay_to=v["replay_to"],
+        replay_filters=v["replay_filters"], replay_speed=v["replay_speed"] or "1",
+        replay_multiplier=v["replay_multiplier"] or "1",
+        replay_identity=first_word(v["replay_identity"], "impersonate"),
+        run_labels=v["run_labels"] or "", resource_groups_config=_strip_fence(v["resource_groups_config"]),
+        caching=v["caching"],
         title=(title or "")[:150] or None,
         description=(v["description"] or "")[:2000] or None,
         kind="request", issue=number, requested_by=author,
@@ -308,8 +504,9 @@ def describe(req: Request) -> str:
         label = req.labels[i] if i < len(req.labels) else None
         label = label if label and feature_manifest.LABEL_RX.match(label) else None
         lines.append(f"| {role} | `{shown}`{f' (`{label}`)' if label else ''} |")
-    lines.append(f"| benchmark | {req.benchmark} SF{req.scale_factor} |")
-    if not req.errors and req.benchmark in benchmarks.available():
+    if not req.replay_table:
+        lines.append(f"| benchmark | {req.benchmark} SF{req.scale_factor} |")
+    if not req.errors and req.benchmark in benchmarks.available() and not req.replay_table:
         bench = benchmarks.load(req.benchmark)
         shown = [f"`{x}`" + ("" if bench.layouts[x].validated else " (ldbench layout)")
                  for x in req.layouts if x in bench.layouts]
@@ -318,10 +515,11 @@ def describe(req: Request) -> str:
         try:
             p = profiles.cluster(req.profile)
             lines.append(f"| cluster profile | `{req.profile}`: {p['title']} |")
-            pr = profiles.presets()[req.preset]
-            lines.append(f"| repetitions | `{req.preset}`: {pr['description']} |")
-            qs = selected_queries(req)
-            lines.append(f"| queries | {len(qs)}: {', '.join(qs[:30])}{' …' if len(qs) > 30 else ''} |")
+            if not req.replay_table:
+                pr = profiles.presets()[req.preset]
+                lines.append(f"| repetitions | `{req.preset}`: {pr['description']} |")
+                qs = selected_queries(req)
+                lines.append(f"| queries | {len(qs)}: {', '.join(qs[:30])}{' …' if len(qs) > 30 else ''} |")
         except ValueError:
             pass
     if req.variants:
@@ -334,6 +532,26 @@ def describe(req: Request) -> str:
                      f"{profiles.access_controls()[req.access_control]['title']} |")
     if req.profile_mode:
         lines.append("| profile mode | yes: after the measurements, one more profiled pass per configuration |")
+    if req.run_labels:
+        lines.append(f"| run labels | {', '.join(f'`{x}`' for x in req.run_labels)} |")
+    if req.resource_groups_config or req.caching:
+        lines.append("| cluster notes | " + "; ".join(x for x in (
+            "resource group configuration attached" if req.resource_groups_config else "",
+            f"caching: {' '.join((req.caching or '').split())[:200]}" if req.caching else "") if x) + " |")
+    if req.replay_table:
+        lines.append(f"| replay | `{req.replay_table[:100]}` from {(req.replay_from or '?')[:40]} to "
+                     f"{(req.replay_to or '?')[:40]}, speed {req.replay_speed[:40]}, multiplier "
+                     f"{req.replay_multiplier[:40]}, identity `{req.replay_identity[:20]}` |")
+        if req.replay_filters:
+            lines.append(f"| replay filters | `{' '.join(req.replay_filters.split())[:300].replace('|', chr(92) + '|')}` |")
+        minutes = replay_minutes(req)
+        if minutes:
+            lines.append(f"| replay length | about {minutes:.0f} minutes (each level: window / speed, then the drain) |")
+    if req.load_preset and req.load_preset in profiles.load_presets():
+        minutes = load_minutes(req)
+        lines.append(f"| load test | `{req.load_preset}`: {profiles.load_presets()[req.load_preset]['title']}; "
+                     "concurrent users instead of one query at a time, with cluster telemetry"
+                     + (f"; about {minutes:.0f} minutes" if minutes else "") + " |")
     lines.append(f"| publish | {'yes' if req.publish else 'no (results only in the workflow artifact)'} |")
     if not req.errors and req.kind == "request" and req.issue:
         blocker = auto_approve_blocker(req)

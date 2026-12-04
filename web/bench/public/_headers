@@ -6,6 +6,14 @@
   Access-Control-Allow-Origin: *
   Cache-Control: public, max-age=3600
 
+/runs/*/load.json
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=3600
+
+/runs/*/*.csv
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=3600
+
 /u/*
   X-Robots-Tag: noindex, nofollow
   Cache-Control: private, max-age=300
