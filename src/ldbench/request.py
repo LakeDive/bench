@@ -66,6 +66,9 @@ class Request:
     kind: str = "request"
     issue: int | None = None
     requested_by: str | None = None
+    # started without a maintainer (issue-benchmark.yml sets it, never the issue text): the run is treated as
+    # untrusted code, with a read-only token, no secrets and caches of its own
+    auto_approved: bool = False
     errors: list[str] = field(default_factory=list)
 
     def to_json(self) -> str:
@@ -166,7 +169,24 @@ def validate(req: Request) -> Request:
         except ValueError as e:
             errs.append(str(e))
     req.errors = errs
+    if req.auto_approved and not errs and auto_approve_blocker(req):
+        req.errors = [f"cannot run without a maintainer's approval: {auto_approve_blocker(req)}"]
     return req
+
+
+def auto_approve_blocker(req: Request) -> str | None:
+    """Why a valid request cannot start without a maintainer, or None when it can (cluster profiles with
+    `auto_approve: true`: free GitHub runners, nothing remote, nothing published)."""
+    if req.errors:
+        return "the request is not valid"
+    prof = profiles.cluster(req.profile)
+    if not prof.get("auto_approve"):
+        return f"profile `{req.profile}` needs a maintainer's approval"
+    if prof.get("remote") or (prof.get("cluster") or {}).get("type") not in ("docker", "process"):
+        return f"profile `{req.profile}` does not run on the GitHub runner itself"
+    if req.publish:
+        return "publishing to the results site needs a maintainer"
+    return None
 
 
 def loader_roles(target_count: int) -> list[str]:
@@ -315,6 +335,10 @@ def describe(req: Request) -> str:
     if req.profile_mode:
         lines.append("| profile mode | yes: after the measurements, one more profiled pass per configuration |")
     lines.append(f"| publish | {'yes' if req.publish else 'no (results only in the workflow artifact)'} |")
+    if not req.errors and req.kind == "request" and req.issue:
+        blocker = auto_approve_blocker(req)
+        lines.append("| start | " + ("automatic (free GitHub runner; runs as untrusted code with a read-only token)"
+                                     if blocker is None else f"after a maintainer's approval: {blocker}") + " |")
     features = feature_manifest.markdown(req.manifest)
     if features:
         lines += ["", features.rstrip()]

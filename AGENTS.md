@@ -21,13 +21,17 @@ Principles every change must keep:
 3. **Untrusted input never reaches a shell.** Workflow inputs and issue text go to Python through environment
    variables and are validated (`request.py`, `jmh.py`) before anything is built or run. In workflows, never
    interpolate `${{ inputs.* }}` into `run:` scripts; pass them through `env:`.
-4. **Measure fairly.** One fresh cluster per configuration (target x variant x layout), the same warmups and
+4. **Code nobody reviewed runs untrusted.** Auto-approved requests (cluster profiles with `auto_approve: true`,
+   all JMH issue requests) run in jobs with a read-only token and no secrets that never save shared caches or push
+   images (`bench-job.yml`, `jmh.yml`). Anything a run produces is data: check it before using it in a path or a
+   command, and keep jobs with write access free of fork code.
+5. **Measure fairly.** One fresh cluster per configuration (target x variant x layout), the same warmups and
    repetitions for everyone, rounds that alternate targets, preparation (builds, datasets) before the first
    measurement. All targets read the same Iceberg snapshot.
-5. **Deterministic data.** Generated data (`hiergen.py`, `loggen.py`) uses numpy's seeded generator; the
+6. **Deterministic data.** Generated data (`hiergen.py`, `loggen.py`) uses numpy's seeded generator; the
    generator section of `benchmark.yaml` is stored in the dataset manifest, so changing it (seed, sizes,
    `version`) rebuilds the dataset. Bump `generator.version` when you change generator code.
-6. **Say what is not standard.** Layouts that are not a published setup need a `basis:`; benchmark-level engine
+7. **Say what is not standard.** Layouts that are not a published setup need a `basis:`; benchmark-level engine
    settings (`overrides:`) are recorded in every result and must be explained in a comment.
 
 ## Repository map
@@ -56,7 +60,8 @@ src/ldbench/
                          descriptions.yaml, schema.yaml, opa/ (policy)
   profiles/              clusters/*.yaml, presets.yaml, variants/*.yaml, access/*.yaml
 scripts/                 make_docs.py, make_generated_schemas.py, query generation, ClickBench import
-.github/workflows/       ci, benchmark, issue-benchmark, sweep, by-tag, jmh, release-watch, site, source-build
+.github/workflows/       ci, benchmark (+ bench-job), issue-benchmark, issue-jmh, sweep, by-tag, jmh, release-watch,
+                         site, source-build
 docs/                    how-to.md, benchmarks.md (generated), funding.md, research-and-plan.md
 ```
 
@@ -128,6 +133,7 @@ its join count), `descriptions.yaml` (from the comments), `schema.yaml` (columns
 ### Profiles (reviewed choices)
 
 - `profiles/clusters/<name>.yaml`: runner label, cluster (`docker` / `process` / `command` / `external`, workers),
+  `auto_approve` (issue requests start without a maintainer, as untrusted code; only for free runners),
   `remote` (`{kind: colab, high_mem}`: run on a Colab runtime, see colab.py), resources,
   `scale_factors` per benchmark, `access_control` (which access control profiles it can run), `max_targets`.
 - `profiles/variants/<name>.yaml`: a list of variants with `config` / `session` / `catalog` / `jvm` overrides and
@@ -161,8 +167,8 @@ access control and JMH are Trino-only.
 | settings effects | `--variants profiles/variants/<x>.yaml` |
 | access control cost | `-b logistics --variants src/ldbench/profiles/variants/access-control.yaml` |
 | recursive / many-join planning | `-b hierarchy` |
-| a function or operator | `ldbench jmh BASE HEAD -m <module> -b <JMH regex>` (workflow `jmh`) |
-| where time goes | `profile_mode: true` (flame graphs, operator summaries) |
+| a function or operator | `ldbench jmh BASE HEAD -m <module> -b <JMH regex>`; anyone: JMH issue form or MCP `open_jmh_issue` |
+| where time goes | `profile_mode: true` (flame graphs, operator summaries); issue form **Profile mode**; MCP `open_benchmark_issue(profile_mode=true)` then `get_run_profiling(share_token=...)` |
 | many releases | `ldbench sweep --every 10` |
 
 Reading results: on shared runners trust CPU time, input bytes, plan changes and the CPU-change list more than

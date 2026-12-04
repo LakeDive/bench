@@ -11,4 +11,7 @@ access_control: [opa, opa-batched]   # access control profiles (profiles/access/
 resources: {memory: 4g}
 scale_factors: {tpch: [1], tpcds: [1], clickbench: [1], hierarchy: [1], logistics: [1]}   # per benchmark
 max_targets: 2
+# requests on this profile start without a maintainer: free runner, read-only token, no secrets, separate caches
+# (.github/workflows/issue-benchmark.yml, docs/how-to.md "Auto-approved requests")
+auto_approve: true
 hardware: {vcpus: 4, memory_gb: 16, kind: shared cloud VM}

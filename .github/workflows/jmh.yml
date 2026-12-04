@@ -1,6 +1,10 @@
 # Compare a JMH benchmark from Trino's test sources between two builds on one runner (what most Trino performance
-# pull requests report by hand). Inputs reach Python through environment variables and are validated there
-# (src/ldbench/jmh.py) before anything is built or run. Maintainers only (workflow_dispatch).
+# pull requests report by hand). Started from the form (maintainers, workflow_dispatch) or by issue-jmh.yml for a
+# JMH issue request (anyone; it starts automatically, see that workflow). Inputs reach Python through environment
+# variables or as request JSON and are validated there (src/ldbench/jmh.py) before anything is built or run.
+#
+# The jmh job builds and runs code from forks: it has a read-only token and no secrets, restores the shared Maven
+# cache and only saves it for maintainer-started runs. Results leave it only as the `jmh-results` artifact.
 name: jmh
 
 on:
@@ -39,27 +43,31 @@ on:
         type: choice
         options: [change, own]
         default: change
+  workflow_call:
+    inputs:
+      request:
+        description: JMH request JSON (see src/ldbench/jmh.py)
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 jobs:
-  jmh:
+  plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
-    env:
-      LDBENCH_HOME: ${{ github.workspace }}/.ldbench
+    outputs:
+      status: ${{ steps.req.outputs.status }}
+      request: ${{ steps.req.outputs.request }}
+      untrusted: ${{ steps.req.outputs.untrusted }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
-      - uses: actions/cache@v4
-        with:
-          path: .ldbench/cache/trino/m2
-          key: jmh-m2-${{ inputs.module }}-${{ github.run_id }}
-          restore-keys: jmh-m2-
-      - id: run
+      - name: Validate request
+        id: req
         env:
+          REQ_JSON: ${{ inputs.request }}
           BASELINE: ${{ inputs.baseline }}
           CHANGE: ${{ inputs.change }}
           MODULE: ${{ inputs.module }}
@@ -69,14 +77,105 @@ jobs:
           ITERATIONS: ${{ inputs.iterations }}
           ROUNDS: ${{ inputs.rounds }}
           SOURCE: ${{ inputs.benchmark_source }}
-          GH_TOKEN: ${{ github.token }}
         run: |
-          args=()
-          for p in $PARAMS; do args+=(-p "$p"); done
-          uv run ldbench jmh "$BASELINE" "$CHANGE" -m "$MODULE" -b "$BENCH" "${args[@]}" \
-            --warmup "$WARMUP" -i "$ITERATIONS" --rounds "$ROUNDS" --benchmark-source "$SOURCE" -o results
+          if [ -n "$REQ_JSON" ]; then uv run ldbench jmh-request from-json; else uv run ldbench jmh-request from-inputs; fi
+          cat request/jmh.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jmh-request
+          path: request/
+
+  start:
+    needs: plan
+    if: needs.plan.outputs.status == 'valid' && fromJSON(needs.plan.outputs.request).issue
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Mark issue as running
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ fromJSON(needs.plan.outputs.request).issue }}
+        run: |
+          gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label "benchmark: running" || true
+          gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body "JMH run started: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  jmh:
+    needs: plan
+    if: needs.plan.outputs.status == 'valid'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    outputs:
+      run_id: ${{ steps.run.outputs.run_id }}
+    env:
+      LDBENCH_HOME: ${{ github.workspace }}/.ldbench
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - uses: actions/download-artifact@v4
+        with: {name: jmh-request, path: request}
+      - uses: actions/cache/restore@v4
+        with:
+          path: .ldbench/cache/trino/m2
+          key: jmh-m2-${{ github.run_id }}
+          restore-keys: jmh-m2-
+      - id: run
+        env:
+          GH_TOKEN: ${{ github.token }}   # read-only: GitHub API reads to resolve pull requests
+        run: uv run ldbench jmh-request run request/jmh.json -o results
+      # only maintainer-started runs save the Maven cache: a fork's build could have changed it
+      - uses: actions/cache/save@v4
+        if: always() && needs.plan.outputs.untrusted != 'true' && github.event_name == 'workflow_dispatch'
+        with:
+          path: .ldbench/cache/trino/m2
+          key: jmh-m2-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: jmh-results
           path: results/
+
+  report:
+    needs: [plan, jmh]
+    if: always() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.request).issue
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: {name: jmh-results, path: artifact}
+      - name: Issue comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ fromJSON(needs.plan.outputs.request).issue }}
+          RESULT: ${{ needs.jmh.result }}
+          RUN_ID: ${{ needs.jmh.outputs.run_id }}
+        run: |
+          [[ "$ISSUE" =~ ^[0-9]+$ ]] || exit 1
+          if [ "$RESULT" = "success" ] && ! [[ "$RUN_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{5,79}$ ]]; then RESULT=failure; fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          {
+            echo "<!-- ldbench-result -->"
+            if [ "$RESULT" = "success" ]; then
+              head -c 60000 "artifact/$RUN_ID/summary.md"
+              echo
+              echo "Workflow run and raw results (artifact \`jmh-results\`: result.json, jmh.json): $run_url"
+            else
+              echo "### ❌ JMH run failed"; echo; echo "See the workflow run: $run_url"
+            fi
+          } > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body-file comment.md
+          gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --remove-label "benchmark: running" --remove-label "benchmark: auto-approved" || true
+          if [ "$RESULT" = "success" ]; then
+            gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label "benchmark: done" || true
+            gh issue close "$ISSUE" -R "$GITHUB_REPOSITORY" --reason completed || true
+          else
+            gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label "benchmark: failed" || true
+          fi

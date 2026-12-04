@@ -1,0 +1,135 @@
+# JMH requests filed as issues (template: .github/ISSUE_TEMPLATE/jmh.yml, or the MCP tool open_jmh_issue).
+#
+#  1. Someone opens an issue with the form. This workflow parses and validates it and comments what will run
+#     (or what is wrong).
+#  2. A valid request starts at once on a free GitHub runner, at most LDBENCH_AUTO_APPROVE_MAX_OPEN (repository
+#     variable, default 3) requests per author at a time, counted together with benchmark requests. Beyond that a
+#     maintainer can start it with the label "benchmark: approved".
+#  3. jmh.yml builds and runs both targets with a read-only token and no secrets, then posts the results here.
+#
+# Issues opened through the API by people without write access lose their labels, so the marker
+# <!-- ldbench:jmh --> in the body counts like the label.
+name: issue-jmh
+
+on:
+  issues:
+    types: [opened, edited, labeled]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: jmh-issue-${{ github.event.issue.number }}   # not issue-N: that group belongs to issue-benchmark.yml
+  cancel-in-progress: false
+
+jobs:
+  parse:
+    if: >-
+      contains(github.event.issue.labels.*.name, 'jmh') ||
+      (github.event.action != 'labeled' && contains(github.event.issue.body, '<!-- ldbench:jmh -->'))
+    runs-on: ubuntu-24.04
+    outputs:
+      request: ${{ steps.approve.outputs.request || steps.auto.outputs.request }}
+      approved: ${{ steps.approve.outputs.approved || steps.auto.outputs.approved }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - name: Label marker issues
+        if: "!contains(github.event.issue.labels.*.name, 'jmh')"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh label create "jmh" -R "$GITHUB_REPOSITORY" --color 1D76DB --description "JMH micro-benchmark request" 2>/dev/null || true
+          gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --add-label "jmh" || true
+      - name: Parse issue form
+        id: req
+        continue-on-error: true
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+        run: uv run ldbench jmh-request from-issue
+      - name: Comment the parsed request
+        if: github.event.action != 'labeled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+          STATUS: ${{ steps.req.outputs.status }}
+        run: |
+          {
+            echo "<!-- ldbench-request -->"
+            if [ "$STATUS" = "valid" ]; then
+              echo "### JMH request"; echo; cat request/jmh.md; echo
+              echo "It starts automatically on a free GitHub runner (unless you have too many requests running). Results will be posted here."
+            else
+              echo "### This request cannot run yet"; echo; cat request/jmh.md 2>/dev/null || echo "The form could not be read."; echo
+              echo "Edit the issue to fix the problems above; it is checked again on every edit."
+            fi
+          } > comment.md
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" --jq '[.[] | select(.body | startswith("<!-- ldbench-request -->"))][0].id // empty')
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F body=@comment.md >/dev/null
+          else
+            gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body-file comment.md
+          fi
+          if [ "$STATUS" = "valid" ]; then
+            gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --remove-label "benchmark: invalid" || true
+          else
+            gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --add-label "benchmark: invalid" || true
+          fi
+          if [ "${{ github.event.action }}" = "edited" ]; then
+            gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --remove-label "benchmark: approved" || true
+          fi
+      - name: Auto-approve
+        id: auto
+        if: github.event.action != 'labeled' && steps.req.outputs.status == 'valid' && steps.req.outputs.auto_approve == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHOR: ${{ github.event.issue.user.login }}
+          NUMBER: ${{ github.event.issue.number }}
+          MAX_OPEN: ${{ vars.LDBENCH_AUTO_APPROVE_MAX_OPEN || '3' }}
+        run: |
+          [[ "$NUMBER" =~ ^[0-9]+$ && "$MAX_OPEN" =~ ^[0-9]+$ ]] || exit 1
+          open=$(gh issue list -R "$GITHUB_REPOSITORY" --author "$AUTHOR" --label "benchmark: auto-approved" --state open \
+                   -L 100 --json number --jq "[.[] | select(.number != $NUMBER)] | length")
+          if [ "${open:-0}" -ge "$MAX_OPEN" ]; then
+            gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body "Not started yet: you have $open requests running (at most $MAX_OPEN at a time start automatically). Edit this issue after one finishes to start it, or ask a maintainer to approve it."
+            exit 0
+          fi
+          # the label is what the limit counts: without it the request does not start (fail closed)
+          gh label create "benchmark: auto-approved" -R "$GITHUB_REPOSITORY" --color FBCA04 \
+            --description "started without a maintainer; counts towards the per-person limit" 2>/dev/null || true
+          gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --add-label "benchmark: auto-approved"
+          echo "approved=true" >> "$GITHUB_OUTPUT"
+          jq -c '.auto_approved = true' request/jmh.json > request/jmh.tmp && mv request/jmh.tmp request/jmh.json
+          { echo "request<<__EOF__"; cat request/jmh.json; echo "__EOF__"; } >> "$GITHUB_OUTPUT"
+      - name: Check approval
+        id: approve
+        if: "github.event.action == 'labeled' && github.event.label.name == 'benchmark: approved'"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SENDER: ${{ github.event.sender.login }}
+          NUMBER: ${{ github.event.issue.number }}
+          STATUS: ${{ steps.req.outputs.status }}
+        run: |
+          perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$SENDER/permission" --jq .permission)
+          if [[ "$perm" =~ ^(admin|maintain|write)$ ]] && [ "$STATUS" = "valid" ]; then
+            echo "approved=true" >> "$GITHUB_OUTPUT"
+            { echo "request<<__EOF__"; cat request/jmh.json; echo "__EOF__"; } >> "$GITHUB_OUTPUT"
+          else
+            gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --remove-label "benchmark: approved" || true
+            gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body "Not started: approval needs write access to the repository and a valid request (approver: @$SENDER, permission: $perm, request: $STATUS)."
+          fi
+
+  run:
+    needs: parse
+    if: needs.parse.outputs.approved == 'true'
+    uses: ./.github/workflows/jmh.yml
+    with:
+      request: ${{ needs.parse.outputs.request }}
+    permissions:
+      contents: read
+      issues: write

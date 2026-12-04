@@ -51,9 +51,28 @@ class JmhRequest:
     # "change": both builds run the benchmark classes of the change (pull requests often add or fix the benchmark
     # itself; the same benchmark code then measures both builds' main code); "own": each build its own
     benchmark_source: str = "change"
+    # where the request came from (issue form, workflow form); never affects what runs
+    description: str | None = None
+    issue: int | None = None
+    requested_by: str | None = None
+    # started without a maintainer (issue-jmh.yml sets it): the jmh workflow treats it as untrusted code
+    auto_approved: bool = False
 
     def validate(self) -> JmhRequest:
+        errs = self.errors()
+        if errs:
+            raise ValueError("; ".join(errs))
+        return self
+
+    def errors(self) -> list[str]:
+        from .request import _TARGET_RX  # the target forms shared runs accept
+
         errs = []
+        for role, t in (("baseline", self.baseline), ("change", self.change)):
+            t = (t or "").strip()
+            if not t or len(t) > 200 or not _TARGET_RX.match(t) or t.startswith("image:") or t == "external":
+                errs.append(f"{role} `{t[:80]}` must be a release, `github:owner/repo@ref`, a GitHub tree/commit URL, "
+                            "`pr:N` or `pr-base:N` (JMH builds from source)")
         if not MODULE_RX.match(self.module):
             errs.append(f"module {self.module!r} is not a Maven artifactId")
         if not BENCHMARK_RX.match(self.benchmark):
@@ -70,9 +89,80 @@ class JmhRequest:
             errs.append("cpus must be a number")
         if self.benchmark_source not in ("change", "own"):
             errs.append("benchmark source must be change or own")
-        if errs:
-            raise ValueError("; ".join(errs))
-        return self
+        return errs
+
+    def to_json(self) -> str:
+        return json.dumps(self.__dict__)
+
+
+ISSUE_FIELDS = {
+    "what are you testing?": "description", "baseline": "baseline", "change": "change", "module": "module",
+    "benchmark": "benchmark", "parameters": "params", "warmup iterations": "warmup",
+    "measurement iterations": "iterations", "rounds": "rounds", "iteration time": "iteration_time",
+    "benchmark source": "benchmark_source",
+}
+_INT_FIELDS = {"warmup": 5, "iterations": 8, "rounds": 3}
+
+
+def parse_issue(body: str, number: int | None = None, author: str | None = None) -> tuple[JmhRequest, list[str]]:
+    """Parse the Markdown GitHub renders for the JMH issue form (.github/ISSUE_TEMPLATE/jmh.yml)."""
+    sections: dict[str, str] = {}
+    current = None
+    for line in (body or "").splitlines():
+        m = re.match(r"^###\s+(.+?)\s*$", line)
+        if m:
+            current = m.group(1).strip().lower()
+            sections[current] = ""
+        elif current is not None:
+            sections[current] += line + "\n"
+    v: dict[str, str | None] = {}
+    for label, key in ISSUE_FIELDS.items():
+        x = (sections.get(label) or "").strip()
+        v[key] = None if x in ("", "_No response_", "None", "none", "-") else x
+    errs: list[str] = []
+    ints = {}
+    for k, default in _INT_FIELDS.items():
+        try:
+            ints[k] = int(v[k]) if v[k] else default
+        except ValueError:
+            errs.append(f"{k} must be a whole number")
+            ints[k] = default
+    req = JmhRequest(
+        baseline=(v["baseline"] or "").split()[0] if v["baseline"] else "",
+        change=(v["change"] or "").split()[0] if v["change"] else "",
+        module=(v["module"] or "").strip(), benchmark=(v["benchmark"] or "").strip(),
+        params=(v["params"] or "").split(), **ints, iteration_time=(v["iteration_time"] or "1s").strip(),
+        benchmark_source=(v["benchmark_source"] or "change").split()[0],
+        description=(v["description"] or "")[:2000] or None, issue=number, requested_by=author,
+    )
+    return req, errs + req.errors()
+
+
+def describe(req: JmhRequest, errors: list[str]) -> str:
+    """Markdown description of a parsed request (for the issue comment)."""
+    def cell(x) -> str:
+        return " ".join(str(x).split())[:200].replace("|", "\\|")
+    lines = ["| | |", "|---|---|"]
+    if req.description:
+        lines.append(f"| testing | {cell(req.description)} |")
+    lines += [f"| baseline | `{cell(req.baseline)}` |", f"| change | `{cell(req.change)}` |",
+              f"| module | `{cell(req.module)}` |", f"| benchmarks | `{cell(req.benchmark)}` |"]
+    if req.params:
+        lines.append(f"| parameters | {', '.join(f'`{cell(p)}`' for p in req.params)} |")
+    lines.append(f"| forks | {cell(req.rounds)} per build, alternating; {cell(req.warmup)} warmup and "
+                 f"{cell(req.iterations)} measurement iterations of {cell(req.iteration_time)} |")
+    lines.append(f"| benchmark source | `{cell(req.benchmark_source)}` |")
+    if not errors:
+        lines.append("| start | automatic (free GitHub runner; runs as untrusted code with a read-only token) |")
+    else:
+        lines += ["", "**Problems:**", *[f"- {e}" for e in errors]]
+    return "\n".join(lines)
+
+
+def load(path: Path) -> JmhRequest:
+    d = json.loads(Path(path).read_text())
+    known = JmhRequest.__dataclass_fields__
+    return JmhRequest(**{k: v for k, v in d.items() if k in known}).validate()
 
 
 def _module_dir(src: Path, module: str) -> Path:

@@ -53,11 +53,28 @@ based on: a release contains hundreds of unrelated changes.
 
 A bot comments what will run, or what is wrong (edit the issue to fix it).
 
-## 2. A maintainer approves
+## 2. It starts, or a maintainer approves
 
-A maintainer adds the label `benchmark: approved`. Approval is required because branches and
-pull requests are built and run on the project's runners. Editing the issue afterwards removes
-the approval.
+**Auto-approved requests.** A request on a cluster profile with `auto_approve: true` (the free GitHub runner
+profiles `gh-standard` and `gh-distributed`) starts as soon as the bot has checked it. Each person can have
+`LDBENCH_AUTO_APPROVE_MAX_OPEN` (repository variable, default 3) such requests running at once, benchmark and JMH
+requests together (their issues carry the label `benchmark: auto-approved` until they finish); beyond that the bot
+says so, and editing the issue later starts it. Editing an auto-approved request runs it again.
+
+Nobody reviewed the code of such a run, so it runs as untrusted code (`.github/workflows/bench-job.yml`): the
+measurement job gets a read-only token and no secrets, pulls source builds from the image cache but never pushes
+them, and restores the dataset and Maven caches but never saves them, so nothing it builds or writes reaches a
+later run. Its results are never public: they become an unlisted run. What remains possible is using the free
+runner's time for other purposes; the per-person limit and the job timeout bound it.
+
+**Maintainer approval.** Everything else (`colab-highmem`, which spends the maintainer's Colab units, and
+publishing) waits until a maintainer adds the label `benchmark: approved`, and `benchmark: publish` to publish to
+the results site. Maintainer-approved runs are trusted: they may push source builds to the image cache and save
+caches. Editing the issue afterwards removes the approval.
+
+Issues opened through the GitHub API by people without write access lose their labels; the MCP server therefore
+writes the marker `<!-- ldbench:benchmark -->` (or `<!-- ldbench:jmh -->`) into the body, and the bot adds the
+label.
 
 ## 3. Results come back to the issue
 
@@ -94,7 +111,8 @@ differences.
 
 ## Profiling a change (profile mode)
 
-Set **profile_mode** (workflow form, `profile_mode: true` in a request or run config) to see
+Set **profile_mode** (workflow form, **Profile mode** in the issue form, `profile_mode: true` in a
+request or run config, or `profile_mode: true` in the MCP tool `open_benchmark_issue`) to see
 where the time goes. After all timed runs, so the timings are unaffected, every configuration
 gets a fresh cluster with an extra `jmx` catalog and runs each query three more times: a warmup
 pass, a pass under async-profiler in CPU mode and a pass under async-profiler in allocation
@@ -110,8 +128,9 @@ and their CPU share, the 30 hottest Java frames (self time) per configuration an
 that changed most against the baseline; `results/<run>/profiles/<configuration>/` with
 `cpu.collapsed` / `alloc.collapsed` (stacks merged over nodes, values in CPU ns or bytes) and
 flame graphs (`cpu.html`, `alloc.html`, one per node); and a `profile` section in
-`result.json`. Download them from the workflow's `results` artifact. A profiling failure is
-listed in `profile.md` and never fails the run.
+`result.json`. Download them from the workflow's `results` artifact. For a published or unlisted
+run, the MCP tool `get_run_profiling` (`run_id` or `share_token`) returns the top operators, JMX
+deltas and flame graph links. A profiling failure is listed in `profile.md` and never fails the run.
 
 ## Benchmarking access control (OPA)
 
@@ -148,6 +167,12 @@ whole queries. **Actions → jmh** (or `ldbench jmh` locally) takes a baseline a
 builds run on the same runner, alternately, and the summary shows every benchmark and parameter combination with
 the change and its 95% interval. The baseline runs the change's benchmark classes (copied for the build), because
 pull requests often add the benchmark they report; choose `own` to run each build's own benchmark code. The first build of a commit takes a while; later runs reuse it.
+
+Anyone can request a JMH comparison with the [JMH issue form](https://github.com/LakeDive/bench/issues/new?template=jmh.yml)
+or the MCP tool `open_jmh_issue`. It always runs on the free GitHub runner, so it starts automatically (same
+per-person limit as benchmark requests), with a read-only token and no secrets; the bot posts the summary table to
+the issue (`get_my_benchmark_request` returns it) and the raw `result.json` / `jmh.json` are in the workflow's
+`jmh-results` artifact. JMH results are not published to the results site.
 
 ## Exploring results
 

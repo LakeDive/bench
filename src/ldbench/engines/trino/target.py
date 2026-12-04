@@ -389,6 +389,10 @@ def _push_cached(commit: str, tag: str) -> bool:
     ref = _cache_ref(commit)
     if not ref:
         return False
+    if os.environ.get("LDBENCH_IMAGE_CACHE_PUSH", "true").lower() in ("0", "false", "no"):
+        # untrusted runs (auto-approved requests) only pull: what they build never reaches the shared cache
+        log.info("not pushing %s: the image cache is read-only for this run", ref)
+        return False
     try:
         _registry_login(ref)
         t0 = time.monotonic()
