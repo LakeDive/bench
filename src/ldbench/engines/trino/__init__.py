@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -119,45 +121,109 @@ def _scan_metrics(qs: dict) -> dict[str, Any]:
     return out
 
 
+@dataclass
+class Access:
+    """How the harness reaches a cluster: the login (principal) and its password and TLS verification. Sessions
+    can run as another user than the principal (impersonation: Trino asks access control whether the principal
+    may act as that user)."""
+
+    user: str = USER
+    password: str | None = None
+    verify: bool | str = True
+
+    def auth(self, principal: str | None = None):
+        return trino.auth.BasicAuthentication(principal or self.user, self.password) if self.password else None
+
+    def http_auth(self) -> tuple[str, str] | None:
+        return (self.user, self.password) if self.password else None
+
+
+@dataclass
+class Identity:
+    """Who a query runs as and what the client says about itself: Trino selects resource groups and session
+    property defaults from these, and access control (OPA) decides per user."""
+
+    user: str | None = None
+    source: str | None = None
+    client_tags: tuple[str, ...] = ()
+    client_info: str | None = None
+    timezone: str | None = None
+    catalog: str | None = None
+    schema: str | None = None
+
+    def key(self) -> tuple:
+        return (self.user, self.source, self.client_tags, self.client_info, self.timezone, self.catalog, self.schema)
+
+
 class TrinoSession:
-    def __init__(self, base_url: str, schema: str, session_properties: dict[str, Any], user: str = USER,
-                 catalog: str = "iceberg", password: str | None = None, verify: bool | str = True):
+    def __init__(self, base_url: str, schema: str | None, session_properties: dict[str, Any], user: str = USER,
+                 catalog: str | None = "iceberg", password: str | None = None, verify: bool | str = True,
+                 principal: str | None = None, source: str | None = None, client_tags=None,
+                 client_info: str | None = None, timezone: str | None = None, query_info: bool = True):
+        """`principal`: who logs in (with `password`); default `user`. `query_info`: fetch /v1/query/{id} after
+        every statement for the engine statistics (one request per statement)."""
         u = urlparse(base_url)
         self.base_url = base_url.rstrip("/")
         self.user = user
+        self.principal = principal or user
         self.catalog = catalog
         self.password = password
         self.verify = verify
+        self.query_info = query_info
         self.last_info: dict = {}
-        auth = trino.auth.BasicAuthentication(user, password) if password else None
+        self._cursor = None
+        auth = trino.auth.BasicAuthentication(self.principal, password) if password else None
+        headers = {"X-Trino-Client-Info": client_info} if client_info else None
         self.conn = trino.dbapi.connect(
             host=u.hostname, port=u.port or (443 if u.scheme == "https" else 80), http_scheme=u.scheme,
             user=user, catalog=catalog, schema=schema, auth=auth, verify=verify,
             session_properties={k: str(v) for k, v in session_properties.items()},
-            request_timeout=3600,
+            request_timeout=3600, source=source or "ldbench", client_tags=list(client_tags or []) or None,
+            timezone=timezone, http_headers=headers,
         )
 
     def _query_info(self, query_id: str | None) -> dict:
-        if not query_id:
+        if not query_id or not self.query_info:
             return {}
         try:
-            auth = (self.user, self.password) if self.password else None
+            auth = (self.principal, self.password) if self.password else None
             r = requests.get(f"{self.base_url}/v1/query/{query_id}", headers={"X-Trino-User": self.user},
                              auth=auth, verify=self.verify, timeout=30)
             return r.json() if r.ok else {}
         except (requests.RequestException, ValueError):
             return {}
 
-    def execute(self, sql: str, fetch: bool = True) -> StatementResult:
+    def execute(self, sql: str, fetch: bool = True, keep_rows: bool = True) -> StatementResult:
+        """`keep_rows=False` reads the result in batches and only counts the rows (load and replay: results can be
+        large and are not compared)."""
         cur = self.conn.cursor()
+        self._cursor = cur
         t0 = time.perf_counter()
-        cur.execute(sql)
-        rows = cur.fetchall()
+        try:
+            cur.execute(sql)
+            if keep_rows:
+                rows = cur.fetchall()
+                count = len(rows)
+            else:
+                rows, count = None, 0
+                while batch := cur.fetchmany(1000):
+                    count += len(batch)
+        finally:
+            self._cursor = None
         wall_ms = (time.perf_counter() - t0) * 1000
         columns = [d[0] for d in cur.description] if cur.description else None
         info = self._query_info(cur.query_id)
-        self.last_info = info  # full query info of the last statement (used by the profile pass)
-        return StatementResult(rows if fetch else None, columns, cur.query_id, wall_ms, extract_stats(info))
+        self.last_info = info  # full query info of the last statement (profile pass, resource group)
+        return StatementResult(rows if fetch else None, columns, cur.query_id, wall_ms, extract_stats(info), count)
+
+    def cancel(self) -> None:
+        """Cancel the running statement (from another thread)."""
+        cur = self._cursor
+        if cur is not None:
+            try:
+                cur.cancel()
+            except Exception as e:  # noqa: BLE001 - it may just have finished
+                log.debug("cancel: %s", e)
 
     def explain(self, sql: str) -> str | None:
         cur = self.conn.cursor()
@@ -169,14 +235,18 @@ class TrinoSession:
         self.conn.close()
 
 
-def _cluster_info(base_url: str, user: str = USER) -> dict:
+def _cluster_info(base_url: str, user: str = USER, access: Access | None = None) -> dict:
     """Version and active nodes as reported by the running cluster."""
-    info = requests.get(f"{base_url}/v1/info", timeout=5).json()
-    conn = trino.dbapi.connect(**_conn_args(base_url, user))
+    access = access or Access(user)
+    info = requests.get(f"{base_url}/v1/info", timeout=5, verify=access.verify).json()
+    conn = trino.dbapi.connect(**_conn_args(base_url, access.user), auth=access.auth(), verify=access.verify,
+                               source="ldbench")
     cur = conn.cursor()
     cur.execute("SELECT node_id, coordinator, node_version FROM system.runtime.nodes WHERE state = 'active'")
     nodes = cur.fetchall()
+    conn.close()
     return {"starting": info.get("starting", True), "version": (info.get("nodeVersion") or {}).get("version"),
+            "environment": info.get("environment"),
             "nodes": len(nodes), "workers": sum(1 for n in nodes if not n[1]),
             "node_versions": sorted({n[2] for n in nodes})}
 
@@ -187,9 +257,28 @@ def _conn_args(base_url: str, user: str) -> dict:
             "http_scheme": u.scheme, "user": user}
 
 
+def external_access(cluster: dict) -> Access:
+    """Login for a cluster section with `user`, `password_env` (the variable holding the password, never the
+    password itself) and `insecure` / LDBENCH_CA_BUNDLE for TLS."""
+    env_name = cluster.get("password_env")
+    password = cluster.get("password") or ((os.environ.get(env_name) or None) if env_name else None)
+    verify: bool | str = True
+    if "verify" in cluster:
+        return Access(user=str(cluster.get("user") or USER), password=password, verify=cluster["verify"])
+    if cluster.get("insecure"):
+        verify = False
+    else:
+        for var in ("LDBENCH_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+            if (os.environ.get(var) or "").strip():
+                verify = os.environ[var].strip()
+                break
+    return Access(user=str(cluster.get("user") or USER), password=password, verify=verify)
+
+
 class RunningTrino:
     def __init__(self, target: ResolvedTarget, effective_config: dict[str, Any], workdir: Path,
-                 base_url: str, containers: list[str], teardown: str | None = None, env: dict | None = None):
+                 base_url: str, containers: list[str], teardown: str | None = None, env: dict | None = None,
+                 access: Access | None = None, catalog: str = "iceberg"):
         self.target = target
         self.effective_config = effective_config
         self.workdir = workdir
@@ -197,6 +286,8 @@ class RunningTrino:
         self.containers = containers
         self.teardown = teardown
         self.env = env or {}
+        self.access = access or Access()   # login of the harness (external clusters: from the cluster section)
+        self.catalog = catalog             # default catalog of sessions
         self.side_containers: list[str] = []   # e.g. the OPA server, removed with the cluster
         self.opa_metrics_url: str | None = None  # OPA's Prometheus endpoint on the host, set with access control
         self.processes: list[str] = []   # process runtime: names of procs.start() processes, stopped with the cluster
@@ -212,8 +303,23 @@ class RunningTrino:
             return None
         return opa_requests_in(text)
 
-    def session(self, schema: str, session_properties: dict[str, Any], user: str | None = None) -> TrinoSession:
-        return TrinoSession(self.base_url, schema, session_properties, user or USER)
+    def session(self, schema: str | None, session_properties: dict[str, Any], user: str | None = None,
+                identity: Identity | None = None, impersonate: bool = False, query_info: bool = True) -> TrinoSession:
+        """A session as `user` (default: the harness login). `identity` adds what a replayed query's client sent
+        (source, client tags, catalog, schema, time zone). `impersonate`: log in as the harness and run as
+        `identity.user` / `user` (needs the impersonation right in access control); otherwise the user logs in
+        itself, which only works on clusters without authentication."""
+        ident = identity or Identity()
+        run_as = ident.user or user or self.access.user
+        # an identity's catalog / schema replace the defaults; "" means none (a replayed query that had none)
+        catalog = self.catalog if ident.catalog is None else (ident.catalog or None)
+        schema = schema if ident.schema is None else (ident.schema or None)
+        return TrinoSession(self.base_url, schema, session_properties, run_as,
+                            catalog=catalog, password=self.access.password,
+                            verify=self.access.verify,
+                            principal=self.access.user if (impersonate or self.access.password) else run_as,
+                            source=ident.source, client_tags=ident.client_tags, client_info=ident.client_info,
+                            timezone=ident.timezone, query_info=query_info)
 
     def stop(self) -> None:
         for c in self.containers + self.side_containers:
@@ -354,6 +460,11 @@ class TrinoEngine:
                                         + "\n" + "".join(f"{x}\n" for x in extra))
         if access:
             shutil.copy(workdir / "access-control.properties", etc / "access-control.properties")
+        if (workdir / "resource-groups.json").exists():
+            shutil.copy(workdir / "resource-groups.json", etc / "resource-groups.json")
+            (etc / "resource-groups.properties").write_text(cfg.format_properties(
+                {"resource-groups.configuration-manager": "file",
+                 "resource-groups.config-file": str(etc / "resource-groups.json")}))
         java_home = img.path(img.env.get("JAVA_HOME", ""))
         env = {**img.env, "JAVA_HOME": str(java_home),
                "PATH": f"{java_home}/bin:/usr/local/bin:/usr/bin:/bin", "CATALOG_MANAGEMENT": "static"}
@@ -408,19 +519,37 @@ class TrinoEngine:
         workdir.mkdir(parents=True, exist_ok=True)
 
         if ctype == "external":
-            if overrides.get("config") or overrides.get("catalog") or overrides.get("jvm"):
-                raise ValueError("an external cluster cannot apply config/catalog/jvm overrides; use session properties")
-            base_url = cluster["url"].rstrip("/")
-            info = _cluster_info(base_url)
-            if target.version not in ("unknown", info["version"]):
+            if any(overrides.get(k) for k in ("config", "catalog", "jvm", "resource_groups")):
+                raise ValueError("an external cluster cannot apply config/catalog/jvm/resource_groups overrides; use "
+                                 "session properties")
+            if access_control:
+                raise ValueError("access control of an external cluster is configured on the cluster itself")
+            url = cluster.get("url") or os.environ.get(cluster.get("url_env") or "TRINO_HOST", "")
+            if not url:
+                raise ValueError("an external cluster needs `url` (or `url_env`)")
+            base_url = url.rstrip("/")
+            access = external_access(cluster)
+            info = _cluster_info(base_url, access=access)
+            if target.version not in ("unknown", "external", info["version"]):
                 raise RuntimeError(f"external cluster runs Trino {info['version']}, target is {target.version}")
-            return RunningTrino(target, {"cluster": {**cluster, **info}, "resources": "managed externally"},
-                                workdir, base_url, [])
+            shown = {k: v for k, v in cluster.items() if k not in ("password", "verify")}
+            return RunningTrino(target, {"cluster": {**shown, **info}, "resources": "managed externally"},
+                                workdir, base_url, [], access=access, catalog=str(cluster.get("catalog") or "iceberg"))
 
         config_props, catalog_props, applied, image_jvm = self._render(target, overrides, catalogs, workdir, workers,
                                                                         process=ctype == "process")
         access_props: dict[str, str] = {}
         (workdir / "access-control.properties").unlink(missing_ok=True)
+        groups = overrides.get("resource_groups")
+        for f in ("resource-groups.json", "resource-groups.properties"):
+            (workdir / f).unlink(missing_ok=True)
+        if groups:
+            if ctype not in ("docker", "process"):
+                raise ValueError("resource_groups overrides need a docker or process cluster")
+            (workdir / "resource-groups.json").write_text(json.dumps(groups, indent=2))
+            (workdir / "resource-groups.properties").write_text(cfg.format_properties(
+                {"resource-groups.configuration-manager": "file",
+                 "resource-groups.config-file": "/etc/trino/resource-groups.json"}))
         if access_control:
             if ctype not in ("docker", "process"):
                 raise ValueError(f"access control {access_control['name']} needs a docker or process cluster (the OPA "
@@ -466,6 +595,10 @@ class TrinoEngine:
                     cmd += ["-p", f"127.0.0.1:{HOST_PORT}:8080"]
                     if access_props:
                         cmd += ["-v", f"{workdir / 'access-control.properties'}:/etc/trino/access-control.properties:ro"]
+                    if groups:
+                        cmd += ["-v", f"{workdir / 'resource-groups.json'}:/etc/trino/resource-groups.json:ro",
+                                "-v", (f"{workdir / 'resource-groups.properties'}:"
+                                      "/etc/trino/resource-groups.properties:ro")]
                 run(cmd + [target.image], capture=True)
                 containers.append(n)
             log.info("starting Trino %s (%s): coordinator + %d worker(s)", target.version, target.image, workers)
@@ -518,6 +651,8 @@ class TrinoEngine:
                         "node_versions": info["node_versions"],
                         **({"url": base_url} if ctype not in ("docker", "process") else {})},
         }
+        if groups:
+            effective["resource-groups.json"] = groups
         if access_props:
             effective["access-control.properties"] = access_props
             effective["access_control"] = {"name": access_control["name"], "opa_image": OPA_IMAGE,

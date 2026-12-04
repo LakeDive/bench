@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% set page = 'run' %}
+{% block title %}{{ r.name }} · ldbench {{ (r.run_config or {}).kind }}{% endblock %}
+{% block content %}
+<div id="app">
+  <h2>Over time <span class="hint">seconds from the start of the level; one line per run (the same level of
+    two runs ran the same work)</span></h2>
+  <div class="controls">Level <select id="level"></select></div>
+  <div class="grid g2">
+    <div class="card"><b>Running queries</b><div class="chart" style="height:240px"><canvas id="c_running"></canvas></div></div>
+    <div class="card"><b>Queued queries</b><div class="chart" style="height:240px"><canvas id="c_queued"></canvas></div></div>
+    <div class="card"><b>CPU load (mean of nodes)</b><div class="chart" style="height:240px"><canvas id="c_cpu"></canvas></div></div>
+    <div class="card"><b>Heap used (max node)</b><div class="chart" style="height:240px"><canvas id="c_heap"></canvas></div></div>
+    <div class="card"><b>Completed queries per minute</b><div class="chart" style="height:240px"><canvas id="c_done"></canvas></div></div>
+    <div class="card"><b>p95 wall time (ms)</b><div class="chart" style="height:240px"><canvas id="c_p95"></canvas></div></div>
+  </div>
+  <h2>Resource groups <span class="hint">running and queued queries of one group over the level; one line per run</span></h2>
+  <div class="controls">Group <select id="group"></select></div>
+  <div class="grid g2">
+    <div class="card"><b>Running in the group</b><div class="chart" style="height:240px"><canvas id="g_running"></canvas></div></div>
+    <div class="card"><b>Queued in the group</b><div class="chart" style="height:240px"><canvas id="g_queued"></canvas></div></div>
+  </div>
+  <div class="row small" style="margin:8px 0">Downloads for agents and notebooks:
+    <a href="load.json">load.json</a> · <a href="events.csv">events.csv</a> · <a href="telemetry.csv">telemetry.csv</a> ·
+    <a href="resource_groups.csv">resource_groups.csv</a> · <a href="sql_groups.csv">sql_groups.csv</a> ·
+    <a href="result.json">result.json</a></div>
+  <div class="card md">{{ body | safe }}</div>
+</div>
+<script>
+const DATA = {{ data_json | safe }};
+const COLORS = ["#38bdf8", "#f59e0b", "#22c55e", "#ef4444", "#a855f7", "#14b8a6", "#eab308", "#ec4899"];
+const LEVELS = [...new Set(DATA.timelines.flatMap(tl => Object.keys(tl.levels)))];
+const SERIES = [["c_running", p => p.running], ["c_queued", p => p.queued], ["c_cpu", p => p.cpu],
+                ["c_heap", p => p.heap], ["c_done", p => p.done, "latency"], ["c_p95", p => p.p95, "latency"]];
+const charts = {};
+function line(id, datasets) {
+  if (charts[id]) charts[id].destroy();
+  charts[id] = new Chart(document.getElementById(id), {type: "line", data: {datasets}, options: {
+    animation: false, maintainAspectRatio: false, parsing: false,
+    scales: {x: {type: "linear", min: 0, title: {display: true, text: "s"}}, y: {beginAtZero: true}},
+    plugins: {legend: {position: "bottom", labels: {boxWidth: 10}}}}});
+}
+function drawGroup(level, group) {
+  if (typeof Chart === "undefined") return;
+  for (const [id, key] of [["g_running", "running"], ["g_queued", "queued"]]) {
+    line(id, DATA.timelines.filter(tl => tl.levels[level] && tl.levels[level].groups[group]).map((tl, i) => ({
+      label: tl.label, borderColor: COLORS[i % COLORS.length], backgroundColor: COLORS[i % COLORS.length],
+      pointRadius: 0, borderWidth: 1.5, stepped: true,
+      data: tl.levels[level].groups[group].map(p => ({x: p.t, y: p[key]}))})));
+  }
+}
+const gsel = document.getElementById("group");
+function groupsOf(level) {
+  return [...new Set(DATA.timelines.flatMap(tl => Object.keys((tl.levels[level] || {}).groups || {})))].sort();
+}
+function fillGroups(level) {
+  gsel.innerHTML = "";
+  for (const g of groupsOf(level)) gsel.add(new Option(g, g));
+  if (gsel.options.length) drawGroup(level, gsel.value);
+}
+function draw(level) {
+  fillGroups(level);
+  if (typeof Chart === "undefined") return;
+  for (const [id, pick, src] of SERIES) {
+    const datasets = DATA.timelines.filter(tl => tl.levels[level]).map((tl, i) => ({
+      label: tl.label, borderColor: COLORS[i % COLORS.length], backgroundColor: COLORS[i % COLORS.length],
+      pointRadius: 0, borderWidth: 1.5, tension: 0.2,
+      data: (src === "latency" ? tl.levels[level].latency : tl.levels[level].telemetry)
+        .filter(p => pick(p) != null).map(p => ({x: p.t, y: pick(p)}))
+    }));
+    if (charts[id]) charts[id].destroy();
+    charts[id] = new Chart(document.getElementById(id), {type: "line", data: {datasets}, options: {
+      animation: false, maintainAspectRatio: false, parsing: false,
+      scales: {x: {type: "linear", min: 0, title: {display: true, text: "s"}}, y: {beginAtZero: true}},
+      plugins: {legend: {position: "bottom", labels: {boxWidth: 10}}}}});
+  }
+}
+const sel = document.getElementById("level");
+for (const lv of LEVELS) sel.add(new Option(lv, lv));
+sel.onchange = () => draw(sel.value);
+gsel.onchange = () => drawGroup(sel.value, gsel.value);
+if (LEVELS.length) draw(LEVELS[0]);
+</script>
+{% endblock %}

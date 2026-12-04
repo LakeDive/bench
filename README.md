@@ -184,6 +184,41 @@ and the same benchmark code then measures both builds' main code. Results:
 `results/<run>/{summary.md,result.json,jmh.json}`. Anyone can request one with the
 [JMH issue form](https://github.com/LakeDive/bench/issues/new?template=jmh.yml) or the MCP tool `open_jmh_issue`.
 
+## Load tests, workload replay and telemetry
+
+A normal run sends one query at a time, so it cannot show queuing, resource-group limits, memory contention,
+GC pauses or spill under real traffic. Three additions cover that:
+
+- **Telemetry** (`telemetry: true` in any run config, always on for load and replay): a background sampler that
+  reads the `jmx` catalog and `system.runtime.queries` every 5 s (running, queued and blocked queries, drivers,
+  cluster memory, per-node CPU, heap and GC, spill, running splits, running and queued queries per resource
+  group, the harness's own CPU). It goes into `telemetry` of `result.json`. Every configuration also gets a
+  **cluster profile**: version, nodes, JVM flags, memory pools, catalogs, every session property default, the
+  resource group limits and the caches the cluster shows, plus what you provide (resource group file, catalog
+  properties, caching, notes, labels).
+- **Load** (`ldbench load`, or `load_preset` in requests): N concurrent users run benchmark queries, one level of
+  users after the other (`--users 1,4,16`), on a fresh cluster per target x variant. Each user has its own seeded
+  query order, optionally weighted (`--mix 'tag:point-lookup=80,tag:aggregation=20'`), so every configuration and
+  every run gets the same work. Per level: queries per second, p50/p90/p95/p99 with intervals, queued time,
+  failures, harness lag and cluster peaks. Hosted requests pick a reviewed preset (`profiles/load/`); cluster
+  profiles limit the users. `variants/resource-groups.yaml` compares no resource groups with a limit of 2.
+- **Replay** (`ldbench replay plan` / `replay run`, on-prem only): a window of at most one hour from your Trino
+  audit table, each query started at its original time as its original user (impersonation, so OPA and resource
+  groups see the same identity), with its source, client tags, catalog, schema and time zone. Only read queries
+  are replayed, checked in three layers (source query, SQL check, read-only account recommended). Speed and
+  multiplier levels (`--speed 1,1.5,2 --multiplier 1,2`) show the headroom. Filters: users, sources, query types,
+  states, error types, catalogs, client tags, resource groups, `trinoname`, environments, minimum wall time.
+
+**Resource groups** get their own view: per group and level the configured limits, peak and mean running and
+queued queries, the share of time at the concurrency limit and with a queue, and the group's queries (count,
+rejections, queued and wall percentiles, CPU), charted over time per run. Runs of the same work share a
+`workload_id`; `ldbench report --workload <id>` (or `--same-as <run>`) puts them side by side with timelines, the
+cost of each SQL group (literals removed) and the cluster profile fields that differ. `ldbench runs annotate <run>
+--label x --notes ...` edits labels and notes afterwards. Every load and replay run also has `load.json` and
+`events.csv` / `telemetry.csv` / `resource_groups.csv` / `sql_groups.csv` for your own analysis; the MCP tools
+`list_load_runs`, `get_load_run` and `compare_load_runs` give agents the same data. Details:
+[docs/how-to.md](docs/how-to.md#load-tests-and-workload-replay).
+
 ## Making runs faster without changing the results
 
 - **`quick` query subsets** (7 TPC-H, 10 TPC-DS, 10 ClickBench queries, one per main execution
@@ -241,7 +276,10 @@ ldbench compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m RE
                   [--variants FILE] [--access-control opa|opa-batched] [--workers N | --cluster FILE]
 ldbench sweep --every 10 [--from 405] [--to latest]
 ldbench jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
-ldbench report RESULT.json [OTHER.json ...] [--markdown summary.md]
+ldbench load TARGET... [-b tpcds] [--users 1,4,16] [--duration 3m] [--mix 'tag:x=80,tag:y=20'] [--variants FILE]
+ldbench replay plan|run --config replay.yaml [--speed 1,2] [--multiplier 1,2] [--include users=x] [--label L]
+ldbench runs annotate RUN [--label L] [--notes TEXT] | runs export RUN... [--workload ID --out DIR]
+ldbench report RESULT.json [OTHER.json ...] [--markdown summary.md] | report --workload ID [--label L]
 ldbench request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by the workflows
 ldbench profiles list|check
 ldbench publish RUN_DIR --results-repo PATH

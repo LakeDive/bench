@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import click
@@ -216,6 +217,10 @@ def check_sql(benchmark, target, engine, access_control) -> None:
 def _finish(result_path: Path) -> None:
     run_dir = result_path.parent
     report.write_report([result_path], run_dir / "report.html", run_dir / "summary.md")
+    from .report import loadreport
+
+    if loadreport.is_load(json.loads(result_path.read_text())):
+        loadreport.export([result_path], run_dir)   # load.json + CSV files for agents and notebooks
     summary = (run_dir / "summary.md").read_text()
     click.echo(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -230,6 +235,11 @@ def _finish(result_path: Path) -> None:
 def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> None:
     from . import runner
 
+    if cfg_dict.get("replay"):
+        from . import replay
+
+        _finish(replay.run_replay(cfg_dict, output))
+        return
     cfg = runconfig.from_dict(cfg_dict)
     # Preparation (pulling or building every target, building datasets) runs in parallel; it
     # finishes before the first measurement, so it cannot affect the results.
@@ -251,6 +261,11 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> None:
             jobs.append(pool.submit(dataset.build_many, cfg.benchmark, cfg.scale_factor, cfg.layouts, loaders))
         for j in jobs:
             j.result()
+    if cfg_dict.get("load"):
+        from . import load
+
+        _finish(load.run_load(cfg_dict, output))
+        return
     _finish(runner.run_benchmark(cfg, output))
 
 
@@ -360,6 +375,260 @@ def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rou
 
 for _opt in reversed(_compare_options):
     sweep_cmd = _opt(sweep_cmd)
+
+
+# ---------------------------------------------------------------- load and replay
+_annotation_options = [
+    click.option("--notes", default=None, help="What this run tests or changed (stored with the run)."),
+    click.option("--label", "labels", multiple=True, help="Label of the run (repeatable), e.g. rg-v2."),
+    click.option("--resource-groups-file", default=None, type=click.Path(exists=True),
+                 help="Resource group configuration of the cluster (file stored with the run)."),
+    click.option("--catalog-config", multiple=True, type=click.Path(exists=True),
+                 help="Catalog properties file(s) of the cluster (secret-looking keys are masked)."),
+    click.option("--config-properties", default=None, type=click.Path(exists=True),
+                 help="config.properties of the cluster (secret-looking keys are masked)."),
+    click.option("--caching", default=None, help="Caching of the cluster, e.g. 'alluxio fs cache 200GB/worker'."),
+    click.option("--resource-groups-db", default=None,
+                 help="catalog.schema of the database-backed resource group manager's tables (read and stored)."),
+    click.option("--telemetry-interval", default="5s", show_default=True, help="Cluster sampling interval."),
+]
+
+
+def annotation_options(f):
+    for opt in reversed(_annotation_options):
+        f = opt(f)
+    return f
+
+
+def _annotations(kw: dict, name: str | None = None) -> dict:
+    a = {"name": name, "notes": kw.pop("notes", None), "labels": list(kw.pop("labels", ()) or []),
+         "resource_groups": kw.pop("resource_groups_file", None),
+         "catalog_config": list(kw.pop("catalog_config", ()) or []) or None,
+         "config_properties": kw.pop("config_properties", None), "caching": kw.pop("caching", None),
+         "resource_groups_db": kw.pop("resource_groups_db", None)}
+    return {k: v for k, v in a.items() if v}
+
+
+@main.command("load")
+@click.argument("targets", nargs=-1, required=True)
+@click.option("--users", default="1,4,8", show_default=True, help="Concurrent users per level, e.g. 1,4,16,32.")
+@click.option("--duration", default="2m", show_default=True, help="Measured time per level.")
+@click.option("--ramp", default="10s", show_default=True, help="Users start spread over this time per level.")
+@click.option("--think-time", default="0s", show_default=True, help="Pause of a user between queries.")
+@click.option("--mix", default=None, help="Weighted query selectors, e.g. 'tag:point-lookup=80,tag:aggregation=20'.")
+@click.option("--seed", type=int, default=1, show_default=True, help="Seed of the users' query sequences.")
+@click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
+@click.option("--queries", "-q", default=None, help="Selection: all, a subset (quick), tag:x, ids.")
+@click.option("--match", "-m", default=None, help="Only queries whose canonical SQL matches this regex.")
+@click.option("--warmup", type=int, default=1, show_default=True, help="Sequential passes before the levels.")
+@click.option("--rounds", type=int, default=None, help="Repeat everything, alternating configurations.")
+@click.option("--timeout", default="10m", show_default=True, help="Per-query limit.")
+@click.option("--build-dataset", is_flag=True, help="Build the dataset first if it is missing.")
+@annotation_options
+def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, queries, match, warmup, rounds, timeout,
+             build_dataset, **kw) -> None:
+    """Concurrent users running benchmark queries, one level of users after the other, on a fresh cluster per
+    target x variant, e.g. `ldbench load 484 -b tpcds --users 1,4,16 --duration 5m`."""
+    ann = _annotations(kw, kw.get("name"))
+    interval = kw.pop("telemetry_interval")
+    d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"], kw["variants"],
+                      kw["name"] or f"load {' vs '.join(targets)}", "load", kw["workers"], kw["cluster_file"])
+    d["access_control"] = kw["access_control"]
+    d["timeout"] = timeout
+    d["telemetry"] = {"interval": interval}
+    d["annotations"] = ann
+    weights = {}
+    for part in (mix or "").split(","):
+        if part.strip():
+            sel, _, w = part.rpartition("=")
+            weights[sel.strip()] = float(w)
+    d["load"] = {"users": users, "duration": duration, "ramp": ramp, "think_time": think_time, "mix": weights,
+                 "seed": seed, "warmup": warmup}
+    _execute(_apply(d, queries, None, None, rounds, match), output, build_dataset)
+
+
+for _opt in reversed(_compare_options):
+    load_cmd = _opt(load_cmd)
+
+
+@main.group("replay")
+def replay_cmd() -> None:
+    """Replay a window (at most 1 hour) of real read queries from a Trino audit table (on-prem only)."""
+
+
+_replay_options = [
+    click.option("--config", "config_file", type=click.Path(exists=True, path_type=Path), default=None,
+                 help="YAML run config with a `replay:` section (CLI options are added on top)."),
+    click.option("--host", default=None, help="Trino coordinator URL to replay against, e.g. https://trino:8443."),
+    click.option("--user", default="ldbench", show_default=True, help="Service account (needs impersonation rights)."),
+    click.option("--password-env", default="TRINO_PASSWORD", show_default=True,
+                 help="Environment variable with the service account's password."),
+    click.option("--insecure", is_flag=True, default=False, help="Skip TLS certificate verification."),
+    click.option("--table", default=None, help="Audit table, catalog.schema.table."),
+    click.option("--source-host", default=None, help="Cluster that has the audit table (default: --host)."),
+    click.option("--format", "fmt", default=None, help="Column mapping preset (default lakedive-events)."),
+    click.option("--time-unit", default=None, type=click.Choice(["s", "ms"]), help="Unit of the statistics_* times."),
+    click.option("--from", "from_", default=None, help="Window start, e.g. 2026-11-29T10:00:00Z."),
+    click.option("--to", default=None, help="Window end (at most 1 hour after --from)."),
+    click.option("--include", "includes", multiple=True,
+                 help="Filter FIELD=VALUE (repeatable; ^regex or re:regex allowed): users, sources, catalogs, "
+                      "trinonames, environments, server_addresses, client_tags, resource_groups, states, error_types, "
+                      "error_names, query_types."),
+    click.option("--exclude", "excludes", multiple=True, help="Filter FIELD=VALUE to leave out (repeatable)."),
+    click.option("--min-wall-time", default=None, help="Only queries that originally took at least this long."),
+]
+
+
+def replay_options(f):
+    for opt in reversed(_replay_options):
+        f = opt(f)
+    return f
+
+
+def _replay_dict(kw: dict) -> dict:
+    d = yaml.safe_load(kw["config_file"].read_text()) if kw.get("config_file") else {}
+    rp = d.setdefault("replay", {})
+    src = rp.setdefault("source", {})
+    if isinstance(src, str):
+        src = rp["source"] = {"table": src}
+    if kw.get("host"):
+        d["cluster"] = {"type": "external", "url": kw["host"], "user": kw["user"], "password_env": kw["password_env"],
+                        "insecure": kw["insecure"], "catalog": "system"}
+    if kw.get("source_host"):
+        src["cluster"] = {"url": kw["source_host"], "user": kw["user"], "password_env": kw["password_env"],
+                          "insecure": kw["insecure"], "catalog": "system"}
+    elif kw.get("host") and "cluster" not in src:
+        src["cluster"] = {k: v for k, v in d["cluster"].items() if k != "type"}
+    for key, val in (("table", kw.get("table")), ("format", kw.get("fmt")), ("time_unit", kw.get("time_unit"))):
+        if val:
+            src[key] = val
+    if kw.get("from_"):
+        rp["from"] = kw["from_"]
+    if kw.get("to"):
+        rp["to"] = kw["to"]
+    filters = rp.setdefault("filters", {})
+    for mode, items in (("include", kw.get("includes") or ()), ("exclude", kw.get("excludes") or ())):
+        for item in items:
+            fld, sep, val = item.partition("=")
+            if not sep:
+                raise click.BadParameter(f"{item!r}: use FIELD=VALUE")
+            cur = filters.setdefault(fld.strip(), {})
+            if not isinstance(cur, dict):
+                cur = filters[fld.strip()] = {"include": cur}
+            cur.setdefault(mode, []).append(val.strip())
+    if kw.get("min_wall_time"):
+        filters["min_wall_time"] = kw["min_wall_time"]
+    if "cluster" not in d:
+        raise click.UsageError("give --host or a config with a cluster section")
+    return d
+
+
+@replay_cmd.command("plan")
+@replay_options
+@click.option("--json-out", type=click.Path(path_type=Path), default=None, help="Write the plan as JSON.")
+def replay_plan(json_out, **kw) -> None:
+    """Dry run: what a replay of the window would run (counts, filters, read-only check, original concurrency,
+    costly SQL groups). Runs nothing."""
+    from . import replay
+
+    p = replay.plan(_replay_dict(kw))
+    click.echo(replay.plan_markdown(p))
+    if json_out:
+        json_out.write_text(json.dumps(p, indent=2, default=str))
+
+
+@replay_cmd.command("run")
+@replay_options
+@click.option("--speed", default="1", show_default=True, help="Levels of speed, e.g. 1,1.5,2 (>= 1).")
+@click.option("--multiplier", default="1", show_default=True, help="Levels of copies of every query, e.g. 1,2.")
+@click.option("--identity", type=click.Choice(["impersonate", "single-user"]), default="impersonate",
+              show_default=True)
+@click.option("--strict-identity", is_flag=True, help="Fail when a user cannot be impersonated (default: skip).")
+@click.option("--drain-timeout", default="10m", show_default=True, help="Wait after the last arrival, then cancel.")
+@click.option("--timeout", default=None, help="Per-query limit (default 30m).")
+@click.option("--store-sql", type=click.Choice(["none", "hash", "text"]), default=None,
+              help="What SQL the result keeps (default hash: hashes and literal-free templates).")
+@click.option("--max-in-flight", type=int, default=None, help="Most queries the harness runs at once (512).")
+@click.option("--name", default=None)
+@click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
+@annotation_options
+def replay_run(speed, multiplier, identity, strict_identity, drain_timeout, timeout, store_sql, max_in_flight,
+               name, output, **kw) -> None:
+    """Replay the window at its original arrival times (open loop) and compare with the original executions."""
+    ann = _annotations(kw, name)
+    interval = kw.pop("telemetry_interval")
+    d = _replay_dict(kw)
+    rp = d["replay"]
+    rp.update({"speed": speed, "multiplier": multiplier, "identity": identity, "strict_identity": strict_identity,
+               "drain_timeout": drain_timeout})
+    if store_sql:
+        rp["store_sql"] = store_sql
+    if max_in_flight:
+        rp["max_in_flight"] = max_in_flight
+    if timeout:
+        d["timeout"] = timeout
+    if name:
+        d["name"] = name
+    d["telemetry"] = {"interval": interval}
+    d["annotations"] = {**(d.get("annotations") or {}), **ann}
+    _execute(d, output, False)
+
+
+@main.group("runs")
+def runs_cmd() -> None:
+    """Result files of earlier runs."""
+
+
+@runs_cmd.command("export")
+@click.argument("runs", nargs=-1, type=click.Path(exists=True, path_type=Path))
+@click.option("--out", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="Directory (default: the run directory of a single run).")
+@click.option("--workload", default=None, help="Every run of this load / replay workload.")
+@click.option("--results-dir", type=click.Path(file_okay=False, path_type=Path), default=Path("results"),
+              show_default=True)
+def runs_export(runs, out, workload, results_dir) -> None:
+    """Write load.json (everything the report shows, as JSON) and events / telemetry / resource_groups /
+    sql_groups CSV files of load and replay runs, for agents, notebooks and spreadsheets."""
+    from .report import loadreport
+
+    paths = [p if p.is_file() else p / "result.json" for p in runs]
+    if workload:
+        paths += loadreport.same_workload(results_dir, workload)
+    if not paths:
+        raise click.UsageError("give run directories or --workload")
+    if out is None:
+        if len(paths) > 1:
+            raise click.UsageError("several runs: give --out")
+        out = paths[0].parent
+    for f in loadreport.export(paths, out):
+        click.echo(f"wrote {f}")
+
+
+@runs_cmd.command("annotate")
+@click.argument("run", type=click.Path(exists=True, path_type=Path))
+@click.option("--notes", default=None, help="Replace the notes.")
+@click.option("--add-notes", default=None, help="Append to the notes.")
+@click.option("--label", "labels", multiple=True, help="Add a label (repeatable).")
+@click.option("--remove-label", "removed", multiple=True, help="Remove a label (repeatable).")
+@click.option("--name", default=None, help="Display name of the run in reports.")
+def runs_annotate(run, notes, add_notes, labels, removed, name) -> None:
+    """Edit the notes and labels of a run (a run directory or its result.json) and render its report again."""
+    from .util import read_json, write_json
+
+    path = run if run.is_file() else run / "result.json"
+    r = read_json(path)
+    a = r.setdefault("annotations", {})
+    if notes is not None:
+        a["notes"] = notes
+    if add_notes:
+        a["notes"] = (a.get("notes", "") + "\n" + add_notes).strip()
+    if name:
+        a["name"] = name
+    a["labels"] = [x for x in dict.fromkeys([*(a.get("labels") or []), *labels]) if x not in removed]
+    a["edited_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    write_json(path, r)
+    _finish(path)
+    click.echo(f"{path}: labels {a['labels']}, notes {a.get('notes', '')!r}")
 
 
 @main.command("discover")
@@ -636,13 +905,29 @@ def jmh_request_run(request_file: Path, output: Path) -> None:
 
 
 @main.command("report")
-@click.argument("results", nargs=-1, required=True, type=click.Path(exists=True, path_type=Path))
+@click.argument("results", nargs=-1, type=click.Path(exists=True, path_type=Path))
 @click.option("--html", "out_html", type=click.Path(path_type=Path), default=Path("report.html"), show_default=True)
 @click.option("--markdown", "out_md", type=click.Path(path_type=Path), default=None)
 @click.option("--baseline", default=None, help="Configuration id to compare against (default: first).")
-def report_cmd(results, out_html, out_md, baseline) -> None:
-    """Render one result file, or several merged for comparison."""
-    report.write_report(list(results), out_html, out_md, baseline)
+@click.option("--workload", default=None, help="Every load or replay run of this workload id, side by side.")
+@click.option("--same-as", type=click.Path(exists=True, path_type=Path), default=None,
+              help="Every run of the same workload as this run (directory or result.json).")
+@click.option("--results-dir", type=click.Path(file_okay=False, path_type=Path), default=Path("results"),
+              show_default=True, help="Where --workload / --same-as look for result files.")
+@click.option("--label", "labels", multiple=True, help="With --workload / --same-as: only runs with these labels.")
+def report_cmd(results, out_html, out_md, baseline, workload, same_as, results_dir, labels) -> None:
+    """Render one result file, or several merged for comparison; or every run of a load / replay workload."""
+    paths = list(results)
+    if workload or same_as:
+        from .report import loadreport
+
+        paths += [p for p in loadreport.same_workload(results_dir, workload, same_as, labels) if p not in paths]
+        click.echo(f"{len(paths)} runs of the workload")
+    if not paths:
+        raise click.UsageError("no result files (give files, --workload or --same-as)")
+    report.write_report(paths, out_html, out_md, baseline)
+    if out_md:
+        click.echo(out_md.read_text())
     click.echo(f"wrote {out_html}" + (f" and {out_md}" if out_md else ""))
 
 
@@ -683,6 +968,9 @@ def publish(run_dir: Path, results_repo: Path, unlisted: bool, token_out: Path |
             shutil.copy(res_src, dest / "result.json")
     if (run_dir / "summary.md").exists():
         shutil.copy(run_dir / "summary.md", dest / "summary.md")
+    for f in ("load.json", "events.csv", "telemetry.csv", "resource_groups.csv", "sql_groups.csv"):
+        if (run_dir / f).exists():   # load and replay runs: downloads for agents (MCP get_load_run)
+            shutil.copy(run_dir / f, dest / f)
     if (run_dir / "profiles").is_dir():
         shutil.copytree(run_dir / "profiles", dest / "profiles", dirs_exist_ok=True)
     if token_out and share_token:
@@ -792,7 +1080,7 @@ def request_from_inputs(out: Path) -> None:
         match=e.get("REQ_MATCH") or None,
         variants=None if e.get("REQ_VARIANTS", "none") in ("", "none") else e["REQ_VARIANTS"],
         publish=e.get("REQ_PUBLISH", "false") == "true", profile_mode=e.get("REQ_PROFILE_MODE") == "true",
-        access_control=e.get("REQ_ACCESS_CONTROL") or None,
+        access_control=e.get("REQ_ACCESS_CONTROL") or None, load_preset=e.get("REQ_LOAD_PRESET") or None,
         title=(e.get("REQ_TITLE") or e.get("REQ_DESCRIPTION") or "")[:150] or None,
         description=(e.get("REQ_DESCRIPTION") or "")[:2000] or None,
         kind=e.get("REQ_KIND", "request"), requested_by=e.get("GITHUB_ACTOR"),
@@ -972,6 +1260,7 @@ def profiles_list() -> None:
     click.echo("presets: " + ", ".join(profiles.presets()))
     click.echo("variants: " + ", ".join(profiles.variants()))
     click.echo("access control: none, " + ", ".join(profiles.access_controls()))
+    click.echo("load tests: " + ", ".join(profiles.load_presets()))
 
 
 @profiles_cmd.command("check")
@@ -985,6 +1274,7 @@ def profiles_check(repo_root: Path) -> None:
         "preset": list(profiles.presets()),
         "variants": ["none", *profiles.variants()],
         "access_control": ["none", *profiles.access_controls()],
+        "load_preset": ["no", *profiles.load_presets()],
     }
     wf = yaml.safe_load((repo_root / ".github/workflows/benchmark.yml").read_text())
     inputs = wf.get("on", wf.get(True))["workflow_dispatch"]["inputs"]

@@ -181,6 +181,7 @@ def config_diff(configs: list[dict]) -> list[dict]:
     flat = {c["id"]: _flatten({"catalog": c.get("effective_config", {}).get("catalogs", {}),
                                "config.properties": c.get("effective_config", {}).get("config.properties", {}),
                                "session": c.get("session", {}),
+                               "resource groups": (c.get("overrides") or {}).get("resource_groups") or {},
                                "jvm.config": _jvm_options(c.get("effective_config", {}).get("jvm.config", []))})
             for c in configs}
     keys = sorted({k for f in flat.values() for k in f})
@@ -465,6 +466,11 @@ def payload(result: dict, a: dict) -> dict:
 
 def write_report(result_paths: list[Path], out_html: Path | None = None, out_md: Path | None = None,
                  baseline: str | None = None) -> dict:
+    from . import loadreport
+
+    if any(loadreport.is_load(read_json(Path(p))) for p in result_paths):
+        loadreport.write(result_paths, out_html, out_md)
+        return {}
     result = load_results(result_paths)
     a = analyze(result, baseline)
     if out_html:

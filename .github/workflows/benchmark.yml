@@ -59,7 +59,7 @@ on:
       variants:
         description: Settings variants (see src/ldbench/profiles/variants)
         type: choice
-        options: [none, access-control, dynamic-filtering, large-dynamic-filters]
+        options: [none, access-control, dynamic-filtering, large-dynamic-filters, resource-groups]
         default: none
       access_control:
         description: "Access control (src/ldbench/profiles/access): Trino with OPA, one request per check or batched"
@@ -74,6 +74,11 @@ on:
         description: "After the measurements, profile one more pass per configuration (operators, GC, S3, async-profiler)"
         type: boolean
         default: false
+      load_preset:
+        description: "Load test (src/ldbench/profiles/load): concurrent users instead of one query at a time"
+        type: choice
+        options: ["no", quick, standard, capacity]
+        default: "no"
       loaders:
         description: "Who writes the datasets, comma separated: default (pinned release), baseline, change, target2. Each writes its own copy of every layout"
         default: ""
@@ -139,6 +144,7 @@ jobs:
           REQ_ACCESS_CONTROL: ${{ inputs.access_control }}
           REQ_PUBLISH: ${{ inputs.publish }}
           REQ_PROFILE_MODE: ${{ inputs.profile_mode }}
+          REQ_LOAD_PRESET: ${{ inputs.load_preset }}
           REQ_LOADERS: ${{ inputs.loaders }}
           REQ_LABELS: ${{ inputs.labels }}
           # read-only GitHub API calls: commits of each target on top of the baseline (feature manifest)

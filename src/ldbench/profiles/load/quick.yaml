@@ -1,0 +1,8 @@
+# Concurrent-user load tests that requests can pick by name (`load_preset`); a cluster profile's `load` section
+# limits the users (max_users) and benchmarks. About 3 minutes per configuration after the warmup pass.
+name: quick
+title: "smoke load: 1 and 4 users, 1 minute per level"
+users: [1, 4]
+duration: 1m
+ramp: 10s
+think_time: 0s

@@ -1,0 +1,7 @@
+# About 25 minutes per configuration after the warmup pass: up to 16 users (profiles with max_users >= 16).
+name: capacity
+title: "1, 4, 8, 12 and 16 users, 5 minutes per level"
+users: [1, 4, 8, 12, 16]
+duration: 5m
+ramp: 30s
+think_time: 0s

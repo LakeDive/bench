@@ -1,0 +1,446 @@
+"""Concurrent load: one executor for synthetic benchmark load and for replay.
+
+`Driver` runs jobs on one configuration (runner.Configuration) and records one event per execution:
+
+* closed loop (`run_closed`, load mode): N virtual users, each runs its own seeded sequence of benchmark queries
+  and starts the next one when the previous one ends (plus `think_time`), for a fixed duration per level;
+* open loop (`run_open`, replay): every job starts at its time, whatever is still running, so queuing and
+  resource-group limits show as they did in production. Start lag (actual start - scheduled start) is recorded:
+  a growing lag means the harness, not the cluster, was the limit (`max_in_flight`).
+
+Sessions are never shared between threads: each virtual user, and each replay identity per worker thread, gets
+its own. Results are read in batches and only counted.
+
+Load mode (`run_load`): per configuration a fresh cluster (as for benchmark runs), a warmup pass of every
+selected query, then the user levels in increasing order. Every configuration gets the same seeded query
+sequences, so runs and configurations are comparable. Telemetry and the cluster profile are always recorded.
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from . import benchmarks, runconfig, sqlgroups, stats, tags, telemetry
+from .util import log, sha256_text, stable_hash
+
+READ_ONLY_STATEMENT = re.compile(r"^\s*(with|select|\(|values|table|show|describe|explain)\b", re.IGNORECASE)
+TIMEOUT_ERRORS = {"EXCEEDED_TIME_LIMIT", "EXCEEDED_CPU_LIMIT", "EXCEEDED_SCAN_LIMIT"}
+CANCEL_ERRORS = {"USER_CANCELED", "ADMINISTRATIVELY_KILLED"}
+REJECT_ERRORS = {"QUERY_QUEUE_FULL", "QUERY_REJECTED", "EXCEEDED_GLOBAL_MEMORY_LIMIT", "CLUSTER_OUT_OF_MEMORY"}
+MAX_EVENTS = 500_000
+
+
+@dataclass
+class Job:
+    key: str                         # benchmark query id, or the replayed query id
+    statements: tuple[str, ...]
+    group: str                       # SQL group (sqlgroups.group_id) or the benchmark query id
+    at: float = 0.0                  # open loop: seconds after the level start (before speed is applied)
+    user: str | None = None
+    identity: Any = None             # engines.trino.Identity of a replayed query
+    meta: dict = field(default_factory=dict)   # copied into the event (original statistics of a replayed query)
+
+
+def _short_error(e: Exception) -> tuple[str, str | None, str | None]:
+    name = getattr(e, "error_name", None)
+    etype = getattr(e, "error_type", None)
+    msg = getattr(e, "message", None) or str(e)
+    return str(msg)[:300], name, etype
+
+
+def classify_error(name: str | None) -> str:
+    if name in TIMEOUT_ERRORS:
+        return "timeout"
+    if name in CANCEL_ERRORS:
+        return "cancelled"
+    if name in REJECT_ERRORS:
+        return "rejected"
+    return "error"
+
+
+class Driver:
+    def __init__(self, conf, impersonate: bool = False, max_in_flight: int = 256, query_info: bool = True,
+                 extra_tags: tuple[str, ...] = ()):
+        self.conf = conf
+        self.impersonate = impersonate
+        self.max_in_flight = max_in_flight
+        self.query_info = query_info
+        self.extra_tags = extra_tags
+        self.events: list[dict] = []
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        self._active: set = set()
+        self._in_flight = 0
+        if conf.sampler is not None:
+            conf.sampler.in_flight = self.in_flight
+
+    def in_flight(self) -> int:
+        return self._in_flight
+
+    # ------------------------------------------------------------ sessions and one execution
+    def _session(self, job: Job):
+        cache = getattr(self._local, "sessions", None)
+        if cache is None:
+            cache = self._local.sessions = {}
+        ident = job.identity
+        if ident is not None and self.extra_tags:
+            from dataclasses import replace
+
+            ident = replace(ident, client_tags=tuple(dict.fromkeys((*ident.client_tags, *self.extra_tags))))
+        key = (job.user, ident.key() if ident is not None else None)
+        if key not in cache:
+            cache[key] = self.conf.new_session(job.user, identity=ident, impersonate=self.impersonate,
+                                               query_info=self.query_info)
+        return cache[key]
+
+    def execute(self, job: Job, level: str, scheduled: float | None = None) -> dict:
+        start = time.time()
+        ev: dict[str, Any] = {"level": level, "key": job.key, "group": job.group, "user": job.user,
+                              "sched": round(scheduled, 3) if scheduled is not None else None,
+                              "start": round(start, 3)}
+        if scheduled is not None:
+            ev["lag_ms"] = round((start - scheduled) * 1000, 1)
+        ev.update(job.meta)
+        with self._lock:
+            self._in_flight += 1
+        session = None
+        try:
+            session = self._session(job)
+            with self._lock:
+                self._active.add(session)
+            wall, rows, qids, st, groups = 0.0, 0, [], {}, None
+            for stmt in job.statements:
+                r = session.execute(stmt, keep_rows=False)
+                wall += r.wall_ms
+                rows += r.row_count or 0
+                if r.query_id:
+                    qids.append(r.query_id)
+                for k, v in (r.engine_stats or {}).items():
+                    if isinstance(v, (int, float)):
+                        st[k] = st.get(k, 0) + v
+                rg = (getattr(session, "last_info", {}) or {}).get("resourceGroupId")
+                groups = ".".join(rg) if isinstance(rg, list) else groups
+            ev.update({"status": "ok", "wall_ms": round(wall, 1), "rows": rows, "query_ids": qids,
+                       "queued_ms": st.get("queued_ms"), "cpu_ms": st.get("total_cpu_ms"),
+                       "peak_mem": st.get("peak_user_memory_reservation_bytes"),
+                       "input_bytes": st.get("physical_input_bytes"), "spilled": st.get("spilled_bytes"),
+                       "planning_ms": st.get("planning_ms")})
+            if groups:
+                ev["resource_group"] = groups
+        except Exception as e:  # noqa: BLE001 - a failing query is an event, not a harness failure
+            msg, name, etype = _short_error(e)
+            ev.update({"status": classify_error(name), "error": msg, "error_name": name, "error_type": etype,
+                       "wall_ms": round((time.time() - start) * 1000, 1)})
+            qid = getattr(e, "query_id", None)
+            if qid:
+                ev["query_ids"] = [qid]
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+                if session is not None:
+                    self._active.discard(session)
+        ev["end"] = round(time.time(), 3)
+        ev = {k: v for k, v in ev.items() if v is not None}
+        with self._lock:
+            if len(self.events) < MAX_EVENTS:
+                self.events.append(ev)
+        return ev
+
+    def cancel_all(self) -> int:
+        with self._lock:
+            active = list(self._active)
+        for s in active:
+            s.cancel()
+        return len(active)
+
+    # ------------------------------------------------------------ open loop (replay)
+    def run_open(self, jobs: list[Job], level: str, speed: float = 1.0, drain_timeout: float = 600.0,
+                 start_at: float | None = None) -> dict:
+        """Start every job at start + job.at / speed. Returns the level record (start, end, scheduled)."""
+        jobs = sorted(jobs, key=lambda j: j.at)
+        t0 = start_at or (time.time() + 2.0)
+        pool = ThreadPoolExecutor(max_workers=self.max_in_flight, thread_name_prefix="ldbench-replay")
+        futures = []
+        try:
+            for j in jobs:
+                due = t0 + j.at / speed
+                wait = due - time.time()
+                if wait > 0:
+                    time.sleep(wait)
+                futures.append(pool.submit(self.execute, j, level, due))
+            last = time.time()
+            deadline = last + drain_timeout
+            for f in futures:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                try:
+                    f.result(timeout=remaining)
+                except Exception as e:  # noqa: BLE001 - unfinished queries are cancelled below
+                    log.debug("drain: %s", e)
+            unfinished = sum(1 for f in futures if not f.done())
+            if unfinished:
+                log.warning("level %s: %d queries still running after the drain timeout: cancelling", level, unfinished)
+                self.cancel_all()
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+        return {"name": level, "start": round(t0, 3), "end": round(time.time(), 3), "jobs": len(jobs),
+                "speed": speed, "drain_timeout_s": drain_timeout}
+
+    # ------------------------------------------------------------ closed loop (load)
+    def run_closed(self, streams: list[list[Job]], level: str, duration: float, ramp: float = 0.0,
+                   think_time: float = 0.0, drain_timeout: float = 600.0) -> dict:
+        """One thread per stream (virtual user); each starts its next job until `duration` has passed."""
+        t0 = time.time()
+        end = t0 + ramp + duration
+        n = len(streams)
+
+        def user(i: int, stream: list[Job]) -> None:
+            time.sleep(ramp * i / n if n else 0)
+            k = 0
+            while time.time() < end and stream:
+                self.execute(stream[k % len(stream)], level, None)
+                k += 1
+                if think_time:
+                    time.sleep(think_time)
+
+        threads = [threading.Thread(target=user, args=(i, s), name=f"ldbench-user-{i}", daemon=True)
+                   for i, s in enumerate(streams)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=max(0.0, end + drain_timeout - time.time()))
+        if any(t.is_alive() for t in threads):
+            log.warning("level %s: queries still running after the drain timeout: cancelling", level)
+            self.cancel_all()
+            for t in threads:
+                t.join(timeout=60)
+        return {"name": level, "users": n, "start": round(t0, 3), "measure_start": round(t0 + ramp, 3),
+                "end": round(time.time(), 3), "duration_s": duration, "ramp_s": ramp, "think_time_s": think_time}
+
+
+# ---------------------------------------------------------------- summaries
+def summarize_level(events: list[dict], level: dict, samples: list[dict] | None = None) -> dict:
+    """What one level did: throughput, latency percentiles, failures, harness lag, cluster peaks."""
+    ev = [e for e in events if e.get("level") == level["name"]]
+    measured_from = level.get("measure_start", level["start"])
+    measured = [e for e in ev if e["start"] >= measured_from]
+    ok = [e for e in measured if e.get("status") == "ok"]
+    # closed loop: the level's duration; open loop (replay): from the first start to the last end
+    if "users" in level:
+        span = max(1e-9, level.get("duration_s") or (level["end"] - measured_from))
+    else:
+        span = max(1e-9, max((e["end"] for e in measured), default=0) - min((e["start"] for e in measured), default=0))
+    by_status: dict[str, int] = {}
+    for e in measured:
+        by_status[e.get("status", "?")] = by_status.get(e.get("status", "?"), 0) + 1
+    out = {
+        "level": level["name"], "executions": len(measured), "ok": len(ok), "status": by_status,
+        "success_rate": round(len(ok) / len(measured), 4) if measured else None,
+        "qps": round(len(ok) / span, 4), "wall_ms": stats.latency([e["wall_ms"] for e in ok]),
+        "queued_ms": stats.latency([e["queued_ms"] for e in ok if isinstance(e.get("queued_ms"), (int, float))]),
+        "cpu_ms_total": round(sum(e.get("cpu_ms") or 0 for e in ok), 1),
+        "lag_ms": stats.latency([e["lag_ms"] for e in measured if isinstance(e.get("lag_ms"), (int, float))]),
+    }
+    for k in ("users", "speed", "multiplier"):
+        if k in level:
+            out[k] = level[k]
+    if samples:
+        out["cluster"] = telemetry.window(samples, measured_from, level["end"])
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def workload_id(kind: str, spec: dict) -> str:
+    """Runs with the same workload id ran the same work and can be compared side by side."""
+    return f"{kind}-{stable_hash(spec, 12)}"
+
+
+# ---------------------------------------------------------------- load mode
+@dataclass
+class LoadSpec:
+    users: list[int]
+    duration: float
+    ramp: float
+    think_time: float
+    mix: dict[str, float]
+    seed: int
+    warmup: int
+    drain_timeout: float
+    max_in_flight: int
+
+    @classmethod
+    def from_dict(cls, d: dict) -> LoadSpec:
+        users = d.get("users", [1, 4])
+        users = [int(x) for x in (users if isinstance(users, list) else str(users).split(","))]
+        if not users or any(u < 1 for u in users) or max(users) > 1000:
+            raise ValueError("load.users must be between 1 and 1000")
+        return cls(users=sorted(set(users)), duration=telemetry.seconds(d.get("duration", "2m")),
+                   ramp=telemetry.seconds(d.get("ramp", "10s")), think_time=telemetry.seconds(d.get("think_time", 0)),
+                   mix={str(k): float(v) for k, v in (d.get("mix") or {}).items()}, seed=int(d.get("seed", 1)),
+                   warmup=int(d.get("warmup", 1)), drain_timeout=telemetry.seconds(d.get("drain_timeout", "10m")),
+                   max_in_flight=int(d.get("max_in_flight", 256)))
+
+
+def _load_jobs(bench: benchmarks.Benchmark, sf: str, qids: list[str], engine: str, access: str | None) -> list[Job]:
+    """Benchmark queries as jobs; multi-statement queries with DDL (e.g. TPC-H Q15's CREATE VIEW) are left out:
+    concurrent users would create the same view."""
+    out = []
+    for qid in qids:
+        q = bench.query(qid, sf, engine)
+        if q.requires and q.requires != runconfig.access_family(access):
+            continue
+        if not all(READ_ONLY_STATEMENT.match(s) for s in q.statements):
+            continue
+        out.append(Job(key=qid, statements=q.statements, group=qid, user=q.user))
+    return out
+
+
+def user_streams(jobs: list[Job], users: int, seed: int, mix: dict[str, float], bench_name: str,
+                 length: int = 500) -> list[list[Job]]:
+    """Per virtual user a seeded sequence of jobs: without a mix a shuffled permutation of every query
+    (repeated), with a mix weighted picks per selector (`tag:point-lookup: 80`, a subset or a query id)."""
+    by_id = {j.key: j for j in jobs}
+    pools: list[tuple[float, list[Job]]] = []
+    for sel, weight in mix.items():
+        if sel.startswith("tag:"):
+            ids = tags.tagged(bench_name, sel[4:])
+        else:
+            ids = [x.strip() for x in sel.split(",")]
+        pool = [by_id[i] for i in ids if i in by_id]
+        if pool and weight > 0:
+            pools.append((weight, pool))
+    streams = []
+    for u in range(users):
+        rng = random.Random(f"{seed}/{u}")
+        if pools:
+            weights = [w for w, _ in pools]
+            streams.append([rng.choice(rng.choices([p for _, p in pools], weights)[0]) for _ in range(length)])
+        else:
+            seq: list[Job] = []
+            while len(seq) < length and jobs:
+                perm = list(jobs)
+                rng.shuffle(perm)
+                seq += perm
+            streams.append(seq[:length])
+    return streams
+
+
+def _external_datasets(cfg, bench) -> tuple[dict, dict]:
+    """Targets and dataset "manifests" of a load on an already running cluster (`cluster.type: external`): the
+    benchmark tables live in `cluster.catalog`.`cluster.schema` there (loaded like `ldbench external` does)."""
+    from . import external
+    from .engines import get as get_engine
+    from .engines.trino import external_access
+
+    cl = cfg.cluster
+    acc = external_access(cl)
+    host = cl.get("url") or ""
+    catalog = cl.get("catalog") or "iceberg"
+    disc = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify)
+    manifests = {}
+    for lay in cfg.layouts:
+        schema = cl.get("schema") or f"lakedive_{bench.name}_sf{cfg.scale_factor}_{lay}".replace("-", "_").replace(".", "_")
+        external.ensure_external_dataset(host, catalog, schema, bench, cfg.scale_factor, lay, disc, acc.user,
+                                         password=acc.password, verify=acc.verify, no_load=bool(cl.get("no_load")),
+                                         staging_uri=cl.get("staging_uri"), staging_catalog=cl.get("staging_catalog"))
+        manifests[lay] = {"schema": schema, "catalog": catalog, "external": True}
+    return {t.name: get_engine(t.engine).resolve("external") for t in cfg.targets}, manifests
+
+
+def run_load(cfg_dict: dict, output: Path) -> Path:
+    from . import runner
+    from .util import write_json
+
+    cfg = runconfig.from_dict(cfg_dict)
+    spec = LoadSpec.from_dict(cfg.raw.get("load") or {})
+    if (cfg.cluster or {}).get("type") == "external":
+        bench = benchmarks.load(cfg.benchmark)
+        resolved, manifests = _external_datasets(cfg, bench)
+    else:
+        bench, resolved, manifests = runner.prepare(cfg)
+    started = time.time()
+    run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started)) + "-" + stable_hash(cfg.raw, 6)
+    tele = runner._telemetry_setting(cfg.raw.get("telemetry", True)) or {"interval": "5s"}
+    wid = workload_id("load", {"benchmark": bench.name, "sf": cfg.scale_factor, "layouts": cfg.layouts,
+                               "queries": cfg.queries, "mix": spec.mix, "users": spec.users,
+                               "duration": spec.duration, "ramp": spec.ramp, "think": spec.think_time,
+                               "seed": spec.seed})
+    configurations: dict[str, dict] = {}
+    per_config: dict[str, dict] = {}
+    multi_layout = len(cfg.layouts) > 1
+    for rnd in range(cfg.rounds):
+        for (t, v), lay in ((tv, lay) for tv in cfg.configurations() for lay in cfg.layouts):
+            config_id = f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "")
+            mode = cfg.access_of(v)
+            jobs = _load_jobs(bench, cfg.scale_factor, cfg.queries, t.engine, mode)
+            if not jobs:
+                log.error("%s: no query can run under load (multi-statement DDL queries are left out)", config_id)
+                continue
+            log.info("load round %d/%d: %s, users %s, %s per level", rnd + 1, cfg.rounds, config_id, spec.users,
+                     f"{spec.duration:.0f}s")
+            try:
+                with runner.open_configuration(config_id, t, v, resolved[t.name], bench, t.cluster or cfg.cluster,
+                                               cfg.resources, cfg.timeout, manifests[lay]["schema"], mode, layout=lay,
+                                               telemetry=tele,
+                                               cluster_profile={"annotations": cfg.raw.get("annotations")}) as conf:
+                    configurations[config_id] = conf.record
+                    out = per_config.setdefault(config_id, {"levels": [], "events": [], "warmup_errors": {}})
+                    driver = Driver(conf, max_in_flight=spec.max_in_flight)
+                    for _ in range(spec.warmup):   # JIT, caches, metadata: not recorded
+                        for j in jobs:
+                            ev = driver.execute(j, "warmup")
+                            if ev.get("status") != "ok":
+                                out["warmup_errors"][j.key] = ev.get("error")
+                    driver.events = [e for e in driver.events if e["level"] != "warmup"]
+                    for users in spec.users:
+                        name = f"r{rnd}-u{users}" if cfg.rounds > 1 else f"u{users}"
+                        streams = user_streams(jobs, users, spec.seed, spec.mix, bench.name)
+                        log.info("  level %s: %d users", name, users)
+                        level = driver.run_closed(streams, name, spec.duration, spec.ramp, spec.think_time,
+                                                  spec.drain_timeout)
+                        level["round"] = rnd
+                        out["levels"].append(level)
+                    out["events"] += driver.events
+            except Exception:  # noqa: BLE001
+                log.error("load of %s failed:\n%s", config_id, traceback.format_exc())
+                configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
+                                                      "layout": lay, "start_error": traceback.format_exc()[-2000:]})
+                continue
+            out["telemetry"] = out.get("telemetry", []) + conf.telemetry
+            out["telemetry_info"] = conf.telemetry_info
+    for out in per_config.values():
+        out["summary"] = [summarize_level(out["events"], lv, out.get("telemetry")) for lv in out["levels"]]
+        out["groups"] = sqlgroups.aggregate(out["events"], key="group")
+    results = {
+        "schema_version": runner.RESULTS_SCHEMA_VERSION,
+        "run_id": run_id,
+        "name": cfg.name,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
+        "duration_seconds": round(time.time() - started, 1),
+        "harness": runner._harness_info(),
+        "machine": runner.describe_machine(cfg, next(iter(configurations.values()), None)),
+        "benchmark": {"name": bench.name, "title": bench.title, "scale_factor": cfg.scale_factor,
+                      "layout": ", ".join(cfg.layouts), "layouts": cfg.layouts},
+        "settings": {"warmup": spec.warmup, "repetitions": 0, "rounds": cfg.rounds, "timeout": cfg.timeout,
+                     "resources": cfg.resources, "cluster": cfg.cluster, "queries": cfg.queries},
+        "run_config": {**cfg.raw, "kind": "load"},
+        "workload_id": wid,
+        "load": {**spec.__dict__, "queries": [j for j in cfg.queries]},
+        "annotations": cfg.raw.get("annotations") or {},
+        "configurations": list(configurations.values()),
+        "load_results": per_config,
+        "queries": [],
+        "sql_sha256": {qid: sha256_text(bench.query(qid, cfg.scale_factor).sql)[:16] for qid in cfg.queries},
+    }
+    out_path = output / run_id / "result.json"
+    write_json(out_path, results)
+    log.info("results written to %s", out_path)
+    return out_path

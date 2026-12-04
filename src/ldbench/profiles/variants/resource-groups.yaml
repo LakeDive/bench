@@ -1,0 +1,25 @@
+title: "resource groups: none vs. at most 2 running queries (the rest queue)"
+description: >
+  The same load with Trino's default (no resource groups) and with one file-based resource group that runs at most
+  2 queries at a time and queues up to 100. Use with a load test: shows queuing in queued time, throughput and the
+  per-group telemetry.
+variants:
+  - name: default
+  - name: rg-limit-2
+    description: one resource group, hardConcurrencyLimit 2, maxQueued 100
+    resource_groups:
+      rootGroups:
+        # the harness's own sampling queries get a group of their own, so they never take a slot of `global`
+        - name: ldbench
+          softMemoryLimit: 5%
+          hardConcurrencyLimit: 4
+          maxQueued: 100
+        - name: global
+          softMemoryLimit: 80%
+          hardConcurrencyLimit: 2
+          maxQueued: 100
+          jmxExport: true      # limits and counters in the jmx catalog (telemetry, cluster profile)
+      selectors:
+        - source: "ldbench-telemetry"
+          group: ldbench
+        - group: global

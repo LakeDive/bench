@@ -54,6 +54,8 @@ class Request:
     access_control: str | None = None
     publish: bool = False
     profile_mode: bool = False
+    # a load test preset (profiles/load/): concurrent users instead of one query at a time; None: no load test
+    load_preset: str | None = None
     # which engines write the datasets: "default" (the pinned loader) and/or target roles
     # ("baseline", "change", "target2", ...); each one writes its own copy of every layout
     loaders: list[str] = field(default_factory=list)
@@ -113,6 +115,29 @@ def validate(req: Request) -> Request:
             errs.append(f"profile `{req.profile}` allows at most {prof['max_targets']} targets")
     except (ValueError, TypeError) as e:
         errs.append(str(e))
+    if req.kind == "replay":
+        errs.append("replay runs only on-prem (`ldbench replay run`): it needs your audit table, catalogs and "
+                    "credentials, which shared runners never get")
+    req.load_preset = None if (req.load_preset or "no").strip().lower() in ("", "no", "none") else req.load_preset.strip()
+    if req.load_preset:
+        presets = profiles.load_presets()
+        if req.load_preset not in presets:
+            errs.append(f"unknown load test `{req.load_preset[:40]}`; choose one of no, {', '.join(presets)}")
+        else:
+            try:
+                limits = profiles.cluster(req.profile).get("load")
+                users = max(presets[req.load_preset]["users"])
+                if not limits:
+                    errs.append(f"profile `{req.profile}` cannot run load tests")
+                else:
+                    cap = (limits.get("max_users_by_benchmark") or {}).get(req.benchmark, limits.get("max_users", 1))
+                    if users > cap:
+                        errs.append(f"load test `{req.load_preset}` runs {users} users; profile `{req.profile}` "
+                                    f"allows {cap} for {req.benchmark}")
+            except ValueError:
+                pass
+        if req.profile_mode:
+            errs.append("profile mode and a load test cannot be combined")
     if req.preset not in profiles.presets():
         errs.append(f"unknown preset `{req.preset}`; choose one of {', '.join(profiles.presets())}")
     if req.variants and req.variants not in profiles.variants():
@@ -247,6 +272,12 @@ def to_run_config(req: Request) -> dict:
     }
     if req.variants:
         d["variants"] = profiles.variants()[req.variants]["variants"]
+    if req.load_preset:
+        p = profiles.load_presets()[req.load_preset]
+        d["load"] = {k: p[k] for k in ("users", "duration", "ramp", "think_time") if k in p}
+        d["load"]["preset"] = req.load_preset
+        d["telemetry"] = {"interval": "5s"}
+        d["annotations"] = {"notes": req.description} if req.description else {}
     return d
 
 
@@ -257,6 +288,7 @@ ISSUE_FIELDS = {
     "repetitions": "preset", "queries": "queries", "query filter": "match",
     "settings variants": "variants", "publish results": "publish", "what are you testing?": "description",
     "table layouts": "layouts", "profile mode": "profile_mode", "access control": "access_control",
+    "load test": "load_preset",
 }
 
 
@@ -290,6 +322,7 @@ def parse_issue(body: str, title: str | None = None, number: int | None = None,
         publish=False,
         profile_mode=(v["profile_mode"] or "no").lower().startswith(("yes", "true")),
         access_control=first_word(v["access_control"], "none"),
+        load_preset=first_word(v["load_preset"], "no"),
         title=(title or "")[:150] or None,
         description=(v["description"] or "")[:2000] or None,
         kind="request", issue=number, requested_by=author,
@@ -334,6 +367,9 @@ def describe(req: Request) -> str:
                      f"{profiles.access_controls()[req.access_control]['title']} |")
     if req.profile_mode:
         lines.append("| profile mode | yes: after the measurements, one more profiled pass per configuration |")
+    if req.load_preset and req.load_preset in profiles.load_presets():
+        lines.append(f"| load test | `{req.load_preset}`: {profiles.load_presets()[req.load_preset]['title']}; "
+                     "concurrent users instead of one query at a time, with cluster telemetry |")
     lines.append(f"| publish | {'yes' if req.publish else 'no (results only in the workflow artifact)'} |")
     if not req.errors and req.kind == "request" and req.issue:
         blocker = auto_approve_blocker(req)

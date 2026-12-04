@@ -1,0 +1,339 @@
+"""Cluster telemetry: a background sampler that records the state of a Trino cluster while a run goes on.
+
+Every `interval` (default 5 s) one session of its own (source `ldbench-telemetry`, left out of every statistic
+and of replay sources) reads:
+
+* the `jmx` catalog: QueryManager (running, queued, blocked, waiting for resources, drivers, cumulative
+  completed / failed counters), ClusterMemoryManager and the general memory pool, per node CPU load, heap, GC
+  count and time, spilled bytes, running splits of the task executor, and every resource group (running, queued);
+* `system.runtime.queries` counted by state and resource group (works without the jmx catalog, and for groups
+  without `jmxExport`);
+* the harness's own CPU use and the number of queries it has in flight, so a saturated load generator is visible.
+
+Missing sources (no jmx catalog on a remote cluster, no permission) are recorded in `info()["missing"]`; the
+sampler never fails the run. Each sample is a flat dict with `ts` (epoch seconds) so it can be aligned with the
+query events of load and replay runs.
+"""
+
+from __future__ import annotations
+
+import re
+import resource
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from .util import log
+
+SOURCE = "ldbench-telemetry"
+_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
+
+# jmx tables (lower-case names, as the jmx connector shows them) and what a sample takes from them
+QUERY_MANAGER = "trino.execution:name=querymanager"
+CLUSTER_MEMORY = "trino.memory:name=clustermemorymanager"
+GENERAL_POOL = "trino.memory:name=general,type=memorypool"
+OS = "java.lang:type=operatingsystem"
+MEMORY = "java.lang:type=memory"
+SPILLER = "trino.spiller:name=spillerstats"
+TASK_EXECUTORS = ("trino.execution.executor.dedicated:name=threadperdrivertaskexecutor",
+                  "trino.execution.executor.timesharing:name=timesharingtaskexecutor",
+                  "trino.execution.executor:name=taskexecutor")
+MAX_GROUPS = 50
+
+_QM_COLUMNS = {"runningqueries": "running", "queuedqueries": "queued", "fullyblockedqueries": "blocked",
+               "waitingforresourcesqueries": "waiting_for_resources", "runningdrivers": "running_drivers",
+               "queueddrivers": "queued_drivers", "blockeddrivers": "blocked_drivers",
+               "submittedqueries.totalcount": "submitted_total", "completedqueries.totalcount": "completed_total",
+               "failedqueries.totalcount": "failed_total",
+               "insufficientresourcesfailures.totalcount": "insufficient_resources_total"}
+_CM_COLUMNS = {"clustermemorybytes": "cluster_memory_bytes", "clusterusermemoryreservation": "cluster_user_memory_bytes",
+               "clustertotalmemoryreservation": "cluster_total_memory_bytes",
+               "querieskilledduetooutofmemory": "killed_oom_total"}
+
+
+def seconds(value: Any, default: float = 5.0) -> float:
+    """"5s", "500ms", "2m", 5 -> seconds."""
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    m = re.fullmatch(r"\s*([\d.]+)\s*(ms|s|m|h)?\s*", str(value))
+    if not m:
+        raise ValueError(f"not a duration: {value!r} (e.g. 5s, 500ms, 2m)")
+    return float(m.group(1)) * _UNITS[m.group(2) or "s"]
+
+
+def _quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _num(v: Any) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _memory_usage(v: Any) -> tuple[float | None, float | None]:
+    """(used, max) of a MemoryUsage composite (the jmx connector shows it as text)."""
+    s = str(v or "")
+    used, mx = re.search(r"\bused=(-?\d+)", s), re.search(r"\bmax=(-?\d+)", s)
+    return (float(used.group(1)) if used else None, float(mx.group(1)) if mx and int(mx.group(1)) > 0 else None)
+
+
+def group_name(table: str) -> str:
+    """Resource group path from its jmx table name, e.g. `global.adhoc.bi`."""
+    m = re.search(r"name=([^,]+)", table)
+    return m.group(1) if m else table
+
+
+class Sampler:
+    def __init__(self, running, interval: Any = "5s", in_flight: Callable[[], int] | None = None):
+        self.running = running
+        self.interval = max(1.0, seconds(interval))
+        self.in_flight = in_flight
+        self.samples: list[dict] = []
+        self.errors: list[str] = []
+        self.missing: list[str] = []
+        self.tables: dict[str, list[str]] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._session = None
+        self._overhead: list[float] = []
+
+    # ------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        try:
+            from .engines.trino import Identity
+
+            self._session = self.running.session(None, {}, None, query_info=False,
+                                                 identity=Identity(source=SOURCE, catalog="jmx", schema="current"))
+        except Exception as e:  # noqa: BLE001
+            self._error(f"session: {e}")
+            return
+        self._discover()
+        self._thread = threading.Thread(target=self._loop, name="ldbench-telemetry", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=self.interval + 30)
+        if self._session:
+            try:
+                self._session.close()
+            except Exception as e:  # noqa: BLE001
+                log.debug("telemetry session close: %s", e)
+
+    def info(self) -> dict:
+        return {"interval_s": self.interval, "samples": len(self.samples), "missing": self.missing,
+                "errors": self.errors[:10], "jmx_tables": sorted({t for ts in self.tables.values() for t in ts}),
+                "overhead_ms": round(sum(self._overhead) / len(self._overhead), 1) if self._overhead else None}
+
+    # ------------------------------------------------------------ sampling
+    def _error(self, msg: str) -> None:
+        if len(self.errors) < 50:
+            self.errors.append(msg[:300])
+        log.debug("telemetry: %s", msg)
+
+    def _rows(self, sql: str) -> tuple[list[str], list[tuple]]:
+        r = self._session.execute(sql)
+        return [c.lower() for c in (r.columns or [])], r.rows or []
+
+    def _discover(self) -> None:
+        try:
+            _, rows = self._rows("SELECT table_name FROM jmx.information_schema.tables WHERE table_schema = 'current'")
+        except Exception as e:  # noqa: BLE001
+            self.missing.append(f"jmx catalog ({str(e)[:120]})")
+            return
+        names = {r[0] for r in rows}
+        for key, want in (("query_manager", [QUERY_MANAGER]), ("cluster_memory", [CLUSTER_MEMORY]),
+                          ("general_pool", [GENERAL_POOL]), ("os", [OS]), ("memory", [MEMORY]),
+                          ("spiller", [SPILLER]), ("task_executor", [t for t in TASK_EXECUTORS if t in names][:1])):
+            found = [t for t in want if t in names]
+            if found:
+                self.tables[key] = found
+            else:
+                self.missing.append(key)
+        self.tables["gc"] = sorted(t for t in names if t.startswith("java.lang:") and "type=garbagecollector" in t)
+        groups = sorted(t for t in names if t.startswith("trino.execution.resourcegroups:")
+                        and "type=internalresourcegroup" in t)
+        self.tables["groups"] = groups[:MAX_GROUPS]
+
+    def _loop(self) -> None:
+        cpu0, t0 = _cpu_seconds(), time.monotonic()
+        next_at = time.monotonic()
+        while not self._stop.is_set():
+            started = time.monotonic()
+            sample = self.sample()
+            cpu1, t1 = _cpu_seconds(), time.monotonic()
+            sample["client_cpu_cores"] = round((cpu1 - cpu0) / (t1 - t0), 3) if t1 > t0 else None
+            cpu0, t0 = cpu1, t1
+            sample["client_threads"] = threading.active_count()
+            if self.in_flight:
+                try:
+                    sample["client_in_flight"] = self.in_flight()
+                except Exception:  # noqa: BLE001
+                    sample["client_in_flight"] = None
+            sample["sample_ms"] = round((time.monotonic() - started) * 1000, 1)
+            self._overhead.append(sample["sample_ms"])
+            self.samples.append(sample)
+            next_at += self.interval
+            self._stop.wait(max(0.0, next_at - time.monotonic()))
+
+    def sample(self) -> dict[str, Any]:
+        s: dict[str, Any] = {"ts": round(time.time(), 3)}
+        t = self.tables
+
+        def each(key: str, fn) -> None:
+            for table in t.get(key, []):
+                try:
+                    cols, rows = self._rows(f"SELECT * FROM jmx.current.{_quote(table)}")
+                    fn(table, cols, rows)
+                except Exception as e:  # noqa: BLE001 - one missing bean only loses its metrics
+                    self._error(f"{table}: {e}")
+
+        def first(mapping):
+            def fn(_table, cols, rows):
+                if rows:
+                    row = dict(zip(cols, rows[0]))
+                    for c, k in mapping.items():
+                        if _num(row.get(c)) is not None:
+                            s[k] = _num(row[c])
+            return fn
+
+        each("query_manager", first(_QM_COLUMNS))
+        if s.get("running"):
+            s["running"] -= 1   # the sampler's own query, running while it reads QueryManager
+        each("cluster_memory", first(_CM_COLUMNS))
+
+        def pool(_t, cols, rows):
+            reserved = [_num(dict(zip(cols, r)).get("reservedbytes")) for r in rows]
+            mx = [_num(dict(zip(cols, r)).get("maxbytes")) for r in rows]
+            s["pool_reserved_bytes"] = sum(x for x in reserved if x is not None)
+            s["pool_max_bytes"] = sum(x for x in mx if x is not None)
+            fr = [a / b for a, b in zip(reserved, mx) if a is not None and b]
+            s["pool_reserved_max_frac"] = round(max(fr), 4) if fr else None
+        each("general_pool", pool)
+
+        def os_(_t, cols, rows):
+            loads = [_num(dict(zip(cols, r)).get("processcpuload")) for r in rows]
+            loads = [x for x in loads if x is not None and x >= 0]
+            sys_loads = [x for r in rows if (x := _num(dict(zip(cols, r)).get("cpuload")
+                                                     or dict(zip(cols, r)).get("systemcpuload"))) is not None and x >= 0]
+            s["nodes"] = len(rows)
+            if loads:
+                s["cpu_load"] = round(sum(loads) / len(loads), 4)
+                s["cpu_load_max"] = round(max(loads), 4)
+            if sys_loads:
+                s["system_cpu_load"] = round(sum(sys_loads) / len(sys_loads), 4)
+        each("os", os_)
+
+        def mem(_t, cols, rows):
+            used_max = [_memory_usage(dict(zip(cols, r)).get("heapmemoryusage")) for r in rows]
+            used = [u for u, _ in used_max if u is not None]
+            mx = [m for _, m in used_max if m is not None]
+            if used:
+                s["heap_used_bytes"] = sum(used)
+            if mx:
+                s["heap_max_bytes"] = sum(mx)
+            fr = [u / m for u, m in used_max if u is not None and m]
+            if fr:
+                s["heap_used_max_frac"] = round(max(fr), 4)
+        each("memory", mem)
+
+        if t.get("gc"):   # one query for every collector
+            try:
+                _, rows = self._rows(" UNION ALL ".join(
+                    f"SELECT collectioncount, collectiontime FROM jmx.current.{_quote(g)}" for g in t["gc"]))
+                s["gc_count_total"] = sum(_num(c) or 0 for c, _ in rows)
+                s["gc_ms_total"] = sum(_num(ms) or 0 for _, ms in rows)
+            except Exception as e:  # noqa: BLE001
+                self._error(f"gc: {e}")
+
+        def spill(_t, cols, rows):
+            vals = [_num(dict(zip(cols, r)).get("totalspilledbytes")) for r in rows]
+            s["spilled_bytes_total"] = sum(v for v in vals if v is not None)
+        each("spiller", spill)
+
+        def executor(_t, cols, rows):
+            vals = [_num(dict(zip(cols, r)).get("totalrunningsplits") or dict(zip(cols, r)).get("runningsplits"))
+                    for r in rows]
+            s["running_splits"] = sum(v for v in vals if v is not None)
+        each("task_executor", executor)
+
+        if t.get("groups"):
+            groups: dict[str, list] = {}
+            try:
+                sql = " UNION ALL ".join(
+                    f"SELECT '{group_name(g)}' AS g, runningqueries, queuedqueries FROM jmx.current.{_quote(g)}"
+                    for g in t["groups"])
+                _, rows = self._rows(sql)
+                for g, running, queued in rows:
+                    cur = groups.setdefault(g, [0, 0])
+                    cur[0] += _num(running) or 0
+                    cur[1] += _num(queued) or 0
+                s["groups"] = groups
+            except Exception as e:  # noqa: BLE001
+                self._error(f"resource groups: {e}")
+
+        try:   # works without the jmx catalog; also gives resource groups that are not exported to JMX
+            _, rows = self._rows("SELECT array_join(coalesce(resource_group_id, ARRAY[]), '.'), state, count(*) "
+                                 "FROM system.runtime.queries WHERE state NOT IN ('FINISHED', 'FAILED') AND "
+                                 f"coalesce(source, '') <> '{SOURCE}' GROUP BY 1, 2")
+            states: dict[str, int] = {}
+            by_group: dict[str, list] = {}
+            for g, st, n in rows:
+                states[str(st)] = states.get(str(st), 0) + int(n)
+                if g:
+                    cur = by_group.setdefault(str(g), [0, 0])
+                    cur[1 if st in ("QUEUED", "WAITING_FOR_RESOURCES") else 0] += int(n)
+            s["states"] = states
+            if "groups" not in s and by_group:
+                s["groups"] = by_group
+        except Exception as e:  # noqa: BLE001
+            self._error(f"system.runtime.queries: {e}")
+        return s
+
+
+def _cpu_seconds() -> float:
+    r = resource.getrusage(resource.RUSAGE_SELF)
+    return r.ru_utime + r.ru_stime
+
+
+# ---------------------------------------------------------------- aggregation for summaries
+def window(samples: list[dict], start: float | None = None, end: float | None = None) -> dict[str, Any]:
+    """Peaks and totals of the samples between epoch `start` and `end`: what a load level or replay did to the
+    cluster."""
+    ss = [s for s in samples if (start is None or s["ts"] >= start) and (end is None or s["ts"] <= end)]
+    if not ss:
+        return {}
+
+    def peak(k):
+        vals = [s[k] for s in ss if isinstance(s.get(k), (int, float))]
+        return max(vals) if vals else None
+
+    def mean(k):
+        vals = [s[k] for s in ss if isinstance(s.get(k), (int, float))]
+        return sum(vals) / len(vals) if vals else None
+
+    def delta(k):
+        vals = [s[k] for s in ss if isinstance(s.get(k), (int, float))]
+        return (vals[-1] - vals[0]) if len(vals) > 1 else None
+
+    out = {"samples": len(ss), "peak_running": peak("running"), "peak_queued": peak("queued"),
+           "mean_running": mean("running"), "mean_queued": mean("queued"),
+           "peak_cpu_load": peak("cpu_load_max"), "mean_cpu_load": mean("cpu_load"),
+           "peak_heap_frac": peak("heap_used_max_frac"), "peak_pool_frac": peak("pool_reserved_max_frac"),
+           "peak_cluster_memory_bytes": peak("cluster_total_memory_bytes"),
+           "gc_ms": delta("gc_ms_total"), "gc_count": delta("gc_count_total"),
+           "spilled_bytes": delta("spilled_bytes_total"), "killed_oom": delta("killed_oom_total"),
+           "insufficient_resources": delta("insufficient_resources_total"),
+           "peak_client_cpu_cores": peak("client_cpu_cores"), "peak_client_in_flight": peak("client_in_flight")}
+    groups: dict[str, dict] = {}
+    for s in ss:
+        for g, (running, queued) in (s.get("groups") or {}).items():
+            cur = groups.setdefault(g, {"peak_running": 0, "peak_queued": 0})
+            cur["peak_running"] = max(cur["peak_running"], running)
+            cur["peak_queued"] = max(cur["peak_queued"], queued)
+    if groups:
+        out["groups"] = groups
+    return {k: (round(v, 4) if isinstance(v, float) else v) for k, v in out.items() if v is not None}

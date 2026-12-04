@@ -44,16 +44,20 @@ def _sf_sort_key(sf) -> tuple[int, float, str]:
         return (1, 0.0, str(sf))
 
 
-def _runs(results_dir: Path, subdir: str = "runs") -> list[tuple[Path, dict]]:
+def _runs(results_dir: Path, subdir: str = "runs", load: bool = False) -> list[tuple[Path, dict]]:
+    """Result files of one kind: benchmark runs, or (`load`) load and replay runs."""
     out = []
     base = results_dir / subdir
     if not base.is_dir():
         return out
     for p in sorted(base.glob("*/result.json")):
         try:
-            out.append((p, read_json(p)))
+            r = read_json(p)
         except (OSError, ValueError):
             continue
+        if ((r.get("run_config") or {}).get("kind") in ("load", "replay")) != load:
+            continue   # load and replay runs have no per-query measurements: their own data (_write_load_run)
+        out.append((p, r))
     out.sort(key=lambda x: x[1].get("started_at") or "", reverse=True)
     return out
 
@@ -678,6 +682,12 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
         (u_dir / "result.json").write_text(json.dumps(_compact_result(r, a), separators=(",", ":")))
         _write_lazy_plans(r, u_dir)
         _write_profile_assets(path.parent, r, u_dir)
+    load_index = [_write_load_run(p, r, out / "runs" / _safe_name(r["run_id"])) for p, r in _runs(results_dir, load=True)]
+    for p, r in _runs(results_dir, "unlisted", load=True):
+        token = r.get("share_token")
+        if isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{12,64}", token):
+            _write_load_run(p, r, out / "u" / token)   # not in any index
+    (out / "data" / "load_runs.json").write_text(json.dumps(load_index, indent=2))
     series = _series(runs)
     community = _community_entries(summaries)
     _write_query_histories(runs, out)
@@ -719,9 +729,42 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
             "queries_shard_template": "data/queries/{benchmark}.json",
             "query_history_template": "data/query-history/{benchmark}.json",
             "run_result_template": "runs/{run_id}/result.json",
+            "load_runs": "data/load_runs.json",
+            "load_run_template": "runs/{run_id}/load.json",
+            "load_events_template": "runs/{run_id}/events.csv",
         },
     }, indent=2))
     return out
+
+
+MAX_PUBLISHED_EVENTS = 200_000   # events.csv of a published load run stays well below the 25 MiB page limit
+
+
+def _write_load_run(path: Path, r: dict, run_dir: Path) -> dict:
+    """runs/<id>/: result.json (without raw events), load.json (report data) and the CSV downloads; returns the
+    index entry of data/load_runs.json."""
+    from .report import loadreport
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    loadreport.export([path], run_dir, max_events=MAX_PUBLISHED_EVENTS)
+    slim = {**r, "load_results": {cid: {k: v for k, v in res.items() if k not in ("events", "telemetry")}
+                                  for cid, res in (r.get("load_results") or {}).items()}}
+    slim.pop("sql_text", None)
+    (run_dir / "result.json").write_text(json.dumps(slim, separators=(",", ":"), default=str))
+    (run_dir / "summary.md").write_text(loadreport.markdown([r]))
+    ann = r.get("annotations") or {}
+    levels = []
+    for cid, res in (r.get("load_results") or {}).items():
+        for sm in res.get("summary") or []:
+            levels.append({"config_id": cid, "level": sm["level"], "qps": sm.get("qps"),
+                           "success_rate": sm.get("success_rate"), "p95_ms": (sm.get("wall_ms") or {}).get("p95"),
+                           "queued_p95_ms": (sm.get("queued_ms") or {}).get("p95")})
+    return {"run_id": r["run_id"], "name": r.get("name"), "kind": (r.get("run_config") or {}).get("kind"),
+            "workload_id": r.get("workload_id"), "started_at": r.get("started_at"),
+            "benchmark": (r.get("benchmark") or {}).get("name"), "labels": ann.get("labels") or [],
+            "notes": ann.get("notes"), "machine": (r.get("machine") or {}).get("display"),
+            "versions": sorted({str(c.get("version")) for c in r.get("configurations") or [] if c.get("version")}),
+            "levels": levels}
 
 
 def build(results_dir: Path, out: Path, repo: str | None = None) -> Path:

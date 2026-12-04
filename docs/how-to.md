@@ -174,6 +174,111 @@ per-person limit as benchmark requests), with a read-only token and no secrets; 
 the issue (`get_my_benchmark_request` returns it) and the raw `result.json` / `jmh.json` are in the workflow's
 `jmh-results` artifact. JMH results are not published to the results site.
 
+## Load tests and workload replay
+
+A normal run sends one query at a time. To see whether a cluster takes a given load (queuing, resource group
+limits, memory, GC, spill), use a load test (benchmark queries, hosted or on-prem) or a replay (your own queries
+from an audit table, on-prem only). Both record cluster telemetry and the cluster profile, and both write the same
+kind of result.
+
+### Load test with benchmark queries
+
+From an issue: pick a **Load test** (`quick`: 1 and 4 users, 1 minute per level; `standard`: 1, 2, 4 and 8 users,
+3 minutes; `capacity`: up to 16 users on profiles that allow it). Combine it with the settings variants
+`resource-groups` (no resource groups vs. one group running at most 2 queries) to see what a limit does. Locally:
+
+```bash
+uv run ldbench load 484 -b tpcds --sf 1 -q quick --users 1,4,8 --duration 3m --ramp 15s \
+    --mix 'tag:point-lookup=80,tag:aggregation=20' --label baseline --notes "default settings"
+uv run ldbench load 484 -b tpch --users 4 --variants src/ldbench/profiles/variants/resource-groups.yaml
+```
+
+Every configuration (target x variant) gets a fresh cluster, one warmup pass of every query, then the user levels
+in increasing order. Each user runs its own seeded sequence of queries; without `--mix` a shuffled order of every
+selected query. Queries made of several statements with DDL (a `CREATE VIEW` first) are left out, because
+concurrent users would create the same view. Against your own cluster use a config with
+`cluster: {type: external, url: ..., catalog: iceberg, schema: ..., password_env: TRINO_PASSWORD}` and
+`targets: [external]` (`ldbench run load.yaml`).
+
+### Replay of a production window (on-prem)
+
+The audit table is the one your event listener writes (columns `metadata_queryid`, `createtime`,
+`metadata_query`, `context_user`, `context_source`, `context_clienttags`, `context_catalog`,
+`context_schema_`, `context_querytype`, `iometadata_output_table`, `statistics_*`, `failureinfo_*`, ...; the
+`lakedive-events` format). Other layouts: map the columns in `replay.source.columns`. `statistics_*` durations
+are read as seconds (`time_unit: ms` if yours are milliseconds).
+
+```bash
+export TRINO_PASSWORD=...        # the service account; OPA must allow it to impersonate the replayed users
+uv run ldbench replay plan --config replay.yaml                   # dry run: what would run, and why not the rest
+uv run ldbench replay run --config replay.yaml --speed 1,1.5,2 --multiplier 1,2 \
+    --label rg-v2 --notes "adhoc hardConcurrencyLimit 20 -> 40" --resource-groups-file resource-groups.json
+```
+
+```yaml
+# replay.yaml
+cluster: {type: external, url: "https://trino.internal:8443", user: svc_replay, password_env: TRINO_PASSWORD}
+replay:
+  source: {table: lake.audit.trino_events, format: lakedive-events}
+  from: 2026-11-29T10:00:00Z
+  to: 2026-11-29T11:00:00Z             # at most 1 hour
+  filters:
+    trinonames: {include: [prod-a]}     # also environments, server_addresses
+    sources: {include: [superset, tableau], exclude: ["^airflow-"]}   # ^... or re:... is a regex
+    users: {exclude: [svc_backup]}
+    states: [FINISHED, FAILED]
+    error_types: {exclude: [INSUFFICIENT_RESOURCES]}
+    min_wall_time: 1s
+  identity: impersonate                 # or single-user
+  drain_timeout: 10m
+  store_sql: hash                       # none | hash | text
+annotations:
+  labels: [rg-v2]
+  caching: "fs cache 200GB/worker"
+  catalog_config: [iceberg.properties]  # secret-looking keys are masked
+  resource_groups_db: mysql.resource_groups   # read groups and selectors of the db-backed manager
+```
+
+What it does:
+
+- reads the window, keeps one row per query id, and keeps only read queries: the query type must be SELECT,
+  EXPLAIN or DESCRIBE without an output table, and the SQL is checked again (no `EXPLAIN ANALYZE` of a write, no
+  CALL / SET / USE / DDL / DML, no pass-through `system.query`, no `EXECUTE`). Everything left out is counted
+  by reason. A read-only service account is still recommended;
+- runs a `SELECT 1` as every user first (impersonation); users that fail are listed and skipped (or the run
+  fails with `--strict-identity`);
+- starts every query at its original offset divided by the speed, as its original user with its source, client
+  tags, catalog, schema, time zone and client info, so resource group selectors and OPA see the same identity.
+  Session properties are not in the table; session property managers on the cluster still apply. Each query also
+  gets the client tag `ldbench-replay=<run id>`, and rows with that tag are left out of later replays;
+- per level (speed x multiplier) reports throughput, latency, queued time, harness start lag (high lag means
+  the harness was the limit: raise `max_in_flight`), cluster peaks, and the comparison with the original run:
+  wall-time ratio, queries 2x slower, queries that fail now but did not before, other row counts, and queries
+  that landed in another resource group. A replay on another cluster than the recorded one is marked
+  "different cluster" and still shown side by side.
+
+### Reading the results and resource groups
+
+- **Per level**: queries per second, p50 / p95 [95% interval] / p99, queued p95, harness lag p95, peak running /
+  queued, CPU, heap, GC, spill, and a list of what went wrong (failures, rejections, timeouts, queue time over a
+  quarter of the wall time, heap over 90%).
+- **Resource groups**: per group and level, the configured limits (from the variant, your
+  `--resource-groups-file`, or the cluster's JMX for groups with `jmxExport: true`), peak and mean running and
+  queued queries, the share of time the group was at its concurrency limit and had a queue, and its queries'
+  count, rejections, queued and wall percentiles and CPU. The HTML report charts running and queued over time per
+  group, one line per run. Running and queued per group come from `system.runtime.queries`, so they work without
+  `jmxExport`. The harness's own sampling queries use the source `ldbench-telemetry`; give them a selector of their
+  own (as `variants/resource-groups.yaml` does) so they never take a slot of a limited group.
+- **SQL groups**: statements that differ only in literals are one group; the report ranks them by CPU, with
+  their share in the original run for replays.
+- **Side by side**: runs with the same `workload_id` did the same work. `ldbench report --workload <id>
+  --results-dir results --label rg-v2` (or `--same-as <run>`) compares them and lists the cluster profile fields
+  that differ. `ldbench runs annotate <run> --label x --add-notes "..."` adds labels and notes later.
+- **Downloads for agents and notebooks**: every load and replay run directory has `load.json` (everything the
+  report shows) and `events.csv`, `telemetry.csv`, `resource_groups.csv`, `sql_groups.csv`
+  (`ldbench runs export <run> [--workload <id> --out DIR]`). Published runs serve the same files; the MCP tools
+  `list_load_runs`, `get_load_run` and `compare_load_runs` return the analysis and these download URLs.
+
 ## Exploring results
 
 - **Runs**: every published run; filter by benchmark, profile and kind, sort by change,

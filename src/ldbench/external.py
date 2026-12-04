@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import shutil
 import tempfile
 import time
@@ -20,9 +19,7 @@ from urllib.parse import urlparse
 import requests
 import trino
 
-from . import benchmarks, dataset, report, runner, validate
-from .engines.trino import TrinoSession
-from .plans import plan_hash
+from . import benchmarks, dataset, report, runner
 from .util import log, run, write_json
 
 
@@ -328,6 +325,13 @@ def push_to_remote_repo(run_dir: Path, repo_url: str, branch: str = "results") -
         raise RuntimeError(f"failed to push {run_dir.name} to {repo_url} ({branch})")
 
 
+def external_cluster(host: str, catalog: str, user: str, password: str | None, verify: bool | str) -> dict:
+    """Cluster section of an external cluster (engines/trino `external`); the password stays in memory and is
+    never written to results."""
+    return {"type": "external", "url": host.rstrip("/"), "catalog": catalog, "user": user,
+            "password": password, "verify": verify}
+
+
 def run_external(
     host: str,
     catalog: str,
@@ -353,13 +357,21 @@ def run_external(
     output: Path = Path("results"),
     results_repo: str | None = None,
     publish: bool = False,
+    timeout: str = "10m",
+    telemetry: dict | None = None,
+    annotations: dict | None = None,
 ) -> Path:
-    """Discover an existing Trino cluster, load data if needed, run benchmark variants sequentially
-    (strictly one query at a time, alternating variants across rounds), and save/publish."""
+    """Discover an existing Trino cluster, load data if needed, run benchmark variants (session properties only)
+    with the same measurement code as managed runs (runner.measure_query: one query at a time, variants
+    alternating across rounds), and save/publish."""
+    from .engines import get as get_engine
+    from .runconfig import Overrides, TargetSpec, Variant, select_queries
+
     bench = benchmarks.load(benchmark_name)
     layout_name = layout or bench.default_layout
     if layout_name not in bench.layouts:
         raise ValueError(f"unknown layout {layout_name!r} for {benchmark_name}")
+    sf = benchmarks.format_sf(sf)
 
     discovery = discover_cluster(host, catalog, user, password, verify=verify)
     if profile_name:
@@ -373,91 +385,45 @@ def run_external(
                             password=password, verify=verify, no_load=no_load,
                             staging_uri=staging_uri, staging_catalog=staging_catalog)
 
-    all_queries = bench.queries(sf, "trino")
-    if queries_spec == "all":
-        selected = all_queries
-    elif queries_spec in bench.subsets:
-        want = set(bench.subsets[queries_spec])
-        selected = [q for q in all_queries if q.id in want]
-    else:
-        want = {x.strip() for x in queries_spec.split(",") if x.strip()}
-        selected = [q for q in all_queries if q.id in want]
-    if match:
-        rx = re.compile(match, re.IGNORECASE)
-        selected = [q for q in selected if rx.search(q.canonical_sql)]
-    if not selected:
-        raise ValueError("no queries matched the selection")
-
-    variant_list = variants or [{"name": "default", "session": {}}]
+    qids = select_queries(bench, sf, queries_spec, match)
+    variant_list = [Variant(str(v.get("name", "default")), Overrides.from_dict(v), v.get("description", ""))
+                    for v in (variants or [{"name": "default"}])]
+    cluster = external_cluster(host, catalog, user, password, verify)
+    version = discovery["version"]
+    target_spec = TargetSpec(name=f"trino-{version}", source="external", engine="trino", overrides=Overrides(),
+                             cluster=cluster)
+    resolved = get_engine("trino").resolve("external")
     started_at = datetime.now(UTC).isoformat(timespec="seconds")
     t_start = time.monotonic()
     run_id = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{hashlib.sha256(os.urandom(8)).hexdigest()[:6]}"
     run_dir = output / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    configs_out: list[dict[str, Any]] = []
-    records_by_key: dict[tuple[str, str], runner.QueryRecord] = {}
-    variant_sessions: list[tuple[str, dict[str, Any]]] = []
-
-    for v in variant_list:
-        vname = v.get("name", "default")
-        cid = f"trino-{discovery['version']}" if len(variant_list) == 1 else f"trino-{discovery['version']}__{vname}"
-        session_props = {**(bench.overrides.get("session") or {}), **(v.get("session") or {})}
-        configs_out.append({
-            "id": cid,
-            "target": cid,
-            "target_spec": f"external:{discovery['environment']}",
-            "engine": "trino",
-            "version": discovery["version"],
-            "version_number": int(m.group(1)) if (m := re.search(r"(\d{3,4})", str(discovery["version"]))) else None,
-            "variant": vname,
-            "layout": layout_name,
-            "source": {"kind": "external", "host": discovery["host"], "catalog": catalog},
-            "effective_config": {"session": session_props, "cluster": discovery["machine"]["discovered_cluster"]},
-        })
-        variant_sessions.append((cid, session_props))
-        for q in selected:
-            records_by_key[(cid, q.id)] = runner.QueryRecord(cid, q.id, q.sql, q.override)
-
-    # Strictly sequential: one query at a time, alternating variants across rounds for fair comparison.
-    for rnd in range(1, max(1, rounds) + 1):
-        for cid, session_props in variant_sessions:
-            sess = TrinoSession(discovery["host"], target_schema, session_props, user=user,
-                                catalog=catalog, password=password, verify=verify)
-            try:
-                for q in selected:
-                    rec = records_by_key[(cid, q.id)]
+    configs_out: dict[str, dict] = {}
+    records: dict[tuple[str, str], runner.QueryRecord] = {}
+    telemetry_out: dict[str, list] = {}
+    for rnd in range(max(1, rounds)):
+        for v in variant_list:
+            cid = target_spec.name if len(variant_list) == 1 else f"{target_spec.name}__{v.name}"
+            with runner.open_configuration(cid, target_spec, v, resolved, bench, cluster, {}, timeout,
+                                           target_schema, None, layout=layout_name, telemetry=telemetry) as conf:
+                record = configs_out.setdefault(cid, conf.record)
+                record.update({"target_spec": f"external:{discovery['environment']}",
+                               "source": {"kind": "external", "host": discovery["host"], "catalog": catalog}})
+                record["effective_config"] = {**(record.get("effective_config") or {}),
+                                              "session": conf.props,
+                                              "cluster": discovery["machine"]["discovered_cluster"]}
+                for qid in qids:
+                    q = bench.query(qid, sf, "trino")
+                    if q.requires:
+                        continue  # access control of an external cluster is its own
+                    rec = records.setdefault((cid, qid), runner.QueryRecord(cid, qid, q.sql, q.override))
                     if rec.status == "error":
                         continue
-                    if rnd == 1 and rec.plan is None:
-                        try:
-                            plan_txt = "\n\n".join(
-                                sess.explain(s) or "" for s in q.statements
-                                if re.match(r"^\s*(with|select|\()", s, re.IGNORECASE)
-                            )
-                            if plan_txt:
-                                rec.plan = {"hash": plan_hash(plan_txt), "joins": runner.plan_joins(plan_txt), "text": plan_txt}
-                        except Exception as e:  # noqa: BLE001
-                            log.debug("plan capture skipped for %s: %s", q.id, e)
-                    for i in range(warmup + repetitions):
-                        is_warmup = i < warmup
-                        try:
-                            wall_ms, stats, rsets, qids = runner._execute_query(sess, q)
-                            rec.executions.append({"round": rnd, "iteration": i + 1, "warmup": is_warmup, "ok": True,
-                                                   "wall_ms": wall_ms, "query_ids": qids, "stats": stats})
-                            if not is_warmup and rec.validation is None and rsets:
-                                rec.validation = validate.check_answer(bench, sf, q.id, rsets[-1])
-                                if rec.validation.get("status") == "wrong":
-                                    rec.status = "wrong_result"
-                        except Exception as e:  # noqa: BLE001
-                            rec.status = "error"
-                            rec.error = str(e)[:500]
-                            rec.executions.append({"round": rnd, "iteration": i + 1, "warmup": is_warmup, "ok": False, "error": rec.error})
-                            break
-            finally:
-                sess.close()
-
-    records = list(records_by_key.values())
+                    runner.measure_query(conf, bench, q, rec, rnd, warmup, repetitions, rnd == 0, sf)
+            if conf.telemetry:
+                telemetry_out.setdefault(cid, []).append({"round": rnd, "info": conf.telemetry_info,
+                                                          "samples": conf.telemetry})
 
     result_obj = {
         "schema_version": runner.RESULTS_SCHEMA_VERSION,
@@ -468,7 +434,9 @@ def run_external(
         "harness": runner._harness_info(),
         "machine": discovery["machine"],
         "benchmark": {"name": bench.name, "title": bench.title, "scale_factor": sf, "layout": layout_name,
-                      "catalog": catalog, "schema": target_schema},
+                      "layouts": [layout_name], "catalog": catalog, "schema": target_schema},
+        "settings": {"warmup": warmup, "repetitions": repetitions, "rounds": max(1, rounds), "timeout": timeout,
+                     "queries": qids, "match": match, "cluster": {"type": "external"}},
         "run_config": {
             "kind": "external",
             "description": description,
@@ -476,9 +444,13 @@ def run_external(
             "warmup": warmup,
             "repetitions": repetitions,
         },
-        "configurations": configs_out,
-        "queries": [r.as_dict() for r in records],
+        "configurations": list(configs_out.values()),
+        "queries": [r.as_dict() for r in records.values()],
     }
+    if telemetry_out:
+        result_obj["telemetry"] = telemetry_out
+    if annotations:
+        result_obj["annotations"] = annotations
     result_path = run_dir / "result.json"
     write_json(result_path, result_obj)
     report.write_report([result_path], run_dir / "report.html", run_dir / "summary.md")

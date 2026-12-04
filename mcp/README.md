@@ -2,7 +2,7 @@
 
 Stateless MCP server with **GitHub or GitLab OAuth (SSO) + PKCE**. Gives AI coding agents end-to-end access to LakeDive Bench so developers can research benchmarks & SQL queries, diagnose regressions & query plans, inspect their own unpublished runs, and submit new benchmark PR comparisons.
 
-## Available MCP Tools (16)
+## Available MCP Tools (19)
 
 ### Benchmarks, Queries & SQL Catalog
 - `list_benchmarks` — All benchmarks (`tpch`, `tpcds`, `clickbench`, `hierarchy`, `logistics`), plain-English intros, layouts, run counts, and all 24 SQL tags with meanings.
@@ -19,10 +19,15 @@ Stateless MCP server with **GitHub or GitLab OAuth (SSO) + PKCE**. Gives AI codi
 - `get_run_profiling` — Async-profiler flame graph URLs, top Trino operators by CPU, and JMX GC/storage counter deltas, for a published (`run_id`) or unlisted (`share_token`) run that ran with profile mode.
 - `explore_query_changes` — Search all published per-query comparisons for largest speedups, regressions, and plan changes.
 
+### Load Tests & Workload Replays
+- `list_load_runs` — Published load and replay runs with `workload_id` (same id = same work, comparable), labels, notes, versions and per-level throughput / p95 / queued p95.
+- `get_load_run` — One load or replay run (`run_id` or unlisted `share_token`): per level throughput, latency percentiles, queued time, failures, harness lag, cluster peaks and verdict; per resource group limits, running/queued behavior, time at limit, queued and wall percentiles, rejections; replay comparison with the original executions; costliest SQL groups; cluster profile; download URLs of `load.json` and the `events` / `telemetry` / `resource_groups` / `sql_groups` CSV files.
+- `compare_load_runs` — 2-6 load or replay runs side by side, with the cluster profile fields that differ.
+
 ### Authenticated User's Unpublished Runs & Submissions (SSO Required)
 - `list_my_benchmark_requests` — Lists **only** the signed-in user's own benchmark requests (including pending and unpublished runs).
 - `get_my_benchmark_request` — Returns full bot validation feedback and unpublished `summary.md` results for an issue created by the signed-in user (rejects issues created by other users).
-- `open_benchmark_issue` — Opens a validated benchmark request issue under the user's own GitHub/GitLab identity (`profile_mode: true` adds the profiled pass). Requests on `gh-standard` / `gh-distributed` start automatically.
+- `open_benchmark_issue` — Opens a validated benchmark request issue under the user's own GitHub/GitLab identity (`profile_mode: true` adds the profiled pass, `load_preset` runs a load test). Requests on `gh-standard` / `gh-distributed` start automatically.
 - `open_jmh_issue` — Opens a JMH micro-benchmark request (GitHub only); it starts automatically and the results table is posted to the issue (read it with `get_my_benchmark_request`).
 
 ## Hosted Deploy (Cloudflare Workers on `bench.lakedive.org/mcp`)

@@ -150,6 +150,7 @@ body:
         - access-control
         - dynamic-filtering
         - large-dynamic-filters
+        - resource-groups
       default: 0
   - type: dropdown
     id: access_control
@@ -175,4 +176,19 @@ body:
       options:
         - "no"
         - "yes"
+      default: 0
+  - type: dropdown
+    id: load_preset
+    attributes:
+      label: Load test
+      description: >
+        Instead of one query at a time, run the queries with concurrent users, one level of users after the other
+        (src/ldbench/profiles/load), and record cluster telemetry (running and queued queries, CPU, heap, GC). Shows
+        where throughput stops growing and latency grows. Runs that use the same load test and benchmark can be
+        compared side by side.
+      options:
+        - "no (one query at a time)"
+        - "quick (1 and 4 users, 1 minute per level)"
+        - "standard (1, 2, 4 and 8 users, 3 minutes per level)"
+        - "capacity (1, 4, 8, 12 and 16 users, 5 minutes per level; larger profiles)"
       default: 0

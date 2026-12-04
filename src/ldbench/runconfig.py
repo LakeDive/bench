@@ -51,15 +51,17 @@ class Overrides:
     session: dict[str, Any] = field(default_factory=dict)
     # JVM options: each replaces the image's jvm.config line with the same option name, or is added
     jvm: list[str] = field(default_factory=list)
+    # resource group configuration (the JSON of Trino's file-based manager); the last one set wins
+    resource_groups: dict | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> Overrides:
         return cls(catalog=d.get("catalog") or {}, config=d.get("config") or {}, session=d.get("session") or {},
-                   jvm=[str(x) for x in d.get("jvm") or []])
+                   jvm=[str(x) for x in d.get("jvm") or []], resource_groups=d.get("resource_groups") or None)
 
     def as_dict(self) -> dict:
         return {k: v for k, v in {"catalog": self.catalog, "config": self.config, "session": self.session,
-                                  "jvm": self.jvm}.items() if v}
+                                  "jvm": self.jvm, "resource_groups": self.resource_groups}.items() if v}
 
 
 @dataclass
@@ -124,7 +126,8 @@ def _combine(a: Overrides, b: Overrides) -> Overrides:
     catalog = {k: dict(v) for k, v in a.catalog.items()}
     for name, props in b.catalog.items():
         catalog.setdefault(name, {}).update(props)
-    return Overrides(catalog, {**a.config, **b.config}, {**a.session, **b.session}, [*a.jvm, *b.jvm])
+    return Overrides(catalog, {**a.config, **b.config}, {**a.session, **b.session}, [*a.jvm, *b.jvm],
+                     b.resource_groups or a.resource_groups)
 
 
 def merged_overrides(t: TargetSpec, v: Variant, benchmark: dict | None = None) -> Overrides:
