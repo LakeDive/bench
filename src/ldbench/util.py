@@ -24,6 +24,15 @@ def home() -> Path:
     return p
 
 
+def mirrored(ref: str) -> str:
+    """A default image reference (e.g. trinodb/trino, chrislusf/seaweedfs:4.55) under LDBENCH_IMAGE_REGISTRY when
+    it is set, for networks that reach only a private registry: `registry.internal/mirror` turns it into
+    registry.internal/mirror/trinodb/trino. Only defaults go through here; explicit image settings
+    (LDBENCH_*_IMAGE, `image:` targets) are used as given."""
+    prefix = os.environ.get("LDBENCH_IMAGE_REGISTRY", "").strip().rstrip("/")
+    return f"{prefix}/{ref}" if prefix else ref
+
+
 def run(cmd: list[str], *, check: bool = True, capture: bool = False, cwd: Path | None = None,
         env: dict[str, str] | None = None, timeout: float | None = None) -> subprocess.CompletedProcess:
     log.debug("$ %s", " ".join(cmd))

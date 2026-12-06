@@ -1,0 +1,49 @@
+# What ldbench may do in its namespace, applied by a cluster admin with `grant.sh` (kubectl apply -n <namespace>).
+# Namespace-scoped only: no ClusterRole, no access to other namespaces, nodes or cluster settings. It can run
+# Trino and the storage stack (Helm keeps its release state in Secrets of the namespace), wait for them, read
+# their logs and port-forward to them from outside the cluster. It cannot exec into pods or change RBAC.
+# Creating Deployments means choosing pod specs, and creating Secrets includes token Secrets: grant.sh adds Pod
+# Security `baseline` and policy.yaml so neither reaches the nodes or outlives the token. It can read every
+# Secret of the namespace (Helm keeps its release state there), including the registry pull secret.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ldbench-deployer
+  labels: {app.kubernetes.io/part-of: ldbench}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ldbench-deployer
+  labels: {app.kubernetes.io/part-of: ldbench}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps, secrets, services, persistentvolumeclaims]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, delete]
+  - apiGroups: [""]
+    resources: [pods/log, events, endpoints, resourcequotas, limitranges]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/portforward]
+    verbs: [get, create]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ldbench-deployer
+  labels: {app.kubernetes.io/part-of: ldbench}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ldbench-deployer}
+subjects:
+  - {kind: ServiceAccount, name: ldbench-deployer}

@@ -3,7 +3,8 @@
 # different permissions:
 #
 #   trusted (maintainer-approved, workflow form, releases, sweeps): may push source builds to the image
-#     cache, save the Maven and dataset caches, delete superseded caches and use the Colab credential;
+#     cache, save the Maven and dataset caches, delete superseded caches and use the Colab credential or the
+#     kubeconfig of a kubernetes profile (only in the Run step, after the targets were built without it);
 #   untrusted (auto-approved issue requests): a read-only token, no secrets, pulls only from the image
 #     cache and restores the shared caches without ever saving them, so nothing it builds or writes can
 #     reach a later run.
@@ -23,6 +24,7 @@ on:
       dataset_save: {type: boolean, default: true}
       untrusted: {type: boolean, default: true}
       # external: an existing cluster (on-prem): its tables live there, no dataset cache here
+      # kubernetes: a namespace of a Kubernetes cluster; its datasets live in the namespace's stack, no cache here
       cluster_type: {type: string, default: docker}
     outputs:
       run_id:
@@ -31,6 +33,8 @@ on:
       COLAB_ADC_JSON:
         required: false
       TRINO_PASSWORD:
+        required: false
+      LDBENCH_KUBECONFIG:
         required: false
 
 jobs:
@@ -67,14 +71,14 @@ jobs:
       # A remote (Colab) run builds its dataset on the remote machine; the caches below are for this runner.
       - name: Restore dataset
         id: cache
-        if: inputs.remote == '' && inputs.cluster_type != 'external'
+        if: inputs.remote == '' && inputs.cluster_type != 'external' && inputs.cluster_type != 'kubernetes'
         uses: actions/cache/restore@v4
         with:
           path: dataset-state.tar
           key: ${{ inputs.dataset_key }}-${{ hashFiles('src/ldbench/benchmarks/**/benchmark.yaml', 'src/ldbench/dataset.py', 'src/ldbench/stack.py') }}
           restore-keys: ${{ inputs.dataset_prefix }}
       - name: Import dataset
-        if: inputs.remote == '' && inputs.cluster_type != 'external' && steps.cache.outputs.cache-matched-key != ''
+        if: inputs.remote == '' && inputs.cluster_type != 'external' && inputs.cluster_type != 'kubernetes' && steps.cache.outputs.cache-matched-key != ''
         run: uv run ldbench stack import dataset-state.tar
       # Restored always, saved only by trusted runs that built something from source (a run that
       # pulls every image from GHCR leaves the repository unchanged), so ~1 GB Maven caches do
@@ -93,6 +97,11 @@ jobs:
       - name: Build targets for the Colab run
         if: inputs.remote == 'colab' && !inputs.untrusted
         run: uv run ldbench colab prepare request/request.json --out request/resolved.json
+      # Kubernetes profiles: the same separation. Pull-request and branch targets are built and pushed to the image
+      # cache here, without the kubeconfig; the Run step only pulls them (LDBENCH_RESOLVED, LDBENCH_NO_BUILDS).
+      - name: Build targets for the Kubernetes run
+        if: inputs.cluster_type == 'kubernetes' && !inputs.untrusted
+        run: uv run ldbench request prepare request/request.json --out request/resolved.json
       - name: Run
         id: run
         env:
@@ -101,6 +110,10 @@ jobs:
           LDBENCH_COLAB_RESOLVED: ${{ inputs.remote == 'colab' && 'request/resolved.json' || '' }}
           # existing clusters only, and never to untrusted runs (profiles name it in cluster.password_env)
           TRINO_PASSWORD: ${{ !inputs.untrusted && inputs.cluster_type == 'external' && secrets.TRINO_PASSWORD || '' }}
+          # kubernetes profiles only, never to untrusted runs (profiles name it in cluster.kubeconfig_env)
+          LDBENCH_KUBECONFIG: ${{ !inputs.untrusted && inputs.cluster_type == 'kubernetes' && secrets.LDBENCH_KUBECONFIG || '' }}
+          LDBENCH_RESOLVED: ${{ inputs.cluster_type == 'kubernetes' && 'request/resolved.json' || '' }}
+          LDBENCH_NO_BUILDS: ${{ inputs.cluster_type == 'kubernetes' && '1' || '' }}
         run: uv run ldbench request run request/request.json -o results
       # The driver releases the Colab runtime itself; this covers a cancelled or timed-out job, where the
       # driver is killed before it can (a runtime that was already released makes this a no-op).
@@ -123,10 +136,10 @@ jobs:
       # Only trusted runs save caches: an untrusted run's engine and build could have changed the dataset or the
       # Maven repository, and later runs restore these caches.
       - name: Save dataset
-        if: ${{ !inputs.untrusted && inputs.remote == '' && inputs.cluster_type != 'external' && steps.cache.outputs.cache-hit != 'true' && inputs.dataset_save && success() }}
+        if: ${{ !inputs.untrusted && inputs.remote == '' && inputs.cluster_type != 'external' && inputs.cluster_type != 'kubernetes' && steps.cache.outputs.cache-hit != 'true' && inputs.dataset_save && success() }}
         run: uv run ldbench stack export dataset-state.tar
       - uses: actions/cache/save@v4
-        if: ${{ !inputs.untrusted && inputs.remote == '' && inputs.cluster_type != 'external' && steps.cache.outputs.cache-hit != 'true' && inputs.dataset_save && success() }}
+        if: ${{ !inputs.untrusted && inputs.remote == '' && inputs.cluster_type != 'external' && inputs.cluster_type != 'kubernetes' && steps.cache.outputs.cache-hit != 'true' && inputs.dataset_save && success() }}
         with:
           path: dataset-state.tar
           key: ${{ inputs.dataset_key }}-${{ hashFiles('src/ldbench/benchmarks/**/benchmark.yaml', 'src/ldbench/dataset.py', 'src/ldbench/stack.py') }}

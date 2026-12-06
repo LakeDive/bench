@@ -69,9 +69,21 @@ def dataset_cmd() -> None:
 @click.option("--loader-memory", default="10g", show_default=True)
 @click.option("--force", is_flag=True, help="Rebuild even if the dataset exists.")
 @click.option("--keep-raw", is_flag=True, help="Keep the generated Parquet files.")
-def dataset_build(benchmark, sf, layout, loader, loader_memory, force, keep_raw) -> None:
+@click.option("--cluster", "cluster_file", type=click.Path(exists=True), default=None,
+              help="YAML with a cluster section of type command: the loader runs there (default: docker here).")
+def dataset_build(benchmark, sf, layout, loader, loader_memory, force, keep_raw, cluster_file) -> None:
+    cluster = None
+    if cluster_file:
+        cluster = yaml.safe_load(Path(cluster_file).read_text())
+        cluster = cluster.get("cluster", cluster)
+        if cluster.get("type") not in ("command", "kubernetes"):
+            raise click.UsageError("--cluster takes a cluster of type command or kubernetes")
+        if cluster["type"] == "kubernetes":
+            from . import kube
+
+            kube.prepare(cluster)
     m = dataset.build(benchmark, sf, layout, loader=loader, force=force, keep_raw=keep_raw,
-                      resources={"memory": loader_memory})
+                      resources={"memory": loader_memory}, cluster=cluster)
     click.echo(f"{m['id']}: {sum(t['rows'] for t in m['tables'].values()):,} rows")
 
 
@@ -97,6 +109,61 @@ def layouts(benchmark) -> None:
                 click.echo(f"      {t}: {tl.as_dict()}")
             for s in lay.sources:
                 click.echo(f"      source: {s['name']} <{s['url']}>")
+
+
+# ---------------------------------------------------------------- images (private registries, air-gapped)
+def _needed_images(trino: str) -> list[tuple[str, str]]:
+    """(source on the internet, reference ldbench uses with the current settings) of every image a run can need."""
+    from . import dataset, stack
+    from .engines.trino import OPA_IMAGE
+    from .engines.trino import target as tgt
+
+    out = [("chrislusf/seaweedfs:4.55", stack.SEAWEEDFS_IMAGE),
+           ("apache/iceberg-rest-fixture:1.10.1", stack.REST_CATALOG_IMAGE),
+           ("openpolicyagent/opa:1.5.1", OPA_IMAGE)]
+    releases = [x.strip() for x in trino.split(",") if x.strip()]
+    if dataset.DEFAULT_LOADER not in releases:
+        releases.append(dataset.DEFAULT_LOADER)   # writes every dataset
+    for n in releases:
+        out.append((f"trinodb/trino:{n}", f"{tgt.OFFICIAL_IMAGE}:{n}"))
+    return out
+
+
+@main.group("images")
+def images_cmd() -> None:
+    """Images a run pulls, for private registries and air-gapped networks (LDBENCH_IMAGE_REGISTRY)."""
+
+
+@images_cmd.command("list")
+@click.option("--trino", default="", help="Trino releases to include, e.g. 483,484 (the dataset loader always is).")
+def images_list(trino) -> None:
+    """Every image ldbench can pull (stack, OPA, Trino releases) and the reference it uses with the current
+    LDBENCH_IMAGE_REGISTRY / LDBENCH_*_IMAGE settings. The runner, site and MCP images are listed in
+    docs/onprem-airgapped.md."""
+    for source, used in _needed_images(trino):
+        click.echo(f"{source:45s} -> {used}")
+
+
+@images_cmd.command("mirror")
+@click.option("--to", "prefix", required=True, help="Registry prefix, e.g. registry.internal/mirror.")
+@click.option("--trino", required=True, help="Trino releases to copy, e.g. 483,484.")
+@click.option("--dry-run", is_flag=True, help="Print the docker commands instead of running them.")
+def images_mirror(prefix, trino, dry_run) -> None:
+    """Copy the images a run needs into a private registry under PREFIX with docker (pull, tag, push), on a machine
+    that reaches both; afterwards set LDBENCH_IMAGE_REGISTRY=PREFIX where ldbench runs. Log in first
+    (docker login <registry>)."""
+    from .util import run
+
+    prefix = prefix.rstrip("/")
+    for source, _ in _needed_images(trino):
+        dest = f"{prefix}/{source}"
+        for cmd in (["docker", "pull", "-q", source], ["docker", "tag", source, dest], ["docker", "push", "-q", dest]):
+            if dry_run:
+                click.echo(" ".join(cmd))
+            else:
+                run(cmd, capture=True)
+        if not dry_run:
+            click.echo(f"{source} -> {dest}")
 
 
 # ---------------------------------------------------------------- targets
@@ -249,6 +316,19 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
             load_mod.LoadSpec.from_dict(cfg_dict["load"])
     except ValueError as e:   # a config problem (run config, load, replay): a message, not a traceback
         raise click.ClickException(str(e)) from e
+    sections = [cfg.cluster or {"type": "docker"}, *(t.cluster for t in cfg.targets if t.cluster)]
+    kinds = {cl.get("type", "docker") for cl in sections}
+    if "kubernetes" in kinds:   # its stack must be known before datasets are looked up
+        if kinds - {"kubernetes"}:
+            raise click.ClickException("a run with a kubernetes cluster cannot also run targets on "
+                                       f"{', '.join(sorted(kinds - {'kubernetes'}))} clusters: they share one stack")
+        from . import kube
+
+        try:
+            for cl in sections:
+                kube.prepare(cl)
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
     # Preparation (pulling or building every target, building datasets) runs in parallel; it
     # finishes before the first measurement, so it cannot affect the results.
     # Source builds need most of the CPU and memory, so they run alone and one at a time;
@@ -266,7 +346,8 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
         jobs = [pool.submit(get_engine(t.engine).resolve, t.source) for t in cfg.targets if is_pull(t)]
         if build_dataset and (cfg.cluster or {}).get("type") != "external":   # existing clusters: runner.prepare
             loaders = {key: t.source for key in cfg.layouts if (t := cfg.dataset_loader(key))}
-            jobs.append(pool.submit(dataset.build_many, cfg.benchmark, cfg.scale_factor, cfg.layouts, loaders))
+            on = {"cluster": cfg.cluster} if (cfg.cluster or {}).get("type") in ("command", "kubernetes") else {}
+            jobs.append(pool.submit(dataset.build_many, cfg.benchmark, cfg.scale_factor, cfg.layouts, loaders, **on))
         for j in jobs:
             j.result()
     if cfg_dict.get("load"):
@@ -697,45 +778,83 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
 @click.option("--provider", type=click.Choice(["gitlab", "github"]), required=True,
               help="Git platform for your private on-prem repo.")
 @click.option("--profile", default="my-trino", show_default=True, help="Cluster profile name.")
-@click.option("--host", required=True, help="Internal Trino coordinator URL, e.g. https://trino.internal:8443.")
+@click.option("--host", default=None, help="Internal Trino coordinator URL, e.g. https://trino.internal:8443 (an "
+              "existing cluster).")
+@click.option("--kubernetes-namespace", default=None,
+              help="Instead of --host: ldbench deploys Trino into this namespace (deploy/kubernetes/access/grant.sh).")
+@click.option("--image-registry", default=None,
+              help="Private registry prefix with the mirrored images (ldbench images mirror), e.g. "
+                   "registry.internal/mirror.")
 @click.option("--catalog", default="iceberg", show_default=True, help="Target writable Trino catalog.")
 @click.option("--user", default="ldbench", show_default=True, help="Trino Basic Auth username.")
 @click.option("--image", default="ghcr.io/lakedive/runner:latest", show_default=True,
               help="Runner image (use your internal registry mirror for air-gapped networks).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("."), show_default=True,
               help="Directory to initialize.")
-def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> None:
+def init_onprem(provider, profile, host, kubernetes_namespace, image_registry, catalog, user, image, out: Path) -> None:
     """Scaffold a tiny, zero-conflict on-prem benchmark repo for GitLab or GitHub (never fork LakeDive/bench)."""
+    if bool(host) == bool(kubernetes_namespace):
+        raise click.UsageError("give --host (an existing Trino) or --kubernetes-namespace (ldbench deploys Trino)")
     out.mkdir(parents=True, exist_ok=True)
     prof_dir = out / "profiles" / "clusters"
     prof_dir.mkdir(parents=True, exist_ok=True)
-    (prof_dir / f"{profile}.yaml").write_text(
-        f"name: {profile}\n"
-        f"title: On-prem Trino ({profile})\n"
-        f"status: available\n"
-        f"runner: onprem-runner\n"
-        f"cluster:\n"
-        f"  type: external\n"
-        f"  url: {host}\n"
-        f"  catalog: {catalog}\n"
-        f"  user: {user}\n"
-        f"  password_env: TRINO_PASSWORD\n"
-        f"resources: {{}}\n"
-        f"scale_factors: {{tpch: [1, 10, 100], tpcds: [1, 10, 100]}}\n"
-        f"max_targets: 1\n"
-        f"load: {{max_users: 32}}\n"
-        f"# replay: {{tables: [lake.audit.trino_events], format: lakedive-events, identity: [impersonate, single-user]}}\n"
-    )
+    baseline = "external"
+    if kubernetes_namespace:
+        baseline = "latest"
+        (prof_dir / f"{profile}.yaml").write_text(
+            f"name: {profile}\n"
+            f"title: On-prem Kubernetes ({kubernetes_namespace})\n"
+            "description: Trino deployed per configuration into a namespace with the ldbench service account.\n"
+            "status: available\n"
+            "runner: onprem-runner\n"
+            "cluster:\n"
+            "  type: kubernetes\n"
+            "  workers: 2\n"
+            f"  namespace: {kubernetes_namespace}\n"
+            "  kubeconfig_env: LDBENCH_KUBECONFIG   # CI secret / file variable: the kubeconfig of grant.sh\n"
+            "  access: port-forward                 # service: when the CI runner runs in the same cluster\n"
+            "  stack: {mode: namespace, storage: 200Gi}\n"
+            "  image_pull_secrets: [regcred]        # grant.sh --registry-auth\n"
+            "  # pod_security_context: none         # OpenShift\n"
+            "  loader: {workers: 0}\n"
+            "resources: {memory: 16g, cpus: 4}\n"
+            "scale_factors: {tpch: [1, 10], tpcds: [1, 10], logistics: [1]}\n"
+            "max_targets: 3\n"
+            "access_control: [opa, opa-batched]\n"
+            "load: {max_users: 16}\n"
+        )
+    else:
+        (prof_dir / f"{profile}.yaml").write_text(
+            f"name: {profile}\n"
+            f"title: On-prem Trino ({profile})\n"
+            f"status: available\n"
+            f"runner: onprem-runner\n"
+            f"cluster:\n"
+            f"  type: external\n"
+            f"  url: {host}\n"
+            f"  catalog: {catalog}\n"
+            f"  user: {user}\n"
+            f"  password_env: TRINO_PASSWORD\n"
+            f"resources: {{}}\n"
+            f"scale_factors: {{tpch: [1, 10, 100], tpcds: [1, 10, 100]}}\n"
+            f"max_targets: 1\n"
+            f"load: {{max_users: 32}}\n"
+            f"# replay: {{tables: [lake.audit.trino_events], format: lakedive-events, identity: [impersonate, single-user]}}\n"
+        )
+    registry_var = f"  LDBENCH_IMAGE_REGISTRY: \"{image_registry}\"\n" if image_registry else ""
     if provider == "gitlab":
         (out / ".gitlab" / "issue_templates").mkdir(parents=True, exist_ok=True)
         (out / ".gitlab" / "issue_templates" / "benchmark.md").write_text(
             "### What are you testing?\n\n<!-- Short description -->\n\n"
-            f"### Baseline\n\nexternal\n\n### Change\n\n_No response_\n\n### Benchmark\n\ntpch\n\n"
+            f"### Baseline\n\n{baseline}\n\n### Change\n\n_No response_\n\n### Benchmark\n\ntpch\n\n"
             f"### Scale factor\n\n10\n\n### Cluster profile\n\n{profile}\n\n"
             "### Repetitions\n\nstandard\n\n### Queries\n\nall\n\n/label ~benchmark\n"
         )
         (out / ".gitlab-ci.yml").write_text(
-            f"variables:\n  LAKEDIVE_RUNNER_IMAGE: \"{image}\"\n  LDBENCH_PROFILES_DIR: \"$CI_PROJECT_DIR/profiles\"\n\n"
+            f"variables:\n  LAKEDIVE_RUNNER_IMAGE: \"{image}\"\n  LDBENCH_PROFILES_DIR: \"$CI_PROJECT_DIR/profiles\"\n"
+            + registry_var +
+            "# masked CI/CD variables: GITLAB_TOKEN, RESULTS_REPO_URL, BENCH_SITE_URL, TRINO_PASSWORD (existing clusters),\n"
+            "# LDBENCH_KUBECONFIG (type File: kubernetes profiles), DOCKER_AUTH_CONFIG (the private registry's login)\n\n"
             "issue-bot:\n  image: $LAKEDIVE_RUNNER_IMAGE\n"
             "  rules:\n    - if: $CI_PIPELINE_SOURCE == \"schedule\" || $CI_PIPELINE_SOURCE == \"web\"\n"
             "  script:\n    - ldbench gitlab-issue poll --gitlab-url \"$CI_SERVER_URL\" "
@@ -754,11 +873,20 @@ def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> Non
             "      replay: {type: string, default: '', description: 'table=...; from=...; to=...; speed=1; filters'}\n"
             "      run_labels: {type: string, default: ''}\n"
             "      description: {type: string, required: true}\n"
+            + ("      baseline: {type: string, default: latest, description: 'release, image:<ref> or latest'}\n"
+               "      change: {type: string, default: '', description: 'second target (optional)'}\n"
+               if kubernetes_namespace else "") +
             "jobs:\n  run:\n    runs-on: onprem-runner\n"
             f"    container: {image}\n"
             "    env:\n      LDBENCH_PROFILES_DIR: ${{ github.workspace }}/profiles\n"
             "      TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n"
-            f"      REQ_BASELINE: external\n      REQ_PROFILE: {profile}\n"
+            + ("      LDBENCH_KUBECONFIG: ${{ secrets.LDBENCH_KUBECONFIG }}\n"
+               "      LDBENCH_NO_BUILDS: '1'   # code under test never builds next to the kubeconfig: image: targets\n"
+               "      DOCKER_AUTH_CONFIG: ${{ secrets.DOCKER_AUTH_CONFIG }}\n"
+               "      REQ_BASELINE: ${{ inputs.baseline }}\n      REQ_CHANGE: ${{ inputs.change }}\n"
+               if kubernetes_namespace else f"      REQ_BASELINE: {baseline}\n")
+            + (f"      LDBENCH_IMAGE_REGISTRY: {image_registry}\n" if image_registry else "") +
+            f"      REQ_PROFILE: {profile}\n"
             "      REQ_BENCHMARK: ${{ inputs.benchmark }}\n      REQ_SCALE_FACTOR: ${{ inputs.scale_factor }}\n"
             "      REQ_PRESET: ${{ inputs.preset }}\n      REQ_LOAD_PRESET: ${{ inputs.load_preset }}\n"
             "      REQ_REPLAY: ${{ inputs.replay }}\n      REQ_RUN_LABELS: ${{ inputs.run_labels }}\n"
@@ -1156,6 +1284,21 @@ def request_from_issue(out: Path) -> None:
     req = rq.parse_issue(e.get("ISSUE_BODY", ""), e.get("ISSUE_TITLE"), int(e.get("ISSUE_NUMBER") or 0) or None,
                          e.get("ISSUE_AUTHOR"))
     _finish_request(req, out)
+
+
+@request_cmd.command("prepare")
+@click.argument("request_file", type=click.Path(exists=True, path_type=Path))
+@click.option("--out", type=click.Path(path_type=Path), required=True, help="JSON file for LDBENCH_RESOLVED.")
+def request_prepare(request_file: Path, out: Path) -> None:
+    """Build the request's pull-request and branch targets and push them to the image cache (LDBENCH_IMAGE_CACHE),
+    so a run on a cluster elsewhere (Kubernetes) only pulls them. The workflow runs this in a step without the
+    cluster's credential, then the run with LDBENCH_RESOLVED=<out> and LDBENCH_NO_BUILDS=1."""
+    from . import colab
+
+    resolved = colab.prepare(request_file)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(resolved, default=str))
+    click.echo(f"prepared {len(resolved)} source target(s): {', '.join(resolved) or 'none'}")
 
 
 @request_cmd.command("run")

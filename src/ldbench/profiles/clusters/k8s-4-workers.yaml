@@ -6,14 +6,14 @@ description: >
 status: planned
 runner: ldbench-k8s
 cluster:
-  type: command
+  type: kubernetes
   workers: 4
-  url: http://ldbench-trino.ldbench.svc.cluster.local:8080
-  deploy: deploy/kubernetes/deploy.sh
-  teardown: helm uninstall ldbench --namespace ldbench --wait
+  namespace: ldbench
+  kubeconfig_env: LDBENCH_KUBECONFIG   # repository secret: the kubeconfig of deploy/kubernetes/access/grant.sh
+  access: port-forward
+  stack: {mode: namespace, storage: 500Gi}
   startup_timeout: 900
 resources: {memory: 64Gi, cpus: 16}
 scale_factors: [10, 100, 1000]
 max_targets: 4
-stack: external
 hardware: {nodes: 5, vcpus_per_node: 16, memory_gb_per_node: 64, kind: dedicated Kubernetes nodes}

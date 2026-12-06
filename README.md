@@ -309,7 +309,7 @@ src/ldbench/
   request.py              request parsing and validation (issues, forms)
   stats.py report/ site.py  statistics, reports, results site
 scripts/                  query generation from the official tools, overrides, docs
-deploy/kubernetes/        example deployer for multi-node profiles
+deploy/kubernetes/        service account grant for a Kubernetes namespace (cluster type kubernetes)
 docs/                     how-to, benchmarks, funding, research and plan
 ```
 

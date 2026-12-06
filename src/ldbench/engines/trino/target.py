@@ -33,10 +33,10 @@ from pathlib import Path
 import requests
 
 from ... import images
-from ...util import home, log, run, runtime
+from ...util import home, log, mirrored, run, runtime
 from ..base import ResolvedTarget
 
-OFFICIAL_IMAGE = os.environ.get("LDBENCH_TRINO_IMAGE_REPO", "trinodb/trino")
+OFFICIAL_IMAGE = os.environ.get("LDBENCH_TRINO_IMAGE_REPO") or mirrored("trinodb/trino")
 UPSTREAM_REPOS = {"trinodb/trino"}
 
 
@@ -46,8 +46,14 @@ def version_number(version: str | None) -> int | None:
 
 
 def release_tags() -> list[int]:
+    """Release numbers that exist as tags of OFFICIAL_IMAGE: from Docker Hub's API for trinodb/trino there, from the
+    registry's own tag list for anything else (a mirror in a private registry, which has only the releases copied
+    into it)."""
+    registry, repo, _ = images.split_ref(OFFICIAL_IMAGE)
+    if registry != "docker.io":
+        return sorted({int(t) for t in images.list_tags(OFFICIAL_IMAGE) if t.isdigit()})
     tags: list[int] = []
-    url = f"https://hub.docker.com/v2/repositories/{OFFICIAL_IMAGE}/tags?page_size=100"
+    url = f"https://hub.docker.com/v2/repositories/{repo}/tags?page_size=100"
     for _ in range(3):  # newest ~300 tags is plenty
         resp = requests.get(url, timeout=30)
         resp.raise_for_status()
@@ -494,6 +500,10 @@ def maven_in_docker(src: Path, base_image: str, goals: str | list[str], extra_mo
 
 
 def _from_source(url: str, ref: str, spec: str) -> ResolvedTarget:
+    if os.environ.get("LDBENCH_NO_BUILDS"):
+        # a step that holds a cluster credential builds nothing: the build runs code under test
+        raise RuntimeError(f"{spec} was not built before this step (`ldbench request prepare` and LDBENCH_RESOLVED); "
+                           "LDBENCH_NO_BUILDS is set, so it is not built here")
     commit = _commit_of(url, ref)
     tag = f"ldbench/trino:git-{commit[:12]}"
     source = {"kind": "git", "repo": url, "ref": ref, "commit": commit, "image": tag}

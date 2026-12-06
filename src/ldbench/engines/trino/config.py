@@ -11,7 +11,7 @@ import yaml
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
-from ...stack import STACK
+from ... import stack as _stack
 
 PROFILES = Path(__file__).with_name("profiles.yaml")
 
@@ -21,6 +21,7 @@ def load_profiles() -> dict:
 
 
 def placeholders() -> dict[str, str]:
+    STACK = _stack.STACK   # read at render time: a cluster profile can choose the stack (stack.configure)
     return {
         "s3_endpoint": STACK.s3_endpoint_internal, "s3_access_key": STACK.access_key,
         "s3_secret_key": STACK.secret_key, "s3_region": STACK.region,
