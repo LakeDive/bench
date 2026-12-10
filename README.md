@@ -42,11 +42,11 @@ JMH micro-benchmarks from Trino's test sources can be compared between two build
    list), an optional query filter (regular expression, e.g. `avg\s*\(`), settings variants and
    access control (`opa`, `opa-batched`).
 2. A bot checks the request and comments what will run.
-3. Requests on the free GitHub runner profiles (`gh-standard`, `gh-distributed`) start at once, a few per person
-   at a time, as untrusted code (read-only token, no secrets, nothing saved to shared caches). Others (`colab-highmem`)
-   wait until a maintainer adds `benchmark: approved`; only a maintainer's `benchmark: publish` puts a run on
-   `bench.lakedive.org`, all others become unlisted runs with a share link.
-4. The run happens on GitHub / Colab; the bot posts the summary and a link to the report, and closes the issue.
+3. On the free GitHub runner profiles (`gh-standard`, `gh-distributed`) it **starts automatically, no approval
+   needed**, a few requests per person at a time. These runs are treated as untrusted code (read-only token, no
+   secrets, nothing saved to shared caches). Only `colab-highmem` waits until a maintainer adds `benchmark: approved`.
+4. The bot posts the summary and a link to the report, and closes the issue. The report is an unlisted run with a
+   share link; only a maintainer's `benchmark: publish` puts a run on `bench.lakedive.org`.
 
 ### 2. From the Actions tab (maintainers)
 

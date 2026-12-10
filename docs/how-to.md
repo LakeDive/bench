@@ -53,7 +53,7 @@ based on: a release contains hundreds of unrelated changes.
 
 A bot comments what will run, or what is wrong (edit the issue to fix it).
 
-## 2. It starts, or a maintainer approves
+## 2. It starts automatically on the free GitHub runners
 
 **Auto-approved requests.** A request on a cluster profile with `auto_approve: true` (the free GitHub runner
 profiles `gh-standard` and `gh-distributed`) starts as soon as the bot has checked it. Each person can have
@@ -81,8 +81,9 @@ label.
 The bot comments when the run starts (with a link to the workflow) and when it finishes:
 the summary table, significant per-query changes, failures, and a link to the full report on
 the results site, for example `https://<owner>.github.io/ldbench/runs/<run_id>/index.html`,
-and closes the issue. A failed run leaves the issue open (label `benchmark: failed`); fix the
-request and re-approve it.
+and closes the issue. A failed run leaves the issue open (label `benchmark: failed`). Edit the issue
+to fix the request: on the free GitHub runner profiles that starts it again, on others a maintainer
+approves it again.
 
 Building a branch or PR from source takes a long time on a free runner. Each commit is built
 only once: the image is cached in the repository's container registry and every later run of
@@ -179,7 +180,7 @@ the issue (`get_my_benchmark_request` returns it) and the raw `result.json` / `j
 A normal run sends one query at a time. To see whether a cluster takes a given load (queuing, resource group
 limits, memory, GC, spill), request a **load test** (benchmark queries with concurrent users) or a **replay** (a
 window of a cluster's own queries from its audit table). They are requests like every benchmark: the same issue
-form (or the site's request page, or the MCP tool `open_benchmark_issue`), the same validation and approval, the
+form (or the site's request page, or the MCP tool `open_benchmark_issue`), the same validation and start rules, the
 same jobs, publishing (listed or unlisted with a share link) and the same site, on bench.lakedive.org and on an
 on-prem deployment alike. What a deployment can run is set by its reviewed cluster profiles: a profile allows load
 tests with a `load:` section and replays with a `replay:` section that lists the audit tables of its cluster.
