@@ -203,7 +203,7 @@ export function RequestPage() {
       <PageHeader
         icon={<Sparkles />}
         title="Request a run"
-        description={`Benchmarks compare builds query by query, load tests run the queries with concurrent users, replays re-run a window of a cluster's own queries. The request opens as an issue on ${forge.repo_url.replace(/^https?:\/\//, '')}, where the bot validates it and a maintainer approves it (free GitHub runners start at once).`}
+        description={`Benchmarks compare builds query by query, load tests run the queries with concurrent users, replays re-run a window of a cluster's own queries. The request opens as an issue on ${forge.repo_url.replace(/^https?:\/\//, '')}, where the bot validates it. ${forge.provider === 'gitlab' ? 'A maintainer approves it before it runs.' : 'On the free GitHub runners it starts automatically; other profiles wait for a maintainer.'}`}
       />
 
       <div className="ld-card divide-y divide-line">
@@ -441,7 +441,12 @@ export function RequestPage() {
         <div className="p-4 sm:p-5 bg-surface-2 rounded-b-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="text-xs text-muted leading-relaxed">
             {canSubmit ? (
-              <>Opens a prefilled {forge.provider === 'gitlab' ? 'GitLab' : 'GitHub'} issue for validation and approval.</>
+              <>
+                Opens a prefilled {forge.provider === 'gitlab' ? 'GitLab' : 'GitHub'} issue.{' '}
+                {forge.provider === 'github' && prof?.auto_approve
+                  ? 'It starts automatically once the bot has checked it.'
+                  : 'A maintainer approves it before it runs.'}
+              </>
             ) : (
               problems.map((p) => (
                 <div key={p} className="text-fg-2">

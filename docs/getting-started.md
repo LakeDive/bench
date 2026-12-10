@@ -5,8 +5,9 @@ LakeDive Bench measures **wall time, CPU time, peak memory, spill, Iceberg pruni
 ```mermaid
 flowchart LR
   User["Contributor / AI Agent\n(GitHub Issue or MCP)"] --> Parse["Bot Validates Request\n(targets, profile, queries)"]
-  Parse --> Approve["Maintainer adds\nbenchmark: approved"]
-  Approve --> Run["Runner executes benchmark\n(GitHub Runner / Colab)"]
+  Parse -- "gh-standard, gh-distributed:\nstarts automatically" --> Run["Runner executes benchmark\n(GitHub Runner / Colab)"]
+  Parse -- "colab-highmem" --> Approve["Maintainer adds\nbenchmark: approved"]
+  Approve --> Run
   Run --> Issue["Summary posted to Issue\n+ raw results artifact"]
   Run -. "Only if maintainer also\nadds benchmark: publish" .-> Site["results branch (JSON)\n-> bench.lakedive.org"]
 ```
@@ -18,7 +19,7 @@ flowchart LR
 1. Open **[New Benchmark Request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml)**.
 2. Fill in **What are you testing?** (required — shown in reports and on the site if published), **Baseline**, **Change**, **Benchmark**, **Scale factor**, and **Cluster profile**.
 3. The bot validates your request and comments what will run.
-4. A maintainer adds **`benchmark: approved`** to start the run.
+4. On the free GitHub runner profiles (`gh-standard`, `gh-distributed`) the run **starts automatically**, a few per person at a time. Only `colab-highmem` waits until a maintainer adds **`benchmark: approved`**.
    - Results are **always** posted back to the issue with a full Markdown summary and downloadable artifact.
    - Results are **only** published to **`https://bench.lakedive.org`** if a maintainer also adds **`benchmark: publish`**.
    - Maintainers can remove any published run anytime via **Actions → `unpublish`**.
@@ -34,7 +35,7 @@ Connect Claude, Codex, Antigravity, or Cursor to `https://bench.lakedive.org/mcp
 |---|---|---|
 | **Targets (`baseline`, `change`)** | `484`, `latest`, `pr:N`, `pr-base:N`, `github:owner/repo@branch`, `image:registry/repo:tag` | Always compare a PR against `pr-base:N` (its merge base), not an unrelated release. Custom private registry images (`image:host:port/repo:tag`) work directly with no build. |
 | **Benchmarks** | `tpch` (22q), `tpcds` (99q), `clickbench` (43q), `hierarchy`, `logistics` | Standard TPC-H/TPC-DS/ClickBench plus LakeDive's recursive/many-join (`hierarchy`) and OPA authorization (`logistics`) suites. |
-| **Scale Factor** | `1`, `10`, `100` (depends on cluster profile) | Use SF1 for fast feedback, SF10+ on `colab-highmem` or dedicated clusters. |
+| **Scale Factor** | `1`, `10`, `100` (depends on cluster profile) | Use SF1 for fast feedback. SF10 runs on `gh-standard` and `colab-highmem` (`hierarchy`: SF1 only), SF100 needs a dedicated cluster. |
 | **Cluster Profiles** | `gh-standard`, `gh-distributed`, `colab-highmem`, or custom `external` profiles | Reviewed profiles live in `src/ldbench/profiles/clusters/`. |
 | **Repetitions (`preset`)** | `quick` (1w/3r), `standard` (2w/5r), `thorough` (2w/9r, 2 rounds) | Use `quick` while iterating; `standard` or `thorough` before publishing. |
 | **Queries / Filter** | `all`, `quick`, `tag:window`, `q01,q06`, or SQL regex `-m 'avg\s*\('` | Run only the queries affected by your change for fast feedback. |

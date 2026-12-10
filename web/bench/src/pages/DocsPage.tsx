@@ -192,10 +192,12 @@ export function DocsPage() {
                   body: <p>Checks targets, benchmark, SF, profile, and posts the exact run plan to the issue.</p>,
                 },
                 {
-                  title: 'Maintainer approves',
+                  title: 'Starts automatically',
                   body: (
                     <p>
-                      Adding <C>benchmark: approved</C> runs the benchmark and posts results back to the issue.
+                      On the free GitHub runners (<C>gh-standard</C>, <C>gh-distributed</C>) it starts on its own, a few
+                      requests per person at a time. Only <C>colab-highmem</C> waits until a maintainer adds{' '}
+                      <C>benchmark: approved</C>. Results are posted back to the issue.
                     </p>
                   ),
                 },
@@ -237,7 +239,7 @@ export function DocsPage() {
                       [
                         'Profiles',
                         'gh-standard, gh-distributed, colab-highmem',
-                        <>Use <C>colab-highmem</C> (50 GB RAM) for SF10 and memory-intensive suites.</>,
+                        <><C>gh-standard</C> runs SF1 and SF10 and starts automatically. <C>colab-highmem</C> (50 GB RAM) is for memory-intensive suites and needs approval.</>,
                       ],
                       [
                         'Repetitions',
