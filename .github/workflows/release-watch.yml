@@ -18,6 +18,7 @@ permissions:
   pages: write
   id-token: write
   packages: write   # image cache of source builds (GHCR)
+  actions: write    # required by benchmark.yml (delete superseded Maven caches)
 
 jobs:
   detect:
@@ -48,8 +49,10 @@ jobs:
     if: needs.detect.outputs.new == 'true'
     uses: ./.github/workflows/benchmark.yml
     with: {request: "${{ needs.detect.outputs.tpch }}"}
+    secrets: inherit
   tpcds:
     needs: [detect, tpch]
     if: always() && needs.detect.outputs.new == 'true'
     uses: ./.github/workflows/benchmark.yml
     with: {request: "${{ needs.detect.outputs.tpcds }}"}
+    secrets: inherit
