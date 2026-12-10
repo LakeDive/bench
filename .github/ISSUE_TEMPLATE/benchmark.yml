@@ -1,5 +1,5 @@
 name: 📊 Benchmark request
-description: Compare Trino builds on TPC-H / TPC-DS. A maintainer approves it, it runs on GitHub, and the results are posted here.
+description: Compare Trino builds on TPC-H / TPC-DS. Starts automatically on a free GitHub runner and posts the results here.
 title: "Benchmark: "
 labels: ["benchmark"]
 body:
@@ -8,9 +8,12 @@ body:
       value: |
         ## How it works
         1. **Fill in the form** and submit. A bot checks the request and comments exactly what will run (or what to fix).
-        2. **A maintainer approves** it by adding the `benchmark: approved` label.
-        3. **It runs on GitHub.** The bot links the workflow run, then posts the results here with a link to the
-           interactive report on the [results site](https://bench.lakedive.org/), and closes the issue.
+        2. **It starts on its own** on the free GitHub runner profiles (`gh-standard`, `gh-distributed`), a few
+           requests per person at a time. Only `colab-highmem` waits for a maintainer's approval (the
+           `benchmark: approved` label).
+        3. **The results are posted here.** The bot links the workflow run, then posts the summary with a share link to
+           the interactive report, and closes the issue. A run is listed on the
+           [results site](https://bench.lakedive.org/) only when a maintainer publishes it.
 
         ### What can I compare?
         | target | example |
@@ -92,8 +95,8 @@ body:
     attributes:
       label: Scale factor
       description: >
-        Must be supported by the cluster profile. GitHub runners: SF1 for TPC-H / TPC-DS, SF1 or SF10 for
-        ClickBench (SF N = first N million rows of ClickBench's 100 files; only SF100 is the full dataset).
+        Must be supported by the cluster profile. gh-standard and colab-highmem: SF1 or SF10 (hierarchy: SF1 only).
+        gh-distributed: SF1. ClickBench SF N = first N million rows of its 100 files; only SF100 is the full dataset.
       options: ["1", "10", "100"]
       default: 0
     validations:
@@ -103,10 +106,10 @@ body:
     attributes:
       label: Cluster profile
       description: >
-        Where Trino runs. gh-standard = free GitHub runner, single node.
-        gh-distributed = same runner, coordinator + 2 workers (distributed plans, not scaling).
+        Where Trino runs. gh-standard = free GitHub runner, single node; starts automatically.
+        gh-distributed = same runner, coordinator + 2 workers (distributed plans, not scaling); starts automatically.
         colab-highmem = Google Colab High-RAM CPU runtime (8 vCPU, 50 GB) paid with the maintainer's
-        Colab compute units; started for the run and released afterwards.
+        Colab compute units, so a maintainer approves it first; started for the run and released afterwards.
         Need another setup? Propose a profile in src/ldbench/profiles/clusters with a pull request.
       options:
         - colab-highmem
