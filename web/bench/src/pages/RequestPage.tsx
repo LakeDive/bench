@@ -86,7 +86,9 @@ export function RequestPage() {
     [meta],
   );
   const profiles = available.filter(([, p]) => (kind === 'load' ? p.load : kind === 'replay' ? p.replay : true)).map(([n]) => n);
-  const profile = profiles.includes(profilePick) ? profilePick : profiles[0] || '';
+  // like the issue form: the free GitHub runner, which starts without a maintainer, where the deployment offers it
+  const defaultProfile = profiles.includes('gh-standard') ? 'gh-standard' : profiles[0] || '';
+  const profile = profiles.includes(profilePick) ? profilePick : defaultProfile;
   const prof = meta?.profiles?.[profile];
   const external = prof?.cluster_type === 'external';
   const benchmarks = useMemo(() => (meta?.benchmarks ? Object.keys(meta.benchmarks) : ['tpch']), [meta]);
