@@ -332,10 +332,123 @@ hardware.
 
 - `large-vm` / `oci-a1-arm`: a VM registered as a self-hosted runner with the profile's label.
   Same code path as GitHub runners.
-- `k8s-4-workers`: a runner inside the cluster deploys each build with the official Trino Helm
-  chart (`deploy/kubernetes/deploy.sh`), using the catalog files rendered for that version,
-  and tears it down afterwards. Data lives in S3 with an Iceberg REST catalog
-  (`LDBENCH_STACK=external`). Not exercised yet.
+- `k8s-4-workers`: cluster type `kubernetes` in a namespace of a sponsored cluster, with the namespace's
+  service account as the repository secret `LDBENCH_KUBECONFIG` (see "Running on Kubernetes"). Tested on
+  local kind clusters; the profile itself waits for hardware.
+
+## Running on Kubernetes
+
+Cluster type `kubernetes` deploys Trino into one namespace of a Kubernetes cluster with nothing but a
+service account that may act in that namespace. The same profile works for hosted requests (GitHub, a
+GitHub-hosted or self-hosted runner) and on-prem (GitLab or GitHub, air-gapped, see
+[onprem-airgapped.md](onprem-airgapped.md)). The cluster owner keeps control: no cluster-wide rights, a quota,
+a token with an expiry, and revocation by deleting one role binding.
+
+### Granting access (cluster admin, once)
+
+```bash
+deploy/kubernetes/access/grant.sh -n ldbench -d 720h --cpu 80 --memory 320Gi \
+  --registry-auth ~/.docker/config.json -o ldbench.kubeconfig
+```
+
+This creates the namespace, the service account `ldbench-deployer` with the role in
+`deploy/kubernetes/access/rbac.yaml`, a ResourceQuota and LimitRange (`--cpu` / `--memory`), the pull secret
+`regcred` of a private registry (`--registry-auth`, optional), and writes a kubeconfig that holds only a token
+of that service account (`kubectl create token`, valid for `-d`; run it again to rotate). The role covers what
+Helm and the stack need in the namespace (Deployments, Services, ConfigMaps, Secrets, PVCs), reading pods,
+logs and events, and port-forwards. It does not cover `pods/exec`, RBAC, Jobs or anything outside the
+namespace. The script also locks the namespace down, because a role that may create Deployments and Secrets
+could otherwise reach further:
+
+- Pod Security `baseline`: no privileged, hostPath or hostNetwork pods, so nothing reaches the nodes;
+- `access/policy.yaml` (ValidatingAdmissionPolicy, Kubernetes 1.30+): no service-account-token Secrets (they
+  would never expire) and no pods running as the service account;
+- `access/network.yaml`: the services (Trino, storage, catalog and OPA, none with authentication) accept
+  connections only from the namespace's own pods; port-forwards still work, and `--allow-from-namespace`
+  admits a CI runner in the cluster;
+- pods get no API token unless they ask (the namespace's default service account mounts none).
+
+Whoever holds the kubeconfig can read the namespace's Secrets, including the registry pull secret. Revoke
+with `kubectl delete rolebinding ldbench-deployer -n ldbench`; the next API call fails. Running the script
+again issues a new token, but the old one stays valid until it expires.
+
+Hosted: store the file as the repository secret `LDBENCH_KUBECONFIG`
+(`gh secret set LDBENCH_KUBECONFIG < ldbench.kubeconfig`). On-prem GitLab: a CI/CD variable of type File with
+that name.
+
+### The cluster profile
+
+```yaml
+cluster:
+  type: kubernetes
+  workers: 4
+  namespace: ldbench
+  kubeconfig_env: LDBENCH_KUBECONFIG   # the variable holding the kubeconfig (its text or a file path)
+  access: port-forward                 # service: ldbench runs inside the cluster
+  stack: {mode: namespace, storage: 500Gi}   # or mode: external with LDBENCH_STACK=external (your S3)
+  image_pull_secrets: [regcred]        # private registry
+  pod_security_context: none           # OpenShift (restricted SCC picks the uid); default uid/fsGroup 1000
+  helm_values: {coordinator: {nodeSelector: {pool: bench}}}   # anything else the chart takes
+  loader: {workers: 0}                 # the cluster that writes datasets, when smaller than the measured one
+resources: {memory: 64Gi, cpus: 16}   # per pod, as request and limit
+```
+
+All keys are described in `src/ldbench/kube/__init__.py`; `deploy/kubernetes/cluster.yaml` is a starting
+point for `--cluster` on the command line. What a run does:
+
+1. **Lock.** A run holds the namespace (ConfigMap `ldbench-lock` with a heartbeat); a second run waits for it
+   (`lock_timeout`, default 4 h). A lock without a heartbeat for 10 minutes was left by a killed run and is
+   taken over; what that run left (its release, its OPA) is removed.
+2. **Stack.** With `mode: namespace`, SeaweedFS and the Iceberg REST catalog run in the namespace on two
+   PersistentVolumeClaims, with random S3 keys kept in a Secret; datasets stay there between runs. Dataset
+   manifests are stored with the data, so a fresh runner reuses what an earlier one built.
+3. **Datasets.** A loader release in the namespace writes missing datasets (`loader:` sizes it; the loader
+   needs pods of about 10 GB).
+4. **Measurements.** Each configuration gets a fresh Helm release of the official Trino chart, vendored in
+   `src/ldbench/kube/charts/` (no chart repository needed). The pods run ldbench's rendered
+   `config.properties`, worker config, `jvm.config`, catalogs, access control and resource groups as
+   `/etc/trino`, the same files docker clusters mount, so benchmark and variant `config` / `jvm` /
+   `catalog` / `resource_groups` overrides apply. The catalogs, which hold the S3 keys, are a Secret;
+   `result.json` records the Helm values with secrets masked (`deployment`). Before installing, ldbench checks
+   the namespace's quota and fails at once when the pods would not fit. The node of every pod is recorded
+   (`effective_config.cluster.placement`); pin pods with `helm_values` (affinity) when placement matters.
+5. **Access control.** OPA runs as a Deployment in the namespace with the benchmark's policy, so access
+   control profiles and variants work as on docker.
+6. **Teardown.** Pod logs are saved next to the rendered files (`.ldbench/engines/<config>/`) and the release
+   is uninstalled, also when the run fails or the job is cancelled (SIGTERM).
+
+With `access: port-forward` queries pass through the API server: wall times include that hop; CPU time, input
+bytes and plans do not. For large scale factors prefer a runner inside the cluster (`access: service`), as
+the raw data of a dataset is uploaded through the forward too.
+
+**Images.** Release targets use `trinodb/trino:<n>`, or `<LDBENCH_IMAGE_REGISTRY>/trinodb/trino:<n>` on a
+private registry; `image:<ref>` targets run any pre-built image; pull-request and branch targets are built
+on the runner and pushed to the image cache (`LDBENCH_IMAGE_CACHE`), which the cluster must be able to pull
+(make the GHCR package public, or give the namespace a pull secret for it).
+
+**Hosted workflow.** For kubernetes profiles `bench-job.yml` builds source targets in a step without the
+kubeconfig (`ldbench request prepare`), then runs the request with `LDBENCH_KUBECONFIG`, `LDBENCH_RESOLVED`
+and `LDBENCH_NO_BUILDS=1`, so code under test never runs next to the credential. Untrusted (auto-approved)
+runs never get it, and kubernetes profiles cannot be auto-approved. The GitHub dataset cache is not used: the
+datasets live in the namespace.
+
+Not covered: profile mode (it attaches with `docker exec`, which the service account cannot do).
+
+### Trying it on kind
+
+```bash
+kind create cluster --name ldbench --kubeconfig ~/.kube/kind-ldbench
+KUBECONFIG=~/.kube/kind-ldbench deploy/kubernetes/access/grant.sh -n ldbench --cpu 20 --memory 32Gi \
+  -o /tmp/ldbench.kubeconfig
+export LDBENCH_KUBECONFIG=/tmp/ldbench.kubeconfig   # from here on only the service account
+uv run ldbench compare 482 484 -b tpch -q quick --memory 5g --cpus 4 --cluster deploy/kubernetes/cluster.yaml
+uv run ldbench load 484 -b tpch -q quick --users 1,4 --duration 1m --memory 5g --cpus 4 \
+  --cluster deploy/kubernetes/cluster.yaml
+```
+
+Keep kind's kubeconfig separate (`--kubeconfig`) so your default context is not changed. Release images
+are pulled by the kind node from Docker Hub; to test the air-gapped setup see
+[onprem-airgapped.md](onprem-airgapped.md), "Testing it locally".
 
 ## Running on Google Colab
 

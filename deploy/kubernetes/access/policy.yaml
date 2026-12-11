@@ -1,0 +1,42 @@
+# Applied by grant.sh (cluster-scoped, needs the admin): what the ldbench service account may not create even
+# though its role allows Secrets and Deployments. Without this, a holder of the kubeconfig could
+#   - create a Secret of type kubernetes.io/service-account-token for the service account, which the token
+#     controller fills with a token that never expires (outliving the time-limited kubeconfig), or
+#   - run a pod as the service account itself, whose token keeps refreshing while the pod lives.
+# Pod Security `baseline` on the namespace (also set by grant.sh) keeps privileged, hostPath and hostNetwork pods
+# out. Needs Kubernetes 1.30+ (ValidatingAdmissionPolicy GA); on older clusters use an equivalent Kyverno or
+# Gatekeeper rule. NAMESPACE is replaced by grant.sh.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ldbench-deployer-limits
+  labels: {app.kubernetes.io/part-of: ldbench}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [secrets, pods]
+  validations:
+    - expression: >-
+        request.resource.resource != 'secrets' || !has(object.type) ||
+        object.type != 'kubernetes.io/service-account-token'
+      message: service account token Secrets cannot be created in an ldbench namespace
+    - expression: >-
+        request.resource.resource != 'pods' || !has(object.spec.serviceAccountName) ||
+        object.spec.serviceAccountName != 'ldbench-deployer'
+      message: pods cannot run as the ldbench service account
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ldbench-deployer-limits-NAMESPACE
+  labels: {app.kubernetes.io/part-of: ldbench}
+spec:
+  policyName: ldbench-deployer-limits
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: NAMESPACE}

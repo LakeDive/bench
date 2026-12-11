@@ -135,6 +135,9 @@ def validate(req: Request) -> Request:
                         "runs), not " + ", ".join(f"`{t[:40]}`" for t in req.targets))
         if not external and "external" in req.targets:
             errs.append(f"target `external` needs a profile of an existing cluster; `{req.profile}` starts its own")
+        if req.profile_mode and (prof.get("cluster") or {}).get("type") not in (None, "docker", "process"):
+            errs.append(f"profile mode attaches a profiler to docker containers; profile `{req.profile}` runs "
+                        f"{(prof.get('cluster') or {}).get('type')} clusters")
     except (ValueError, TypeError) as e:
         errs.append(str(e))
     errs += _replay_errors(req)

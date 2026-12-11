@@ -11,6 +11,8 @@
 #   TRINO_PASSWORD     Basic Auth password for your remote Trino cluster(s)
 #   RESULTS_REPO_URL   e.g. https://oauth2:${GITLAB_TOKEN}@gitlab.internal/data/lakedive-onprem.git
 #   BENCH_SITE_URL     e.g. https://bench.internal.company.com
+#   LDBENCH_KUBECONFIG (type File) kubernetes profiles: the kubeconfig of deploy/kubernetes/access/grant.sh
+#   DOCKER_AUTH_CONFIG the private registry's login (the runner reads images without a docker daemon)
 
 stages:
   - issues
@@ -20,6 +22,8 @@ variables:
   # Bump this single image tag whenever LakeDive/bench releases an update (zero git merge conflicts!):
   LAKEDIVE_RUNNER_IMAGE: "registry.internal/lakedive/runner:v0.1.0"
   LDBENCH_PROFILES_DIR: "$CI_PROJECT_DIR/profiles"
+  # images of the stack, OPA and Trino releases from your registry (ldbench images mirror --to ...)
+  LDBENCH_IMAGE_REGISTRY: "registry.internal/mirror"
 
 # Create a 1-minute GitLab CI Schedule (Build -> Pipeline schedules) targeting `main`.
 # Anyone opens an issue labeled `benchmark` -> bot validates -> maintainer adds `benchmark: approved`

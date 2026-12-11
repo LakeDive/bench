@@ -1,27 +1,43 @@
 # Offline / Air-Gapped LakeDive Bench Runner Image
-# Everything (Python, uv, locked ldbench deps, tpcgen-cli) is baked into the image so
-# runtime needs ZERO internet access (UV_OFFLINE=1).
+# Everything (Python, uv, locked ldbench deps, the pinned tpcgen-cli, kubectl, helm and the vendored Trino Helm
+# chart) is baked into the image so runtime needs ZERO internet access (UV_OFFLINE=1).
 #
-# Optional custom PyPI / Nexus / Artifactory mirror at build time:
+# Optional custom PyPI / Nexus / Artifactory mirror and download mirror at build time:
 #   docker build -f Dockerfile.runner \
 #     --build-arg UV_DEFAULT_INDEX=https://nexus.internal/repository/pypi-group/simple \
+#     --build-arg KUBECTL_URL=https://nexus.internal/k8s/kubectl HELM_URL=https://nexus.internal/helm.tgz \
 #     -t registry.internal/lakedive/runner:v0.1.0 .
+#
+# The runner has no docker daemon: ldbench reads images from the registry itself (process runtime). Point it at
+# the internal registry with LDBENCH_IMAGE_REGISTRY and DOCKER_AUTH_CONFIG (docs/onprem-airgapped.md).
 
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 ARG UV_DEFAULT_INDEX=""
 ARG UV_INSECURE_HOST=""
+ARG TARGETARCH=amd64
+ARG KUBECTL_VERSION=v1.34.2
+ARG HELM_VERSION=v3.19.0
+ARG KUBECTL_URL=https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl
+ARG HELM_URL=https://get.helm.sh/helm-${HELM_VERSION}-linux-${TARGETARCH}.tar.gz
+# keep in sync with generator.version of the TPC benchmarks (benchmarks/*/benchmark.yaml)
+ARG TPCGEN_VERSION=4.0.0
 ENV UV_DEFAULT_INDEX=${UV_DEFAULT_INDEX}
 ENV UV_INSECURE_HOST=${UV_INSECURE_HOST}
 
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL -o /usr/local/bin/kubectl "$KUBECTL_URL" && chmod +x /usr/local/bin/kubectl \
+    && curl -fsSL "$HELM_URL" | tar -xz -C /tmp && mv /tmp/linux-*/helm /usr/local/bin/helm && rm -rf /tmp/linux-* \
+    && kubectl version --client && helm version --short
 
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
+# the dataset generator runs as `uvx --from tpcgen-cli==<version>`: fill uv's cache now, offline later
 RUN uv sync --frozen --no-dev \
-    && uv tool install tpcgen-cli
+    && uvx --from "tpcgen-cli==${TPCGEN_VERSION}" tpcgen-cli --help > /dev/null
 
 ENV UV_OFFLINE=1
+ENV LDBENCH_RUNTIME=process
 ENV PATH="/root/.local/bin:/app/.venv/bin:$PATH"
 ENTRYPOINT ["lakedive-bench"]

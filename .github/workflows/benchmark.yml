@@ -101,6 +101,9 @@ on:
       COLAB_ADC_JSON:
         description: Google credentials for Colab profiles (see docs/how-to.md, "Running on Google Colab")
         required: false
+      LDBENCH_KUBECONFIG:
+        description: Kubeconfig of the namespace service account for kubernetes profiles (docs/how-to.md, "Running on Kubernetes")
+        required: false
       CLOUDFLARE_API_TOKEN:
         required: false
       CLOUDFLARE_ACCOUNT_ID:
@@ -203,6 +206,8 @@ jobs:
       COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}
       # existing clusters (profiles with cluster.type external, e.g. on-prem): the harness login's password
       TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}
+      # kubernetes profiles: the kubeconfig of deploy/kubernetes/access/grant.sh (one namespace, nothing else)
+      LDBENCH_KUBECONFIG: ${{ secrets.LDBENCH_KUBECONFIG }}
     permissions:
       contents: read
       packages: write   # image cache of source builds (GHCR)

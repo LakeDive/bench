@@ -1,0 +1,15 @@
+# Applied by grant.sh into the namespace: Trino, the storage stack and OPA have no authentication, so their
+# services accept connections only from pods of the namespace itself (Trino workers, the catalog). ldbench reaches
+# them through port-forwards, which NetworkPolicies do not filter. A CI runner inside the cluster (`access:
+# service`) needs grant.sh --allow-from-namespace <its namespace>. Needs a CNI that enforces NetworkPolicies.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ldbench-namespace-only
+  labels: {app.kubernetes.io/part-of: ldbench}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}

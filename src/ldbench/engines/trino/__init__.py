@@ -6,7 +6,9 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,9 +17,9 @@ from urllib.parse import urlparse
 import requests
 import trino
 
-from ... import images, procs
+from ... import images, kube, procs
 from ...stack import NETWORK
-from ...util import StopWaiting, home, log, run, runtime, wait_until
+from ...util import StopWaiting, home, log, mirrored, run, runtime, wait_until
 from ..base import ResolvedTarget, StatementResult
 from . import config as cfg
 from . import target as tgt
@@ -27,7 +29,7 @@ OPA_PROCESS_PORT = 18182   # OPA of the process runtime (18181 is the catalog)
 CONTAINER = "ldbench-trino"
 USER = "ldbench"
 OPA_CONTAINER = "ldbench-opa"
-OPA_IMAGE = os.environ.get("LDBENCH_OPA_IMAGE", "openpolicyagent/opa:1.5.1")
+OPA_IMAGE = os.environ.get("LDBENCH_OPA_IMAGE") or mirrored("openpolicyagent/opa:1.5.1")
 DEFAULT_POLICY = Path(__file__).resolve().parent / "opa" / "default.rego"
 SECRET_KEYS = re.compile(r"(secret|password|access-key)", re.IGNORECASE)
 
@@ -291,6 +293,7 @@ class RunningTrino:
         self.side_containers: list[str] = []   # e.g. the OPA server, removed with the cluster
         self.opa_metrics_url: str | None = None  # OPA's Prometheus endpoint on the host, set with access control
         self.processes: list[str] = []   # process runtime: names of procs.start() processes, stopped with the cluster
+        self.on_stop: list[Callable[[], None]] = []   # e.g. a Kubernetes release to uninstall
 
     def opa_request_count(self) -> int | None:
         """Policy queries OPA has answered so far (its v1/data requests), None without OPA or when unreadable.
@@ -332,6 +335,12 @@ class RunningTrino:
         if self.teardown:
             log.info("cluster teardown: %s", self.teardown)
             run(["bash", "-c", self.teardown], env=self.env, check=False)
+        for fn in self.on_stop:
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001 - stopping goes on with the rest
+                log.warning("cluster teardown: %s", e)
+        self.on_stop = []
 
 
 def opa_requests_in(metrics: str) -> int | None:
@@ -376,8 +385,10 @@ class TrinoEngine:
         return tgt.resolve(spec)
 
     def _render(self, target: ResolvedTarget, overrides: dict, catalogs, workdir: Path, workers: int,
-                process: bool = False):
-        if process:
+                process: bool = False, read_with_images: bool = False):
+        """`read_with_images`: read the image's defaults from the registry (no docker here) without the
+        process runtime's own settings (a Kubernetes cluster from a runner without docker)."""
+        if process or read_with_images:
             img = images.pull(target.image)
             image_cfg = img.read("/etc/trino/config.properties") or ""
             image_jvm = img.read("/etc/trino/jvm.config") or ""
@@ -536,25 +547,36 @@ class TrinoEngine:
             return RunningTrino(target, {"cluster": {**shown, **info}, "resources": "managed externally"},
                                 workdir, base_url, [], access=access, catalog=str(cluster.get("catalog") or "iceberg"))
 
-        config_props, catalog_props, applied, image_jvm = self._render(target, overrides, catalogs, workdir, workers,
-                                                                        process=ctype == "process")
+        config_props, catalog_props, applied, image_jvm = self._render(
+            target, overrides, catalogs, workdir, workers, process=ctype == "process",
+            read_with_images=ctype == "kubernetes" and runtime() == "process")
+        if ctype == "command" and not (workdir / "jvm.config").exists():
+            (workdir / "jvm.config").write_text(image_jvm)   # the deployer gets the effective JVM options too
         access_props: dict[str, str] = {}
+        on_stop: list[Callable[[], None]] = []   # cleanups of what was started so far (Kubernetes)
         (workdir / "access-control.properties").unlink(missing_ok=True)
         groups = overrides.get("resource_groups")
         for f in ("resource-groups.json", "resource-groups.properties"):
             (workdir / f).unlink(missing_ok=True)
         if groups:
-            if ctype not in ("docker", "process"):
-                raise ValueError("resource_groups overrides need a docker or process cluster")
+            if ctype not in ("docker", "process", "kubernetes"):
+                raise ValueError("resource_groups overrides need a docker, process or kubernetes cluster")
             (workdir / "resource-groups.json").write_text(json.dumps(groups, indent=2))
             (workdir / "resource-groups.properties").write_text(cfg.format_properties(
                 {"resource-groups.configuration-manager": "file",
                  "resource-groups.config-file": "/etc/trino/resource-groups.json"}))
         if access_control:
-            if ctype not in ("docker", "process"):
-                raise ValueError(f"access control {access_control['name']} needs a docker or process cluster (the OPA "
-                                 "server runs next to Trino)")
-            if ctype == "process":
+            if ctype not in ("docker", "process", "kubernetes"):
+                raise ValueError(f"access control {access_control['name']} needs a docker, process or kubernetes "
+                                 "cluster (the OPA server runs next to Trino)")
+            if ctype == "kubernetes":
+                kube_ = kube.get(cluster)
+                on_stop.append(lambda: kube_.remove_opa(workdir))   # also when deploying it fails half-way
+                opa_url, opa_metrics_url = kube_.deploy_opa(
+                    OPA_IMAGE, Path(access_control.get("policy") or DEFAULT_POLICY).read_text())
+                log.info("access control %s: OPA %s in namespace %s", access_control["name"], OPA_IMAGE,
+                         kube_.namespace)
+            elif ctype == "process":
                 opa_url, opa_metrics_url = self._start_opa_process(access_control, workdir)
             else:
                 if run(["docker", "network", "inspect", NETWORK], capture=True, check=False).returncode != 0:
@@ -567,6 +589,7 @@ class TrinoEngine:
         processes: list[str] = []
         jvm_extra: list[str] = []
         teardown, env = None, {}
+        deployment: dict | None = None
         if ctype == "process":
             base_url = f"http://127.0.0.1:{HOST_PORT}"
             jvm_extra = self._start_process(target, workdir, resources, bool(access_props))
@@ -611,7 +634,45 @@ class TrinoEngine:
             teardown = cluster.get("teardown")
             (workdir / "deployment.yaml").unlink(missing_ok=True)
             log.info("cluster deploy: %s", cluster["deploy"])
-            run(["bash", "-c", cluster["deploy"]], env=env)
+            try:
+                run(["bash", "-c", cluster["deploy"]], env=env)
+            except subprocess.CalledProcessError:
+                if teardown:   # a half-deployed cluster (e.g. pods that never got ready) is not left behind
+                    log.info("cluster teardown after a failed deploy: %s", teardown)
+                    run(["bash", "-c", teardown], env=env, check=False)
+                raise
+        elif ctype == "kubernetes":
+            k = kube.get(cluster)
+            on_stop.insert(0, lambda: k.teardown_trino(workdir))
+            try:
+                etc = kube.image_etc(target.image)
+                jvm_text = (workdir / "jvm.config").read_text() if (workdir / "jvm.config").exists() else image_jvm
+                coordinator = {**etc, "config.properties": (workdir / "config.properties").read_text(),
+                               "jvm.config": jvm_text}
+                if access_props:
+                    coordinator["access-control.properties"] = (workdir / "access-control.properties").read_text()
+                if groups:
+                    coordinator["resource-groups.json"] = (workdir / "resource-groups.json").read_text()
+                    coordinator["resource-groups.properties"] = (workdir / "resource-groups.properties").read_text()
+                worker = {**etc, "config.properties": (workdir / "worker-config.properties").read_text(),
+                          "jvm.config": jvm_text}
+                catalog_files = {p.name: p.read_text() for p in sorted((workdir / "catalog").glob("*"))}
+                values = kube.trino_values(
+                    image=target.image, workers=workers, resources=resources, coordinator_etc=coordinator,
+                    worker_etc=worker, catalogs=catalog_files, label=label, pull_secrets=k.pull_secrets,
+                    security=k.security, extra=cluster.get("helm_values"))
+                deployment = kube.masked_values(values)
+                (workdir / "deployment.json").write_text(json.dumps(deployment, indent=2))
+                base_url = k.deploy_trino(values)
+            except BaseException:   # a cancelled job too: nothing it started stays in the namespace
+                for fn in on_stop:
+                    try:
+                        fn()
+                    except Exception as e:  # noqa: BLE001 - the original error is the one to report
+                        log.warning("cleanup after a failed deploy: %s", e)
+                raise
+            log.info("starting Trino %s (%s) in namespace %s: coordinator + %d worker(s)", target.version,
+                     target.image, k.namespace, workers)
         else:
             raise ValueError(f"unknown cluster type {ctype!r}")
 
@@ -629,13 +690,14 @@ class TrinoEngine:
         try:
             wait_until(ready, float(cluster.get("startup_timeout", 300)), interval=2,
                        what=f"Trino {target.version} with {workers} worker(s)")
-        except Exception:
+        except BaseException:   # a cancelled job (SIGTERM -> SystemExit) stops the cluster too
             for c in containers:
                 log.error("%s last log lines:\n%s", c, run(["docker", "logs", "--tail", "40", c], capture=True,
                                                              check=False).stdout)
             if processes:
                 log.error("Trino last log lines:\n%s", procs.tail(CONTAINER, 40))
             failed = RunningTrino(target, {}, workdir, base_url, containers, teardown, env)
+            failed.on_stop = on_stop
             failed.side_containers = [OPA_CONTAINER] if access_props and ctype == "docker" else []
             failed.processes = processes + ([OPA_CONTAINER] if access_props and ctype == "process" else [])
             failed.stop()
@@ -649,7 +711,7 @@ class TrinoEngine:
             "resources": resources,
             "cluster": {"type": ctype, "workers": info["workers"], "nodes": info["nodes"],
                         "node_versions": info["node_versions"],
-                        **({"url": base_url} if ctype not in ("docker", "process") else {})},
+                        **({"url": base_url} if ctype in ("command", "external") else {})},
         }
         if groups:
             effective["resource-groups.json"] = groups
@@ -663,7 +725,14 @@ class TrinoEngine:
             if deployed.exists():
                 # what the deploy script actually applied (e.g. Helm values: heap, resources)
                 effective["deployment"] = deployed.read_text()
+        if ctype == "kubernetes":
+            k = kube.get(cluster)
+            effective["cluster"].update({"namespace": k.namespace, "release": k.release, "access": k.access,
+                                         "chart": k._chart_args()[0].rsplit("/", 1)[-1],
+                                         "placement": k.placement()})   # pod -> node
+            effective["deployment"] = deployment   # the Helm values, secrets masked
         running = RunningTrino(target, effective, workdir, base_url, containers, teardown, env)
+        running.on_stop = on_stop
         running.processes = processes + ([OPA_CONTAINER] if access_props and ctype == "process" else [])
         if access_props and ctype == "docker":
             running.side_containers = [OPA_CONTAINER]
