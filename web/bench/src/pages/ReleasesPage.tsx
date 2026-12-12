@@ -89,7 +89,7 @@ export function ReleasesPage() {
   const chart = useChartTheme();
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
   const { data: series, loading, error } = useJson<ReleaseSeries[]>('/data/releases.json', []);
-  const { data: community } = useJson<CommunityRun[]>('/data/community.json', []);
+  const { data: community, loading: communityLoading } = useJson<CommunityRun[]>('/data/community.json', []);
   const [params, setParams] = useSearchParams();
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: 'suite', desc: false });
 
@@ -651,7 +651,16 @@ export function ReleasesPage() {
           </Link>
         </div>
 
-        {topCommunity.length === 0 ? (
+        {communityLoading ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3" role="status" aria-label="Loading community improvements">
+            {Array.from({ length: 2 }).map((_, i) => (
+              <div key={i} className="ld-card p-5 space-y-3">
+                <Skeleton className="h-4 w-2/3" />
+                <Skeleton className="h-3 w-1/2" />
+              </div>
+            ))}
+          </div>
+        ) : topCommunity.length === 0 ? (
           <div className="ld-card p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
             <div className="text-sm text-fg-2">
               No community PR benchmarks published yet. Open a benchmark request for any Trino PR or fork branch.
