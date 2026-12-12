@@ -129,8 +129,10 @@ async function upload(ids, name, content) {
     version: 4,
     expiresAt: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
   });
-  if (!created.ok || !created.signedUploadUrl) throw new Error(`CreateArtifact: ${JSON.stringify(created)}`);
-  const put = await fetch(created.signedUploadUrl, {
+  // the service answers in snake_case; the signed URL grants writes, so it is never logged
+  const uploadUrl = created.signed_upload_url ?? created.signedUploadUrl;
+  if (!created.ok || !uploadUrl) throw new Error("CreateArtifact: no upload URL in the answer");
+  const put = await fetch(uploadUrl, {
     method: "PUT",
     headers: { "x-ms-blob-type": "BlockBlob", "Content-Type": "application/zip" },
     body: zip,
@@ -143,7 +145,7 @@ async function upload(ids, name, content) {
     size: String(zip.length),
     hash: `sha256:${createHash("sha256").update(zip).digest("hex")}`,
   });
-  if (!fin.ok) throw new Error(`FinalizeArtifact: ${JSON.stringify(fin)}`);
+  if (!fin.ok) throw new Error("FinalizeArtifact: not ok");
 }
 
 async function main() {
