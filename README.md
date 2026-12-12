@@ -16,6 +16,27 @@ JMH micro-benchmarks from Trino's test sources can be compared between two build
 
 > Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results.
 
+## Built for AI coding agents
+
+Improving a query engine safely needs a tight loop: change the code, measure it on real workloads, see exactly
+which queries and plans moved, and try again. LakeDive Bench gives an AI coding agent that whole loop through the
+**LakeDive MCP server** at `https://bench.lakedive.org/mcp` (Claude, Codex, Cursor and other MCP clients;
+GitHub or GitLab sign-in, so requests are opened under the developer's own account):
+
+1. **Request a benchmark** of any Trino branch, fork or pull request against its base (`open_benchmark_issue`,
+   `open_jmh_issue`). Requests on the shared runners start automatically.
+2. **Read verified results**: per-query wall time, CPU, memory and input bytes with confidence intervals, checked
+   against official answers (`get_run_summary`, `compare_configs`).
+3. **Find the cause**: query plan diffs, flame graphs and the largest regressions across all published runs
+   (`get_query_plan_diff`, `get_run_profiling`, `explore_query_changes`).
+4. **Learn the workloads**: every benchmark and its 218 queries, with plain-English descriptions and tags
+   (`list_benchmarks`, `search_queries_catalog`).
+
+The same reviewed profiles and fair-measurement rules apply to agents and people, so an agent cannot tune the
+benchmark to flatter its change. Branch and pull request runs are listed on the
+[community page](https://bench.lakedive.org/community). Setup and the full tool list: [mcp/README.md](mcp/README.md).
+[AGENTS.md](AGENTS.md) is the guide for agents that change this repository.
+
 ## Scope today
 
 - **Table format: Iceberg only.** Every benchmark reads Iceberg tables (Parquet, format v2)
