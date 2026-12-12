@@ -1,0 +1,50 @@
+# TEMPORARY: checks the progress-upload action against the real artifact service. Removed before review.
+name: zz-progress-upload-test
+on:
+  push:
+    branches: [benchmark-progress]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  upload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: First progress
+        run: |
+          echo '{"version":1,"phase":"measuring","done":1,"total":10}' > "$RUNNER_TEMP/p.json"
+      - name: Start progress uploads
+        uses: ./.github/actions/progress-upload
+        with:
+          file: ${{ runner.temp }}/p.json
+          stop-file: ${{ runner.temp }}/stop
+          interval: "30"
+      - name: Work
+        run: |
+          ! grep -q ACTIONS_RUNTIME_TOKEN /proc/"$(pgrep -f 'index.mjs --daemon')"/environ 2>/dev/null && echo "token not in daemon env"
+          sleep 45
+          echo '{"version":1,"phase":"measuring","done":4,"total":10}' > "$RUNNER_TEMP/p.json"
+          sleep 45
+          echo '{"version":1,"phase":"measuring","done":7,"total":10}' > "$RUNNER_TEMP/p.json"
+      - name: Stop progress uploads
+        if: always()
+        run: |
+          touch "$RUNNER_TEMP/stop"
+          for _ in $(seq 90); do grep -qE "stop file found|stopping|stopped" "$RUNNER_TEMP/progress-upload.log" && break; sleep 1; done
+          sleep 5; cat "$RUNNER_TEMP/progress-upload.log"
+  read:
+    needs: upload
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh api "$api/artifacts?per_page=100" --jq '.artifacts[] | [.name, .size_in_bytes, .expired] | @tsv'
+          art=$(gh api "$api/artifacts?per_page=100" --jq '[.artifacts[] | select(.name | test("^progress-[0-9]+$"))
+                | select(.expired | not)] | max_by(.name | ltrimstr("progress-") | tonumber) | .id // empty')
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$art/zip" > progress.zip
+          unzip -p progress.zip progress.json | head -c 20000 | tee p.json
+          jq -e '.done == 7' p.json

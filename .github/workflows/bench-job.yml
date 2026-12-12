@@ -9,7 +9,8 @@
 #     reach a later run.
 #
 # Never add a step that writes to the repository, issues or the site here: results leave this job only as
-# the artifact, which the publish and report jobs of benchmark.yml treat as untrusted data.
+# the artifact, which the publish and report jobs of benchmark.yml treat as untrusted data (and, while the job
+# runs, as progress-N artifacts, which the progress job of benchmark.yml treats the same way).
 name: bench-job
 
 on:
@@ -93,15 +94,32 @@ jobs:
       - name: Build targets for the Colab run
         if: inputs.remote == 'colab' && !inputs.untrusted
         run: uv run ldbench colab prepare request/request.json --out request/resolved.json
+      # Progress (phase, query runs done of all, time left) leaves this job only as artifacts: the progress job of
+      # benchmark.yml shows them on the issue and the MCP server reads them from there (.github/actions/progress-upload).
+      - name: Start progress uploads
+        continue-on-error: true
+        uses: ./.github/actions/progress-upload
+        with:
+          file: ${{ runner.temp }}/ldbench-progress.json
+          stop-file: ${{ runner.temp }}/ldbench-progress.stop
       - name: Run
         id: run
         env:
+          LDBENCH_PROGRESS_FILE: ${{ runner.temp }}/ldbench-progress.json
           # Colab profiles only: the owner's Google credentials for the Colab CLI (allocate, run, release)
           COLAB_ADC_JSON: ${{ inputs.remote == 'colab' && !inputs.untrusted && secrets.COLAB_ADC_JSON || '' }}
           LDBENCH_COLAB_RESOLVED: ${{ inputs.remote == 'colab' && 'request/resolved.json' || '' }}
           # existing clusters only, and never to untrusted runs (profiles name it in cluster.password_env)
           TRINO_PASSWORD: ${{ !inputs.untrusted && inputs.cluster_type == 'external' && secrets.TRINO_PASSWORD || '' }}
         run: uv run ldbench request run request/request.json -o results
+      - name: Stop progress uploads
+        if: always()
+        continue-on-error: true
+        run: |
+          touch "$RUNNER_TEMP/ldbench-progress.stop"
+          log="$RUNNER_TEMP/progress-upload.log"
+          for _ in $(seq 1 18); do grep -qE "stop file found|stopping|stopped" "$log" 2>/dev/null && break; sleep 5; done
+          cat "$log" 2>/dev/null || true
       # The driver releases the Colab runtime itself; this covers a cancelled or timed-out job, where the
       # driver is killed before it can (a runtime that was already released makes this a no-op).
       - name: Release the Colab runtime

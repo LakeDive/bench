@@ -27,8 +27,8 @@ Load tests (`kind: load`) and replays of a cluster's audit table (`kind: replay`
 - `open_benchmark_issue` requests them (`load_preset`; `replay_table`, `replay_from`, `replay_to`, `replay_filters`, `replay_speed`, `replay_multiplier`, `replay_identity` on a profile that can replay).
 
 ### Authenticated User's Unpublished Runs & Submissions (SSO Required)
-- `list_my_benchmark_requests` — Lists **only** the signed-in user's own benchmark requests (including pending and unpublished runs).
-- `get_my_benchmark_request` — Returns full bot validation feedback and unpublished `summary.md` results for an issue created by the signed-in user (rejects issues created by other users).
+- `list_my_benchmark_requests` — Lists **only** the signed-in user's own benchmark requests (including pending and unpublished runs); requests that may be running also carry `workflow_url` and `progress`.
+- `get_my_benchmark_request` — Returns full bot validation feedback and unpublished `summary.md` results for an issue created by the signed-in user (rejects issues created by other users). While a run goes on: `status: running`, `workflow_url` and `progress` (phase, percent and count of query runs measured, round, configuration, query, elapsed and estimated remaining seconds), read from the bot's "Benchmark started" comment, so they are right even when a label is missing.
 - `open_benchmark_issue` — Opens a validated benchmark request issue under the user's own GitHub/GitLab identity (`profile_mode: true` adds the profiled pass, `load_preset` runs a load test). Requests on `gh-standard` / `gh-distributed` start automatically.
 - `open_jmh_issue` — Opens a JMH micro-benchmark request (GitHub only); it starts automatically and the results table is posted to the issue (read it with `get_my_benchmark_request`).
 

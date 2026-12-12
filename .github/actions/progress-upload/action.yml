@@ -1,0 +1,25 @@
+# Uploads the harness's progress file (LDBENCH_PROGRESS_FILE) as an artifact every couple of minutes while the
+# later steps of the job run, so the progress job of benchmark.yml can show it on the issue. The measurement job
+# has no write access to issues or the repository (it runs code from forks); artifacts are the one thing a job
+# can publish while it runs. The step starts a background process and returns at once; create the file named by
+# `stop-file` when the measurement has ended (the last state is uploaded, then the process exits).
+#
+# Artifacts are named progress-1, progress-2, ... (each upload deletes the one before), hold one file,
+# progress.json, and expire after a day. Readers treat them as untrusted data (ldbench progress comment).
+# The artifact service token stays in this process; the harness and the code under test never get it.
+# Failures only print a warning: progress never fails a run.
+name: progress-upload
+description: Upload a progress file as artifacts in the background while the job runs
+inputs:
+  file:
+    description: Progress JSON written by the harness
+    required: true
+  stop-file:
+    description: Created by a later step when the measurement has ended
+    required: true
+  interval:
+    description: Seconds between uploads (changed files only)
+    default: "90"
+runs:
+  using: node24
+  main: index.mjs

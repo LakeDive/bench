@@ -176,14 +176,85 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       issues: write
+    outputs:
+      comment_id: ${{ steps.mark.outputs.comment_id }}
     steps:
       - name: Mark issue as running
+        id: mark
         env:
           GH_TOKEN: ${{ github.token }}
           ISSUE: ${{ fromJSON(needs.plan.outputs.request).issue }}
         run: |
-          gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label "benchmark: running" || true
-          gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body "Benchmark started: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          # the MCP server reads the status from these labels: a missing label is created, a failure is shown
+          gh label create "benchmark: running" -R "$GITHUB_REPOSITORY" --color 1D76DB \
+            --description "the benchmark is running" 2>/dev/null || true
+          gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label "benchmark: running" \
+            || echo "::warning::could not add the label 'benchmark: running' to #$ISSUE"
+          # the progress job below keeps this comment current; the MCP server reads the link and progress from it
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body=$(printf '<!-- ldbench-started -->\nBenchmark started: %s\n\n**Progress:** preparing (building targets and datasets).\n' "$url")
+          id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments" -f body="$body" --jq .id)
+          echo "comment_id=$id" >> "$GITHUB_OUTPUT"
+
+  # Shows the measurement's progress on the issue while it runs: the measurement job (no issue access) uploads its
+  # progress file as progress-N artifacts (.github/actions/progress-upload); this job reads the newest one as
+  # untrusted data (`ldbench progress comment` keeps only checked fields) and edits the "Benchmark started" comment.
+  progress:
+    needs: [plan, start]
+    if: needs.start.result == 'success' && needs.start.outputs.comment_id != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 380   # longer than the measurement job (bench-job.yml: 350)
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - name: Show the progress on the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ needs.start.outputs.comment_id }}
+        run: |
+          [[ "$COMMENT_ID" =~ ^[0-9]+$ ]] || { echo "unexpected comment id"; exit 1; }
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          started=$(date +%s); last_art=""; last_body=""; mkdir -p progress
+          update() {   # $1: the measurement job's conclusion once it ended
+            args=(--workflow-url "$run_url")
+            if [ -s progress/progress.json ]; then args+=(--file progress/progress.json); fi
+            if [ -n "${1:-}" ]; then args+=(--finished "$1"); fi
+            body=$(uv run --no-sync ldbench progress comment "${args[@]}") || return 0
+            if [ "$body" != "$last_body" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID" -f body="$body" >/dev/null \
+                && last_body="$body"
+            fi
+            return 0
+          }
+          fetch() {   # the newest progress artifact; one member, size-capped, parsed and checked by ldbench
+            art=$(gh api "$api/artifacts?per_page=100" --jq '[.artifacts[] | select(.name | test("^progress-[0-9]+$"))
+                  | select(.expired | not)] | max_by(.name | ltrimstr("progress-") | tonumber) | .id // empty') || return 0
+            if [ -n "$art" ] && [ "$art" != "$last_art" ] \
+               && gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$art/zip" > progress.zip 2>/dev/null; then
+              unzip -p progress.zip progress.json 2>/dev/null | head -c 20000 > progress/progress.json || true
+              last_art="$art"
+            fi
+            return 0
+          }
+          while :; do
+            # the measurement job: "bench / bench" (trusted) or "bench-untrusted / bench", maybe under a caller's prefix
+            jobs=$(gh api "$api/jobs?per_page=100" \
+                   --jq '[.jobs[] | select(.name | test("(^|/ )bench$")) | {status, conclusion}]') || jobs='[]'
+            fetch
+            active=$(jq '[.[] | select(.status != "completed")] | length' <<< "$jobs")
+            ended=$(jq -r '[.[] | select(.status == "completed" and .conclusion != "skipped") | .conclusion]
+                           | first // empty' <<< "$jobs")
+            if [ "$active" = 0 ] && [ -n "$ended" ]; then update "$ended"; break; fi
+            if [ "$active" = 0 ] && [ $(( $(date +%s) - started )) -gt 900 ]; then update skipped; break; fi
+            update
+            sleep 60
+          done
 
   # Trusted runs (maintainer-approved, the workflow form, releases, sweeps): may push source builds to the
   # image cache, save caches and use the Colab credential. The steps are in bench-job.yml.
@@ -335,8 +406,11 @@ jobs:
             gh issue comment "$issue" -R "$GITHUB_REPOSITORY" --body-file comment.md
             # the auto-approved label counts towards the author's limit of requests in flight
             gh issue edit "$issue" -R "$GITHUB_REPOSITORY" --remove-label "benchmark: running" --remove-label "benchmark: auto-approved" || true
-            if [ "$BENCH" = "success" ]; then label="benchmark: done"; else label="benchmark: failed"; fi
-            gh issue edit "$issue" -R "$GITHUB_REPOSITORY" --add-label "$label" || true
+            if [ "$BENCH" = "success" ]; then label="benchmark: done"; color=0E8A16; else label="benchmark: failed"; color=D93F0B; fi
+            # the MCP server reads the status from this label: a missing label is created, a failure is shown
+            gh label create "$label" -R "$GITHUB_REPOSITORY" --color "$color" 2>/dev/null || true
+            gh issue edit "$issue" -R "$GITHUB_REPOSITORY" --add-label "$label" \
+              || echo "::warning::could not add the label '$label' to #$issue"
             # a finished benchmark closes its request; a failed one stays open so it can be fixed and re-approved
             if [ "$BENCH" = "success" ]; then
               gh issue close "$issue" -R "$GITHUB_REPOSITORY" --reason completed || true

@@ -508,6 +508,131 @@ function deriveIssueStatus(labels: string[], state: string): string {
   return state === "closed" ? "closed" : "pending_approval";
 }
 
+type IssueComment = {
+  body?: string;
+  created_at?: string;
+  user?: { login?: string; type?: string };
+  author_association?: string;
+};
+
+const PROGRESS_PHASES = ["preparing", "measuring", "profiling", "reporting", "remote", "done", "failed"];
+const PROGRESS_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._/:+@-]{0,79}$/;
+const PROGRESS_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const RUNNING_FOR_AT_MOST_MS = 8 * 3600 * 1000; // longer than a measurement job (350 min) plus preparation
+
+/** The progress record of a "Benchmark started" comment (ldbench progress), only known fields with checked values. */
+function sanitizeProgress(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (!PROGRESS_PHASES.includes(String(r.phase))) return null;
+  const int = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e9 ? Math.floor(v) : null);
+  const name = (v: unknown) => (typeof v === "string" && PROGRESS_NAME.test(v) ? v : null);
+  const out: Record<string, unknown> = { phase: r.phase };
+  for (const k of ["done", "total", "round", "rounds", "configuration_index", "configurations", "elapsed_seconds", "eta_seconds"]) {
+    out[k] = int(r[k]);
+  }
+  if (typeof out.done === "number" && typeof out.total === "number" && out.done > out.total) out.done = out.total;
+  out.percent =
+    typeof out.total === "number" && out.total > 0 && typeof out.done === "number"
+      ? Math.round((1000 * out.done) / out.total) / 10
+      : null;
+  for (const k of ["configuration", "query", "detail"]) out[k] = name(r[k]);
+  out.updated_at = typeof r.updated_at === "string" && PROGRESS_TIME.test(r.updated_at) ? r.updated_at : null;
+  return out;
+}
+
+/**
+ * Whether the request's newest run is going on, from the bot's comments: the "Benchmark started" comment (link to
+ * the workflow run or pipeline job, progress kept current while the run goes on) newer than the newest result.
+ * Labels can lag or be missing; the comments are what the workflow always writes.
+ */
+function extractRunState(comments: IssueComment[], cfg: ReturnType<typeof providerConfig>) {
+  const trusted = comments.filter((c) => isTrustedResultComment(c, cfg.isGitLab));
+  const isStarted = (b: string) => b.includes("<!-- ldbench-started -->") || /^Benchmark started: /m.test(b);
+  const started = trusted.filter((c) => isStarted(c.body || ""));
+  const results = trusted.filter((c) => (c.body || "").includes("<!-- ldbench-result -->"));
+  const latestStarted = started[started.length - 1];
+  const latestResult = results[results.length - 1];
+  if (!latestStarted) return { running: false, workflow_url: null as string | null, progress: null as Record<string, unknown> | null };
+  const body = latestStarted.body || "";
+  const startedAt = latestStarted.created_at || "";
+  const newerThanResult = !latestResult || startedAt > (latestResult.created_at || "");
+  const recent = !startedAt || Date.now() - Date.parse(startedAt) < RUNNING_FOR_AT_MOST_MS;
+  const workflowRe = cfg.isGitLab
+    ? new RegExp(`${escapeRegExp(cfg.gitlabBase)}/[^\\s)]+/(?:pipelines|jobs)/\\d+`)
+    : new RegExp(`https://github\\.com/${escapeRegExp(cfg.githubRepo)}/actions/runs/\\d+`);
+  let progress: Record<string, unknown> | null = null;
+  const marker = body.match(/<!-- ldbench-progress (\{[^\n]{0,4000}?\}) -->/);
+  if (marker) {
+    try {
+      progress = sanitizeProgress(JSON.parse(marker[1]));
+    } catch {
+      progress = null;
+    }
+  }
+  return {
+    running: newerThanResult && recent,
+    workflow_url: body.match(workflowRe)?.[0] ?? null,
+    progress,
+  };
+}
+
+/** Status and progress of a request from its labels and the bot's comments (see extractRunState). */
+function requestState(labels: string[], state: string, comments: IssueComment[], cfg: ReturnType<typeof providerConfig>) {
+  const run = extractRunState(comments, cfg);
+  let status = deriveIssueStatus(labels, state);
+  if (run.running && status !== "invalid") status = "running";
+  const links = extractReportLinks(comments, cfg);
+  return {
+    status,
+    ...links,
+    workflow_url: run.running ? run.workflow_url || links.workflow_url : links.workflow_url || run.workflow_url,
+    progress: run.progress,
+  };
+}
+
+async function fetchIssueComments(
+  cfg: ReturnType<typeof providerConfig>,
+  token: string,
+  issueNum: number,
+): Promise<IssueComment[]> {
+  const res = cfg.isGitLab
+    ? await fetch(
+        `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues/${issueNum}/notes?per_page=100&sort=asc`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      )
+    : await fetch(`https://api.github.com/repos/${cfg.githubRepo}/issues/${issueNum}/comments?per_page=100`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "lakedive-mcp/0.2" },
+      });
+  return res.ok ? ((await res.json()) as IssueComment[]) : [];
+}
+
+/** Statuses whose real state may be "running" while the labels lag (the comments tell). */
+const MAYBE_RUNNING = new Set(["approved_queued", "pending_approval", "running", "failed"]);
+
+/** Open requests per list call whose comments are read to find runs in progress (each read is one subrequest). */
+const LIST_RUN_STATE_CHECKS = 10;
+
+/**
+ * Status (and, for requests that may be running, the workflow link and progress) of a listed request. `budget`
+ * counts the comment reads left for this list call; past it the status comes from the labels alone.
+ */
+async function listedState(
+  cfg: ReturnType<typeof providerConfig>,
+  token: string,
+  issueNum: number,
+  labels: string[],
+  state: string,
+  budget: { left: number },
+): Promise<{ status: string; workflow_url?: string | null; progress?: Record<string, unknown> | null }> {
+  const status = deriveIssueStatus(labels, state);
+  const open = state === "open" || state === "opened";
+  if (!open || !MAYBE_RUNNING.has(status) || budget.left <= 0) return { status };
+  budget.left -= 1;
+  const st = requestState(labels, state, await fetchIssueComments(cfg, token, issueNum), cfg);
+  return { status: st.status, workflow_url: st.workflow_url, progress: st.progress };
+}
+
 /** "jmh" for JMH micro-benchmark requests, "benchmark" for query benchmark requests, null for other issues. */
 function issueKind(labels: string[], body = ""): "benchmark" | "jmh" | null {
   const set = new Set(labels.map((l) => l.toLowerCase()));
@@ -518,7 +643,8 @@ function issueKind(labels: string[], body = ""): "benchmark" | "jmh" | null {
 
 const STATUS_HINT =
   "Requests on gh-standard / gh-distributed and all JMH requests start automatically (a few per person at a time); " +
-  "poll with get_my_benchmark_request until status is done_* or failed, and keep working meanwhile.";
+  "poll with get_my_benchmark_request until status is done_* or failed (while running it reports progress: percent " +
+  "measured and a rough time left; polling every few minutes is enough), and keep working meanwhile.";
 
 // --- MCP Tools (16 tools) ---
 
@@ -714,7 +840,7 @@ const TOOLS = [
   {
     name: "list_my_benchmark_requests",
     description:
-      "List benchmark and JMH requests and UNPUBLISHED runs submitted by the authenticated user (GitHub/GitLab SSO), each with kind and status (pending_approval, approved_queued, running, done_*, failed, invalid). Strictly scoped to the signed-in user's own issues — never exposes other users' unpublished runs.",
+      "List benchmark and JMH requests and UNPUBLISHED runs submitted by the authenticated user (GitHub/GitLab SSO), each with kind and status (pending_approval, approved_queued, running, done_*, failed, invalid); requests that may be running also carry workflow_url and progress (phase, percent, done/total query runs, round, configuration, query, elapsed_seconds, eta_seconds). Strictly scoped to the signed-in user's own issues — never exposes other users' unpublished runs.",
     inputSchema: {
       type: "object",
       properties: {
@@ -726,7 +852,7 @@ const TOOLS = [
   {
     name: "get_my_benchmark_request",
     description:
-      "Fetch full details, bot validation feedback, and UNPUBLISHED benchmark result summaries (summary.md + workflow run URL) for a benchmark request issue created by the authenticated user. Rejects issues created by other users.",
+      "Fetch full details, bot validation feedback, and UNPUBLISHED benchmark result summaries (summary.md + workflow run URL) for a benchmark request issue created by the authenticated user. While it runs: status running, workflow_url (as soon as the run starts) and progress {phase: preparing|measuring|profiling|reporting|remote|done|failed, percent of the query runs measured, done, total, round/rounds, configuration (configuration_index of configurations), query, elapsed_seconds, eta_seconds (rough estimate), updated_at} (null until the first update, a couple of minutes after the start; the percentage covers the measurements, not the builds before them). Rejects issues created by other users.",
     inputSchema: {
       type: "object",
       required: ["issue_number"],
@@ -1752,20 +1878,20 @@ async function handleToolCall(
         author?: { username?: string };
       }>;
       const mine = issues.filter((i) => (i.author?.username || "").toLowerCase() === user.login.toLowerCase());
-      return ok({
-        authenticated_as: user.login,
-        count: mine.length,
-        requests: mine.map((i) => ({
+      const budget = { left: LIST_RUN_STATE_CHECKS };
+      const requests = await Promise.all(
+        mine.map(async (i) => ({
           issue_number: i.iid,
           title: i.title,
           state: i.state,
-          status: deriveIssueStatus(i.labels || [], i.state),
+          ...(await listedState(cfg, githubToken, i.iid, i.labels || [], i.state, budget)),
           labels: i.labels || [],
           created_at: i.created_at,
           updated_at: i.updated_at,
           url: i.web_url,
         })),
-      });
+      );
+      return ok({ authenticated_as: user.login, count: mine.length, requests });
     }
 
     // no label filter: benchmark and JMH requests have different labels (GitHub ANDs label filters)
@@ -1798,25 +1924,24 @@ async function handleToolCall(
           issueKind((i.labels || []).map((l) => l.name), i.body || "") !== null,
       )
       .slice(0, limit);
-    return ok({
-      authenticated_as: user.login,
-      count: mine.length,
-      hint: STATUS_HINT,
-      requests: mine.map((i) => {
+    const budget = { left: LIST_RUN_STATE_CHECKS };
+    const requests = await Promise.all(
+      mine.map(async (i) => {
         const lbls = (i.labels || []).map((l) => l.name);
         return {
           issue_number: i.number,
           kind: issueKind(lbls, i.body || ""),
           title: i.title,
           state: i.state,
-          status: deriveIssueStatus(lbls, i.state),
+          ...(await listedState(cfg, githubToken, i.number, lbls, i.state, budget)),
           labels: lbls,
           created_at: i.created_at,
           updated_at: i.updated_at,
           url: i.html_url,
         };
       }),
-    });
+    );
+    return ok({ authenticated_as: user.login, count: mine.length, hint: STATUS_HINT, requests });
   }
 
   // --- 13. get_my_benchmark_request (SSO required, strictly own issue + unpublished results) ---
@@ -1847,21 +1972,19 @@ async function handleToolCall(
       if ((issue.author?.username || "").toLowerCase() !== user.login.toLowerCase()) {
         return err(`Access denied: issue #${issueNum} was not created by @${user.login}. Only your own unpublished runs are accessible.`);
       }
-      const notes = notesRes.ok ? ((await notesRes.json()) as Array<{ body?: string; created_at?: string }>) : [];
+      const notes = notesRes.ok ? ((await notesRes.json()) as IssueComment[]) : [];
       const validationComment = [...notes].reverse().find((n) => (n.body || "").includes("<!-- ldbench-request -->"))?.body || null;
       const resultComments = notes
         .filter((n) => (n.body || "").includes("<!-- ldbench-result -->"))
         .map((n) => ({ created_at: n.created_at, markdown: n.body }));
-      const links = extractReportLinks(notes, cfg);
       return ok({
         authenticated_as: user.login,
         issue_number: issue.iid,
         title: issue.title,
         state: issue.state,
-        status: deriveIssueStatus(issue.labels || [], issue.state),
         labels: issue.labels || [],
         url: issue.web_url,
-        ...links,
+        ...requestState(issue.labels || [], issue.state, notes, cfg),
         request_body: issue.description || "",
         validation_summary: validationComment,
         results: resultComments,
@@ -1890,20 +2013,12 @@ async function handleToolCall(
     if ((issue.user?.login || "").toLowerCase() !== user.login.toLowerCase()) {
       return err(`Access denied: issue #${issueNum} was not created by @${user.login}. Only your own unpublished runs are accessible.`);
     }
-    const comments = commentsRes.ok
-      ? ((await commentsRes.json()) as Array<{
-          body?: string;
-          created_at?: string;
-          user?: { login?: string; type?: string };
-          author_association?: string;
-        }>)
-      : [];
+    const comments = commentsRes.ok ? ((await commentsRes.json()) as IssueComment[]) : [];
     const lbls = (issue.labels || []).map((l) => l.name);
     const validationComment = [...comments].reverse().find((c) => (c.body || "").includes("<!-- ldbench-request -->"))?.body || null;
     const resultComments = comments
       .filter((c) => (c.body || "").includes("<!-- ldbench-result -->") && isTrustedResultComment(c, false))
       .map((c) => ({ created_at: c.created_at, markdown: c.body }));
-    const links = extractReportLinks(comments, cfg);
 
     return ok({
       authenticated_as: user.login,
@@ -1911,11 +2026,10 @@ async function handleToolCall(
       kind: issueKind(lbls, issue.body || ""),
       title: issue.title,
       state: issue.state,
-      status: deriveIssueStatus(lbls, issue.state),
       hint: STATUS_HINT,
       labels: lbls,
       url: issue.html_url,
-      ...links,
+      ...requestState(lbls, issue.state, comments, cfg),
       request_body: issue.body || "",
       validation_summary: validationComment,
       results: resultComments,
@@ -2156,18 +2270,16 @@ export default {
               `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues/${i.iid}/notes?per_page=100&sort=asc`,
               { headers: { Authorization: `Bearer ${sess.gh_token}` } },
             );
-            const notes = notesRes.ok ? ((await notesRes.json()) as Array<{ body?: string }>) : [];
-            const links = extractReportLinks(notes, cfg);
+            const notes = notesRes.ok ? ((await notesRes.json()) as IssueComment[]) : [];
             return {
               issue_number: i.iid,
               title: i.title,
               state: i.state,
-              status: deriveIssueStatus(i.labels || [], i.state),
               labels: i.labels || [],
               created_at: i.created_at,
               updated_at: i.updated_at,
               issue_url: i.web_url,
-              ...links,
+              ...requestState(i.labels || [], i.state, notes, cfg),
             };
           }),
         );
@@ -2205,24 +2317,16 @@ export default {
             `https://api.github.com/repos/${cfg.githubRepo}/issues/${i.number}/comments?per_page=100`,
             { headers: ghHeaders },
           );
-          const comments = commentsRes.ok
-            ? ((await commentsRes.json()) as Array<{
-                body?: string;
-                user?: { login?: string; type?: string };
-                author_association?: string;
-              }>)
-            : [];
-          const links = extractReportLinks(comments, cfg);
+          const comments = commentsRes.ok ? ((await commentsRes.json()) as IssueComment[]) : [];
           return {
             issue_number: i.number,
             title: i.title,
             state: i.state,
-            status: deriveIssueStatus(lbls, i.state),
             labels: lbls,
             created_at: i.created_at,
             updated_at: i.updated_at,
             issue_url: i.html_url,
-            ...links,
+            ...requestState(lbls, i.state, comments, cfg),
           };
         }),
       );

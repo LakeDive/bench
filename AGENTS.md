@@ -24,7 +24,9 @@ Principles every change must keep:
 4. **Code nobody reviewed runs untrusted.** Auto-approved requests (cluster profiles with `auto_approve: true`,
    all JMH issue requests) run in jobs with a read-only token and no secrets that never save shared caches or push
    images (`bench-job.yml`, `jmh.yml`). Anything a run produces is data: check it before using it in a path or a
-   command, and keep jobs with write access free of fork code.
+   command, and keep jobs with write access free of fork code. The measurement job reports progress only through
+   artifacts (`.github/actions/progress-upload`); the trusted `progress` job of `benchmark.yml` reads them as
+   untrusted data (`ldbench progress comment`) and edits the issue.
 5. **Measure fairly.** One fresh cluster per configuration (target x variant x layout), the same warmups and
    repetitions for everyone, rounds that alternate targets, preparation (builds, datasets) before the first
    measurement. All targets read the same Iceberg snapshot.
