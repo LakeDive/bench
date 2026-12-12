@@ -3,10 +3,22 @@
   "name": "lakedive-mcp",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-30",
+  // Free plan: 500 MB/day of Observability data (logs + traces together).
   "observability": {
     "enabled": true,
+    "logs": {
+      "enabled": true,
+      // Keep every line the Worker writes itself: the per-user usage lines (event = "mcp_request",
+      // "mcp_token_issued", "browser_login") are small and only useful unsampled.
+      "head_sampling_rate": 1,
+      // Drop the automatic per-request log. It is most of the volume, and it stores the request headers,
+      // including the Authorization bearer token.
+      "invocation_logs": false
+    },
     "traces": {
-      "enabled": true
+      "enabled": true,
+      // 1% of requests, enough to look at latency without filling the daily allowance.
+      "head_sampling_rate": 0.01
     }
   },
   "routes": [

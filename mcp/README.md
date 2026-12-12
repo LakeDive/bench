@@ -46,3 +46,25 @@ Load tests (`kind: load`) and replays of a cluster's audit table (`kind: replay`
    npm run deploy
    ```
 3. Point your AI agent to **`https://bench.lakedive.org/mcp`**.
+
+## Who uses the server (usage per user)
+
+The Worker writes one JSON line per call to `POST /mcp` and per sign-in, and nothing for anything else. Tokens are never
+logged.
+
+| `event` | When | Fields |
+| --- | --- | --- |
+| `mcp_request` | every `POST /mcp` | `login`, `auth` (`none` / `token` / `invalid_token`), `client_id`, `method`, `tool`, `outcome`, `status`, `duration_ms`, `user_agent`; `client_name` / `client_version` on `initialize` |
+| `mcp_token_issued` | an MCP client finished OAuth (`/token`) | `login`, `client_id`, `user_agent` |
+| `browser_login` | a sign-in on the website | `login`, `provider` |
+
+`login` is the GitHub (or GitLab) user name. Tokens issued from this version on carry it; older tokens are looked up
+once per token and cached in memory. `client_id` is the first 10 characters of the SHA-256 of the bearer token, so two
+clients of the same user show up separately.
+
+To see usage per user: Cloudflare dashboard → **Workers & Pages → lakedive-mcp → Observability → Query builder**,
+filter `event = mcp_request`, visualize **Count** grouped by `login` (add `tool` to see which tools each user calls,
+or `outcome` to see failures). Save it as a query to reopen it in one click.
+
+Logging is set in `wrangler.jsonc`: the Worker's own lines are kept unsampled, the automatic per-request invocation
+log is off (it was most of the volume and stored the `Authorization` header), and traces are sampled at 1%.
