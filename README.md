@@ -9,6 +9,10 @@ any Trino build (releases, custom registry images, forks, branches, pull request
 with results checked against official answers, full resource telemetry, and an interactive React dashboard.
 JMH micro-benchmarks from Trino's test sources can be compared between two builds the same way.
 
+One of LakeDive's main goals is to make it easy for **AI coding agents to improve query engines**: an agent can
+request a benchmark of its change, read the verified results and plan diffs, and iterate, all through the
+[LakeDive MCP server](#built-for-ai-coding-agents).
+
 **Organization:** https://lakedive.org ·
 **Results site:** https://bench.lakedive.org ·
 **Benchmark your change:** [open a benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml) ·
