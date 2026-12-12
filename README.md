@@ -1,10 +1,17 @@
 # LakeDive Bench (`lakedive-bench` / `ldbench`)
 
+[![ci](https://github.com/LakeDive/bench/actions/workflows/ci.yml/badge.svg)](https://github.com/LakeDive/bench/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Open-source benchmarks for analytical query engines on **Apache Iceberg** and lakehouse tables: standard TPC-H, TPC-DS and
 ClickBench workloads plus LakeDive's own recursive-query and access-control benchmarks, run against
 any Trino build (releases, custom registry images, forks, branches, pull requests, or existing on-prem clusters),
 with results checked against official answers, full resource telemetry, and an interactive React dashboard.
 JMH micro-benchmarks from Trino's test sources can be compared between two builds the same way.
+
+One of LakeDive's main goals is to make it easy for **AI coding agents to improve query engines**: an agent can
+request a benchmark of its change, read the verified results and plan diffs, and iterate, all through the
+[LakeDive MCP server](#built-for-ai-coding-agents).
 
 **Organization:** https://lakedive.org ·
 **Results site:** https://bench.lakedive.org ·
@@ -12,6 +19,27 @@ JMH micro-benchmarks from Trino's test sources can be compared between two build
 **Guides:** [getting started](docs/getting-started.md) · [on-prem & air-gapped](docs/onprem-airgapped.md) · [benchmarks, data and queries](docs/benchmarks.md) · [hardware and funding](docs/funding.md) · [governance](GOVERNANCE.md) · [AGENTS.md](AGENTS.md)
 
 > Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results.
+
+## Built for AI coding agents
+
+Improving a query engine safely needs a tight loop: change the code, measure it on real workloads, see exactly
+which queries and plans moved, and try again. LakeDive Bench gives an AI coding agent that whole loop through the
+**LakeDive MCP server** at `https://bench.lakedive.org/mcp` (Claude, Codex, Cursor and other MCP clients;
+GitHub or GitLab sign-in, so requests are opened under the developer's own account):
+
+1. **Request a benchmark** of any Trino branch, fork or pull request against its base (`open_benchmark_issue`,
+   `open_jmh_issue`). Requests on the shared runners start automatically.
+2. **Read verified results**: per-query wall time, CPU, memory and input bytes with confidence intervals, checked
+   against official answers (`get_run_summary`, `compare_configs`).
+3. **Find the cause**: query plan diffs, flame graphs and the largest regressions across all published runs
+   (`get_query_plan_diff`, `get_run_profiling`, `explore_query_changes`).
+4. **Learn the workloads**: every benchmark and its 218 queries, with plain-English descriptions and tags
+   (`list_benchmarks`, `search_queries_catalog`).
+
+The same reviewed profiles and fair-measurement rules apply to agents and people, so an agent cannot tune the
+benchmark to flatter its change. Branch and pull request runs are listed on the
+[community page](https://bench.lakedive.org/community). Setup and the full tool list: [mcp/README.md](mcp/README.md).
+[AGENTS.md](AGENTS.md) is the guide for agents that change this repository.
 
 ## Scope today
 
@@ -311,6 +339,9 @@ src/ldbench/
 scripts/                  query generation from the official tools, overrides, docs
 deploy/kubernetes/        example deployer for multi-node profiles
 docs/                     how-to, benchmarks, funding, research and plan
+.github/                  GitHub Actions workflows and issue forms (the hosted service)
+.gitlab-ci.yml .gitlab/   GitLab CI and issue template for on-prem and air-gapped installs
+                          (docs/onprem-airgapped.md)
 ```
 
 ## Adding an engine or connector
