@@ -1,5 +1,8 @@
 # LakeDive Bench (`lakedive-bench` / `ldbench`)
 
+[![ci](https://github.com/LakeDive/bench/actions/workflows/ci.yml/badge.svg)](https://github.com/LakeDive/bench/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Open-source benchmarks for analytical query engines on **Apache Iceberg** and lakehouse tables: standard TPC-H, TPC-DS and
 ClickBench workloads plus LakeDive's own recursive-query and access-control benchmarks, run against
 any Trino build (releases, custom registry images, forks, branches, pull requests, or existing on-prem clusters),
@@ -311,6 +314,9 @@ src/ldbench/
 scripts/                  query generation from the official tools, overrides, docs
 deploy/kubernetes/        example deployer for multi-node profiles
 docs/                     how-to, benchmarks, funding, research and plan
+.github/                  GitHub Actions workflows and issue forms (the hosted service)
+.gitlab-ci.yml .gitlab/   GitLab CI and issue template for on-prem and air-gapped installs
+                          (docs/onprem-airgapped.md)
 ```
 
 ## Adding an engine or connector
