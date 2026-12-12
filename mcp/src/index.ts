@@ -385,6 +385,40 @@ async function getAuthenticatedUser(
   return { login: u.login, name: u.name, avatar_url: u.avatar_url };
 }
 
+// --- Usage logging (who calls the MCP server, which tool, with what outcome) ---
+//
+// One structured JSON line per POST /mcp and per OAuth sign-in. Workers Logs indexes the fields, so usage per
+// user is a query: filter `event = "mcp_request"`, group by `login`. Tokens are never logged; `client_id` is a
+// short SHA-256 prefix of the bearer token that tells two clients of the same user apart.
+
+const LOGIN_CACHE_TTL_MS = 60 * 60_000;
+const LOGIN_CACHE_ERROR_TTL_MS = 5 * 60_000;
+const LOGIN_CACHE_MAX = 500;
+const loginCache = new Map<string, { login: string | null; exp: number }>();
+
+/**
+ * GitHub/GitLab login for a token. New MCP tokens carry the login (sealed at /token), so this only calls the
+ * provider for tokens issued before that, once per token per isolate (cached in memory, keyed by a hash).
+ */
+async function resolveLogin(cfg: ReturnType<typeof providerConfig>, ghToken: string): Promise<string | null> {
+  const key = await sha256B64u(ghToken);
+  const now = Date.now();
+  const hit = loginCache.get(key);
+  if (hit && hit.exp > now) return hit.login;
+  const user = await getAuthenticatedUser(cfg, ghToken).catch(() => ({ error: "fetch failed" }));
+  const login = "error" in user ? null : user.login;
+  if (loginCache.size >= LOGIN_CACHE_MAX) {
+    const oldest = loginCache.keys().next().value;
+    if (oldest !== undefined) loginCache.delete(oldest);
+  }
+  loginCache.set(key, { login, exp: now + (login ? LOGIN_CACHE_TTL_MS : LOGIN_CACHE_ERROR_TTL_MS) });
+  return login;
+}
+
+function logUsage(event: string, fields: Record<string, unknown>): void {
+  console.log(JSON.stringify({ event, ...fields }));
+}
+
 function parseCookie(header: string | null, name: string): string | null {
   if (!header) return null;
   for (const part of header.split(";")) {
@@ -2234,6 +2268,7 @@ export default {
       if (state.flow === "browser") {
         const user = await getAuthenticatedUser(cfg, tokenData.access_token);
         if ("error" in user) return apiJson({ error: "access_denied", error_description: user.error }, 401);
+        logUsage("browser_login", { login: user.login, provider: cfg.isGitLab ? "gitlab" : "github" });
         const cookieVal = await seal(
           {
             typ: "browser_session",
@@ -2279,53 +2314,112 @@ export default {
         const expected = await sha256B64u(verifier);
         if (expected !== payload.code_challenge) return json({ error: "invalid_grant", error_description: "PKCE mismatch" }, 400);
       }
+      // The login is sealed into the token so POST /mcp can log who is calling without asking the provider.
+      const login = await resolveLogin(providerConfig(env), payload.gh_token);
       const accessToken = await seal(
-        { typ: "mcp_token", gh_token: payload.gh_token, exp: Date.now() + 7 * 24 * 3600_000 },
+        { typ: "mcp_token", gh_token: payload.gh_token, login, exp: Date.now() + 7 * 24 * 3600_000 },
         env.TOKEN_SECRET,
       );
+      logUsage("mcp_token_issued", {
+        login,
+        client_id: (await sha256B64u(accessToken)).slice(0, 10),
+        user_agent: request.headers.get("User-Agent") || null,
+      });
       return json({ access_token: accessToken, token_type: "Bearer", expires_in: 7 * 24 * 3600 });
     }
 
-    // 6. Streamable HTTP MCP Endpoint
-    if (url.pathname === "/mcp" && request.method === "POST") {
+    // 6. Streamable HTTP MCP Endpoint (POST only)
+    //
+    // This server does not offer the optional server-to-client SSE stream, so GET (and DELETE) on /mcp must answer
+    // 405 (MCP Streamable HTTP transport). Answering 200 made clients that open the stream reconnect in a tight loop.
+    if (url.pathname === "/mcp" && request.method !== "POST") {
+      return new Response(null, { status: 405, headers: { ...CORS_HEADERS, Allow: "POST, OPTIONS" } });
+    }
+    if (url.pathname === "/mcp") {
+      const started = Date.now();
+      const cfg = providerConfig(env);
       const authHeader = request.headers.get("Authorization") || "";
       let ghToken: string | null = null;
+      let login: string | null = null;
+      let auth: "none" | "token" | "invalid_token" = "none";
+      let clientId: string | null = null;
       if (authHeader.startsWith("Bearer ")) {
-        const decrypted = await unseal<{ gh_token: string }>(authHeader.slice(7).trim(), env.TOKEN_SECRET, "mcp_token");
+        const bearer = authHeader.slice(7).trim();
+        clientId = (await sha256B64u(bearer)).slice(0, 10);
+        const decrypted = await unseal<{ gh_token: string; login?: string | null }>(bearer, env.TOKEN_SECRET, "mcp_token");
         ghToken = decrypted?.gh_token ?? null;
+        auth = ghToken ? "token" : "invalid_token";
+        if (ghToken) login = decrypted?.login || (await resolveLogin(cfg, ghToken));
       }
       const rpc = (await request.json().catch(() => null)) as { id?: unknown; method?: string; params?: Record<string, unknown> } | null;
-      if (!rpc || !rpc.method) return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 400);
+      const method = rpc?.method || null;
+      const tool = method === "tools/call" ? String(rpc?.params?.name || "") : null;
+      const clientInfo = (method === "initialize" ? rpc?.params?.clientInfo : null) as { name?: string; version?: string } | null;
+      const done = (res: Response, outcome: string): Response => {
+        logUsage("mcp_request", {
+          login,
+          auth,
+          client_id: clientId,
+          method,
+          tool,
+          outcome,
+          status: res.status,
+          duration_ms: Date.now() - started,
+          ...(clientInfo ? { client_name: clientInfo.name ?? null, client_version: clientInfo.version ?? null } : {}),
+          user_agent: request.headers.get("User-Agent") || null,
+        });
+        return res;
+      };
+
+      if (!rpc || !rpc.method) {
+        return done(json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 400), "invalid_request");
+      }
 
       if (rpc.method === "initialize") {
-        return json({
-          jsonrpc: "2.0",
-          id: rpc.id,
-          result: {
-            protocolVersion: "2025-03-26",
-            capabilities: { tools: {} },
-            serverInfo: { name: "lakedive-mcp", version: "0.2.0" },
-          },
-        });
+        return done(
+          json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: { tools: {} },
+              serverInfo: { name: "lakedive-mcp", version: "0.2.0" },
+            },
+          }),
+          "ok",
+        );
       }
-      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202, headers: CORS_HEADERS });
+      if (rpc.method === "notifications/initialized") return done(new Response(null, { status: 202, headers: CORS_HEADERS }), "ok");
       if (rpc.method === "tools/list") {
-        return json({ jsonrpc: "2.0", id: rpc.id, result: { tools: TOOLS } });
+        return done(json({ jsonrpc: "2.0", id: rpc.id, result: { tools: TOOLS } }), "ok");
       }
       if (rpc.method === "tools/call") {
         const toolName = String(rpc.params?.name || "");
         const toolArgs = (rpc.params?.arguments as Record<string, unknown>) || {};
         if (AUTH_REQUIRED_TOOLS.has(toolName) && !ghToken) {
-          return json(
-            { jsonrpc: "2.0", id: rpc.id, error: { code: -32001, message: "SSO authentication required" } },
-            401,
-            { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` },
+          return done(
+            json(
+              { jsonrpc: "2.0", id: rpc.id, error: { code: -32001, message: "SSO authentication required" } },
+              401,
+              { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` },
+            ),
+            "auth_required",
           );
         }
-        const result = await handleToolCall(toolName, toolArgs, env, ghToken);
-        return json({ jsonrpc: "2.0", id: rpc.id, result });
+        let result: Awaited<ReturnType<typeof handleToolCall>>;
+        try {
+          result = await handleToolCall(toolName, toolArgs, env, ghToken);
+        } catch (e) {
+          done(new Response(null, { status: 500 }), "exception");
+          console.error(JSON.stringify({ event: "mcp_tool_exception", tool: toolName, error: String(e) }));
+          throw e;
+        }
+        return done(json({ jsonrpc: "2.0", id: rpc.id, result }), result.isError ? "tool_error" : "ok");
       }
-      return json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: `Method not found: ${rpc.method}` } }, 404);
+      return done(
+        json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: `Method not found: ${rpc.method}` } }, 404),
+        "method_not_found",
+      );
     }
 
     // 7. Health / info page
