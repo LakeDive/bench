@@ -26,11 +26,41 @@ Load tests (`kind: load`) and replays of a cluster's audit table (`kind: replay`
 - `compare_configs(run_a, run_b)` puts two load or replay runs side by side, with the cluster profile fields that differ.
 - `open_benchmark_issue` requests them (`load_preset`; `replay_table`, `replay_from`, `replay_to`, `replay_filters`, `replay_speed`, `replay_multiplier`, `replay_identity` on a profile that can replay).
 
-### Authenticated User's Unpublished Runs & Submissions (SSO Required)
+### Authenticated User's Unpublished Runs & Submissions
 - `list_my_benchmark_requests` — Lists **only** the signed-in user's own benchmark requests (including pending and unpublished runs); requests that may be running also carry `workflow_url` and `progress`.
 - `get_my_benchmark_request` — Returns full bot validation feedback and unpublished `summary.md` results for an issue created by the signed-in user (rejects issues created by other users). While a run goes on: `status: running`, `workflow_url` and `progress` (phase, percent and count of query runs measured, round, configuration, query, elapsed and estimated remaining seconds), reported by the run itself to `/api/progress` on this server (or, without that, read from the bot's "Benchmark started" comment), so they are right even when a label is missing.
 - `open_benchmark_issue` — Opens a validated benchmark request issue under the user's own GitHub/GitLab identity (`profile_mode: true` adds the profiled pass, `load_preset` runs a load test). Requests on `gh-standard` / `gh-distributed` start automatically.
 - `open_jmh_issue` — Opens a JMH micro-benchmark request (GitHub only); it starts automatically and the results table is posted to the issue (read it with `get_my_benchmark_request`).
+
+## Sign-in (required for every tool)
+
+Every request to `/mcp` needs a bearer token; there are no anonymous tools. The server follows the MCP
+authorization spec, so MCP clients (Claude, VS Code, Cursor, Codex and others) find and run the sign-in by themselves:
+
+1. A request without a token gets `401` with
+   `WWW-Authenticate: Bearer resource_metadata="https://bench.lakedive.org/.well-known/oauth-protected-resource/mcp", scope="mcp"`.
+2. Protected resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource/mcp` (also at the root) names
+   this server as the authorization server; its metadata (RFC 8414) is at `/.well-known/oauth-authorization-server`.
+3. The client registers at `/register` (RFC 7591). Registration is stateless: the redirect URIs are sealed into the
+   `client_id`. Redirect URIs must be `https`, `http` on a loopback address (any port), or an app's own scheme
+   (`vscode:`, `cursor:`).
+4. `/authorize` checks the redirect URI against the registration, requires PKCE with `S256`, accepts the `resource`
+   parameter (RFC 8707) only for this server's `/mcp`, and shows a consent page that names the client and where the
+   browser goes back to. Only after **Continue with GitHub/GitLab** does the browser go to the provider. (The MCP
+   spec requires this consent for dynamically registered clients: without it, a crafted sign-in link could hand a
+   person's GitHub token to whoever registered the client.)
+5. `/token` exchanges the code (PKCE verified, same client and redirect URI) for an access token (1 hour) and a
+   refresh token (30 days); `grant_type=refresh_token` gives new ones.
+
+Tokens are bound to `https://<host>/mcp`. A refresh asks GitHub/GitLab whether it still accepts the sign-in and, where
+the provider's token expires (GitLab: after two hours), renews it with the provider's refresh token; if the provider
+refuses, the refresh answers `invalid_grant` and the client signs in again. While a token is in use, a `401` from
+GitHub/GitLab turns into `401 invalid_token` on `/mcp` (instead of a tool error with "Bad credentials"), so clients
+start a new sign-in. Access tokens issued before this version (7 days, no refresh token) keep working until they
+expire.
+
+`node test/oauth.test.mjs` (after compiling to `dist/`) tests discovery, registration, consent, PKCE, tokens,
+refresh, provider revocation and GitLab token renewal.
 
 ## Hosted Deploy (Cloudflare Workers on `bench.lakedive.org/mcp`)
 
@@ -76,13 +106,13 @@ OIDC checks, the SQLite file and the Node server; `mcp.yml` runs them before dep
 
 ## Who uses the server (usage per user)
 
-The Worker writes one JSON line per call to `POST /mcp` and per sign-in, and nothing for anything else. Tokens are never
+The Worker writes one JSON line per request to `/mcp` and per sign-in or refresh, and nothing for anything else. Tokens are never
 logged.
 
 | `event` | When | Fields |
 | --- | --- | --- |
-| `mcp_request` | every `POST /mcp` | `login`, `auth` (`none` / `token` / `invalid_token`), `client_id`, `method`, `tool`, `outcome`, `status`, `duration_ms`, `user_agent`; `client_name` / `client_version` on `initialize` |
-| `mcp_token_issued` | an MCP client finished OAuth (`/token`) | `login`, `client_id`, `user_agent` |
+| `mcp_request` | every request to `/mcp` | `login`, `auth` (`none` / `token` / `invalid_token` / `provider_revoked`), `client_id`, `http_method`, `method`, `tool`, `outcome`, `status`, `duration_ms`, `user_agent`; `client_name` / `client_version` on `initialize` |
+| `mcp_token_issued` | an MCP client got tokens at `/token` | `login`, `grant` (`authorization_code` / `refresh_token`), `client_id`, `user_agent` |
 | `browser_login` | a sign-in on the website | `login`, `provider` |
 
 `login` is the GitHub (or GitLab) user name. Tokens issued from this version on carry it; older tokens are looked up

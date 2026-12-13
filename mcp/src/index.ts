@@ -52,13 +52,6 @@ const VARIANTS = ["defaults", "access-control", "dynamic-filtering", "large-dyna
 const LOAD_PRESETS = ["no", "quick", "standard", "capacity"] as const;
 const ACCESS_CONTROLS = ["defaults", "opa", "opa-batched"] as const;
 
-const AUTH_REQUIRED_TOOLS = new Set([
-  "open_benchmark_issue",
-  "open_jmh_issue",
-  "list_my_benchmark_requests",
-  "get_my_benchmark_request",
-]);
-
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -111,7 +104,14 @@ async function seal(payload: Record<string, unknown>, secret: string): Promise<s
   return b64uEncode(combined);
 }
 
-type SealType = "oauth_state" | "oauth_code" | "mcp_token" | "browser_session";
+type SealType =
+  | "oauth_state"
+  | "oauth_code"
+  | "oauth_client"
+  | "oauth_request"
+  | "mcp_token"
+  | "mcp_refresh"
+  | "browser_session";
 
 async function unseal<T = Record<string, unknown>>(
   token: string,
@@ -2451,74 +2451,570 @@ async function serverProgress(env: Env, issue: number): Promise<ServerRun | null
   }
 }
 
+// --- MCP authorization (MCP spec "Authorization": OAuth 2.1 + PKCE, RFC 9728, RFC 8414, RFC 7591, RFC 8707) ---
+//
+// This server is the OAuth authorization server for its MCP clients and signs people in with GitHub or GitLab
+// behind it. Every MCP request needs a bearer token; without one the answer is 401 with a WWW-Authenticate header
+// that points at the protected resource metadata, from which a client finds the rest (discovery, registration,
+// sign-in). Everything is stateless: clients, codes and tokens are AES-GCM sealed with TOKEN_SECRET.
+//
+// Access tokens live an hour and come with a 30-day refresh token. A refresh checks that GitHub/GitLab still accepts
+// the sign-in (and renews the provider's own token where it expires, as GitLab's do after two hours), so a sign-in
+// that the provider revoked ends with invalid_grant and the client signs in again instead of failing every call.
+
+const MCP_SCOPE = "mcp";
+const ACCESS_TOKEN_TTL_MS = 3600_000;
+const REFRESH_TOKEN_TTL_MS = 30 * 24 * 3600_000;
+/** Renew the provider's token at a refresh when it expires within this time (longer than an access token lives). */
+const PROVIDER_RENEW_MARGIN_MS = ACCESS_TOKEN_TTL_MS + 10 * 60_000;
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
+
+/** The GitHub/GitLab token behind a sign-in. gh_refresh and gh_exp are set when the provider's tokens expire. */
+interface ProviderGrant {
+  gh_token: string;
+  gh_refresh?: string | null;
+  gh_exp?: number | null;
+}
+
+interface McpAccessToken extends ProviderGrant {
+  login?: string | null;
+  /** The resource the token is for (`<origin>/mcp`). Tokens issued before audiences were added have none. */
+  aud?: string;
+  client_id?: string;
+}
+
+interface McpRefreshToken extends ProviderGrant {
+  login?: string | null;
+  aud: string;
+  client_id: string;
+}
+
+interface RegisteredClient {
+  client_id: string;
+  client_name: string;
+  /** null for client ids issued before registrations were sealed (`lakedive-mcp-xxxxxxxx`). */
+  redirect_uris: string[] | null;
+}
+
+function mcpResource(origin: string): string {
+  return `${origin}/mcp`;
+}
+
+function protectedResourceMetadataUrl(origin: string): string {
+  return `${origin}/.well-known/oauth-protected-resource/mcp`;
+}
+
+/** 401 for /mcp: tells the client where to sign in (RFC 9728 section 5.1, RFC 6750 section 3). */
+function mcpUnauthorized(origin: string, error?: "invalid_token", description?: string): Response {
+  const params = [`resource_metadata="${protectedResourceMetadataUrl(origin)}"`, `scope="${MCP_SCOPE}"`];
+  if (error) params.push(`error="${error}"`);
+  if (description) params.push(`error_description="${description.replace(/["\\]/g, "")}"`);
+  return json(
+    { jsonrpc: "2.0", id: null, error: { code: -32001, message: description || "Sign-in required (OAuth)" } },
+    401,
+    { "WWW-Authenticate": `Bearer ${params.join(", ")}`, "Access-Control-Expose-Headers": "WWW-Authenticate" },
+  );
+}
+
+function oauthError(error: string, description: string, status = 400): Response {
+  return json({ error, error_description: description }, status, { "Cache-Control": "no-store" });
+}
+
+function isLoopbackHost(host: string): boolean {
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+const FORBIDDEN_REDIRECT_SCHEMES = new Set(["javascript:", "data:", "file:", "vbscript:", "about:", "blob:", "ftp:", "ws:", "wss:"]);
+
+/** A redirect URI a client may register: https, http on a loopback address, or an app's own scheme (vscode:, cursor:). */
+function validRedirectUri(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length > 2000 || /[\x00-\x20\x7f]/.test(raw)) return null;
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (u.hash || u.username || u.password) return null;
+  if (u.protocol === "https:") return u.hostname ? raw : null;
+  if (u.protocol === "http:") return isLoopbackHost(u.hostname) ? raw : null;
+  if (FORBIDDEN_REDIRECT_SCHEMES.has(u.protocol)) return null;
+  return /^[a-z][a-z0-9+.-]*:$/.test(u.protocol) ? raw : null;
+}
+
+/** Whether `requested` is one of the registered redirect URIs (a loopback one may use any port, RFC 8252 7.3). */
+function redirectAllowed(registered: string[], requested: string): boolean {
+  if (registered.includes(requested)) return true;
+  let r: URL;
+  try {
+    r = new URL(requested);
+  } catch {
+    return false;
+  }
+  if (r.protocol !== "http:" || !isLoopbackHost(r.hostname)) return false;
+  return registered.some((reg) => {
+    try {
+      const g = new URL(reg);
+      return g.protocol === "http:" && g.hostname === r.hostname && g.pathname === r.pathname && g.search === r.search;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** Stateless dynamic client registration (RFC 7591): the registration itself is sealed into the client_id. */
+async function registerClient(body: Record<string, unknown>, secret: string): Promise<Response> {
+  const rawUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+  if (rawUris.length === 0 || rawUris.length > 10) {
+    return oauthError("invalid_redirect_uri", "redirect_uris must list 1 to 10 URIs");
+  }
+  const uris: string[] = [];
+  for (const raw of rawUris) {
+    const ok = validRedirectUri(raw);
+    if (!ok) return oauthError("invalid_redirect_uri", `redirect URI not allowed: ${String(raw).slice(0, 200)}`);
+    uris.push(ok);
+  }
+  const authMethod = body.token_endpoint_auth_method;
+  if (authMethod !== undefined && authMethod !== "none") {
+    return oauthError("invalid_client_metadata", "only public clients (token_endpoint_auth_method none) are supported");
+  }
+  const name = typeof body.client_name === "string" && body.client_name.trim() ? body.client_name.trim().slice(0, 100) : "MCP client";
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const sealed = await seal({ typ: "oauth_client", redirect_uris: uris, client_name: name, iat: issuedAt }, secret);
+  return json(
+    {
+      client_id: `ldc_${sealed}`,
+      client_id_issued_at: issuedAt,
+      client_name: name,
+      redirect_uris: uris,
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      scope: MCP_SCOPE,
+    },
+    201,
+    { "Cache-Control": "no-store" },
+  );
+}
+
+async function lookupClient(clientId: string, secret: string): Promise<RegisteredClient | null> {
+  if (clientId.startsWith("ldc_")) {
+    const c = await unseal<{ redirect_uris?: string[]; client_name?: string }>(clientId.slice(4), secret, "oauth_client");
+    if (!c || !Array.isArray(c.redirect_uris) || c.redirect_uris.length === 0) return null;
+    return { client_id: clientId, client_name: c.client_name || "MCP client", redirect_uris: c.redirect_uris };
+  }
+  // Registered before registrations were sealed. They still work, with the redirect URI checked by its form only
+  // and shown on the consent page.
+  if (/^lakedive-mcp-[0-9a-f]{8}$/.test(clientId)) return { client_id: clientId, client_name: "MCP client", redirect_uris: null };
+  return null;
+}
+
+/** The resource indicator (RFC 8707) when it names this server's MCP endpoint (with or without a trailing slash). */
+function resourceMatches(requested: string | null, origin: string): boolean {
+  if (!requested) return true;
+  return requested.replace(/\/+$/, "") === mcpResource(origin);
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
+}
+
+// No form-action in the CSP: browsers apply it to the redirects after the form (to GitHub/GitLab, or back to the
+// client's own redirect URI), which it would block.
+function htmlPage(title: string, body: string, status = 200, extra: Record<string, string> = {}): Response {
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:10vh auto;padding:0 1.25rem;color:#111}h1{font-size:1.4rem}code{background:#f2f2f2;padding:.1rem .3rem;border-radius:4px;word-break:break-all}.muted{color:#555;font-size:.9rem}button{font:inherit;padding:.55rem 1.1rem;border-radius:6px;border:1px solid #999;background:#fff;cursor:pointer;margin-right:.5rem}button.primary{background:#111;color:#fff;border-color:#111}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}code{background:#222}.muted{color:#aaa}button{background:#222;color:#eee}button.primary{background:#eee;color:#111}}</style></head><body>${body}</body></html>`;
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Frame-Options": "DENY",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+      "Referrer-Policy": "no-referrer",
+      ...extra,
+    },
+  });
+}
+
+function authorizeErrorPage(message: string): Response {
+  return htmlPage("Sign-in error", `<h1>LakeDive sign-in failed</h1><p>${escapeHtml(message)}</p><p class="muted">Start the sign-in again from your MCP client.</p>`, 400);
+}
+
+function consentCookieHeader(value: string, origin: string, maxAgeSeconds: number): string {
+  const secure = origin.startsWith("https://") ? "; Secure" : "";
+  return `ld_consent=${encodeURIComponent(value)}; HttpOnly; SameSite=Strict; Path=/authorize; Max-Age=${maxAgeSeconds}${secure}`;
+}
+
+function redirectWithParams(target: string, params: Record<string, string>): Response {
+  const u = new URL(target);
+  for (const [k, v] of Object.entries(params)) if (v) u.searchParams.set(k, v);
+  return new Response(null, { status: 302, headers: { Location: u.toString(), "Cache-Control": "no-store" } });
+}
+
+interface PendingAuthorization {
+  client_id: string;
+  client_name: string;
+  redirect_uri: string;
+  client_state: string;
+  code_challenge: string;
+  resource: string;
+  nonce: string;
+}
+
+/**
+ * GET /authorize: checks the request and asks the person to confirm which client is signing in before sending them
+ * to GitHub/GitLab. Without this page anyone could register a client and send a sign-in link that hands them the
+ * person's provider token (MCP spec, "Confused deputy": consent for each dynamically registered client).
+ */
+async function authorizeGet(url: URL, env: Env, origin: string): Promise<Response> {
+  const cfg = providerConfig(env);
+  const q = url.searchParams;
+  const client = await lookupClient(q.get("client_id") || "", env.TOKEN_SECRET);
+  if (!client) return authorizeErrorPage("Unknown client. Remove the LakeDive server from your MCP client and add it again.");
+  let redirectUri = q.get("redirect_uri") || "";
+  if (client.redirect_uris) {
+    if (!redirectUri && client.redirect_uris.length === 1) redirectUri = client.redirect_uris[0];
+    if (!redirectUri || !redirectAllowed(client.redirect_uris, redirectUri)) {
+      return authorizeErrorPage("The redirect URI is not one this client registered.");
+    }
+  } else if (!validRedirectUri(redirectUri)) {
+    return authorizeErrorPage("Missing or invalid redirect URI.");
+  }
+  const clientState = q.get("state") || "";
+  const fail = (error: string, description: string) =>
+    redirectWithParams(redirectUri, { error, error_description: description, state: clientState, iss: origin });
+  if (q.get("response_type") !== "code") return fail("unsupported_response_type", "response_type must be code");
+  const codeChallenge = q.get("code_challenge") || "";
+  if (!/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge) || (q.get("code_challenge_method") || "plain") !== "S256") {
+    return fail("invalid_request", "PKCE with code_challenge_method=S256 is required");
+  }
+  const resource = q.get("resource");
+  if (!resourceMatches(resource, origin)) return fail("invalid_target", `resource must be ${mcpResource(origin)}`);
+
+  const nonce = b64uEncode(crypto.getRandomValues(new Uint8Array(16)));
+  const pending: PendingAuthorization = {
+    client_id: client.client_id,
+    client_name: client.client_name,
+    redirect_uri: redirectUri,
+    client_state: clientState,
+    code_challenge: codeChallenge,
+    resource: mcpResource(origin),
+    nonce,
+  };
+  const sealed = await seal({ typ: "oauth_request", ...pending, exp: Date.now() + 10 * 60_000 }, env.TOKEN_SECRET);
+  let target = redirectUri;
+  try {
+    const r = new URL(redirectUri);
+    target = r.protocol === "http:" || r.protocol === "https:" ? r.host : `${r.protocol}//${r.host}`;
+  } catch {
+    /* validated above */
+  }
+  const provider = cfg.isGitLab ? "GitLab" : "GitHub";
+  const body = `<h1>Sign in to LakeDive Bench</h1>
+<p><strong>${escapeHtml(client.client_name)}</strong> wants to use the LakeDive MCP server (<code>${escapeHtml(mcpResource(origin))}</code>) as you. You sign in with ${provider}; the client gets a LakeDive token, and requests you make through it are opened under your ${provider} account.</p>
+<p>After sign-in you go back to <code>${escapeHtml(target)}</code>.</p>
+<p class="muted">Continue only if you started this sign-in from your own MCP client.</p>
+<form method="post" action="/authorize"><input type="hidden" name="request" value="${escapeHtml(sealed)}">
+<button class="primary" type="submit" name="decision" value="approve">Continue with ${provider}</button><button type="submit" name="decision" value="deny">Cancel</button></form>`;
+  return htmlPage("Sign in to LakeDive Bench", body, 200, { "Set-Cookie": consentCookieHeader(nonce, origin, 600) });
+}
+
+/** POST /authorize: the person's answer on the consent page. */
+async function authorizePost(request: Request, env: Env, origin: string): Promise<Response> {
+  const cfg = providerConfig(env);
+  const reqOrigin = request.headers.get("Origin");
+  const site = request.headers.get("Sec-Fetch-Site");
+  if ((reqOrigin && reqOrigin !== origin && reqOrigin !== "null") || (site && site !== "same-origin")) {
+    return authorizeErrorPage("The sign-in form must be sent from this site.");
+  }
+  const form = await request.formData().catch(() => null);
+  const pending = await unseal<PendingAuthorization>(String(form?.get("request") || ""), env.TOKEN_SECRET, "oauth_request");
+  const cookieNonce = parseCookie(request.headers.get("Cookie"), "ld_consent");
+  if (!pending || !cookieNonce || !sameString(cookieNonce, pending.nonce)) {
+    return authorizeErrorPage("This sign-in page expired or was opened in another browser.");
+  }
+  const clear = consentCookieHeader("", origin, 0);
+  if (form?.get("decision") !== "approve") {
+    const res = redirectWithParams(pending.redirect_uri, { error: "access_denied", state: pending.client_state, iss: origin });
+    res.headers.append("Set-Cookie", clear);
+    return res;
+  }
+  const nonce = b64uEncode(crypto.getRandomValues(new Uint8Array(16)));
+  const state = await seal(
+    {
+      typ: "oauth_state",
+      flow: "mcp",
+      nonce,
+      client_id: pending.client_id,
+      redirect_uri: pending.redirect_uri,
+      client_state: pending.client_state,
+      code_challenge: pending.code_challenge,
+      resource: pending.resource,
+      exp: Date.now() + 10 * 60_000,
+    },
+    env.TOKEN_SECRET,
+  );
+  const authUrl = new URL(cfg.authorizeUrl);
+  authUrl.searchParams.set("client_id", cfg.clientId);
+  authUrl.searchParams.set("redirect_uri", `${origin}/callback`);
+  authUrl.searchParams.set("scope", cfg.scope);
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("state", state);
+  const headers = new Headers({ Location: authUrl.toString(), "Cache-Control": "no-store" });
+  headers.append("Set-Cookie", clear);
+  headers.append("Set-Cookie", oauthNonceCookieHeader(nonce, origin, 600));
+  return new Response(null, { status: 302, headers });
+}
+
+/** Exchanges a provider authorization code or refresh token at GitHub/GitLab. */
+async function providerToken(
+  cfg: ReturnType<typeof providerConfig>,
+  origin: string,
+  params: { code: string } | { refresh_token: string },
+): Promise<ProviderGrant | { error: string }> {
+  const body: Record<string, string> = {
+    client_id: cfg.clientId,
+    client_secret: cfg.clientSecret,
+    redirect_uri: `${origin}/callback`,
+    ...("code" in params
+      ? { grant_type: "authorization_code", code: params.code }
+      : { grant_type: "refresh_token", refresh_token: params.refresh_token }),
+  };
+  const res = await fetch(cfg.tokenUrl, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    error?: string;
+  };
+  if (!data.access_token) return { error: data.error || `token endpoint answered ${res.status}` };
+  return {
+    gh_token: data.access_token,
+    gh_refresh: data.refresh_token || null,
+    gh_exp: typeof data.expires_in === "number" && data.expires_in > 0 ? Date.now() + data.expires_in * 1000 : null,
+  };
+}
+
+/**
+ * The provider grant, renewed at the provider when it expires within `marginMs` and has a refresh token.
+ * null when it expired (or is about to) and can't be renewed.
+ */
+async function freshProviderGrant(
+  cfg: ReturnType<typeof providerConfig>,
+  origin: string,
+  grant: ProviderGrant,
+  marginMs: number,
+): Promise<ProviderGrant | null> {
+  if (!grant.gh_exp || grant.gh_exp - Date.now() > marginMs) return grant;
+  if (!grant.gh_refresh) return grant.gh_exp > Date.now() ? grant : null;
+  const renewed = await providerToken(cfg, origin, { refresh_token: grant.gh_refresh }).catch(() => ({ error: "fetch failed" }));
+  if ("error" in renewed) return grant.gh_exp > Date.now() + 60_000 ? grant : null;
+  return { gh_token: renewed.gh_token, gh_refresh: renewed.gh_refresh || grant.gh_refresh, gh_exp: renewed.gh_exp };
+}
+
+type ProviderTokenState = "ok" | "revoked" | "unknown";
+const PROVIDER_STATE_OK_TTL_MS = 5 * 60_000;
+const PROVIDER_STATE_REVOKED_TTL_MS = 10 * 60_000;
+const providerStateCache = new Map<string, { state: ProviderTokenState; exp: number }>();
+
+/**
+ * Whether GitHub/GitLab still accepts a provider token: "revoked" when it answers 401 (the person revoked the app,
+ * the token expired, or the provider replaced it), "unknown" when it can't be reached. Cached per isolate.
+ */
+async function providerTokenState(
+  cfg: ReturnType<typeof providerConfig>,
+  token: string,
+  useCache = true,
+): Promise<ProviderTokenState> {
+  const key = await sha256B64u(token);
+  const now = Date.now();
+  const hit = providerStateCache.get(key);
+  if (useCache && hit && hit.exp > now) return hit.state;
+  let state: ProviderTokenState = "unknown";
+  try {
+    const res = cfg.isGitLab
+      ? await fetch(`${cfg.gitlabBase}/api/v4/user`, { headers: { Authorization: `Bearer ${token}` } })
+      : await fetch("https://api.github.com/user", {
+          headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "lakedive-mcp/0.3" },
+        });
+    state = res.ok ? "ok" : res.status === 401 ? "revoked" : "unknown";
+  } catch {
+    state = "unknown";
+  }
+  if (state !== "unknown") rememberProviderState(key, state);
+  return state;
+}
+
+function rememberProviderState(key: string, state: ProviderTokenState): void {
+  if (providerStateCache.size >= LOGIN_CACHE_MAX) {
+    const oldest = providerStateCache.keys().next().value;
+    if (oldest !== undefined) providerStateCache.delete(oldest);
+  }
+  providerStateCache.set(key, { state, exp: Date.now() + (state === "ok" ? PROVIDER_STATE_OK_TTL_MS : PROVIDER_STATE_REVOKED_TTL_MS) });
+}
+
+/** A tool result that says GitHub/GitLab refused the token: the sign-in is no longer valid. */
+function providerRejectedToken(result: { isError?: boolean; content: Array<{ text: string }> }): boolean {
+  if (!result.isError) return false;
+  const text = result.content.map((c) => c.text).join("\n");
+  return /\b(GitHub|GitLab) (auth|API) error \(401\)|Bad credentials|invalid_token/.test(text);
+}
+
+async function issueMcpTokens(
+  env: Env,
+  origin: string,
+  grant: ProviderGrant,
+  login: string | null,
+  clientId: string,
+): Promise<{ access_token: string; refresh_token: string; expires_in: number }> {
+  const now = Date.now();
+  const aud = mcpResource(origin);
+  // An access token never outlives the provider token inside it; the refresh renews both.
+  const accessExp = grant.gh_exp ? Math.max(now + 60_000, Math.min(now + ACCESS_TOKEN_TTL_MS, grant.gh_exp - 60_000)) : now + ACCESS_TOKEN_TTL_MS;
+  const access = await seal(
+    { typ: "mcp_token", v: 2, gh_token: grant.gh_token, login, aud, client_id: clientId, exp: accessExp },
+    env.TOKEN_SECRET,
+  );
+  const refresh = await seal(
+    {
+      typ: "mcp_refresh",
+      gh_token: grant.gh_token,
+      gh_refresh: grant.gh_refresh || null,
+      gh_exp: grant.gh_exp || null,
+      login,
+      aud,
+      client_id: clientId,
+      exp: now + REFRESH_TOKEN_TTL_MS,
+    },
+    env.TOKEN_SECRET,
+  );
+  return { access_token: access, refresh_token: refresh, expires_in: Math.floor((accessExp - now) / 1000) };
+}
+
+async function tokenRequestParams(request: Request): Promise<Record<string, string>> {
+  const ct = (request.headers.get("Content-Type") || "").toLowerCase();
+  const out: Record<string, string> = {};
+  if (ct.includes("application/json")) {
+    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(body || {})) if (typeof v === "string") out[k] = v;
+    return out;
+  }
+  const form = await request.formData().catch(() => null);
+  form?.forEach((v, k) => {
+    if (typeof v === "string") out[k] = v;
+  });
+  return out;
+}
+
+/** POST /token: authorization_code (PKCE S256) and refresh_token grants. */
+async function tokenEndpoint(request: Request, env: Env, origin: string): Promise<Response> {
+  const cfg = providerConfig(env);
+  const p = await tokenRequestParams(request);
+  if (!resourceMatches(p.resource || null, origin)) return oauthError("invalid_target", `resource must be ${mcpResource(origin)}`);
+
+  if (p.grant_type === "authorization_code") {
+    const code = await unseal<ProviderGrant & { code_challenge?: string; client_id?: string; redirect_uri?: string }>(
+      p.code || "",
+      env.TOKEN_SECRET,
+      "oauth_code",
+    );
+    if (!code?.gh_token) return oauthError("invalid_grant", "invalid or expired code");
+    if (!code.code_challenge || !p.code_verifier || !sameString(await sha256B64u(p.code_verifier), code.code_challenge)) {
+      return oauthError("invalid_grant", "PKCE verification failed");
+    }
+    if (code.client_id && p.client_id && p.client_id !== code.client_id) return oauthError("invalid_grant", "code was issued to another client");
+    if (code.redirect_uri && p.redirect_uri && p.redirect_uri !== code.redirect_uri) return oauthError("invalid_grant", "redirect_uri does not match");
+    // The login is sealed into the token so POST /mcp can log who is calling without asking the provider.
+    const login = await resolveLogin(cfg, code.gh_token);
+    const tokens = await issueMcpTokens(env, origin, code, login, code.client_id || p.client_id || "");
+    logUsage("mcp_token_issued", {
+      login,
+      grant: "authorization_code",
+      client_id: (await sha256B64u(tokens.access_token)).slice(0, 10),
+      user_agent: request.headers.get("User-Agent") || null,
+    });
+    return json({ ...tokens, token_type: "Bearer", scope: MCP_SCOPE }, 200, { "Cache-Control": "no-store" });
+  }
+
+  if (p.grant_type === "refresh_token") {
+    const rt = await unseal<McpRefreshToken>(p.refresh_token || "", env.TOKEN_SECRET, "mcp_refresh");
+    if (!rt?.gh_token || rt.aud !== mcpResource(origin)) return oauthError("invalid_grant", "invalid or expired refresh token");
+    if (p.client_id && rt.client_id && p.client_id !== rt.client_id) return oauthError("invalid_grant", "refresh token was issued to another client");
+    const grant = await freshProviderGrant(cfg, origin, rt, PROVIDER_RENEW_MARGIN_MS);
+    if (!grant) return oauthError("invalid_grant", "the GitHub/GitLab sign-in expired; sign in again");
+    if ((await providerTokenState(cfg, grant.gh_token, false)) === "revoked") {
+      return oauthError("invalid_grant", "GitHub/GitLab no longer accepts this sign-in; sign in again");
+    }
+    const tokens = await issueMcpTokens(env, origin, grant, rt.login || null, rt.client_id);
+    logUsage("mcp_token_issued", {
+      login: rt.login || null,
+      grant: "refresh_token",
+      client_id: (await sha256B64u(tokens.access_token)).slice(0, 10),
+      user_agent: request.headers.get("User-Agent") || null,
+    });
+    return json({ ...tokens, token_type: "Bearer", scope: MCP_SCOPE }, 200, { "Cache-Control": "no-store" });
+  }
+
+  return oauthError("unsupported_grant_type", "grant_type must be authorization_code or refresh_token");
+}
+
+function protectedResourceMetadata(origin: string): Record<string, unknown> {
+  return {
+    resource: mcpResource(origin),
+    resource_name: "LakeDive Bench MCP server",
+    authorization_servers: [origin],
+    scopes_supported: [MCP_SCOPE],
+    bearer_methods_supported: ["header"],
+    resource_documentation: "https://bench.lakedive.org/docs?tab=mcp",
+  };
+}
+
+function authorizationServerMetadata(origin: string): Record<string, unknown> {
+  return {
+    issuer: origin,
+    authorization_endpoint: `${origin}/authorize`,
+    token_endpoint: `${origin}/token`,
+    registration_endpoint: `${origin}/register`,
+    scopes_supported: [MCP_SCOPE],
+    response_types_supported: ["code"],
+    response_modes_supported: ["query"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none"],
+    authorization_response_iss_parameter_supported: true,
+    service_documentation: "https://bench.lakedive.org/docs?tab=mcp",
+  };
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
     const url = new URL(request.url);
     const origin = url.origin;
 
-    // 1. OAuth 2.0 discovery metadata (RFC 9728 + RFC 8414) for MCP clients
-    if (url.pathname === "/.well-known/oauth-protected-resource") {
-      return json({
-        resource: `${origin}/mcp`,
-        authorization_servers: [origin],
-        scopes_supported: ["public_repo", "read:user"],
-      });
+    // 1. OAuth discovery metadata for MCP clients. RFC 9728 at the root and at the path of the resource (the MCP
+    //    spec's well-known URI for /mcp); RFC 8414 at the root and, for clients that insert the resource path, under it.
+    if (url.pathname === "/.well-known/oauth-protected-resource" || url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+      return json(protectedResourceMetadata(origin));
     }
-    if (url.pathname === "/.well-known/oauth-authorization-server") {
-      return json({
-        issuer: origin,
-        authorization_endpoint: `${origin}/authorize`,
-        token_endpoint: `${origin}/token`,
-        registration_endpoint: `${origin}/register`,
-        response_types_supported: ["code"],
-        grant_types_supported: ["authorization_code"],
-        code_challenge_methods_supported: ["S256"],
-        token_endpoint_auth_methods_supported: ["none"],
-      });
+    if (url.pathname === "/.well-known/oauth-authorization-server" || url.pathname === "/.well-known/oauth-authorization-server/mcp") {
+      return json(authorizationServerMetadata(origin));
     }
 
-    // 2. Dynamic Client Registration (stateless)
+    // 2. Dynamic Client Registration (RFC 7591), stateless: the registration is sealed into the client_id.
     if (url.pathname === "/register" && request.method === "POST") {
-      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-      return json(
-        {
-          client_id: `lakedive-mcp-${crypto.randomUUID().slice(0, 8)}`,
-          client_name: body.client_name || "MCP Client",
-          redirect_uris: body.redirect_uris || [],
-          grant_types: ["authorization_code"],
-          response_types: ["code"],
-          token_endpoint_auth_method: "none",
-        },
-        201,
-      );
+      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body || typeof body !== "object") return oauthError("invalid_client_metadata", "the body must be a JSON object");
+      return registerClient(body, env.TOKEN_SECRET);
     }
 
-    // 3. OAuth Authorize -> GitHub or GitLab SSO
-    if (url.pathname === "/authorize" && request.method === "GET") {
-      const cfg = providerConfig(env);
-      const redirectUri = url.searchParams.get("redirect_uri") || "";
-      const clientState = url.searchParams.get("state") || "";
-      const codeChallenge = url.searchParams.get("code_challenge") || "";
-      if (!redirectUri) return json({ error: "invalid_request", error_description: "missing redirect_uri" }, 400);
-      const state = await seal(
-        {
-          typ: "oauth_state",
-          redirect_uri: redirectUri,
-          client_state: clientState,
-          code_challenge: codeChallenge,
-          exp: Date.now() + 10 * 60_000,
-        },
-        env.TOKEN_SECRET,
-      );
-      const authUrl = new URL(cfg.authorizeUrl);
-      authUrl.searchParams.set("client_id", cfg.clientId);
-      authUrl.searchParams.set("redirect_uri", `${origin}/callback`);
-      authUrl.searchParams.set("scope", cfg.scope);
-      authUrl.searchParams.set("response_type", "code");
-      authUrl.searchParams.set("state", state);
-      return Response.redirect(authUrl.toString(), 302);
-    }
+    // 3. OAuth Authorize: the consent page (GET), then on to GitHub or GitLab (POST).
+    if (url.pathname === "/authorize" && request.method === "GET") return authorizeGet(url, env, origin);
+    if (url.pathname === "/authorize" && request.method === "POST") return authorizePost(request, env, origin);
 
     // 3b. Browser OAuth Login / Logout / Me / My Runs (same GitHub/GitLab OAuth App, HttpOnly sealed cookie)
     if (url.pathname === "/api/auth/login" && request.method === "GET") {
@@ -2578,16 +3074,28 @@ export default {
     if (url.pathname === "/api/my-runs" && request.method === "GET") {
       const rawCookie = parseCookie(request.headers.get("Cookie"), "ld_session");
       if (!rawCookie) return apiJson({ error: "Not authenticated" }, 401);
-      const sess = await unseal<{ gh_token: string; login: string }>(rawCookie, env.TOKEN_SECRET, "browser_session");
+      const sess = await unseal<ProviderGrant & { login: string; name?: string; avatar_url?: string; exp?: number }>(
+        rawCookie,
+        env.TOKEN_SECRET,
+        "browser_session",
+      );
       if (!sess?.gh_token) return apiJson({ error: "Session expired" }, 401);
 
       const cfg = providerConfig(env);
-      const user = await getAuthenticatedUser(cfg, sess.gh_token);
+      // GitLab tokens expire after two hours: renew with the refresh token kept in the session.
+      const grant = await freshProviderGrant(cfg, origin, sess, 5 * 60_000);
+      if (!grant) return apiJson({ error: "Session expired" }, 401, { "Set-Cookie": sessionCookieHeader("", origin, 0) });
+      const renewedCookie =
+        grant.gh_token !== sess.gh_token
+          ? { "Set-Cookie": sessionCookieHeader(await seal({ ...sess, ...grant, typ: "browser_session" }, env.TOKEN_SECRET), origin, Math.max(60, Math.floor(((sess.exp || Date.now()) - Date.now()) / 1000))) }
+          : undefined;
+      const ghTok = grant.gh_token;
+      const user = await getAuthenticatedUser(cfg, ghTok);
       if ("error" in user) return apiJson({ error: user.error }, 401);
 
       if (cfg.isGitLab) {
         const listUrl = `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues?labels=benchmark&author_username=${encodeURIComponent(user.login)}&state=all&per_page=30`;
-        const res = await fetch(listUrl, { headers: { Authorization: `Bearer ${sess.gh_token}` } });
+        const res = await fetch(listUrl, { headers: { Authorization: `Bearer ${ghTok}` } });
         if (!res.ok) return apiJson({ error: `GitLab API error (${res.status})` }, 502);
         const issues = (await res.json()) as Array<{
           iid: number;
@@ -2604,7 +3112,7 @@ export default {
           mine.slice(0, 20).map(async (i) => {
             const notesRes = await fetch(
               `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues/${i.iid}/notes?per_page=100&sort=asc`,
-              { headers: { Authorization: `Bearer ${sess.gh_token}` } },
+              { headers: { Authorization: `Bearer ${ghTok}` } },
             );
             const notes = notesRes.ok ? ((await notesRes.json()) as IssueComment[]) : [];
             return {
@@ -2619,11 +3127,11 @@ export default {
             };
           }),
         );
-        return apiJson({ authenticated_as: user.login, requests: enriched });
+        return apiJson({ authenticated_as: user.login, requests: enriched }, 200, renewedCookie);
       }
 
       const ghHeaders = {
-        Authorization: `Bearer ${sess.gh_token}`,
+        Authorization: `Bearer ${ghTok}`,
         Accept: "application/vnd.github+json",
         "User-Agent": "lakedive-mcp/0.2",
       };
@@ -2666,10 +3174,10 @@ export default {
           };
         }),
       );
-      return apiJson({ authenticated_as: user.login, requests: enriched });
+      return apiJson({ authenticated_as: user.login, requests: enriched }, 200, renewedCookie);
     }
 
-    // 4. OAuth Callback -> handles both Browser SSO (sets HttpOnly cookie) and MCP PKCE flow
+    // 4. OAuth Callback -> handles both Browser SSO (sets HttpOnly cookie) and the MCP sign-in (code for the client)
     if (url.pathname === "/callback" && request.method === "GET") {
       const cfg = providerConfig(env);
       const providerCode = url.searchParams.get("code") || "";
@@ -2678,41 +3186,31 @@ export default {
         flow?: string;
         next?: string;
         nonce?: string;
+        client_id?: string;
         redirect_uri?: string;
         client_state?: string;
         code_challenge?: string;
+        resource?: string;
       }>(stateRaw, env.TOKEN_SECRET, "oauth_state");
       if (!providerCode || !state) return json({ error: "invalid_request", error_description: "invalid or expired state" }, 400);
 
-      if (state.flow === "browser") {
-        const cookieNonce = parseCookie(request.headers.get("Cookie"), "ld_oauth_nonce");
-        if (!cookieNonce || !state.nonce || cookieNonce !== state.nonce) {
-          return apiJson({ error: "invalid_request", error_description: "OAuth login CSRF check failed" }, 400);
-        }
+      // Both flows: the browser that comes back must be the one that started (login CSRF).
+      const cookieNonce = parseCookie(request.headers.get("Cookie"), "ld_oauth_nonce");
+      if (!cookieNonce || !state.nonce || !sameString(cookieNonce, state.nonce)) {
+        return apiJson({ error: "invalid_request", error_description: "OAuth login CSRF check failed; start the sign-in again" }, 400);
       }
 
-      const tokenRes = await fetch(cfg.tokenUrl, {
-        method: "POST",
-        headers: { Accept: "application/json", "Content-Type": "application/json" },
-        body: JSON.stringify({
-          client_id: cfg.clientId,
-          client_secret: cfg.clientSecret,
-          code: providerCode,
-          grant_type: "authorization_code",
-          redirect_uri: `${origin}/callback`,
-        }),
-      });
-      const tokenData = (await tokenRes.json()) as { access_token?: string; error?: string };
-      if (!tokenData.access_token) return json({ error: "access_denied", error_description: tokenData.error || "OAuth failed" }, 401);
+      const grant = await providerToken(cfg, origin, { code: providerCode }).catch(() => ({ error: "fetch failed" }));
+      if ("error" in grant) return json({ error: "access_denied", error_description: grant.error || "OAuth failed" }, 401);
 
       if (state.flow === "browser") {
-        const user = await getAuthenticatedUser(cfg, tokenData.access_token);
+        const user = await getAuthenticatedUser(cfg, grant.gh_token);
         if ("error" in user) return apiJson({ error: "access_denied", error_description: user.error }, 401);
         logUsage("browser_login", { login: user.login, provider: cfg.isGitLab ? "gitlab" : "github" });
         const cookieVal = await seal(
           {
             typ: "browser_session",
-            gh_token: tokenData.access_token,
+            ...grant,
             login: user.login,
             name: user.name,
             avatar_url: user.avatar_url,
@@ -2727,79 +3225,48 @@ export default {
         return new Response(null, { status: 302, headers });
       }
 
-      if (!state.redirect_uri) return json({ error: "invalid_request", error_description: "missing redirect_uri" }, 400);
+      if (state.flow !== "mcp" || !state.redirect_uri || !state.client_id) {
+        return json({ error: "invalid_request", error_description: "start the sign-in again" }, 400);
+      }
       const authCode = await seal(
         {
           typ: "oauth_code",
-          gh_token: tokenData.access_token,
+          ...grant,
+          client_id: state.client_id,
+          redirect_uri: state.redirect_uri,
           code_challenge: state.code_challenge,
+          resource: state.resource,
           exp: Date.now() + 5 * 60_000,
         },
         env.TOKEN_SECRET,
       );
-      const back = new URL(state.redirect_uri);
-      back.searchParams.set("code", authCode);
-      if (state.client_state) back.searchParams.set("state", state.client_state);
-      return Response.redirect(back.toString(), 302);
+      const res = redirectWithParams(state.redirect_uri, { code: authCode, state: state.client_state || "", iss: origin });
+      res.headers.append("Set-Cookie", oauthNonceCookieHeader("", origin, 0));
+      return res;
     }
 
-    // 5. Token exchange (PKCE S256 verified)
-    if (url.pathname === "/token" && request.method === "POST") {
-      const form = await request.formData().catch(() => null);
-      const code = String(form?.get("code") || "");
-      const verifier = String(form?.get("code_verifier") || "");
-      const payload = await unseal<{ gh_token: string; code_challenge?: string }>(code, env.TOKEN_SECRET, "oauth_code");
-      if (!payload) return json({ error: "invalid_grant" }, 400);
-      if (payload.code_challenge) {
-        const expected = await sha256B64u(verifier);
-        if (expected !== payload.code_challenge) return json({ error: "invalid_grant", error_description: "PKCE mismatch" }, 400);
-      }
-      // The login is sealed into the token so POST /mcp can log who is calling without asking the provider.
-      const login = await resolveLogin(providerConfig(env), payload.gh_token);
-      const accessToken = await seal(
-        { typ: "mcp_token", gh_token: payload.gh_token, login, exp: Date.now() + 7 * 24 * 3600_000 },
-        env.TOKEN_SECRET,
-      );
-      logUsage("mcp_token_issued", {
-        login,
-        client_id: (await sha256B64u(accessToken)).slice(0, 10),
-        user_agent: request.headers.get("User-Agent") || null,
-      });
-      return json({ access_token: accessToken, token_type: "Bearer", expires_in: 7 * 24 * 3600 });
-    }
+    // 5. Token endpoint: authorization_code (PKCE S256) and refresh_token
+    if (url.pathname === "/token" && request.method === "POST") return tokenEndpoint(request, env, origin);
 
-    // 6. Streamable HTTP MCP Endpoint (POST only)
-    //
-    // This server does not offer the optional server-to-client SSE stream, so GET (and DELETE) on /mcp must answer
-    // 405 (MCP Streamable HTTP transport). Answering 200 made clients that open the stream reconnect in a tight loop.
-    if (url.pathname === "/mcp" && request.method !== "POST") {
-      return new Response(null, { status: 405, headers: { ...CORS_HEADERS, Allow: "POST, OPTIONS" } });
-    }
+    // 6. Streamable HTTP MCP endpoint. Every request needs a valid bearer token (MCP authorization); without one
+    //    the 401 tells the client where to sign in.
     if (url.pathname === "/mcp") {
       const started = Date.now();
       const cfg = providerConfig(env);
       const authHeader = request.headers.get("Authorization") || "";
-      let ghToken: string | null = null;
+      const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      const clientId = bearer ? (await sha256B64u(bearer)).slice(0, 10) : null;
       let login: string | null = null;
-      let auth: "none" | "token" | "invalid_token" = "none";
-      let clientId: string | null = null;
-      if (authHeader.startsWith("Bearer ")) {
-        const bearer = authHeader.slice(7).trim();
-        clientId = (await sha256B64u(bearer)).slice(0, 10);
-        const decrypted = await unseal<{ gh_token: string; login?: string | null }>(bearer, env.TOKEN_SECRET, "mcp_token");
-        ghToken = decrypted?.gh_token ?? null;
-        auth = ghToken ? "token" : "invalid_token";
-        if (ghToken) login = decrypted?.login || (await resolveLogin(cfg, ghToken));
-      }
-      const rpc = (await request.json().catch(() => null)) as { id?: unknown; method?: string; params?: Record<string, unknown> } | null;
-      const method = rpc?.method || null;
-      const tool = method === "tools/call" ? String(rpc?.params?.name || "") : null;
-      const clientInfo = (method === "initialize" ? rpc?.params?.clientInfo : null) as { name?: string; version?: string } | null;
+      let auth: "none" | "token" | "invalid_token" | "provider_revoked" = "none";
+      let method: string | null = null;
+      let tool: string | null = null;
+      let clientInfo: { name?: string; version?: string } | null = null;
       const done = (res: Response, outcome: string): Response => {
         logUsage("mcp_request", {
           login,
           auth,
           client_id: clientId,
+          http_method: request.method,
           method,
           tool,
           outcome,
@@ -2811,41 +3278,64 @@ export default {
         return res;
       };
 
+      if (!bearer) return done(mcpUnauthorized(origin), "auth_required");
+      const token = await unseal<McpAccessToken>(bearer, env.TOKEN_SECRET, "mcp_token");
+      if (!token?.gh_token || (token.aud && token.aud !== mcpResource(origin))) {
+        auth = "invalid_token";
+        return done(mcpUnauthorized(origin, "invalid_token", "The access token is invalid or expired"), "invalid_token");
+      }
+      const ghToken = token.gh_token;
+      login = token.login || (await resolveLogin(cfg, ghToken));
+      if ((await providerTokenState(cfg, ghToken)) === "revoked") {
+        auth = "provider_revoked";
+        return done(
+          mcpUnauthorized(origin, "invalid_token", `${cfg.isGitLab ? "GitLab" : "GitHub"} no longer accepts this sign-in; sign in again`),
+          "provider_revoked",
+        );
+      }
+      auth = "token";
+
+      // This server does not offer the optional server-to-client SSE stream, so GET (and DELETE) on /mcp must answer
+      // 405 (MCP Streamable HTTP transport). Answering 200 made clients that open the stream reconnect in a tight loop.
+      if (request.method !== "POST") {
+        return done(new Response(null, { status: 405, headers: { ...CORS_HEADERS, Allow: "POST, OPTIONS" } }), "method_not_allowed");
+      }
+
+      const rpc = (await request.json().catch(() => null)) as { id?: unknown; method?: string; params?: Record<string, unknown> } | null;
+      method = rpc?.method || null;
+      tool = method === "tools/call" ? String(rpc?.params?.name || "") : null;
+      clientInfo = (method === "initialize" ? rpc?.params?.clientInfo : null) as { name?: string; version?: string } | null;
+
       if (!rpc || !rpc.method) {
         return done(json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 400), "invalid_request");
       }
+      // Notifications (no id) get 202 and no body.
+      if (rpc.id === undefined || rpc.method.startsWith("notifications/")) {
+        return done(new Response(null, { status: 202, headers: CORS_HEADERS }), "ok");
+      }
 
       if (rpc.method === "initialize") {
+        const asked = String(rpc.params?.protocolVersion || "");
         return done(
           json({
             jsonrpc: "2.0",
             id: rpc.id,
             result: {
-              protocolVersion: "2025-03-26",
+              protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(asked) ? asked : SUPPORTED_PROTOCOL_VERSIONS[0],
               capabilities: { tools: {} },
-              serverInfo: { name: "lakedive-mcp", version: "0.2.0" },
+              serverInfo: { name: "lakedive-mcp", version: "0.3.0" },
             },
           }),
           "ok",
         );
       }
-      if (rpc.method === "notifications/initialized") return done(new Response(null, { status: 202, headers: CORS_HEADERS }), "ok");
+      if (rpc.method === "ping") return done(json({ jsonrpc: "2.0", id: rpc.id, result: {} }), "ok");
       if (rpc.method === "tools/list") {
         return done(json({ jsonrpc: "2.0", id: rpc.id, result: { tools: TOOLS } }), "ok");
       }
       if (rpc.method === "tools/call") {
         const toolName = String(rpc.params?.name || "");
         const toolArgs = (rpc.params?.arguments as Record<string, unknown>) || {};
-        if (AUTH_REQUIRED_TOOLS.has(toolName) && !ghToken) {
-          return done(
-            json(
-              { jsonrpc: "2.0", id: rpc.id, error: { code: -32001, message: "SSO authentication required" } },
-              401,
-              { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` },
-            ),
-            "auth_required",
-          );
-        }
         let result: Awaited<ReturnType<typeof handleToolCall>>;
         try {
           result = await handleToolCall(toolName, toolArgs, env, ghToken);
@@ -2854,10 +3344,21 @@ export default {
           console.error(JSON.stringify({ event: "mcp_tool_exception", tool: toolName, error: String(e) }));
           throw e;
         }
+        // GitHub/GitLab refused the token during the call: tell the client to sign in again instead of
+        // returning the provider's "Bad credentials" as a tool result, which clients don't act on.
+        if (providerRejectedToken(result) && (await providerTokenState(cfg, ghToken, false)) === "revoked") {
+          auth = "provider_revoked";
+          return done(
+            mcpUnauthorized(origin, "invalid_token", `${cfg.isGitLab ? "GitLab" : "GitHub"} no longer accepts this sign-in; sign in again`),
+            "provider_revoked",
+          );
+        }
         return done(json({ jsonrpc: "2.0", id: rpc.id, result }), result.isError ? "tool_error" : "ok");
       }
+      // A JSON-RPC error with HTTP 200: a 404 on /mcp means "session gone" to Streamable HTTP clients, which then
+      // start over (VS Code did, on its `ping` and `server/discover`).
       return done(
-        json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: `Method not found: ${rpc.method}` } }, 404),
+        json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: `Method not found: ${rpc.method}` } }),
         "method_not_found",
       );
     }
@@ -2865,10 +3366,11 @@ export default {
     // 7. Health / info page
     return json({
       service: "LakeDive MCP Server",
-      version: "0.2.0",
+      version: "0.3.0",
       tools: TOOLS.length,
       mcp_endpoint: `${origin}/mcp`,
-      oauth_metadata: `${origin}/.well-known/oauth-protected-resource`,
+      auth: "OAuth 2.1 sign-in with GitHub or GitLab, required for every MCP request",
+      oauth_metadata: protectedResourceMetadataUrl(origin),
       docs: "https://bench.lakedive.org/docs?tab=mcp",
     });
   },

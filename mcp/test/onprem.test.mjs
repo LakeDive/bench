@@ -67,4 +67,8 @@ for (let i = 0; i < 50 && !log.includes("listening"); i++) await new Promise((r)
 check("server: keeps progress in PROGRESS_DIR/progress.sqlite", log.includes(`progress in ${join(srvDir, "progress.sqlite")}`));
 const res = await realFetch(`http://127.0.0.1:${port}/api/progress/register`, { method: "POST", body: JSON.stringify({ issue: 1, token_sha256: H }) });
 check("server: /api/progress answers (401 without OIDC)", res.status === 401);
+const mcp = await realFetch(`http://127.0.0.1:${port}/mcp`, { method: "POST", headers: { "Content-Type": "application/json", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "bench.internal" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+check("server: /mcp without sign-in -> 401 with the on-prem metadata URL", mcp.status === 401 && (mcp.headers.get("www-authenticate") || "").includes('resource_metadata="https://bench.internal/.well-known/oauth-protected-resource/mcp"'));
+const prm = await (await realFetch(`http://127.0.0.1:${port}/.well-known/oauth-protected-resource/mcp`, { headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "bench.internal" } })).json();
+check("server: protected resource metadata names the on-prem server", prm.resource === "https://bench.internal/mcp" && prm.authorization_servers[0] === "https://bench.internal");
 child.kill();

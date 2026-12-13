@@ -294,8 +294,9 @@ uv run ldbench compare 483 484 -b tpch -q quick -n 3 # compare two releases loca
             description={
               <>
                 Connect your AI coding agent to <C>https://bench.lakedive.org/mcp</C> (or your own on-prem MCP
-                container for GitLab). It uses standard <strong className="font-medium text-fg">OAuth 2.0 + PKCE</strong>{' '}
-                so you sign in with your own GitHub/GitLab account. Your agent can explore every benchmark and query SQL,
+                container for GitLab). Every tool needs sign-in: the server follows the MCP authorization spec{' '}
+                (<strong className="font-medium text-fg">OAuth 2.1 + PKCE</strong>, discovery and client registration), so
+                your client opens the sign-in by itself and you sign in with your own GitHub/GitLab account. Your agent can explore every benchmark and query SQL,
                 diagnose query plans and profiling data, inspect{' '}
                 <strong className="font-medium text-fg">your own unpublished runs</strong> (strictly scoped to your
                 account), and open new benchmark issues under your real identity.
