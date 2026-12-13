@@ -364,6 +364,53 @@ export interface LoadLevelStats {
   speed?: number;
   multiplier?: number;
   cluster?: Record<string, number | Record<string, { peak_running: number; peak_queued: number }>>;
+  read_ms_total?: number | null;
+  net_bytes_total?: number | null;
+  out_bytes_total?: number | null;
+  /** where the wall time went: p50 / p95 / mean per phase (reading is summed over parallel scans) */
+  phases?: Partial<Record<PhaseName, { p50?: number; p95?: number; mean?: number }>> | null;
+  /** what the queries read per table, largest first */
+  tables?: TableRead[] | null;
+  /** replays: the same window as it originally ran, from the audit table (no cluster metrics) */
+  original?: OriginalStats | null;
+}
+
+export type PhaseName = 'queued' | 'resource_wait' | 'analysis' | 'planning' | 'execution' | 'reading';
+
+export interface TableRead {
+  table: string;
+  catalog?: string;
+  schema?: string;
+  queries: number;
+  bytes?: number;
+  rows?: number;
+  read_ms?: number;
+  cache_bytes?: number;
+  storage_bytes?: number;
+  /** share of all bytes read at the level */
+  share?: number;
+  cache_hit_ratio?: number;
+  wall_p95_ms?: number;
+}
+
+export interface OriginalStats {
+  executions: number;
+  ok: number;
+  success_rate?: number;
+  qps?: number;
+  wall_ms?: Latency;
+  queued_ms?: Latency;
+  cpu_ms_total?: number;
+  input_bytes_total?: number;
+  input_rows_total?: number;
+  cache_bytes_total?: number;
+  storage_bytes_total?: number;
+  net_bytes_total?: number;
+  out_bytes_total?: number;
+  read_ms_total?: number;
+  cache_hit_ratio?: number | null;
+  phases?: LoadLevelStats['phases'];
+  tables?: TableRead[] | null;
 }
 
 export interface ResourceGroupRow {
@@ -564,6 +611,8 @@ export interface LoadEntry {
   cluster_profile?: { discovered?: Record<string, unknown>; provided?: Record<string, unknown> } | null;
   cluster_profile_flat?: Record<string, string>;
   effective_config?: Record<string, unknown> | null;
+  /** the window of a replay as it originally ran (made on the site from summary.original, not a run) */
+  original?: boolean;
 }
 
 export interface LoadAnalysis {

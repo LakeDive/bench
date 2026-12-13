@@ -1,7 +1,7 @@
 import { ReactNode, useMemo, useState } from 'react';
-import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Download } from 'lucide-react';
-import { ConfigDiffRow, DrillGroup, DrillQuery, LevelQueries, LoadAnalysis, LoadEntry, LoadLevel, Latency } from '../types';
+import { ConfigDiffRow, DrillGroup, DrillQuery, LevelQueries, LoadAnalysis, LoadEntry, LoadLevel, Latency, PhaseName, TableRead } from '../types';
 import { attributeRows, change, COMPARE_METRICS, highlights, pathNum, Unit } from '../loadCompare';
 import { fmtBytes, fmtTime } from '../utils';
 import { useChartTheme } from '../ui/chartTheme';
@@ -18,6 +18,8 @@ export interface LoadSource {
 interface Entry extends LoadEntry {
   key: string;
   basePath: string;
+  /** position among all entries, so a run keeps its color in every chart */
+  color: number;
 }
 
 const pct = (v?: number | null) => (v === null || v === undefined ? '–' : `${(v * 100).toFixed(0)}%`);
@@ -44,14 +46,36 @@ const when = (iso?: string | null) => (iso ? iso.replace('T', ' ').replace(/(:\d
 
 function entriesOf(sources: LoadSource[]): Entry[] {
   const multi = sources.length > 1;
-  return sources.flatMap((s) =>
+  const orig = originalOf(sources[0]?.analysis.entries[0], sources);
+  const runs = sources.flatMap((s) =>
     s.analysis.entries.map((e) => ({
       ...e,
       basePath: s.basePath,
       key: `${e.run_id}/${e.config_id}`,
-      label: multi ? `${shortRun(e.run_id)} ${runTag(e)}` : e.label,
+      // next to the original window, a lone run is "replay" (with its attributes), not its configuration id
+      label: multi ? `${shortRun(e.run_id)} ${runTag(e)}` : orig && s.analysis.entries.length === 1 ? `replay ${Object.keys(e.attributes || {}).length ? runTag(e) : ''}`.trim() : e.label,
+      color: 0,
     })),
   );
+  return (orig ? [orig, ...runs] : runs).map((e, i) => ({ ...e, color: i }));
+}
+
+/** Replays of one window: that window as it originally ran (from the audit table), shaped as the first entry so
+ * that every table, chart and comparison puts the replays next to it. */
+function originalOf(first: LoadEntry | undefined, sources: LoadSource[]): Entry | null {
+  if (!first || sources.some((s) => s.analysis.kind !== 'replay')) return null;
+  const windows = new Set(sources.flatMap((s) => s.analysis.entries.map((e) => JSON.stringify(e.replay_window ?? null))));
+  if (windows.size !== 1) return null;
+  const levels = first.levels
+    .filter((l) => l.summary?.original)
+    .map((l) => ({ name: l.name, start: 0, end: 0, speed: 1, multiplier: 1, window_from: l.window_from, window_to: l.window_to,
+                   summary: { ...l.summary!.original!, level: l.name, status: {}, qps: l.summary!.original!.qps ?? 0 } }));
+  if (!levels.length) return null;
+  return {
+    label: 'original', run_id: first.run_id, config_id: 'original', key: 'original', basePath: '', color: 0, original: true,
+    labels: [], attributes: {}, notes: 'The window as it originally ran, from the audit table. Cluster metrics exist only for the replays.',
+    replay_window: first.replay_window, started_at: first.replay_window?.from || '', levels, sql_groups: [],
+  };
 }
 
 /** What tells a run apart in a comparison: its key=value attributes, else its labels, else its configuration. */
@@ -119,7 +143,7 @@ function SeriesChart({
   stepped,
 }: {
   title: string;
-  series: Array<{ name: string; data: Array<{ x: number; y: number | null | undefined }> }>;
+  series: Array<{ name: string; color?: number; data: Array<{ x: number; y: number | null | undefined }> }>;
   xLabel?: string;
   yFormat?: (v: number) => string;
   stepped?: boolean;
@@ -140,7 +164,7 @@ function SeriesChart({
             <Legend wrapperStyle={{ fontSize: 11 }} />
             {series.map((s, i) => (
               <Line key={s.name} name={s.name} data={s.data.filter((p) => p.y !== null && p.y !== undefined)} dataKey="y"
-                stroke={colors[i % colors.length]} dot={s.data.length <= 8} strokeWidth={1.6} type={stepped ? 'stepAfter' : 'monotone'} isAnimationActive={false} />
+                stroke={colors[(s.color ?? i) % colors.length]} dot={s.data.length <= 8} strokeWidth={1.6} type={stepped ? 'stepAfter' : 'monotone'} isAnimationActive={false} />
             ))}
           </LineChart>
         </ResponsiveContainer>
@@ -164,16 +188,17 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
   const group = groupPick && groups.includes(groupPick) ? groupPick : groups[0];
   const kind = sources[0]?.analysis.kind;
   const templates = Object.assign({}, ...sources.map((s) => s.analysis.sql_templates || {}));
-  const diff = sources.length > 1 ? profileDiff(entries) : sources[0]?.analysis.profile_diff || [];
+  const diff = sources.length > 1 ? profileDiff(entries.filter((e) => !e.original)) : sources[0]?.analysis.profile_diff || [];
   const isReplay = kind === 'replay';
 
   if (!entries.length) return <div className="ld-card p-6 text-sm text-muted">This run has no load results.</div>;
 
+  const runs = entries.filter((e) => !e.original);
   const levelRows = entries.map((e) => {
     const s = at(e)?.summary;
     const cl = (s?.cluster || {}) as Record<string, number>;
     return [
-      <span title={e.key}>{e.label}</span>,
+      e.original ? <span className="font-medium">original</span> : <span title={e.key}>{e.label}</span>,
       num(s?.executions),
       pct(s?.success_rate),
       num(s?.qps, 2),
@@ -196,21 +221,23 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
   const overview = (pick: (l: LoadLevel) => number | null | undefined) =>
     entries.map((e) => ({
       name: e.label,
+      color: e.color,
       data: e.levels
         .filter((l) => !isReplay || (l.multiplier ?? 1) === 1)
         .map((l) => ({ x: xOf(l), y: pick(l) }))
         .sort((a, b) => a.x - b.x),
     }));
   const tl = (pick: (p: Record<string, number | null | undefined>) => number | null | undefined, src: 'telemetry' | 'latency' = 'telemetry') =>
-    entries.map((e) => ({
+    runs.map((e) => ({
       name: e.label,
+      color: e.color,
       data: ((at(e)?.timeline?.[src] || []) as unknown as Array<Record<string, number | null | undefined>>).map((p) => ({ x: p.t as number, y: pick(p) })),
     }));
   const gseries = (key: 'running' | 'queued') =>
     entries
       .filter((e) => at(e)?.timeline?.groups?.[group || ''])
-      .map((e) => ({ name: e.label, data: (at(e)!.timeline!.groups[group!] || []).map((p) => ({ x: p.t, y: p[key] })) }));
-  const topGroups = [...new Set(entries.flatMap((e, i) => e.sql_groups.slice(0, i === 0 ? 15 : 5).map((g) => g.group)))];
+      .map((e) => ({ name: e.label, color: e.color, data: (at(e)!.timeline!.groups[group!] || []).map((p) => ({ x: p.t, y: p[key] })) }));
+  const topGroups = [...new Set(runs.flatMap((e, i) => e.sql_groups.slice(0, i === 0 ? 15 : 5).map((g) => g.group)))];
 
   return (
     <div className="space-y-5">
@@ -258,16 +285,16 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
             ))}
           </ul>
         )}
-        <div className="text-xs text-muted pt-1">Seconds from the start of the level{entries.length > 1 ? ', one line per run' : ''}.</div>
+        <div className="text-xs text-muted pt-1">Seconds from the start of the level{runs.length > 1 ? ', one line per run' : ''}.</div>
         <h3 className="text-xs font-semibold text-fg-2 pt-1">Throughput and latency</h3>
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           <SeriesChart title="Queries finished per second" series={tl((p) => p.qps, 'latency')} />
-          {entries.length === 1 ? (
+          {runs.length === 1 ? (
             <SeriesChart
               title="Queries started and finished per second"
               series={[
-                { name: 'started', data: (at(entries[0])?.timeline?.latency || []).map((p) => ({ x: p.t, y: p.started_qps })) },
-                { name: 'finished', data: (at(entries[0])?.timeline?.latency || []).map((p) => ({ x: p.t, y: p.qps })) },
+                { name: 'started', data: (at(runs[0])?.timeline?.latency || []).map((p) => ({ x: p.t, y: p.started_qps })) },
+                { name: 'finished', data: (at(runs[0])?.timeline?.latency || []).map((p) => ({ x: p.t, y: p.qps })) },
               ]}
             />
           ) : (
@@ -294,13 +321,13 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           <SeriesChart title="Data read by the queries" yFormat={(v) => bps(v)} series={tl((p) => p.input_bps, 'latency')} />
           <SeriesChart title="File system cache hit ratio (cluster)" yFormat={(v) => pct(v)} series={tl((p) => p.cache_hit)} />
-          {entries.length === 1 ? (
+          {runs.length === 1 ? (
             <SeriesChart
               title="Read from cache and from storage (cluster)"
               yFormat={(v) => bps(v)}
               series={[
-                { name: 'cache', data: (at(entries[0])?.timeline?.telemetry || []).map((p) => ({ x: p.t, y: p.cache_read_bps })) },
-                { name: 'storage', data: (at(entries[0])?.timeline?.telemetry || []).map((p) => ({ x: p.t, y: p.external_read_bps })) },
+                { name: 'cache', data: (at(runs[0])?.timeline?.telemetry || []).map((p) => ({ x: p.t, y: p.cache_read_bps })) },
+                { name: 'storage', data: (at(runs[0])?.timeline?.telemetry || []).map((p) => ({ x: p.t, y: p.external_read_bps })) },
               ]}
             />
           ) : (
@@ -314,6 +341,10 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
       </Card>
 
       {entries.length > 1 && level && <ChangesCard entries={entries} level={level} />}
+
+      {level && entries.some((e) => at(e)?.summary?.phases) && <PhasesCard entries={entries} level={level} />}
+
+      {level && entries.some((e) => at(e)?.summary?.tables?.length) && <TablesCard entries={entries} level={level} />}
 
       {groups.length > 0 && (
         <Card
@@ -364,11 +395,11 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
         </Card>
       )}
 
-      {isReplay && entries.some((e) => at(e)?.compare) && (
+      {isReplay && runs.some((e) => at(e)?.compare) && (
         <Card title="Compared with the original executions" hint="the same queries as recorded in the audit table">
           <Table
             head={['run', 'matched', 'wall ratio p50 / p95', '2x slower', 'newly failing', 'failing then and now', 'rows differ', 'other group', 'note']}
-            rows={entries.map((e) => {
+            rows={runs.filter((e) => at(e)?.compare).map((e) => {
               const c = at(e)?.compare;
               return [
                 e.label,
@@ -383,10 +414,10 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
               ];
             })}
           />
-          {entries[0]?.skipped && Object.keys(entries[0].skipped).length > 0 && (
+          {runs[0]?.skipped && Object.keys(runs[0].skipped).length > 0 && (
             <p className="text-xs text-muted">
               Not replayed:{' '}
-              {Object.entries(entries[0].skipped)
+              {Object.entries(runs[0].skipped)
                 .map(([k, v]) => `${k} ${v}`)
                 .join(', ')}
             </p>
@@ -394,15 +425,15 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
         </Card>
       )}
 
-      {level && entries.some((e) => at(e)?.queries) && <DrillDown entries={entries} level={level} />}
+      {level && runs.some((e) => at(e)?.queries) && <DrillDown entries={runs} level={level} />}
 
       {topGroups.length > 0 && (
         <Card title={isReplay ? 'SQL groups with the most CPU' : 'Queries with the most CPU'} hint={isReplay ? 'statements that differ only in literals are one group' : undefined}>
           <Table
-            head={[isReplay ? 'group' : 'query', ...entries.map((e) => e.label), ...(isReplay ? ['template'] : [])]}
+            head={[isReplay ? 'group' : 'query', ...runs.map((e) => e.label), ...(isReplay ? ['template'] : [])]}
             rows={topGroups.map((gid) => [
               <code className="font-mono">{gid}</code>,
-              ...entries.map((e) => {
+              ...runs.map((e) => {
                 const g = e.sql_groups.find((x) => x.group === gid);
                 if (!g) return '–';
                 const orig = g.orig_cpu_share !== undefined ? `, orig ${pct(g.orig_cpu_share)}` : '';
@@ -417,15 +448,15 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
       {diff.length > 0 && (
         <Card title="Cluster profile and settings that differ" hint="discovered from the cluster or provided with the run">
           <Table
-            head={['field', ...entries.map((e) => e.label)]}
-            rows={diff.slice(0, 120).map((d) => [<code className="font-mono text-[11px]">{d.key}</code>, ...entries.map((e) => String(d.values[e.label] ?? '–').slice(0, 80))])}
+            head={['field', ...runs.map((e) => e.label)]}
+            rows={diff.slice(0, 120).map((d) => [<code className="font-mono text-[11px]">{d.key}</code>, ...runs.map((e) => String(d.values[e.label] ?? '–').slice(0, 80))])}
           />
         </Card>
       )}
 
       <Card title="Cluster and notes">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {entries.map((e) => {
+          {runs.map((e) => {
             const prov = (e.cluster_profile?.provided || {}) as Record<string, unknown>;
             const disc = (e.cluster_profile?.discovered || {}) as Record<string, unknown>;
             const rg = prov.resource_groups as { text?: string } | undefined;
@@ -452,7 +483,7 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
                   </details>
                 )}
                 <div className="flex flex-wrap gap-2 pt-1">
-                  {['load.json', 'events.csv', 'telemetry.csv', 'resource_groups.csv', 'sql_groups.csv', 'result.json'].map((f) => (
+                  {['load.json', 'events.csv', 'telemetry.csv', 'resource_groups.csv', 'sql_groups.csv', 'tables.csv', 'result.json'].map((f) => (
                     <a key={f} href={`${e.basePath}/${f}`} className="inline-flex items-center gap-1 text-accent-text hover:underline" download>
                       <Download className="w-3 h-3" /> {f}
                     </a>
@@ -505,8 +536,11 @@ function RunsCard({ entries, isReplay }: { entries: Entry[]; isReplay: boolean }
 }
 
 /** What changed against the first run at one level: the largest changes, then every metric. */
-function ChangesCard({ entries, level }: { entries: Entry[]; level: string }) {
+function ChangesCard({ entries: all0, level }: { entries: Entry[]; level: string }) {
   const [all, setAll] = useState(false);
+  const [baseKey, setBase] = useState(all0[0].key);
+  const baseEntry = all0.find((e) => e.key === baseKey) || all0[0];
+  const entries = [baseEntry, ...all0.filter((e) => e !== baseEntry)];
   const top = highlights(entries, level);
   const at = (e: Entry) => e.levels.find((l) => l.name === level);
   const base = at(entries[0]);
@@ -524,7 +558,20 @@ function ChangesCard({ entries, level }: { entries: Entry[]; level: string }) {
   ]);
   return (
     <Card title={`What changed at ${level}`} hint={`against ${entries[0].label}; green is better, red is worse`}
-      actions={<button className="text-xs text-accent-text hover:underline" onClick={() => setAll(!all)}>{all ? 'Largest changes' : 'Every metric'}</button>}>
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          {all0.length > 2 && (
+            <Select aria-label="Compare against" value={baseEntry.key} onChange={(ev) => setBase(ev.target.value)}>
+              {all0.map((e) => (
+                <option key={e.key} value={e.key}>
+                  against {e.label}
+                </option>
+              ))}
+            </Select>
+          )}
+          <button className="text-xs text-accent-text hover:underline" onClick={() => setAll(!all)}>{all ? 'Largest changes' : 'Every metric'}</button>
+        </div>
+      }>
       {!all ? (
         top.length ? (
           <ul className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
@@ -544,6 +591,196 @@ function ChangesCard({ entries, level }: { entries: Entry[]; level: string }) {
       ) : (
         <Table head={['metric', entries[0].label, ...entries.slice(1).map((e) => e.label)]} rows={rows} />
       )}
+    </Card>
+  );
+}
+
+const PHASES: Array<[PhaseName, string]> = [
+  ['queued', 'queued'],
+  ['resource_wait', 'waiting for resources'],
+  ['analysis', 'analysis'],
+  ['planning', 'planning'],
+  ['execution', 'execution'],
+];
+
+/** Where the time of a query went, per run: the mean of each phase as one bar, then p50 / p95 per phase. */
+function PhasesCard({ entries, level }: { entries: Entry[]; level: string }) {
+  const chart = useChartTheme();
+  const colors = [...chart.series, chart.good, chart.bad];
+  const at = (e: Entry) => e.levels.find((l) => l.name === level)?.summary?.phases || {};
+  const shown = entries.filter((e) => Object.keys(at(e)).length);
+  const data = shown.map((e) => ({ name: e.label, ...Object.fromEntries(PHASES.map(([k]) => [k, at(e)[k]?.mean ?? 0])) }));
+  const base = at(shown[0]);
+  const row = (k: PhaseName, label: string, p: 'p50' | 'p95') => [
+    `${label} ${p}`,
+    ...shown.map((e, i) => {
+      const v = at(e)[k]?.[p];
+      if (!i) return fmtTime(v);
+      const c = change(base[k]?.[p] ?? null, v ?? null, 'lower');
+      return (
+        <span className={toneOf(c.better)}>
+          {fmtTime(v)} {c.change !== undefined && <span className="text-[11px]">({signed(c.change)})</span>}
+        </span>
+      );
+    }),
+  ];
+  return (
+    <Card title="Where the time went" hint="mean per query; reading is the time scans spent reading data, summed over parallel scans">
+      <div style={{ height: 36 + shown.length * 34 }}>
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart layout="vertical" data={data} margin={{ top: 4, right: 12, bottom: 4, left: 0 }} barCategoryGap={6}>
+            <CartesianGrid stroke={chart.grid} strokeDasharray="3 3" horizontal={false} />
+            <XAxis type="number" tick={chart.tick} stroke={chart.axis} tickFormatter={(v) => fmtTime(v)} />
+            <YAxis type="category" dataKey="name" tick={chart.tick} stroke={chart.axis} width={170} />
+            <Tooltip contentStyle={chart.tooltip} labelStyle={chart.tooltipLabel} itemStyle={chart.tooltipItem} formatter={(v: number) => fmtTime(v)} />
+            <Legend wrapperStyle={{ fontSize: 11 }} />
+            {PHASES.map(([k, label], i) => (
+              <Bar key={k} dataKey={k} name={label} stackId="t" fill={colors[i % colors.length]} isAnimationActive={false} />
+            ))}
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <details>
+        <summary className="cursor-pointer text-xs text-accent-text">p50 and p95 of every phase{shown.length > 1 ? `, against ${shown[0].label}` : ''}</summary>
+        <Table
+          head={['phase', ...shown.map((e) => e.label)]}
+          rows={[...PHASES, ['reading', 'reading'] as [PhaseName, string]].flatMap(([k, label]) =>
+            shown.some((e) => at(e)[k]) ? [row(k, label, 'p50'), row(k, label, 'p95')] : [],
+          )}
+        />
+      </details>
+    </Card>
+  );
+}
+
+type Rollup = 'table' | 'schema' | 'catalog';
+
+/** Rows of `tables` summed per schema or catalog (the cache hit ratio and share follow from the sums). */
+function rollup(rows: TableRead[], by: Rollup): TableRead[] {
+  if (by === 'table') return rows;
+  const acc = new Map<string, TableRead>();
+  const total = rows.reduce((t, r) => t + (r.bytes || 0), 0) || null;
+  for (const r of rows) {
+    const name = (by === 'schema' ? r.schema : r.catalog) || r.table.split('.').slice(0, by === 'schema' ? 2 : 1).join('.');
+    const cur = acc.get(name) || { table: name, queries: 0 };
+    cur.queries = Math.max(cur.queries, r.queries);
+    for (const k of ['bytes', 'rows', 'read_ms', 'cache_bytes', 'storage_bytes'] as const) {
+      if (typeof r[k] === 'number') cur[k] = (cur[k] || 0) + r[k]!;
+    }
+    acc.set(name, cur);
+  }
+  return [...acc.values()]
+    .map((r) => {
+      const seen = (r.cache_bytes || 0) + (r.storage_bytes || 0);
+      return { ...r, share: total ? (r.bytes || 0) / total : undefined, cache_hit_ratio: seen ? (r.cache_bytes || 0) / seen : undefined };
+    })
+    .sort((a, b) => (b.bytes || 0) - (a.bytes || 0));
+}
+
+/** What the queries read, per table (or schema, or catalog): the hot tables, how much of them came from the
+ * file system cache, and for several runs (the original window first, for replays) how that changed. */
+function TablesCard({ entries, level }: { entries: Entry[]; level: string }) {
+  const chart = useChartTheme();
+  const colors = [...chart.series, chart.good, chart.bad];
+  const [by, setBy] = useState<Rollup>('table');
+  const [more, setMore] = useState(false);
+  const shown = entries.filter((e) => e.levels.find((l) => l.name === level)?.summary?.tables?.length);
+  const rowsOf = (e: Entry) => rollup(e.levels.find((l) => l.name === level)?.summary?.tables || [], by);
+  const per = shown.map((e) => new Map(rowsOf(e).map((r) => [r.table, r])));
+  const names = [...new Set(shown.flatMap((e) => rowsOf(e).map((r) => r.table)))].sort(
+    (a, b) => Math.max(...per.map((m) => m.get(b)?.bytes || 0)) - Math.max(...per.map((m) => m.get(a)?.bytes || 0)),
+  );
+  const top = names.slice(0, more ? 40 : 10);
+  const short = (n: string) => (by === 'table' ? n.split('.').slice(-2).join('.') : n);
+  const data = top.slice(0, 10).map((n) => ({ name: short(n), ...Object.fromEntries(shown.map((e, i) => [e.label, per[i].get(n)?.bytes ?? 0])) }));
+  const single = shown.length === 1;
+  const cell = (r: TableRead | undefined, b: TableRead | undefined, i: number) => {
+    if (!r) return <span className="text-faint">not read</span>;
+    const c = i && b ? change(b.bytes ?? null, r.bytes ?? null, null) : null;
+    const rt = i && b ? change(b.read_ms ?? null, r.read_ms ?? null, 'lower') : null;
+    return (
+      <span className="inline-flex flex-col items-end leading-tight">
+        <span>
+          {fmtBytes(r.bytes)}
+          {c?.change !== undefined && Math.abs(c.change) >= 0.01 && <span className="text-[11px] text-fg-2"> ({signed(c.change)})</span>}
+        </span>
+        <span className="text-[11px] text-muted">
+          {num(r.queries)} q · {r.cache_hit_ratio !== undefined ? `cache ${pct(r.cache_hit_ratio)}` : 'cache –'} ·{' '}
+          <span className={rt ? toneOf(rt.better) : ''}>read {fmtTime(r.read_ms)}</span>
+        </span>
+      </span>
+    );
+  };
+  const bar = (share?: number) => (
+    <span className="inline-flex items-center gap-1.5">
+      <span className="inline-block h-1.5 w-16 rounded bg-surface-2 overflow-hidden align-middle">
+        <span className="block h-full bg-accent" style={{ width: `${Math.round((share || 0) * 100)}%` }} />
+      </span>
+      {pct(share)}
+    </span>
+  );
+  return (
+    <Card
+      title="Data read per source"
+      hint={single ? 'the tables read most, and how much of them came from the file system cache' : `per ${by}, against ${shown[0].label}`}
+      actions={
+        <Select aria-label="Group by" value={by} onChange={(e) => setBy(e.target.value as Rollup)}>
+          <option value="table">per table</option>
+          <option value="schema">per schema</option>
+          <option value="catalog">per catalog</option>
+        </Select>
+      }
+    >
+      <div style={{ height: 40 + data.length * (single ? 26 : 16 + shown.length * 10) }}>
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart layout="vertical" data={data} margin={{ top: 4, right: 12, bottom: 4, left: 0 }} barCategoryGap={4}>
+            <CartesianGrid stroke={chart.grid} strokeDasharray="3 3" horizontal={false} />
+            <XAxis type="number" tick={chart.tick} stroke={chart.axis} tickFormatter={(v) => fmtBytes(v)} />
+            <YAxis type="category" dataKey="name" tick={chart.tick} stroke={chart.axis} width={170} />
+            <Tooltip contentStyle={chart.tooltip} labelStyle={chart.tooltipLabel} itemStyle={chart.tooltipItem} formatter={(v: number) => fmtBytes(v)} />
+            {!single && <Legend wrapperStyle={{ fontSize: 11 }} />}
+            {shown.map((e) => (
+              <Bar key={e.key} dataKey={e.label} name={e.label} fill={colors[e.color % colors.length]} isAnimationActive={false} />
+            ))}
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      {single ? (
+        <Table
+          head={[by, 'queries', 'data read', 'share', 'rows', 'time reading', 'from cache', 'from storage', 'cache hit', 'p95 wall']}
+          rows={top.map((n) => {
+            const r = per[0].get(n)!;
+            return [
+              <code className="font-mono text-[11.5px]" title={n}>{short(n)}</code>,
+              num(r.queries),
+              fmtBytes(r.bytes),
+              bar(r.share),
+              num(r.rows),
+              fmtTime(r.read_ms),
+              fmtBytes(r.cache_bytes),
+              fmtBytes(r.storage_bytes),
+              pct(r.cache_hit_ratio),
+              fmtTime(r.wall_p95_ms),
+            ];
+          })}
+        />
+      ) : (
+        <Table
+          head={[by, ...shown.map((e) => e.label)]}
+          rows={top.map((n) => [<code className="font-mono text-[11.5px]" title={n}>{short(n)}</code>, ...shown.map((_, i) => cell(per[i].get(n), per[0].get(n), i))])}
+        />
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+        <span>
+          {shown.some((e) => e.original) ? 'The original window reads the same tables; read time is not in the audit table. ' : ''}
+          The cache hit ratio is empty when the catalog reported no file system cache.
+        </span>
+        {names.length > 10 && (
+          <button className="text-accent-text hover:underline" onClick={() => setMore(!more)}>
+            {more ? 'Top 10' : `All ${Math.min(names.length, 40)}`}
+          </button>
+        )}
+      </div>
     </Card>
   );
 }
