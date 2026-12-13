@@ -139,3 +139,41 @@ def test_compare_entries_says_what_changed():
     top = o["highlights"]
     assert top[0]["metric"] == "queued_p95_ms" and all(abs(h["change"]) >= 0.1 for h in top)
     assert abs(top[0]["change"]) >= abs(top[-1]["change"])
+
+
+class FakeSession:
+    """Trino after a restart: only the groups that ran a query are exported to JMX."""
+
+    def __init__(self, beans):
+        self.beans = beans
+
+    def execute(self, sql):
+        class R:
+            pass
+
+        r = R()
+        if "information_schema.tables" in sql:
+            r.columns, r.rows = ["table_name"], [(b,) for b in self.beans]
+        elif "system.runtime.queries" in sql:
+            r.columns, r.rows = ["g", "state", "n"], [("global.bi", "RUNNING", 2), ("global.etl", "QUEUED", 5)]
+        elif "UNION ALL" in sql or "internalresourcegroup" in sql:
+            r.columns, r.rows = ["g", "runningqueries", "queuedqueries"], [("global.bi", 3, 7)]
+        else:
+            r.columns, r.rows = [], []
+        return r
+
+
+def test_sampler_counts_resource_groups_created_after_it_started():
+    bi = "trino.execution.resourcegroups:name=global.bi,type=internalresourcegroup"
+    etl = "trino.execution.resourcegroups:name=global.etl,type=internalresourcegroup"
+    s = telemetry.Sampler(running=None)
+    s._session = FakeSession([bi])
+    s._discover()
+    assert s.tables["groups"] == [bi]
+    # global.etl has no JMX bean yet: its queries still count, from the query list
+    groups = s.sample()["groups"]
+    assert groups["global.bi"] == [3, 7] and groups["global.etl"] == [0, 5]
+    # once Trino exports it, the next look adds it without dropping the known groups
+    s._session.beans = [etl, bi]
+    s._rediscover_groups()
+    assert s.tables["groups"] == [bi, etl]

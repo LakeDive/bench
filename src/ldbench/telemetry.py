@@ -43,6 +43,7 @@ TASK_EXECUTORS = ("trino.execution.executor.dedicated:name=threadperdrivertaskex
                   "trino.execution.executor.timesharing:name=timesharingtaskexecutor",
                   "trino.execution.executor:name=taskexecutor")
 MAX_GROUPS = 50
+GROUPS_EVERY_S = 30.0   # how often to look for resource groups that Trino created since the last look
 # file system cache: Trino >= 477 (blob cache manager) and older versions (fs.cache in the catalog)
 FS_CACHE_PREFIXES = ("io.trino.blob.cache.alluxio:", "io.trino.filesystem.alluxio:")
 MEMORY_CACHE_PREFIXES = ("io.trino.blob.cache.memory:", "io.trino.filesystem.memory:")
@@ -168,18 +169,36 @@ class Sampler:
             else:
                 self.missing.append(key)
         self.tables["gc"] = sorted(t for t in names if t.startswith("java.lang:") and "type=garbagecollector" in t)
-        groups = sorted(t for t in names if t.startswith("trino.execution.resourcegroups:")
-                        and "type=internalresourcegroup" in t)
-        self.tables["groups"] = groups[:MAX_GROUPS]
+        self._add_groups(names)
         self.tables["fs_cache"] = sorted(t for t in names if t.startswith(FS_CACHE_PREFIXES)
                                          and "type=alluxiocachestats" in t)[:20]
         self.tables["memory_cache"] = sorted(t for t in names if t.startswith(MEMORY_CACHE_PREFIXES))[:20]
 
+    def _add_groups(self, names) -> None:
+        # Trino exports a resource group's bean only once a query has used the group, so after a restart
+        # most groups are missing at the start of a run; _loop looks again every GROUPS_EVERY_S.
+        found = sorted(t for t in names if t.startswith("trino.execution.resourcegroups:")
+                       and "type=internalresourcegroup" in t)
+        known = self.tables.setdefault("groups", [])
+        known.extend(t for t in found if t not in known and len(known) < MAX_GROUPS)
+
+    def _rediscover_groups(self) -> None:
+        try:
+            _, rows = self._rows("SELECT table_name FROM jmx.information_schema.tables WHERE table_schema = 'current' "
+                                 "AND table_name LIKE 'trino.execution.resourcegroups:%'")
+        except Exception as e:  # noqa: BLE001
+            self._error(f"resource groups: {e}")
+            return
+        self._add_groups({r[0] for r in rows})
+
     def _loop(self) -> None:
         cpu0, t0 = _cpu_seconds(), time.monotonic()
-        next_at = time.monotonic()
+        next_at = groups_at = time.monotonic()
         while not self._stop.is_set():
             started = time.monotonic()
+            if started - groups_at >= GROUPS_EVERY_S and "jmx catalog" not in " ".join(self.missing):
+                groups_at = started
+                self._rediscover_groups()
             sample = self.sample()
             cpu1, t1 = _cpu_seconds(), time.monotonic()
             sample["client_cpu_cores"] = round((cpu1 - cpu0) / (t1 - t0), 3) if t1 > t0 else None
@@ -322,8 +341,10 @@ class Sampler:
                     cur = by_group.setdefault(str(g), [0, 0])
                     cur[1 if st in ("QUEUED", "WAITING_FOR_RESOURCES") else 0] += int(n)
             s["states"] = states
-            if "groups" not in s and by_group:
-                s["groups"] = by_group
+            if by_group:   # groups Trino has not exported to JMX yet count from the query list
+                merged = s.setdefault("groups", {})
+                for g, v in by_group.items():
+                    merged.setdefault(g, v)
         except Exception as e:  # noqa: BLE001
             self._error(f"system.runtime.queries: {e}")
         return s
