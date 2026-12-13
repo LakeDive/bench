@@ -27,6 +27,7 @@ Levels: every speed x multiplier (a multiplier k sends every query k times, copi
 
 from __future__ import annotations
 
+import json
 import random
 import re
 import time
@@ -69,6 +70,14 @@ FORMATS: dict[str, dict] = {
             "input_bytes": "statistics_physicalinputbytes", "output_rows": "statistics_outputrows",
             "spilled_bytes": "statistics_spilledbytes", "error_name": "failureinfo_errorcode_name",
             "error_type": "failureinfo_errorcode_type",
+            # what the original executions read and where their time went, to compare with the replay
+            "input_rows": "statistics_physicalinputrows", "net_bytes": "statistics_internalnetworkbytes",
+            "out_bytes": "statistics_outputbytes", "read_time": "statistics_physicalinputreadtime",
+            "analysis_time": "statistics_analysistime", "planning_time": "statistics_planningtime",
+            "execution_time": "statistics_executiontime", "resource_waiting_time": "statistics_resourcewaitingtime",
+            # ioMetadata.inputs as JSON: per table catalogName, schema, table, physicalInputBytes / Rows and the
+            # connector's metrics (Iceberg: bytesReadFromCache, bytesReadExternally)
+            "inputs": "iometadata_inputs",
         },
     },
 }
@@ -443,6 +452,43 @@ def read_window(session, spec: ReplaySpec) -> Window:
     return Window(dicts, total, removed, skipped, jobs, templates, texts, truncated)
 
 
+def _num(v: Any) -> float | None:
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _metric(v: Any) -> float | None:
+    """A connector metric as the event listener writes it: {"@class": ..., "total": n}, or a bare number."""
+    if isinstance(v, dict):
+        v = v.get("total")
+    return _num(v)
+
+
+def audit_inputs(value: Any) -> list[dict]:
+    """ioMetadata.inputs of an audit row (a JSON string, or a list of objects or JSON strings) as
+    [{table, bytes, rows, cache_bytes, storage_bytes}]; anything else gives []."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    out = []
+    for i in value if isinstance(value, list) else []:
+        if isinstance(i, str):
+            try:
+                i = json.loads(i)
+            except ValueError:
+                continue
+        if not isinstance(i, dict) or not i.get("table"):
+            continue
+        m = i.get("connectorMetrics") if isinstance(i.get("connectorMetrics"), dict) else {}
+        out.append({k: v for k, v in {
+            "table": f"{i.get('catalogName')}.{i.get('schema')}.{i.get('table')}",
+            "bytes": _num(i.get("physicalInputBytes")), "rows": _num(i.get("physicalInputRows")),
+            "cache_bytes": _metric(m.get("bytesReadFromCache")),
+            "storage_bytes": _metric(m.get("bytesReadExternally"))}.items() if v is not None})
+    return out
+
+
 def _ms(v: Any, unit: float) -> float | None:
     return round(float(v) * unit * 1000, 1) if isinstance(v, (int, float)) else None
 
@@ -463,7 +509,24 @@ def _job(row: dict, sql: str, gid: str, spec: ReplaySpec) -> load.Job:
             "orig_queued_ms": _ms(row.get("queued_time"), spec.time_unit),
             "orig_rows": row.get("output_rows"), "orig_peak_mem": row.get("peak_memory"),
             "orig_resource_group": ".".join(rg) if isinstance(rg, list) else rg,
-            "orig_error_name": row.get("error_name"), "sql_sha256": sha256_text(sql)[:16]}
+            "orig_error_name": row.get("error_name"), "sql_sha256": sha256_text(sql)[:16],
+            "orig_input_bytes": _num(row.get("input_bytes")), "orig_input_rows": _num(row.get("input_rows")),
+            "orig_net_bytes": _num(row.get("net_bytes")), "orig_out_bytes": _num(row.get("out_bytes")),
+            "orig_read_ms": _ms(row.get("read_time"), spec.time_unit),
+            "orig_analysis_ms": _ms(row.get("analysis_time"), spec.time_unit),
+            "orig_planning_ms": _ms(row.get("planning_time"), spec.time_unit),
+            "orig_exec_ms": _ms(row.get("execution_time"), spec.time_unit),
+            "orig_rwait_ms": _ms(row.get("resource_waiting_time"), spec.time_unit)}
+    tables = audit_inputs(row.get("inputs"))
+    if tables:
+        acc: dict = {}
+        for t in tables:
+            load.add_table(acc, t["table"], t)
+        meta["orig_tables"] = load.compact_tables(acc)
+        for k, key in (("cache_bytes", "orig_cache_bytes"), ("storage_bytes", "orig_storage_bytes")):
+            vals = [t[k] for t in tables if isinstance(t.get(k), (int, float))]
+            if vals:
+                meta[key] = sum(vals)
     return load.Job(key=str(row["query_id"]), statements=(sql,), group=gid,
                     at=(created - spec.start).total_seconds(), user=ident.user, identity=ident,
                     meta={k: v for k, v in meta.items() if v is not None})

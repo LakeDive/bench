@@ -329,8 +329,16 @@ def analysis(results: list[dict]) -> dict:
             "profile_diff": profile_diff(es), "sql_templates": templates,
             "attributes_diff": attributes.diff({e["label"]: e.get("attributes") or {} for e in es}),
             "compare": compare_entries(out_entries) if len(out_entries) > 1 else None,
+            # replays of one window: every run against the window as it originally ran
+            "compare_original": _compare_original(out_entries),
             "files": {"events": "events.csv", "telemetry": "telemetry.csv", "resource_groups": "resource_groups.csv",
                       "sql_groups": "sql_groups.csv", "result": "result.json"}}
+
+
+def _compare_original(es: list[dict]) -> dict | None:
+    windows = {json.dumps(e.get("replay_window"), sort_keys=True) for e in es}
+    orig = original_entry(es[0]) if es and len(windows) == 1 else None
+    return compare_entries([orig, *es]) if orig else None
 
 
 # What the comparison of runs looks at, per level: (name, path in the level, unit, which way is better).
@@ -344,8 +352,16 @@ COMPARE_METRICS = [
     ("queued_p50_ms", "summary.queued_ms.p50", "ms", "lower"),
     ("queued_p95_ms", "summary.queued_ms.p95", "ms", "lower"),
     ("lag_p95_ms", "summary.lag_ms.p95", "ms", "lower"),
+    ("analysis_p95_ms", "summary.phases.analysis.p95", "ms", "lower"),
+    ("planning_p95_ms", "summary.phases.planning.p95", "ms", "lower"),
+    ("execution_p95_ms", "summary.phases.execution.p95", "ms", "lower"),
+    ("resource_wait_p95_ms", "summary.phases.resource_wait.p95", "ms", "lower"),
     ("cpu_ms_total", "summary.cpu_ms_total", "ms", "lower"),
     ("input_bytes_total", "summary.input_bytes_total", "bytes", None),
+    ("input_rows_total", "summary.input_rows_total", "rows", None),
+    ("read_ms_total", "summary.read_ms_total", "ms", "lower"),
+    ("net_bytes_total", "summary.net_bytes_total", "bytes", None),
+    ("out_bytes_total", "summary.out_bytes_total", "bytes", None),
     ("cache_bytes_total", "summary.cache_bytes_total", "bytes", None),
     ("storage_bytes_total", "summary.storage_bytes_total", "bytes", "lower"),
     ("cache_hit_ratio", "summary.cache_hit_ratio", "ratio", "higher"),
@@ -369,6 +385,43 @@ GROUP_METRICS = [("queries", "queries", None), ("queued_p95_ms", "queued_ms.p95"
                  ("wall_p95_ms", "wall_ms.p95", "lower"), ("peak_queued", "peak_queued", "lower"),
                  ("time_at_limit", "time_at_limit", None), ("rejected", "rejected", "lower"),
                  ("cpu_ms", "cpu_ms", "lower")]
+
+
+# Per table, what the comparison looks at: (name, key in a table row, which way is better).
+TABLE_METRICS = [("queries", "queries", None), ("bytes", "bytes", None), ("rows", "rows", None),
+                 ("read_ms", "read_ms", "lower"), ("cache_hit_ratio", "cache_hit_ratio", "higher"),
+                 ("storage_bytes", "storage_bytes", "lower"), ("wall_p95_ms", "wall_p95_ms", "lower")]
+MAX_COMPARE_TABLES = 25
+
+
+def original_entry(e: dict) -> dict | None:
+    """A replay's window as it originally ran, shaped like an entry (levels with a summary) so that it can be
+    compared with the replays: only what the audit table has (latency, queueing, CPU, data read, cache, tables)."""
+    levels = [{"name": lv["name"], "speed": 1, "multiplier": 1, "window_from": lv.get("window_from"),
+               "window_to": lv.get("window_to"), "summary": (lv.get("summary") or {}).get("original"),
+               "resource_groups": []}
+              for lv in e.get("levels") or [] if (lv.get("summary") or {}).get("original")]
+    if not levels:
+        return None
+    return {"label": "original", "run_id": e.get("run_id"), "config_id": "original", "original": True,
+            "attributes": {}, "notes": "the window as it originally ran (from the audit table)",
+            "replay_window": e.get("replay_window"), "levels": levels}
+
+
+def compare_tables(base: list[dict] | None, other: list[dict] | None) -> list[dict]:
+    """Per table of either side (largest baseline reads first): each TABLE_METRICS value with its change."""
+    b = {t["table"]: t for t in base or []}
+    o = {t["table"]: t for t in other or []}
+    names = sorted(set(b) | set(o), key=lambda n: (-((b.get(n) or o.get(n) or {}).get("bytes") or 0), n))
+    rows = []
+    for name in names[:MAX_COMPARE_TABLES]:
+        row = {"table": name}
+        for metric, key, better in TABLE_METRICS:
+            bv, ov = _get(b.get(name), key), _get(o.get(name), key)
+            if bv is not None or ov is not None:
+                row[metric] = {"baseline": bv, "value": ov, **_change(bv, ov, better)}
+        rows.append(row)
+    return rows
 
 
 def _get(d: dict | None, path: str):
@@ -423,7 +476,9 @@ def compare_entries(es: list[dict], min_change: float = 0.1) -> dict:
                     if bv is not None or ov is not None:
                         row[name] = {"baseline": bv, "value": ov, **_change(bv, ov, better)}
                 groups.append(row)
-            levels.append({"level": lv["name"], "metrics": metrics, "resource_groups": groups})
+            levels.append({"level": lv["name"], "metrics": metrics, "resource_groups": groups,
+                           "tables": compare_tables((b.get("summary") or {}).get("tables"),
+                                                    (lv.get("summary") or {}).get("tables"))})
         highlights.sort(key=lambda h: -abs(h["change"]))
         out["others"].append({"label": e["label"], "run_id": e["run_id"], "config_id": e["config_id"],
                               "attributes": e.get("attributes") or {}, "levels": levels,
@@ -443,13 +498,13 @@ def _csv(path: Path, rows: list[dict], first: tuple[str, ...] = ()) -> None:
 
 
 def export(result_paths: list[Path], out: Path, max_events: int | None = None) -> list[Path]:
-    """load.json plus CSV files (events, telemetry, resource groups, SQL groups) of one or more runs, for agents,
+    """load.json plus CSV files (events, telemetry, resource groups, SQL groups, tables) of one or more runs, for agents,
     notebooks and spreadsheets."""
     results = [read_json(Path(p)) for p in result_paths]
     out.mkdir(parents=True, exist_ok=True)
     a = analysis(results)
     (out / "load.json").write_text(json.dumps(a, separators=(",", ":"), default=str))
-    events, tel, rgs, groups = [], [], [], []
+    events, tel, rgs, groups, tables = [], [], [], [], []
     for e in entries(results):
         base = {"run_id": e["run_id"], "config_id": e["config_id"], "label": e["label"]}
         events += [{**base, **ev} for ev in e["events"]]
@@ -466,6 +521,9 @@ def export(result_paths: list[Path], out: Path, max_events: int | None = None) -
                 rgs.append({**base, "level": lv["name"], **{k: v for k, v in g.items() if k not in ("queued_ms", "wall_ms")},
                             "queued_p50_ms": q.get("p50"), "queued_p95_ms": q.get("p95"),
                             "wall_p50_ms": w.get("p50"), "wall_p95_ms": w.get("p95")})
+            summ = next((x for x in e["summary"] if x.get("level") == lv["name"]), None) or {}
+            for source, rows in (("run", summ.get("tables")), ("original", (summ.get("original") or {}).get("tables"))):
+                tables += [{**base, "level": lv["name"], "source": source, **t} for t in rows or []]
         groups += [{**base, **g} for g in e["groups"]]
     if max_events is not None:
         events = events[:max_events]
@@ -473,7 +531,8 @@ def export(result_paths: list[Path], out: Path, max_events: int | None = None) -
     for name, rows, first in (("events.csv", events, ("run_id", "config_id", "level", "key", "group", "user", "status")),
                               ("telemetry.csv", tel, ("run_id", "config_id", "ts")),
                               ("resource_groups.csv", rgs, ("run_id", "config_id", "level", "group")),
-                              ("sql_groups.csv", groups, ("run_id", "config_id", "group"))):
+                              ("sql_groups.csv", groups, ("run_id", "config_id", "group")),
+                              ("tables.csv", tables, ("run_id", "config_id", "level", "source", "table"))):
         _csv(out / name, rows, first)
         files.append(out / name)
     return files

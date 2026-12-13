@@ -18,6 +18,13 @@ function level(name, { qps, p95, queued, hit, peakQueued, groupQueued }) {
       qps, success_rate: 1, wall_ms: { p50: p95 / 4, p95, p99: p95 * 1.2 }, queued_ms: { p50: queued / 3, p95: queued },
       lag_ms: { p95: 20 }, cpu_ms_total: 90000, input_bytes_total: 5e9, cache_bytes_total: hit * 5e9, storage_bytes_total: (1 - hit) * 5e9,
       cache_hit_ratio: hit, cluster: { peak_running: 11, peak_queued: peakQueued, mean_queued: peakQueued / 2, peak_heap_frac: 0.6, cache_hit_ratio: hit },
+      phases: { planning: { p50: 40, p95: 120, mean: 50 }, reading: { p50: 100, p95: 900 * (2 - hit), mean: 200 } },
+      tables: Array.from({ length: 14 }, (_, i) => ({ table: `iceberg.tpch.t${i}`, queries: 100 - i, bytes: 4e9 / (i + 1), read_ms: 5000 * (2 - hit) / (i + 1), cache_hit_ratio: hit })),
+      original: {
+        executions: 365, ok: 365, qps: 6, wall_ms: { p50: 300, p95: 2600 }, queued_ms: { p95: 1200 }, input_bytes_total: 5e9, cache_hit_ratio: 1,
+        phases: { planning: { p50: 50, p95: 140, mean: 60 } },
+        tables: Array.from({ length: 14 }, (_, i) => ({ table: `iceberg.tpch.t${i}`, queries: 100 - i, bytes: 4e9 / (i + 1), cache_hit_ratio: 1 })),
+      },
     },
     resource_groups: [
       { group: "global.bi", queries: 300, queued_ms: { p95: groupQueued }, wall_ms: { p95: p95 }, peak_queued: peakQueued },
@@ -128,3 +135,23 @@ check("compare: missing run is an error", (await tool("compare_load_runs", { run
 fetched.length = 0;
 const cc = await tool("compare_configs", { run_a: "on", run_b: "off" });
 check("compare_configs on replays: comparison from load.json", !cc.error && cc.data.comparison.others.length === 1 && !fetched.some((p) => p.endsWith("result.json")));
+
+// --- tables, phases and the original window ---
+const t1 = one.data.entries[0].levels[0].summary;
+check("summary carries the top 10 tables and the phases", t1.tables.length === 10 && t1.tables[0].table === "iceberg.tpch.t0" && t1.phases.planning.p95 === 120 && t1.original.tables.length === 10);
+check("sections offer tables", tools.get_run_summary.inputSchema.properties.sections.items.enum.includes("tables"));
+const tb = await tool("get_run_summary", { run_id: "on", sections: ["tables"] });
+const tl = tb.data.entries[0].levels[0];
+check("tables section: every table of the run and of the original window", tl.tables.run.length === 14 && tl.tables.original.length === 14 && !("summary" in tl));
+const wo = one.data.comparison_with_original;
+check("one replay: compared with the original window by default", wo && wo.baseline === "original" && wo.others.length === 1);
+const wol = wo.others[0].levels.find((l) => l.level === "s1-m1");
+check("against the original: latency and phases", wol.metrics.wall_p95_ms.baseline === 2600 && wol.metrics.wall_p95_ms.value === 2000 && wol.metrics.wall_p95_ms.better === true && wol.metrics.planning_p95_ms.baseline === 140);
+check("against the original: no cluster metrics", !("peak_queued" in wol.metrics) || wol.metrics.peak_queued.baseline === null);
+check("against the original: per table", wol.tables[0].table === "iceberg.tpch.t0" && wol.tables[0].bytes.change === 0 && wol.tables[0].read_ms.baseline === null);
+const tc = cmp.data.comparison.others[0].levels[0].tables.find((t) => t.table === "iceberg.tpch.t0");
+check("compare runs: per table read time and cache", tc.read_ms.value > tc.read_ms.baseline && tc.read_ms.better === false && tc.cache_hit_ratio.better === false);
+check("compare runs: phases", cmp.data.comparison.others[0].levels[0].metrics.planning_p95_ms.baseline === 120);
+const cwo = cmp.data.comparison_with_original;
+check("compare runs of one window: each against the original", cwo.baseline === "original" && cwo.others.length === 2 && cwo.others[1].levels[0].metrics.wall_p95_ms.value === 28500);
+check("downloads include tables.csv", one.data.downloads.tables.endsWith("/runs/on/tables.csv"));

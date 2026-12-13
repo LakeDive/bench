@@ -271,7 +271,12 @@ check skipped, the original concurrency per minute and the costliest SQL groups.
 event listener writes (columns `metadata_queryid`, `createtime`, `metadata_query`, `context_user`,
 `context_source`, `context_clienttags`, `context_catalog`, `context_schema_`, `context_querytype`,
 `iometadata_output_table`, `statistics_*`, `failureinfo_*`, ...); `statistics_*` durations are read as seconds
-(`time_unit: ms` in the profile if yours are milliseconds).
+(`time_unit: ms` in the profile if yours are milliseconds). With `iometadata_inputs` (the event's
+`ioMetadata.inputs`, as JSON) the replay also knows what the original queries read from each table, including the
+bytes Iceberg read from the file system cache; `statistics_physicalinputrows`, `statistics_internalnetworkbytes`,
+`statistics_outputbytes`, `statistics_physicalinputreadtime`, `statistics_analysistime`,
+`statistics_planningtime`, `statistics_executiontime` and `statistics_resourcewaitingtime` add the rest. Columns
+your table lacks are left out of the comparison ("not measured"), never guessed.
 
 What a replay does:
 
@@ -288,7 +293,13 @@ What a replay does:
 - per level (speed x multiplier) reports throughput, latency, queued time, harness start lag (high lag means
   the harness was the limit), cluster peaks, and the comparison with the original run: wall-time ratio, queries
   2x slower, queries that fail now but did not before, other row counts, and queries that landed in another
-  resource group. A replay on another cluster than the recorded one is marked "different cluster".
+  resource group. A replay on another cluster than the recorded one is marked "different cluster";
+- per level, where the time went (queued, resource wait, analysis, planning, execution, reading) and what was read
+  from each table: queries, bytes, rows, read time, share of all bytes, bytes from the file system cache and from
+  storage with the cache hit ratio (the hot tables), rolled up per catalog and schema. Load tests get the same;
+- the window as it originally ran (from the audit table) is the default baseline of a replay: the report, the
+  site, `load.json` (`compare_original`) and the MCP (`comparison_with_original`) put every replay of that window
+  next to it, metric by metric and table by table. Cluster metrics (CPU, heap, JMX) exist only for the replays.
 
 While a replay or load test runs, its progress (on the request's issue, in `get_my_benchmark_request` and in the
 log) shows, besides queries done of planned, percent and time left, what is happening in the level: speed and
@@ -330,7 +341,7 @@ It is published where the deployment publishes its runs: an on-prem deployment's
   <id> --results-dir results --label rg-v2` (or `--same-as <run>`). Both list the cluster profile fields that
   differ. `ldbench runs annotate <run> --label x --add-notes "..."` adds labels and notes later.
 - **Downloads for agents and notebooks**: every load and replay run has `load.json` (everything the run page shows)
-  and `events.csv`, `telemetry.csv`, `resource_groups.csv`, `sql_groups.csv`, next to `result.json` on the site
+  and `events.csv`, `telemetry.csv`, `resource_groups.csv`, `sql_groups.csv`, `tables.csv`, next to `result.json` on the site
   (and in the run directory; `ldbench runs export <run> [--workload <id> --out DIR]`). The MCP tools
   `get_run_summary` / `get_unlisted_run_summary` return the analysis and these download URLs (sections `timeline`
   and `queries` for the series and the drill-down), `compare_load_runs` compares 2 to 6 runs (attributes and

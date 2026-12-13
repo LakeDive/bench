@@ -754,11 +754,12 @@ const STATUS_HINT =
 
 // --- MCP Tools (16 tools) ---
 
-const LOAD_SECTIONS = ["summary", "resource_groups", "compare", "sql_groups", "timeline", "queries", "profile"] as const;
+const LOAD_SECTIONS = ["summary", "resource_groups", "compare", "sql_groups", "tables", "timeline", "queries", "profile"] as const;
 const LOAD_SECTIONS_TEXT =
   "Load tests and replays: what to return (default summary, resource_groups, compare, sql_groups; for several runs summary, resource_groups, compare). " +
   "timeline: series over time per level (running / queued / blocked queries, CPU, heap, memory pool, splits, file system cache hit ratio and bytes, " +
   "finished and started queries per second, p95 latency and queued time, input / cache / storage bytes per second, and queued time per resource group). " +
+  "tables: every table read (up to 40; summary carries the top 10) with queries, bytes, rows, read time, share of all bytes, cache and storage bytes, cache hit ratio and p95 wall of the queries that read it, for the run and for the original window of a replay. " +
   "queries: drill-down (slowest, longest queued, most input, most CPU, failed, slower than originally; breakdowns by user, source, resource group, status and SQL group).";
 
 const TOOLS = [
@@ -859,7 +860,7 @@ const TOOLS = [
   {
     name: "get_run_summary",
     description:
-      "Get detailed results for a published run: configuration totals (wall, CPU, input bytes, peak memory), geomean deltas, plan changes, config_diff (differing Trino settings), dataset layout, commit manifest, and optionally per-query results and actual executed SQL. For load tests and replays (kind load / replay): per configuration and level the throughput, latency percentiles, queued time, failures, harness lag, cluster peaks and a verdict; how every resource group behaved (limits, running / queued, time at its limit, queued and wall percentiles, rejections); a replay's comparison with the original executions; the replay window (from / to), speed and multiplier of every level; the run's notes and key=value attributes (e.g. cache=on); totals of input, cache and storage bytes with the cache hit ratio; the costliest SQL groups; the cluster profile; time series and a query drill-down on request (sections); and download URLs of load.json and the events / telemetry / resource_groups / sql_groups CSV files. To see what changed between replays or load tests, use compare_load_runs.",
+      "Get detailed results for a published run: configuration totals (wall, CPU, input bytes, peak memory), geomean deltas, plan changes, config_diff (differing Trino settings), dataset layout, commit manifest, and optionally per-query results and actual executed SQL. For load tests and replays (kind load / replay): per configuration and level the throughput, latency percentiles, queued time, failures, harness lag, cluster peaks and a verdict; how every resource group behaved (limits, running / queued, time at its limit, queued and wall percentiles, rejections); a replay's comparison with the original executions; the replay window (from / to), speed and multiplier of every level; the run's notes and key=value attributes (e.g. cache=on); totals of input, cache and storage bytes with the cache hit ratio; data read per table, catalog and schema (queries, bytes, rows, read time, cache hit ratio: the hot tables); where the time went (queued, resource wait, analysis, planning, execution, reading); for a replay, the window as it originally ran from the audit table and comparison_with_original against it (the default view of a replay); the costliest SQL groups; the cluster profile; time series and a query drill-down on request (sections); and download URLs of load.json and the events / telemetry / resource_groups / sql_groups CSV files. To see what changed between replays or load tests, use compare_load_runs.",
     inputSchema: {
       type: "object",
       required: ["run_id"],
@@ -907,7 +908,7 @@ const TOOLS = [
   {
     name: "compare_load_runs",
     description:
-      "Compare 2 to 6 load tests or replays (published or unlisted) to see what changed between them and what it did. Returns: attributes_diff (the runs' key=value attributes side by side by key, e.g. cache=on / cache=off, differing keys first) and profile_diff (cluster settings that differ); replay windows; comparison against the first run per level with every metric (throughput, success rate, wall and queued percentiles, harness lag, CPU, input / cache / storage bytes, cache hit ratio, peak running and queued, CPU load, heap, memory pool, cluster memory, GC, spill, OOM kills, replay slowdown against the original) as baseline, value, delta, relative change and whether it is better, the same per resource group (queued and wall p95, peak queued, time at its limit, rejections), and highlights (the largest changes); and each run's levels. Add sections timeline for the series over time of every run to overlay, or queries for each run's drill-down. Levels with the same name ran the same work when the runs have the same workload_id (the same replay window, filters and levels). Typical loop: open_benchmark_issue with a replay and run_labels like cache=off, wait with get_my_benchmark_request, then compare_load_runs with the earlier run.",
+      "Compare 2 to 6 load tests or replays (published or unlisted) to see what changed between them and what it did. Returns: attributes_diff (the runs' key=value attributes side by side by key, e.g. cache=on / cache=off, differing keys first) and profile_diff (cluster settings that differ); replay windows; comparison against the first run per level with every metric (throughput, success rate, wall and queued percentiles, harness lag, CPU, input / cache / storage bytes, cache hit ratio, peak running and queued, CPU load, heap, memory pool, cluster memory, GC, spill, OOM kills, replay slowdown against the original, phase p95s, read time, network and output bytes) as baseline, value, delta, relative change and whether it is better, per table (bytes, rows, read time, cache hit ratio), the same per resource group (queued and wall p95, peak queued, time at its limit, rejections), and highlights (the largest changes); for replays of one window also comparison_with_original, every run against the window as it originally ran; and each run's levels. Add sections timeline for the series over time of every run to overlay, or queries for each run's drill-down. Levels with the same name ran the same work when the runs have the same workload_id (the same replay window, filters and levels). Typical loop: open_benchmark_issue with a replay and run_labels like cache=off, wait with get_my_benchmark_request, then compare_load_runs with the earlier run.",
     inputSchema: {
       type: "object",
       required: ["runs"],
@@ -1259,8 +1260,16 @@ const COMPARE_METRICS: Array<[string, string, string, "higher" | "lower" | null]
   ["queued_p50_ms", "summary.queued_ms.p50", "ms", "lower"],
   ["queued_p95_ms", "summary.queued_ms.p95", "ms", "lower"],
   ["lag_p95_ms", "summary.lag_ms.p95", "ms", "lower"],
+  ["analysis_p95_ms", "summary.phases.analysis.p95", "ms", "lower"],
+  ["planning_p95_ms", "summary.phases.planning.p95", "ms", "lower"],
+  ["execution_p95_ms", "summary.phases.execution.p95", "ms", "lower"],
+  ["resource_wait_p95_ms", "summary.phases.resource_wait.p95", "ms", "lower"],
   ["cpu_ms_total", "summary.cpu_ms_total", "ms", "lower"],
   ["input_bytes_total", "summary.input_bytes_total", "bytes", null],
+  ["input_rows_total", "summary.input_rows_total", "rows", null],
+  ["read_ms_total", "summary.read_ms_total", "ms", "lower"],
+  ["net_bytes_total", "summary.net_bytes_total", "bytes", null],
+  ["out_bytes_total", "summary.out_bytes_total", "bytes", null],
   ["cache_bytes_total", "summary.cache_bytes_total", "bytes", null],
   ["storage_bytes_total", "summary.storage_bytes_total", "bytes", "lower"],
   ["cache_hit_ratio", "summary.cache_hit_ratio", "ratio", "higher"],
@@ -1285,6 +1294,49 @@ const GROUP_METRICS: Array<[string, string, "higher" | "lower" | null]> = [
   ["peak_queued", "peak_queued", "lower"], ["time_at_limit", "time_at_limit", null], ["rejected", "rejected", "lower"],
   ["cpu_ms", "cpu_ms", "lower"],
 ];
+
+/* Per table: [name, key in a table row, which way is better] (TABLE_METRICS in loadreport.py). */
+const TABLE_METRICS: Array<[string, string, "higher" | "lower" | null]> = [
+  ["queries", "queries", null], ["bytes", "bytes", null], ["rows", "rows", null], ["read_ms", "read_ms", "lower"],
+  ["cache_hit_ratio", "cache_hit_ratio", "higher"], ["storage_bytes", "storage_bytes", "lower"],
+  ["wall_p95_ms", "wall_p95_ms", "lower"],
+];
+const MAX_COMPARE_TABLES = 25;
+
+type TableRow = Record<string, unknown> & { table: string };
+
+/** Per table of either side (largest baseline reads first): each TABLE_METRICS value with its change. */
+function compareTables(base: unknown, other: unknown) {
+  const rows = (v: unknown) => new Map((Array.isArray(v) ? (v as TableRow[]) : []).filter((t) => t && t.table).map((t) => [String(t.table), t]));
+  const b = rows(base), o = rows(other);
+  const size = (n: string) => Number((b.get(n) ?? o.get(n))?.bytes) || 0;
+  const names = [...new Set([...b.keys(), ...o.keys()])].sort((x, y) => size(y) - size(x) || x.localeCompare(y));
+  return names.slice(0, MAX_COMPARE_TABLES).map((name) => {
+    const row: Record<string, unknown> = { table: name };
+    for (const [metric, key, better] of TABLE_METRICS) {
+      const bv = pathNum(b.get(name), key), ov = pathNum(o.get(name), key);
+      if (bv !== null || ov !== null) row[metric] = { baseline: bv, value: ov, ...change(bv, ov, better) };
+    }
+    return row;
+  });
+}
+
+/** A replay's window as it originally ran (from the audit table), shaped like an entry to compare with. */
+function originalEntry(e: LoadEntryJson): LoadEntryJson | null {
+  const levels = e.levels
+    .filter((lv) => (lv.summary as Record<string, unknown> | undefined)?.original)
+    .map((lv) => ({ name: lv.name, speed: 1, multiplier: 1, window_from: lv.window_from, window_to: lv.window_to,
+                    summary: (lv.summary as Record<string, unknown>).original, resource_groups: [] }));
+  if (!levels.length) return null;
+  return { label: "original", run_id: e.run_id, attributes: {}, original: true, levels };
+}
+
+/** Replays of one window, each against the window as it originally ran; null for load tests or mixed windows. */
+function compareWithOriginal(entries: LoadEntryJson[], levelFilter: string | null) {
+  const windows = new Set(entries.map((e) => JSON.stringify(e.replay_window ?? null)));
+  const orig = entries.length && windows.size === 1 ? originalEntry(entries[0]) : null;
+  return orig ? compareLoadEntries([orig, ...entries], levelFilter) : null;
+}
 
 function pathNum(d: unknown, path: string): number | null {
   let cur = d;
@@ -1336,7 +1388,8 @@ function compareLoadEntries(entries: LoadEntryJson[], levelFilter: string | null
             }
             return row;
           });
-          return [{ level: lv.name, metrics, resource_groups: groups }];
+          const sum = (x: Record<string, unknown>) => (x.summary as Record<string, unknown> | undefined)?.tables;
+          return [{ level: lv.name, metrics, resource_groups: groups, tables: compareTables(sum(b), sum(lv)) }];
         });
       highlights.sort((x, y) => Math.abs(Number(y.change)) - Math.abs(Number(x.change)));
       return { label: e.label, run_id: e.run_id, attributes: e.attributes || {}, levels, highlights: highlights.slice(0, 20) };
@@ -1364,7 +1417,7 @@ async function loadRunsView(
     loaded.push({ ref, data: res.data });
   }
   const downloads = (path: string) => Object.fromEntries(
-    ["load.json", "events.csv", "telemetry.csv", "resource_groups.csv", "sql_groups.csv", "result.json"]
+    ["load.json", "events.csv", "telemetry.csv", "resource_groups.csv", "sql_groups.csv", "tables.csv", "result.json"]
       .map((f) => [f.replace(/\.(json|csv)$/, ""), `${siteUrl}${path}/${f}`]));
   const levelFilter = args.level ? String(args.level) : null;
   const groupFilter = args.resource_group ? String(args.resource_group) : null;
@@ -1395,13 +1448,29 @@ async function loadRunsView(
     const keep = (rows: unknown) => (Array.isArray(rows) ? rows.filter((r) => (r as Record<string, unknown>).resource_group === groupFilter) : rows);
     return Object.fromEntries(Object.entries(q).map(([k, v]) => [k, k.startsWith("by_") ? v : keep(v)]));
   };
+  const tablesOf = (summary: unknown) => {
+    const s = (summary || {}) as Record<string, unknown>;
+    return { run: s.tables, original: (s.original as Record<string, unknown> | undefined)?.tables };
+  };
+  const trimTables = (summary: unknown, n: number) => {
+    if (!summary || typeof summary !== "object") return summary;
+    const s = { ...(summary as Record<string, unknown>) };
+    if (Array.isArray(s.tables)) s.tables = s.tables.slice(0, n);
+    if (s.original && typeof s.original === "object") {
+      const o = { ...(s.original as Record<string, unknown>) };
+      if (Array.isArray(o.tables)) o.tables = o.tables.slice(0, n);
+      s.original = o;
+    }
+    return s;
+  };
   const shape = (e: LoadEntryJson) => ({
     label: e.label, run_id: e.run_id, config_id: e.config_id, version: e.version, labels: e.labels,
     attributes: e.attributes, notes: e.notes, replay_window: e.replay_window,
     levels: e.levels.filter((lv) => !levelFilter || lv.name === levelFilter).map((lv) => ({
       name: lv.name, users: lv.users, speed: lv.speed, multiplier: lv.multiplier,
       window_from: lv.window_from, window_to: lv.window_to, started_at: typeof lv.start === "number" ? new Date(lv.start * 1000).toISOString() : undefined,
-      ...(want.has("summary") ? { summary: lv.summary, verdict: lv.verdict } : {}),
+      ...(want.has("summary") ? { summary: trimTables(lv.summary, want.has("tables") ? 40 : 10), verdict: lv.verdict } : {}),
+      ...(want.has("tables") && !want.has("summary") ? { tables: tablesOf(lv.summary) } : {}),
       ...(want.has("resource_groups") ? { resource_groups: groupFilter ? (lv.resource_groups as Array<Record<string, unknown>> | undefined)?.filter((g) => g.group === groupFilter) : lv.resource_groups } : {}),
       ...(want.has("compare") && lv.compare ? { compare: lv.compare } : {}),
       ...(want.has("timeline") ? { timeline: timeline(lv.timeline as Record<string, unknown>) } : {}),
@@ -1419,8 +1488,9 @@ async function loadRunsView(
       replay: data.replay, machine: data.machine, profile_diff: data.profile_diff, attributes_diff: data.attributes_diff,
       ...(want.has("sql_groups") ? { sql_templates: data.sql_templates } : {}),
       entries: data.entries.map(shape),
+      ...(want.has("compare") ? { comparison_with_original: compareWithOriginal(data.entries, levelFilter) } : {}),
       downloads: downloads(ref.path),
-      hint: "sections timeline (series over time) and queries (slowest, longest queued, most input, failed, slower than originally, by user / source / resource group / status / SQL group) go deeper. Compare runs with compare_load_runs; runs with the same workload_id ran the same work.",
+      hint: "For a replay, comparison_with_original is the run against the window as it originally ran (faster or slower, more or less data, cache). summary.tables lists the tables read most, with the cache hit ratio; summary.phases says where the time went. sections tables, timeline (series over time) and queries (slowest, longest queued, most input, failed, slower than originally, by user / source / resource group / status / SQL group) go deeper. Compare runs with compare_load_runs; runs with the same workload_id ran the same work.",
     });
   }
   const workloads = [...new Set(loaded.map((l) => l.data.workload_id))];
@@ -1444,9 +1514,11 @@ async function loadRunsView(
     replay_windows: Object.fromEntries(loaded.map((l) => [l.ref.label, l.data.replay ? { from: l.data.replay.from, to: l.data.replay.to, speeds: l.data.replay.speeds, multipliers: l.data.replay.multipliers } : null])),
     attributes_diff: attributesDiff, profile_diff: profileDiff,
     comparison: compareLoadEntries(entries, levelFilter),
+    comparison_with_original: compareWithOriginal(entries, levelFilter),
     entries: entries.map(shape),
     downloads: Object.fromEntries(loaded.map((l) => [l.ref.label, downloads(l.ref.path)])),
     hint: (workloads.length === 1 ? "" : "The runs replayed different windows or filters (different workload_id): compare them with care. ") +
+      "comparison_with_original (replays of one window) is every run against the window as it originally ran, from the audit table: only what the audit has (latency, queueing, phases, CPU, data read, cache, tables; no cluster metrics). " +
       "comparison.others[].highlights lists the largest changes against the first run (change = relative, better = in the good direction); attributes_diff and profile_diff say what was different. A null value means the run did not report that metric (cache metrics are null when the cluster has no file system cache). Runs right after a cluster restart are slower (cold JVM and caches): compare like with like. Add sections timeline or queries to look deeper.",
   });
 }
