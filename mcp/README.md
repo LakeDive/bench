@@ -58,19 +58,21 @@ Load tests (`kind: load`) and replays of a cluster's audit table (`kind: replay`
 
 Records expire eight hours after registration. Where they live:
 
-- **Cloudflare:** one Durable Object per issue (`ProgressRoom`, SQLite-backed, created by `wrangler deploy` from
-  `wrangler.jsonc`). A Worker keeps nothing between requests, and two requests of one run can reach different
-  machines, so the record needs a store that every request sees at once. A Durable Object is that, needs no
-  database to create first, deletes its record by itself when it expires (an alarm), and fits the free plan.
-- **On-prem (`server.mjs`, `progress-store.mjs`):** one JSON file per issue in `PROGRESS_DIR` (mode 0600, the token's
-  hash only), or in memory without it. The Helm chart sets `PROGRESS_DIR` on an `emptyDir` (kept across container
-  restarts) or on `mcp.progress.existingClaim`, routes `/api/progress` to the server, and runs one replica. Set
+- **Cloudflare:** the D1 database `lakedive-mcp-progress` (binding `PROGRESS_DB` in `wrangler.jsonc`), one table
+  `progress` (one row per issue) that the Worker creates on first use. A Worker keeps nothing between requests, and
+  two requests of one run can reach different machines, so the record lives in D1, which every request reads at once
+  (read replication is off).
+- **On-prem (`server.mjs`, `progress-db.mjs`):** the same table and the same SQL in a SQLite file,
+  `PROGRESS_DIR/progress.sqlite` (mode 0600, the token's hash only), through Node's built-in `node:sqlite`; no
+  database server. Without `PROGRESS_DIR` the database is in memory. The Helm chart sets `PROGRESS_DIR` on an
+  `emptyDir` (kept across container restarts) or on `mcp.progress.existingClaim`, routes `/api/progress` to the
+  server, and runs one replica. Set
   `LDBENCH_PROGRESS_SERVER` in `.gitlab-ci.yml` to the server's URL; when GitLab's external URL (the `iss` of its
   OIDC tokens) differs from `GITLAB_URL`, set `GITLAB_OIDC_ISSUER` (`mcp.gitlabOidcIssuer`). The bot uses the same
   CA bundle (`LDBENCH_CA_BUNDLE`) for the server as for GitLab.
 
 `node test/progress.test.mjs` and `node test/onprem.test.mjs` (after compiling to `dist/`) test the API, the GitLab
-OIDC checks, the file store and the Node server; `mcp.yml` runs them before deploying.
+OIDC checks, the SQLite file and the Node server; `mcp.yml` runs them before deploying.
 
 ## Who uses the server (usage per user)
 

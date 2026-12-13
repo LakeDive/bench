@@ -1,7 +1,8 @@
 // Tests of /api/progress (live progress of running benchmarks) against the compiled Worker, with a local OIDC key:
 //   npx -p typescript tsc src/index.ts --outDir dist --module esnext --target es2022 --moduleResolution bundler --skipLibCheck
 //   node test/progress.test.mjs
-import worker, { ProgressRoom } from "../dist/index.js";
+import worker from "../dist/index.js";
+import { openProgressDb } from "../progress-db.mjs";
 import { generateKeyPairSync, createSign, createHash } from "node:crypto";
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: "jwk" }), kid: "k1", alg: "RS256", use: "sig" };
@@ -18,7 +19,9 @@ function jwt(claims, key = privateKey) {
 }
 const now = Math.floor(Date.now() / 1000);
 const good = { iss: "https://token.actions.githubusercontent.com", aud: "lakedive-bench-progress", exp: now + 300, repository: "LakeDive/bench", job_workflow_ref: "LakeDive/bench/.github/workflows/benchmark.yml@refs/heads/main", run_id: "4242" };
-const env = { BENCH_SITE_URL: "https://bench.lakedive.org", GITHUB_REPO: "LakeDive/bench", TOKEN_SECRET: "x".repeat(40) };
+// The same SQL as D1, on an in-memory SQLite database (node:sqlite).
+const db = openProgressDb();
+const env = { BENCH_SITE_URL: "https://bench.lakedive.org", GITHUB_REPO: "LakeDive/bench", TOKEN_SECRET: "x".repeat(40), PROGRESS_DB: db };
 const call = (path, method, auth, body) => worker.fetch(new Request(`https://bench.lakedive.org${path}`, { method, headers: auth ? { Authorization: `Bearer ${auth}` } : {}, body: body === undefined ? undefined : (typeof body === "string" ? body : JSON.stringify(body)) }), env);
 const T = "ldp_secret-token";
 const H = createHash("sha256").update(T).digest("hex");
@@ -34,6 +37,8 @@ check("register bad signature -> 401", (await call("/api/progress/register", "PO
 check("register bad hash -> 400", (await call("/api/progress/register", "POST", jwt(good), { issue: 7, token_sha256: "nothex" })).status === 400);
 const reg = await call("/api/progress/register", "POST", jwt(good), { issue: 7, token_sha256: H });
 check("register ok -> 201", reg.status === 201);
+const row = await db.prepare("SELECT rec FROM progress WHERE issue = ?").bind(7).first();
+check("DB: row holds the hash, not the token", row && row.rec.includes(H) && !row.rec.includes(T));
 check("post wrong token -> 401", (await call("/api/progress/7", "POST", "ldp_wrong", { phase: "measuring" })).status === 401);
 check("post other issue -> 401", (await call("/api/progress/8", "POST", T, { phase: "measuring" })).status === 401);
 check("post too big -> 400", (await call("/api/progress/7", "POST", T, JSON.stringify({ phase: "measuring", detail: "x".repeat(5000) }))).status === 400);
@@ -45,16 +50,13 @@ check("GET with token, no hash, sanitized", g.progress.percent === 25 && g.progr
 check("end with other run -> 404", (await call("/api/progress/7/end", "POST", jwt({ ...good, run_id: "1" }), { conclusion: "success" })).status === 404);
 check("end with run token -> 401", (await call("/api/progress/7/end", "POST", T, { conclusion: "success" })).status === 401);
 check("end ok -> 204", (await call("/api/progress/7/end", "POST", jwt(good), { conclusion: "success" })).status === 204);
+check("DB: the token's hash is gone after the end", !(await db.prepare("SELECT rec FROM progress WHERE issue = 7").first()).rec.includes(H));
 check("post after end -> 401", (await call("/api/progress/7", "POST", T, { phase: "done" })).status === 401);
 check("unknown path -> 404", (await call("/api/progress/abc", "GET", T)).status === 404);
-// Durable Object
-const store = new Map(); let alarm = 0;
-const room = new ProgressRoom({ storage: { get: async (k) => store.get(k), put: async (k, v) => void store.set(k, v), deleteAll: async () => store.clear(), setAlarm: async (t) => void (alarm = t) } });
-const rec = { run_id: "1", workflow_url: "u", token_sha256: null, registered_at: Date.now(), expires_at: Date.now() - 1, updated_at: null, progress: null, ended: null };
-await room.fetch(new Request("https://progress/", { method: "PUT", body: JSON.stringify(rec) }));
-check("DO: alarm set", alarm === rec.expires_at);
-check("DO: expired record reads null", (await (await room.fetch(new Request("https://progress/"))).json()) === null);
-await room.alarm();
-check("DO: alarm deletes", store.size === 0);
+// The table
+await db.prepare("INSERT INTO progress (issue, rec, expires_at) VALUES (?, ?, ?)").bind(99, "{}", Date.now() - 1).run();
+check("DB: an expired row reads as none", (await (await call("/api/progress/99", "GET", T)).json()).error !== undefined);
+await call("/api/progress/register", "POST", jwt({ ...good, run_id: "4243" }), { issue: 8, token_sha256: H });
+check("DB: expired rows deleted on the next write", (await db.prepare("SELECT COUNT(*) AS n FROM progress WHERE issue = 99").first()).n === 0);
 const after = await (await call("/api/progress/7", "GET", T)).json().catch(() => null);
 check("GET after end needs a live token", after?.error !== undefined);

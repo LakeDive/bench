@@ -29,8 +29,8 @@ jobs:
         working-directory: mcp
         run: |
           npx --yes -p typescript tsc src/index.ts --outDir dist --module esnext --target es2022 --moduleResolution bundler --skipLibCheck
-          node test/progress.test.mjs
-          node test/onprem.test.mjs
+          node --disable-warning=ExperimentalWarning test/progress.test.mjs
+          node --disable-warning=ExperimentalWarning test/onprem.test.mjs
       - name: Deploy lakedive-mcp to Cloudflare Workers
         working-directory: mcp
         env:

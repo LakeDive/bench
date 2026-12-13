@@ -1,10 +1,10 @@
-// Tests of /api/progress on-prem: GitLab OIDC, the file store (mcp/progress-store.mjs) and the Node server.
+// Tests of /api/progress on-prem: GitLab OIDC, the SQLite file (mcp/progress-db.mjs) and the Node server.
 //   npx -p typescript tsc src/index.ts --outDir dist --module esnext --target es2022 --moduleResolution bundler --skipLibCheck
 //   node test/onprem.test.mjs
 import worker from "../dist/index.js";
-import { fileStore, memoryStore, progressStore } from "../progress-store.mjs";
+import { openProgressDb, progressDb } from "../progress-db.mjs";
 import { generateKeyPairSync, createSign, createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, stat } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,7 +29,7 @@ const H = createHash("sha256").update(T).digest("hex");
 
 const dir = join(await mkdtemp(join(tmpdir(), "ldp-")), "progress");
 const base = { PROVIDER: "gitlab", GITLAB_URL: "https://gitlab.internal/", GITLAB_PROJECT: "data/lakedive-onprem", BENCH_SITE_URL: "https://bench.internal", TOKEN_SECRET: "x".repeat(40) };
-let env = { ...base, PROGRESS_STORE: fileStore(dir) };
+let env = { ...base, PROGRESS_DB: progressDb({ PROGRESS_DIR: dir }) };
 const call = (path, method, auth, body) => worker.fetch(new Request(`https://mcp.internal${path}`, { method, headers: auth ? { Authorization: `Bearer ${auth}` } : {}, body: body === undefined ? undefined : JSON.stringify(body) }), env);
 
 check("GitLab: unprotected ref -> 401", (await call("/api/progress/register", "POST", jwt({ ...good, ref_protected: "false" }), { issue: 3, token_sha256: H })).status === 401);
@@ -37,45 +37,34 @@ check("GitLab: other project -> 401", (await call("/api/progress/register", "POS
 check("GitLab: other issuer -> 401", (await call("/api/progress/register", "POST", jwt({ ...good, iss: "https://gitlab.example.com" }), { issue: 3, token_sha256: H })).status === 401);
 const reg = await call("/api/progress/register", "POST", jwt(good), { issue: 3, token_sha256: H });
 check("GitLab: register -> 201", reg.status === 201);
-const files = await readdir(dir);
-check("file store: one file per issue", files.length === 1 && files[0] === "issue-3.json");
-const raw = await readFile(join(dir, "issue-3.json"), "utf8");
-check("file store: hash kept, token not", raw.includes(H) && !raw.includes(T));
-check("file store: mode 0600", ((await stat(join(dir, "issue-3.json"))).mode & 0o777) === 0o600);
+const file = join(dir, "progress.sqlite");
+check("SQLite: file in PROGRESS_DIR, mode 0600", ((await stat(file)).mode & 0o777) === 0o600);
+const raw = (await readFile(file)).toString("latin1");
+check("SQLite: hash kept, token not", raw.includes(H) && !raw.includes(T));
 check("GitLab: progress -> 204", (await call("/api/progress/3", "POST", T, { phase: "measuring", done: 10, total: 40 })).status === 204);
 
-env = { ...base, PROGRESS_STORE: fileStore(dir) };   // a restart: a new process reads the same directory
+env.PROGRESS_DB.close();
+env = { ...base, PROGRESS_DB: progressDb({ PROGRESS_DIR: dir }) };   // a restart: a new process opens the same file
 const g = await (await call("/api/progress/3", "GET", T)).json();
 check("after restart: progress and job link kept", g.progress?.percent === 25 && g.workflow_url === "https://gitlab.internal/data/lakedive-onprem/-/jobs/991");
 check("GitLab: end -> 204", (await call("/api/progress/3/end", "POST", jwt(good), { conclusion: "success" })).status === 204);
 check("after end: token refused", (await call("/api/progress/3", "POST", T, { phase: "done" })).status === 401);
 
-await writeFile(join(dir, "issue-9.json"), JSON.stringify({ expires_at: Date.now() - 1 }));
-check("file store: expired record reads null", (await env.PROGRESS_STORE.get(9)) === null);
-await writeFile(join(dir, "issue-10.json"), JSON.stringify({ expires_at: Date.now() - 1 }));
-await env.PROGRESS_STORE.put(11, { expires_at: Date.now() + 60000 });
-check("file store: expired files swept on write", !(await readdir(dir)).includes("issue-10.json"));
-let threw = false;
-try { await env.PROGRESS_STORE.put("../x", { expires_at: 1 }); } catch { threw = true; }
-check("file store: refuses a bad issue number", threw);
+const mem = openProgressDb();
+check("without PROGRESS_DIR: an in-memory database", mem.path === ":memory:" && progressDb({}).path === ":memory:");
 
-const mem = memoryStore();
-await mem.put(4, { expires_at: Date.now() + 1000 });
-check("memory store: get", (await mem.get(4))?.expires_at > 0);
-check("progressStore picks the file store with PROGRESS_DIR", typeof progressStore({ PROGRESS_DIR: dir }).put === "function");
-
-env = { ...base, GITLAB_OIDC_ISSUER: "https://gitlab.example.com/", PROGRESS_STORE: memoryStore() };
+env = { ...base, GITLAB_OIDC_ISSUER: "https://gitlab.example.com/", PROGRESS_DB: openProgressDb() };
 check("GITLAB_OIDC_ISSUER: external issuer accepted", (await call("/api/progress/register", "POST", jwt({ ...good, iss: "https://gitlab.example.com" }), { issue: 5, token_sha256: H })).status === 201);
 check("GITLAB_OIDC_ISSUER: GITLAB_URL issuer then refused", (await call("/api/progress/register", "POST", jwt(good), { issue: 5, token_sha256: H })).status === 401);
 
 // The Node server routes /api/progress and keeps records in PROGRESS_DIR.
 const port = 18000 + Math.floor(Math.random() * 1000);
 const srvDir = join(dir, "..", "srv");
-const child = spawn(process.execPath, ["server.mjs"], { cwd: new URL("..", import.meta.url), env: { ...process.env, ...base, PORT: String(port), PROGRESS_DIR: srvDir } });
+const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "server.mjs"], { cwd: new URL("..", import.meta.url), env: { ...process.env, ...base, PORT: String(port), PROGRESS_DIR: srvDir } });
 let log = "";
 child.stdout.on("data", (d) => (log += d));
 for (let i = 0; i < 50 && !log.includes("listening"); i++) await new Promise((r) => setTimeout(r, 100));
-check("server: says where progress is kept", log.includes(`progress in ${srvDir}`));
+check("server: keeps progress in PROGRESS_DIR/progress.sqlite", log.includes(`progress in ${join(srvDir, "progress.sqlite")}`));
 const res = await realFetch(`http://127.0.0.1:${port}/api/progress/register`, { method: "POST", body: JSON.stringify({ issue: 1, token_sha256: H }) });
 check("server: /api/progress answers (401 without OIDC)", res.status === 401);
 child.kill();

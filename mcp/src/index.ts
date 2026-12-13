@@ -22,10 +22,8 @@ export interface Env {
   GITHUB_CLIENT_SECRET?: string;
   /** 32+ char random secret used to encrypt/sign stateless OAuth codes and bearer tokens. */
   TOKEN_SECRET: string;
-  /** Durable Object namespace of ProgressRoom (live progress of running benchmarks) on Cloudflare; unset on-prem. */
-  PROGRESS?: unknown;
-  /** On-prem: a store of progress records that server.mjs passes in (on disk with PROGRESS_DIR); else kept in memory. */
-  PROGRESS_STORE?: unknown;
+  /** Live progress of running benchmarks: the D1 database on Cloudflare, a SQLite file that server.mjs opens on-prem. */
+  PROGRESS_DB?: unknown;
   /** On-prem GitLab: the `iss` of its CI OIDC tokens when GitLab's external URL differs from GITLAB_URL. */
   GITLAB_OIDC_ISSUER?: string;
 }
@@ -2185,64 +2183,47 @@ type ProgressRecord = {
   ended: string | null;
 };
 
-// Minimal Durable Object types (the Worker is type-checked without @cloudflare/workers-types).
-interface ProgressStorage {
-  get<T>(key: string): Promise<T | undefined>;
-  put(key: string, value: unknown): Promise<void>;
-  deleteAll(): Promise<void>;
-  setAlarm(when: number): Promise<void>;
+// The records live in one SQL table: D1 on Cloudflare (the PROGRESS_DB binding in wrangler.jsonc), and on-prem a
+// SQLite file that server.mjs opens (mcp/progress-db.mjs, PROGRESS_DIR) and passes in with the same small API.
+// The same statements run in both. Minimal D1 types: the Worker is type-checked without @cloudflare/workers-types.
+interface ProgressStatement {
+  bind(...values: unknown[]): ProgressStatement;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  run(): Promise<unknown>;
 }
-/** A progress record store that an on-prem host passes in as env.PROGRESS_STORE (see mcp/progress-store.mjs). */
-interface ProgressStore {
-  get(issue: number): Promise<ProgressRecord | null>;
-  put(issue: number, rec: ProgressRecord): Promise<void>;
-}
-
-interface ProgressNamespace {
-  idFromName(name: string): unknown;
-  get(id: unknown): { fetch(input: string, init?: RequestInit): Promise<Response> };
+interface ProgressDb {
+  prepare(sql: string): ProgressStatement;
 }
 
-/** One per issue: holds that issue's newest run record and deletes it when it expires. */
-export class ProgressRoom {
-  private storage: ProgressStorage;
-  constructor(state: { storage: ProgressStorage }) {
-    this.storage = state.storage;
+export const PROGRESS_SCHEMA =
+  "CREATE TABLE IF NOT EXISTS progress (issue INTEGER PRIMARY KEY, rec TEXT NOT NULL, expires_at INTEGER NOT NULL)";
+// One schema check per database object (per isolate on Cloudflare, once on-prem).
+const progressReady = new WeakMap<object, Promise<unknown>>();
+
+async function progressDb(env: Env): Promise<ProgressDb | null> {
+  const db = env.PROGRESS_DB as ProgressDb | undefined;
+  if (!db) return null;
+  let ready = progressReady.get(db);
+  if (!ready) {
+    ready = db.prepare(PROGRESS_SCHEMA).run();
+    progressReady.set(db, ready);
+    ready.catch(() => progressReady.delete(db));
   }
-  async fetch(request: Request): Promise<Response> {
-    if (request.method === "GET") {
-      const rec = await this.storage.get<ProgressRecord>("rec");
-      return new Response(JSON.stringify(rec && rec.expires_at > Date.now() ? rec : null));
-    }
-    if (request.method === "PUT") {
-      const rec = (await request.json()) as ProgressRecord;
-      await this.storage.put("rec", rec);
-      await this.storage.setAlarm(rec.expires_at);
-      return new Response(null, { status: 204 });
-    }
-    return new Response(null, { status: 405 });
-  }
-  async alarm(): Promise<void> {
-    const rec = await this.storage.get<ProgressRecord>("rec");
-    if (!rec || rec.expires_at <= Date.now()) await this.storage.deleteAll();
-    else await this.storage.setAlarm(rec.expires_at);
-  }
+  await ready;
+  return db;
 }
 
-// Without the Durable Object binding the on-prem Node server passes a store in (mcp/progress-store.mjs: on disk with
-// PROGRESS_DIR, else in memory); a host that passes neither keeps the records in this process.
+// A host with no database (none of the deployments here) keeps the records in this process.
 const memoryProgress = new Map<number, ProgressRecord>();
 
 async function loadProgress(env: Env, issue: number): Promise<ProgressRecord | null> {
-  const ns = env.PROGRESS as ProgressNamespace | undefined;
-  if (ns) {
-    const res = await ns.get(ns.idFromName(`issue-${issue}`)).fetch("https://progress/", { method: "GET" });
-    return res.ok ? ((await res.json()) as ProgressRecord | null) : null;
-  }
-  const store = env.PROGRESS_STORE as ProgressStore | undefined;
-  if (store) {
-    const rec = await store.get(issue);
-    return rec && rec.expires_at > Date.now() ? rec : null;
+  const db = await progressDb(env);
+  if (db) {
+    const row = await db
+      .prepare("SELECT rec FROM progress WHERE issue = ? AND expires_at > ?")
+      .bind(issue, Date.now())
+      .first<{ rec: string }>();
+    return row ? (JSON.parse(row.rec) as ProgressRecord) : null;
   }
   const rec = memoryProgress.get(issue);
   if (rec && rec.expires_at <= Date.now()) memoryProgress.delete(issue);
@@ -2250,16 +2231,19 @@ async function loadProgress(env: Env, issue: number): Promise<ProgressRecord | n
 }
 
 async function saveProgress(env: Env, issue: number, rec: ProgressRecord): Promise<void> {
-  const ns = env.PROGRESS as ProgressNamespace | undefined;
-  if (ns) {
-    const res = await ns
-      .get(ns.idFromName(`issue-${issue}`))
-      .fetch("https://progress/", { method: "PUT", body: JSON.stringify(rec) });
-    if (!res.ok) throw new Error(`progress store: ${res.status}`);
+  const db = await progressDb(env);
+  if (db) {
+    await db
+      .prepare(
+        "INSERT INTO progress (issue, rec, expires_at) VALUES (?, ?, ?) " +
+          "ON CONFLICT(issue) DO UPDATE SET rec = excluded.rec, expires_at = excluded.expires_at",
+      )
+      .bind(issue, JSON.stringify(rec), rec.expires_at)
+      .run();
+    // Expired records go as new ones are written (a few rows at most: one per issue with a run in the last 8 h).
+    await db.prepare("DELETE FROM progress WHERE expires_at <= ?").bind(Date.now()).run();
     return;
   }
-  const store = env.PROGRESS_STORE as ProgressStore | undefined;
-  if (store) return store.put(issue, rec);
   for (const [k, v] of memoryProgress) if (v.expires_at <= Date.now()) memoryProgress.delete(k);
   memoryProgress.set(issue, rec);
 }

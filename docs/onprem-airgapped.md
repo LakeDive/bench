@@ -65,8 +65,8 @@ With the MCP server deployed, set the CI/CD variable `LDBENCH_PROGRESS_SERVER` t
 to it with a per-run token, registered with the job's GitLab OIDC token (`id_tokens:` in `.gitlab-ci.yml`, GitLab
 15.7+), and `get_my_benchmark_request` / `list_my_benchmark_requests` show it. The server accepts only jobs of
 `mcp.gitlabProject` on protected branches. If GitLab's external URL differs from `mcp.gitlabUrl`, set
-`mcp.gitlabOidcIssuer` to it. The records are files on an `emptyDir`; set `mcp.progress.existingClaim` to keep them
-across pod replacement. Without the variable, runs work as before and progress shows in the issue's note.
+`mcp.gitlabOidcIssuer` to it. The records are in a SQLite file in the MCP pod (no database server) on an `emptyDir`; set
+`mcp.progress.existingClaim` to keep them across pod replacement. Without the variable, runs work as before and progress shows in the issue's note.
 
 ---
 

@@ -3,11 +3,11 @@
  */
 import http from "node:http";
 import worker from "./dist/index.js";
-import { progressStore } from "./progress-store.mjs";
+import { progressDb } from "./progress-db.mjs";
 
 const PORT = Number(process.env.PORT || 8787);
-// Live progress of running benchmarks (/api/progress): on disk in PROGRESS_DIR, else in this process.
-const env = { ...process.env, PROGRESS_STORE: progressStore(process.env) };
+// Live progress of running benchmarks (/api/progress): a SQLite file in PROGRESS_DIR, else an in-memory database.
+const env = { ...process.env, PROGRESS_DB: progressDb(process.env) };
 
 const server = http.createServer(async (req, res) => {
   const proto = req.headers["x-forwarded-proto"] || "http";
@@ -34,5 +34,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => console.log(
-    `LakeDive MCP listening on :${PORT} (provider=${process.env.PROVIDER || "github"}, progress ${process.env.PROGRESS_DIR ? `in ${process.env.PROGRESS_DIR}` : "in memory"})`,
+    `LakeDive MCP listening on :${PORT} (provider=${process.env.PROVIDER || "github"}, progress ${process.env.PROGRESS_DIR ? `in ${env.PROGRESS_DB.path}` : "in memory"})`,
   ));
