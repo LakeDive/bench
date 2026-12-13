@@ -120,3 +120,90 @@ def test_run_benchmark_counts_every_query_of_every_configuration(tmp_path, monke
     snap = p.snapshot()
     assert snap["total"] == 12 and snap["done"] == 12   # 3 queries x 2 targets x 2 rounds
     assert seen == sorted(seen)
+
+
+class FakeResponse:
+    def __init__(self, status=204, data=None):
+        self.status_code, self._data = status, data
+
+    def json(self):
+        return self._data
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise progress.requests.HTTPError(f"HTTP {self.status_code}")
+
+
+def test_reporter_sends_the_newest_snapshot_and_the_last_one(monkeypatch):
+    sent = []
+    monkeypatch.setattr(progress, "POST_MIN_GAP", 0.0)
+    monkeypatch.setattr(progress.requests, "post",
+                        lambda url, json, timeout, headers: sent.append((url, json, headers)) or FakeResponse())
+    r = progress.Reporter("https://bench.example/api/progress/7", "ldp_x", every=3600)
+    p = progress.Progress(None, clock=Clock(), reporter=r)
+    p.plan(total=4, rounds=1, configurations=1)   # urgent: sent at once
+    for _ in range(3):
+        p.advance()   # not urgent: waits for the next send
+    p.finish()        # sends the last state and stops the thread
+    assert not r.thread.is_alive()
+    assert all(u == "https://bench.example/api/progress/7" and h == {"Authorization": "Bearer ldp_x"}
+               for u, _, h in sent)
+    assert sent[-1][1]["phase"] == "done" and sent[-1][1]["done"] == 4
+    assert len(sent) <= 3
+
+
+def test_reporter_failures_never_raise(monkeypatch):
+    def boom(*a, **k):
+        raise progress.requests.ConnectionError("down")
+
+    monkeypatch.setattr(progress, "POST_MIN_GAP", 0.0)
+    monkeypatch.setattr(progress.requests, "post", boom)
+    r = progress.Reporter("https://bench.example/api/progress/7", "ldp_x")
+    p = progress.Progress(None, reporter=r)
+    p.phase("measuring")
+    p.finish(ok=False)
+    assert r.failures >= 1 and not r.thread.is_alive()
+
+
+def test_register_sends_only_the_token_hash(monkeypatch):
+    calls = []
+    monkeypatch.setattr(progress.requests, "post",
+                        lambda url, **kw: calls.append((url, kw)) or FakeResponse(201, {}))
+    token = progress.new_token()
+    url = progress.register("https://bench.example/", 12, token, oidc="jwt")
+    assert url == "https://bench.example/api/progress/12"
+    (u, kw), = calls
+    assert u == "https://bench.example/api/progress/register"
+    assert kw["headers"] == {"Authorization": "Bearer jwt"}
+    assert kw["json"] == {"issue": 12, "token_sha256": progress.token_hash(token)}
+    assert token not in json.dumps(kw["json"])
+
+
+def test_fetch_sanitizes_and_rejects_odd_servers(monkeypatch):
+    monkeypatch.setattr(progress.requests, "get", lambda url, **kw: FakeResponse(
+        200, {"progress": {"phase": "measuring", "done": 3, "total": 4, "query": "q01; rm -rf /"}}))
+    data = progress.fetch("https://bench.example", 3, "ldp_x")
+    assert data["percent"] == 75.0 and data["query"] is None
+    for bad in ("file:///etc", "https://a.example/x?y", "https://user@a.example"):
+        try:
+            progress.api_url(bad, 3)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
+def test_oidc_token_from_github(monkeypatch):
+    monkeypatch.delenv("LDBENCH_ID_TOKEN", raising=False)
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://token.example/req?x=1")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "bearer-1")
+    seen = {}
+
+    def get(url, params, headers, timeout):
+        seen.update(url=url, params=params, headers=headers)
+        return FakeResponse(200, {"value": "jwt"})
+
+    monkeypatch.setattr(progress.requests, "get", get)
+    assert progress.oidc_token() == "jwt"
+    assert seen["params"] == {"audience": progress.AUDIENCE}
+    monkeypatch.setenv("LDBENCH_ID_TOKEN", "gitlab-jwt")
+    assert progress.oidc_token() == "gitlab-jwt"

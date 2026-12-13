@@ -32,6 +32,11 @@
     { "pattern": "bench.lakedive.org/callback*", "zone_name": "lakedive.org" },
     { "pattern": "bench.lakedive.org/token*", "zone_name": "lakedive.org" }
   ],
+  // Live progress of running benchmarks (/api/progress): one Durable Object per issue, SQLite-backed (free plan).
+  "durable_objects": {
+    "bindings": [{ "name": "PROGRESS", "class_name": "ProgressRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProgressRoom"] }],
   "vars": {
     "GITHUB_REPO": "LakeDive/bench",
     "BENCH_SITE_URL": "https://bench.lakedive.org"

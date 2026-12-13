@@ -59,6 +59,13 @@ many (a percentage and a bar), the round, configuration and query, and a rough t
 the measurements, not the builds and datasets before them. `get_my_benchmark_request` returns the same as
 `status: running`, `workflow_url` and `progress`. GitLab requests get the same note from the bot.
 
+The measurement sends its progress to the LakeDive server (`/api/progress`, the MCP Worker) with a random token
+that a trusted job registered for that run alone through the CI's OIDC token, so the job that runs untrusted code
+holds no GitHub credential for it; at worst it can report wrong progress for its own run. The server keeps the
+token's hash and the latest progress per issue, and deletes them an hour after the run ends (eight hours at the
+most). Another server: set the repository variable `LDBENCH_PROGRESS_SERVER`. On GitLab, set
+`LDBENCH_PROGRESS_SERVER` to your MCP server; the `issue-bot` job's `id_tokens` registers the token.
+
 ## 2. It starts automatically on the free GitHub runners
 
 **Auto-approved requests.** A request on a cluster profile with `auto_approve: true` (the free GitHub runner

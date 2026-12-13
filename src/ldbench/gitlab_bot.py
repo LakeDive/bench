@@ -135,6 +135,27 @@ class ProgressNote:
             self._req("PUT", f"/issues/{iid}", json=payload)
 
 
+def _progress_server(iid: int) -> tuple[str, str] | None:
+    """(progress URL, run token) when the LakeDive server takes live progress: LDBENCH_PROGRESS_SERVER is set and
+    the job has an OIDC token for it (`id_tokens: LDBENCH_ID_TOKEN` in .gitlab-ci.yml). None otherwise."""
+    server = os.environ.get("LDBENCH_PROGRESS_SERVER")
+    if not server or not os.environ.get("LDBENCH_ID_TOKEN"):
+        return None
+    token = progress.new_token()
+    try:
+        return progress.register(server, iid, token), token
+    except (requests.RequestException, ValueError) as e:   # progress never stops a run
+        log.warning("issue #%d: could not register progress with %s: %s", iid, server, e)
+        return None
+
+
+def _end_progress(iid: int, conclusion: str) -> None:
+    try:
+        progress.end(os.environ["LDBENCH_PROGRESS_SERVER"], iid, conclusion)
+    except (requests.RequestException, ValueError, KeyError) as e:
+        log.warning("issue #%d: could not end the progress record: %s", iid, e)
+
+
 def handle_issue(gl: GitLabClient, issue: dict, output: Path, results_repo: str | None = None,
                  site_url: str | None = None) -> None:
     iid = int(issue["iid"])
@@ -188,12 +209,19 @@ def handle_issue(gl: GitLabClient, issue: dict, output: Path, results_repo: str 
         req_file.write_text(req.to_json())
         progress_file = output / f"issue-{iid}-progress.json"
         progress_file.unlink(missing_ok=True)
-        progress.reset(progress.Progress(progress_file))
+        server = _progress_server(iid)
+        reporter = progress.Reporter(server[0], server[1]) if server else None
+        progress.reset(progress.Progress(progress_file, reporter=reporter))
+        conclusion = "failure"
         try:
             with ProgressNote(gl, iid, progress_file, os.environ.get("CI_JOB_URL")):
                 run_dir = _cli.run_request(req_file, output)   # the same entry point as the GitHub workflow
+            conclusion = "success"
         finally:
             progress.reset()
+            if reporter:
+                reporter.close()
+                _end_progress(iid, conclusion)
         link = ""
         if results_repo:   # listed when a maintainer added `benchmark: publish`, else unlisted with a share link
             token = push_results(run_dir, results_repo, unlisted=not should_publish)

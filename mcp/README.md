@@ -28,7 +28,7 @@ Load tests (`kind: load`) and replays of a cluster's audit table (`kind: replay`
 
 ### Authenticated User's Unpublished Runs & Submissions (SSO Required)
 - `list_my_benchmark_requests` — Lists **only** the signed-in user's own benchmark requests (including pending and unpublished runs); requests that may be running also carry `workflow_url` and `progress`.
-- `get_my_benchmark_request` — Returns full bot validation feedback and unpublished `summary.md` results for an issue created by the signed-in user (rejects issues created by other users). While a run goes on: `status: running`, `workflow_url` and `progress` (phase, percent and count of query runs measured, round, configuration, query, elapsed and estimated remaining seconds), read from the bot's "Benchmark started" comment, so they are right even when a label is missing.
+- `get_my_benchmark_request` — Returns full bot validation feedback and unpublished `summary.md` results for an issue created by the signed-in user (rejects issues created by other users). While a run goes on: `status: running`, `workflow_url` and `progress` (phase, percent and count of query runs measured, round, configuration, query, elapsed and estimated remaining seconds), reported by the run itself to `/api/progress` on this server (or, without that, read from the bot's "Benchmark started" comment), so they are right even when a label is missing.
 - `open_benchmark_issue` — Opens a validated benchmark request issue under the user's own GitHub/GitLab identity (`profile_mode: true` adds the profiled pass, `load_preset` runs a load test). Requests on `gh-standard` / `gh-distributed` start automatically.
 - `open_jmh_issue` — Opens a JMH micro-benchmark request (GitHub only); it starts automatically and the results table is posted to the issue (read it with `get_my_benchmark_request`).
 
@@ -46,6 +46,19 @@ Load tests (`kind: load`) and replays of a cluster's audit table (`kind: replay`
    npm run deploy
    ```
 3. Point your AI agent to **`https://bench.lakedive.org/mcp`**.
+
+## Live progress of running benchmarks (`/api/progress`)
+
+| Call | Auth | |
+| --- | --- | --- |
+| `POST /api/progress/register` `{issue, token_sha256}` | CI OIDC token, audience `lakedive-bench-progress`: GitHub, a job of `benchmark.yml` on `main` of `GITHUB_REPO`; GitLab, a job of `GITLAB_PROJECT` on a protected ref | registers a per-run token (only its SHA-256 is kept); the run id and workflow link come from the OIDC token |
+| `POST /api/progress/<issue>` | the run token | progress (`ldbench progress`, at most 4 KB, one update per 15 s; only checked fields are kept) |
+| `GET /api/progress/<issue>` | the run token | the record without the hash (the trusted job mirrors it into the issue comment) |
+| `POST /api/progress/<issue>/end` `{conclusion}` | CI OIDC token of the same run | forgets the token; the record is deleted an hour later |
+
+Records live in one Durable Object per issue (`ProgressRoom`, SQLite-backed, created by `wrangler deploy` from
+`wrangler.jsonc`), and in memory in the on-prem Node server. They expire eight hours after registration.
+`node test/progress.test.mjs` (after compiling to `dist/`) tests the API; `mcp.yml` runs it before deploying.
 
 ## Who uses the server (usage per user)
 

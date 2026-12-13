@@ -1212,7 +1212,50 @@ def run_request(request_file: Path, output: Path) -> Path:
 
 @main.group("progress")
 def progress_cmd() -> None:
-    """Progress of a running request (the file LDBENCH_PROGRESS_FILE names)."""
+    """Progress of a running request: the issue comment, and the LakeDive server's per-run progress record."""
+
+
+@progress_cmd.command("register")
+@click.option("--server", required=True, help="LakeDive server, e.g. https://bench.lakedive.org.")
+@click.option("--issue", type=int, required=True, help="The request's issue number.")
+def progress_register(server: str, issue: int) -> None:
+    """Register a new per-run token for this CI run (CI OIDC token: `id-token: write` on GitHub, LDBENCH_ID_TOKEN
+    on GitLab) and print it. The measurement gets it as LDBENCH_PROGRESS_TOKEN; it can only write this run's
+    progress."""
+    from . import progress
+
+    token = progress.new_token()
+    progress.register(server, issue, token)
+    click.echo(token)
+
+
+@progress_cmd.command("end")
+@click.option("--server", required=True)
+@click.option("--issue", type=int, required=True)
+@click.option("--conclusion", type=click.Choice(["success", "failure", "cancelled", "skipped"]), required=True)
+def progress_end(server: str, issue: int, conclusion: str) -> None:
+    """Mark this CI run's progress record ended (the server forgets the token)."""
+    from . import progress
+
+    progress.end(server, issue, conclusion)
+
+
+@progress_cmd.command("fetch")
+@click.option("--server", required=True)
+@click.option("--issue", type=int, required=True)
+@click.option("--out", type=click.Path(path_type=Path), required=True, help="Where to write the progress JSON.")
+def progress_fetch(server: str, issue: int, out: Path) -> None:
+    """Write the run's progress as the server has it (sanitized) to --out; the run token is LDBENCH_PROGRESS_TOKEN.
+    Leaves --out as it is when the server has none yet."""
+    from . import progress
+
+    token = os.environ.get("LDBENCH_PROGRESS_TOKEN")
+    if not token:
+        raise click.ClickException("LDBENCH_PROGRESS_TOKEN is not set")
+    data = progress.fetch(server, issue, token)
+    if data:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(data) + "\n")
 
 
 @progress_cmd.command("comment")
