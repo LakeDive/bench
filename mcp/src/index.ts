@@ -22,8 +22,12 @@ export interface Env {
   GITHUB_CLIENT_SECRET?: string;
   /** 32+ char random secret used to encrypt/sign stateless OAuth codes and bearer tokens. */
   TOKEN_SECRET: string;
-  /** Durable Object namespace of ProgressRoom (live progress of running benchmarks); unset on-prem (kept in memory). */
+  /** Durable Object namespace of ProgressRoom (live progress of running benchmarks) on Cloudflare; unset on-prem. */
   PROGRESS?: unknown;
+  /** On-prem: a store of progress records that server.mjs passes in (on disk with PROGRESS_DIR); else kept in memory. */
+  PROGRESS_STORE?: unknown;
+  /** On-prem GitLab: the `iss` of its CI OIDC tokens when GitLab's external URL differs from GITLAB_URL. */
+  GITLAB_OIDC_ISSUER?: string;
 }
 
 function providerConfig(env: Env) {
@@ -2188,6 +2192,12 @@ interface ProgressStorage {
   deleteAll(): Promise<void>;
   setAlarm(when: number): Promise<void>;
 }
+/** A progress record store that an on-prem host passes in as env.PROGRESS_STORE (see mcp/progress-store.mjs). */
+interface ProgressStore {
+  get(issue: number): Promise<ProgressRecord | null>;
+  put(issue: number, rec: ProgressRecord): Promise<void>;
+}
+
 interface ProgressNamespace {
   idFromName(name: string): unknown;
   get(id: unknown): { fetch(input: string, init?: RequestInit): Promise<Response> };
@@ -2219,7 +2229,8 @@ export class ProgressRoom {
   }
 }
 
-// Without the Durable Object binding (the on-prem Node server) the records live in this process.
+// Without the Durable Object binding the on-prem Node server passes a store in (mcp/progress-store.mjs: on disk with
+// PROGRESS_DIR, else in memory); a host that passes neither keeps the records in this process.
 const memoryProgress = new Map<number, ProgressRecord>();
 
 async function loadProgress(env: Env, issue: number): Promise<ProgressRecord | null> {
@@ -2227,6 +2238,11 @@ async function loadProgress(env: Env, issue: number): Promise<ProgressRecord | n
   if (ns) {
     const res = await ns.get(ns.idFromName(`issue-${issue}`)).fetch("https://progress/", { method: "GET" });
     return res.ok ? ((await res.json()) as ProgressRecord | null) : null;
+  }
+  const store = env.PROGRESS_STORE as ProgressStore | undefined;
+  if (store) {
+    const rec = await store.get(issue);
+    return rec && rec.expires_at > Date.now() ? rec : null;
   }
   const rec = memoryProgress.get(issue);
   if (rec && rec.expires_at <= Date.now()) memoryProgress.delete(issue);
@@ -2242,6 +2258,8 @@ async function saveProgress(env: Env, issue: number, rec: ProgressRecord): Promi
     if (!res.ok) throw new Error(`progress store: ${res.status}`);
     return;
   }
+  const store = env.PROGRESS_STORE as ProgressStore | undefined;
+  if (store) return store.put(issue, rec);
   for (const [k, v] of memoryProgress) if (v.expires_at <= Date.now()) memoryProgress.delete(k);
   memoryProgress.set(issue, rec);
 }
@@ -2319,6 +2337,7 @@ async function verifyOidc(token: string, issuer: string, jwksUrl: string): Promi
  * repository, on GitLab a job of this project on a protected ref. The run id and the link come from the token.
  */
 async function trustedRun(
+  env: Env,
   cfg: ReturnType<typeof providerConfig>,
   request: Request,
 ): Promise<{ run_id: string; workflow_url: string } | null> {
@@ -2327,7 +2346,8 @@ async function trustedRun(
   const token = auth.slice(7).trim();
   try {
     if (cfg.isGitLab) {
-      const c = await verifyOidc(token, cfg.gitlabBase, `${cfg.gitlabBase}/oauth/discovery/keys`);
+      const issuer = (env.GITLAB_OIDC_ISSUER || cfg.gitlabBase).replace(/\/+$/, "");
+      const c = await verifyOidc(token, issuer, `${cfg.gitlabBase}/oauth/discovery/keys`);
       if (!c || c.ref_protected !== "true") return null;
       if (c.project_path !== cfg.gitlabProject && String(c.project_id) !== cfg.gitlabProject) return null;
       if (!/^\d+$/.test(String(c.job_id)) || !PROGRESS_NAME.test(String(c.project_path))) return null;
@@ -2369,7 +2389,7 @@ async function handleProgressApi(request: Request, env: Env, path: string): Prom
   const cfg = providerConfig(env);
   const noStore = { "Cache-Control": "no-store" };
   if (path === "/api/progress/register" && request.method === "POST") {
-    const run = await trustedRun(cfg, request);
+    const run = await trustedRun(env, cfg, request);
     if (!run) return apiJson({ error: "a CI OIDC token of the benchmark workflow is required" }, 401);
     const body = await smallJson(request);
     const issue = Number(body?.issue);
@@ -2397,7 +2417,7 @@ async function handleProgressApi(request: Request, env: Env, path: string): Prom
 
   if (m[2]) {
     if (request.method !== "POST") return apiJson({ error: "method not allowed" }, 405);
-    const run = await trustedRun(cfg, request);
+    const run = await trustedRun(env, cfg, request);
     if (!run) return apiJson({ error: "a CI OIDC token of the benchmark workflow is required" }, 401);
     if (!rec || rec.run_id !== run.run_id) return apiJson({ error: "no progress registered for this run" }, 404);
     const body = await smallJson(request);

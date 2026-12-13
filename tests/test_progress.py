@@ -138,7 +138,7 @@ def test_reporter_sends_the_newest_snapshot_and_the_last_one(monkeypatch):
     sent = []
     monkeypatch.setattr(progress, "POST_MIN_GAP", 0.0)
     monkeypatch.setattr(progress.requests, "post",
-                        lambda url, json, timeout, headers: sent.append((url, json, headers)) or FakeResponse())
+                        lambda url, json, timeout, headers, verify: sent.append((url, json, headers)) or FakeResponse())
     r = progress.Reporter("https://bench.example/api/progress/7", "ldp_x", every=3600)
     p = progress.Progress(None, clock=Clock(), reporter=r)
     p.plan(total=4, rounds=1, configurations=1)   # urgent: sent at once
@@ -207,3 +207,33 @@ def test_oidc_token_from_github(monkeypatch):
     assert seen["params"] == {"audience": progress.AUDIENCE}
     monkeypatch.setenv("LDBENCH_ID_TOKEN", "gitlab-jwt")
     assert progress.oidc_token() == "gitlab-jwt"
+
+
+def test_progress_calls_use_the_onprem_ca(monkeypatch):
+    for var in ("LDBENCH_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+        monkeypatch.delenv(var, raising=False)
+    assert progress.ca_verify() is True
+    monkeypatch.setenv("LDBENCH_CA_BUNDLE", "/etc/ssl/internal-ca.pem")
+    calls = []
+    monkeypatch.setattr(progress.requests, "post", lambda url, **kw: calls.append(kw) or FakeResponse(204, {}))
+    progress.register("https://mcp.internal", 4, "ldp_x", oidc="jwt")
+    progress.end("https://mcp.internal", 4, "success", oidc="jwt")
+    progress.register("https://mcp.internal", 4, "ldp_x", oidc="jwt", verify=False)   # the bot's --insecure
+    assert [kw["verify"] for kw in calls] == ["/etc/ssl/internal-ca.pem", "/etc/ssl/internal-ca.pem", False]
+    reporter = progress.Reporter("https://mcp.internal/api/progress/4", "ldp_x", every=0.01)
+    reporter.offer({"phase": "measuring"}, urgent=True)
+    reporter.close()
+    assert calls[-1]["verify"] == "/etc/ssl/internal-ca.pem"
+
+
+def test_init_onprem_gitlab_asks_for_an_oidc_token(tmp_path):
+    import yaml
+    from click.testing import CliRunner
+
+    from ldbench.cli import main
+
+    res = CliRunner().invoke(main, ["init-onprem", "--provider", "gitlab", "--host", "https://trino.internal",
+                                    "--out", str(tmp_path)])
+    assert res.exit_code == 0, res.output
+    ci = yaml.safe_load((tmp_path / ".gitlab-ci.yml").read_text())
+    assert ci["issue-bot"]["id_tokens"] == {"LDBENCH_ID_TOKEN": {"aud": "lakedive-bench-progress"}}

@@ -135,7 +135,7 @@ class ProgressNote:
             self._req("PUT", f"/issues/{iid}", json=payload)
 
 
-def _progress_server(iid: int) -> tuple[str, str] | None:
+def _progress_server(iid: int, verify: bool | str = True) -> tuple[str, str] | None:
     """(progress URL, run token) when the LakeDive server takes live progress: LDBENCH_PROGRESS_SERVER is set and
     the job has an OIDC token for it (`id_tokens: LDBENCH_ID_TOKEN` in .gitlab-ci.yml). None otherwise."""
     server = os.environ.get("LDBENCH_PROGRESS_SERVER")
@@ -143,15 +143,15 @@ def _progress_server(iid: int) -> tuple[str, str] | None:
         return None
     token = progress.new_token()
     try:
-        return progress.register(server, iid, token), token
+        return progress.register(server, iid, token, verify=verify), token
     except (requests.RequestException, ValueError) as e:   # progress never stops a run
         log.warning("issue #%d: could not register progress with %s: %s", iid, server, e)
         return None
 
 
-def _end_progress(iid: int, conclusion: str) -> None:
+def _end_progress(iid: int, conclusion: str, verify: bool | str = True) -> None:
     try:
-        progress.end(os.environ["LDBENCH_PROGRESS_SERVER"], iid, conclusion)
+        progress.end(os.environ["LDBENCH_PROGRESS_SERVER"], iid, conclusion, verify=verify)
     except (requests.RequestException, ValueError, KeyError) as e:
         log.warning("issue #%d: could not end the progress record: %s", iid, e)
 
@@ -209,8 +209,8 @@ def handle_issue(gl: GitLabClient, issue: dict, output: Path, results_repo: str 
         req_file.write_text(req.to_json())
         progress_file = output / f"issue-{iid}-progress.json"
         progress_file.unlink(missing_ok=True)
-        server = _progress_server(iid)
-        reporter = progress.Reporter(server[0], server[1]) if server else None
+        server = _progress_server(iid, gl.verify)   # the same TLS settings as for GitLab (internal CA, --insecure)
+        reporter = progress.Reporter(server[0], server[1], verify=gl.verify) if server else None
         progress.reset(progress.Progress(progress_file, reporter=reporter))
         conclusion = "failure"
         try:
@@ -221,7 +221,7 @@ def handle_issue(gl: GitLabClient, issue: dict, output: Path, results_repo: str 
             progress.reset()
             if reporter:
                 reporter.close()
-                _end_progress(iid, conclusion)
+                _end_progress(iid, conclusion, gl.verify)
         link = ""
         if results_repo:   # listed when a maintainer added `benchmark: publish`, else unlisted with a share link
             token = push_results(run_dir, results_repo, unlisted=not should_publish)

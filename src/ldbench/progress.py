@@ -136,8 +136,9 @@ class Reporter:
     up a measurement: the newest snapshot waits until the next send, at most one a minute (sooner for a phase or
     configuration change). Failures are logged and dropped."""
 
-    def __init__(self, url: str, token: str, every: float = POST_EVERY):
+    def __init__(self, url: str, token: str, every: float = POST_EVERY, verify: bool | str | None = None):
         self.url, self.token, self.every = url, token, every
+        self.verify = ca_verify() if verify is None else verify
         self.pending: dict[str, Any] | None = None
         self.urgent = False
         self.sent = 0.0
@@ -183,7 +184,8 @@ class Reporter:
     def _send(self, snap: dict[str, Any]) -> None:
         self.sent = time.monotonic()
         try:
-            r = requests.post(self.url, json=snap, timeout=10, headers={"Authorization": f"Bearer {self.token}"})
+            r = requests.post(self.url, json=snap, timeout=10, verify=self.verify,
+                              headers={"Authorization": f"Bearer {self.token}"})
             if r.status_code >= 400 and r.status_code != 429:
                 raise requests.HTTPError(f"HTTP {r.status_code}")
             self.failures = 0
@@ -309,6 +311,16 @@ def read(path: Path) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------- the server's progress API (trusted side)
+def ca_verify() -> bool | str:
+    """TLS verification for the progress server: the CA bundle in LDBENCH_CA_BUNDLE, REQUESTS_CA_BUNDLE or
+    SSL_CERT_FILE (an on-prem server with an internal CA), as for Trino and GitLab; else the default CAs."""
+    for var in ("LDBENCH_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            return val
+    return True
+
+
 def new_token() -> str:
     """A random per-run token; the server keeps only its SHA-256."""
     return "ldp_" + secrets.token_urlsafe(32)
@@ -337,24 +349,27 @@ def api_url(server: str, issue: int, suffix: str = "") -> str:
     return f"{server.rstrip('/')}/api/progress/{int(issue)}{suffix}"
 
 
-def register(server: str, issue: int, token: str, oidc: str | None = None) -> str:
+def register(server: str, issue: int, token: str, oidc: str | None = None, verify: bool | str | None = None) -> str:
     """Register `token` for this CI run and `issue`; returns the URL the measurement sends its progress to."""
     r = requests.post(f"{server.rstrip('/')}/api/progress/register", timeout=30,
+                      verify=ca_verify() if verify is None else verify,
                       headers={"Authorization": f"Bearer {oidc or oidc_token()}"},
                       json={"issue": int(issue), "token_sha256": token_hash(token)})
     r.raise_for_status()
     return api_url(server, issue)
 
 
-def end(server: str, issue: int, conclusion: str, oidc: str | None = None) -> None:
+def end(server: str, issue: int, conclusion: str, oidc: str | None = None, verify: bool | str | None = None) -> None:
     """Mark this CI run's record ended (the server forgets the token and deletes the record an hour later)."""
     r = requests.post(api_url(server, issue, "/end"), timeout=30, json={"conclusion": conclusion},
+                      verify=ca_verify() if verify is None else verify,
                       headers={"Authorization": f"Bearer {oidc or oidc_token()}"})
     r.raise_for_status()
 
 
 def fetch(server: str, issue: int, token: str) -> dict[str, Any] | None:
     """The run's progress as the server has it (sanitized), None when there is none yet."""
-    r = requests.get(api_url(server, issue), timeout=30, headers={"Authorization": f"Bearer {token}"})
+    r = requests.get(api_url(server, issue), timeout=30, verify=ca_verify(),
+                     headers={"Authorization": f"Bearer {token}"})
     r.raise_for_status()
     return sanitize((r.json() or {}).get("progress"))

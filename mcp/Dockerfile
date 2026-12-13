@@ -13,7 +13,7 @@ RUN npx tsc src/index.ts --outDir dist --module esnext --target es2022 --moduleR
 FROM node:22-alpine
 WORKDIR /app
 COPY --from=build /app/dist ./dist
-COPY server.mjs ./
+COPY server.mjs progress-store.mjs ./
 ENV PORT=8787
 EXPOSE 8787
 CMD ["node", "server.mjs"]
