@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -237,10 +238,12 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
 
     try:
         if cfg_dict.get("replay"):
-            from . import replay
+            from . import progress, replay
 
+            progress.get().phase("measuring", "replay")
             path = replay.run_replay(cfg_dict, output)
             _finish(path)
+            progress.get().finish()
             return path
         cfg = runconfig.from_dict(cfg_dict)
         if cfg_dict.get("load"):   # check the load section before anything is pulled or built
@@ -255,6 +258,10 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     # image pulls overlap with the dataset build.
     import re as _re
     from concurrent.futures import ThreadPoolExecutor
+
+    from . import progress
+
+    progress.get().phase("preparing", "targets and datasets")
 
     def is_pull(t) -> bool:
         return bool(_re.fullmatch(r"(?:latest|(?:release:|trino:)?\d+|image:.+)", t.source.strip()))
@@ -278,7 +285,9 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
             raise click.ClickException(str(e)) from e
     else:
         path = runner.run_benchmark(cfg, output)
+    progress.get().phase("reporting")
     _finish(path)
+    progress.get().finish()
     return path
 
 
@@ -738,6 +747,8 @@ def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> Non
             f"variables:\n  LAKEDIVE_RUNNER_IMAGE: \"{image}\"\n  LDBENCH_PROFILES_DIR: \"$CI_PROJECT_DIR/profiles\"\n\n"
             "issue-bot:\n  image: $LAKEDIVE_RUNNER_IMAGE\n"
             "  rules:\n    - if: $CI_PIPELINE_SOURCE == \"schedule\" || $CI_PIPELINE_SOURCE == \"web\"\n"
+            "  # live progress in the MCP server: set the CI/CD variable LDBENCH_PROGRESS_SERVER to its URL\n"
+            "  id_tokens:\n    LDBENCH_ID_TOKEN:\n      aud: lakedive-bench-progress\n"
             "  script:\n    - ldbench gitlab-issue poll --gitlab-url \"$CI_SERVER_URL\" "
             "--project-id \"$CI_PROJECT_ID\" --token \"$GITLAB_TOKEN\" "
             "--results-repo \"$RESULTS_REPO_URL\" --site-url \"$BENCH_SITE_URL\" -o results\n"
@@ -1163,7 +1174,13 @@ def request_from_issue(out: Path) -> None:
 @click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
 def request_run(request_file: Path, output: Path) -> None:
     """Run a validated request (builds the dataset if needed)."""
-    run_request(request_file, output)
+    from . import progress
+
+    try:
+        run_request(request_file, output)
+    except BaseException:
+        progress.get().finish(ok=False)
+        raise
 
 
 def run_request(request_file: Path, output: Path) -> Path:
@@ -1178,8 +1195,9 @@ def run_request(request_file: Path, output: Path) -> Path:
     prof = profiles.cluster(req.profile)
     if prof.get("remote") and not os.environ.get("LDBENCH_ON_REMOTE"):
         # the profile's machine is elsewhere (a Colab runtime): run the request there and fetch the results
-        from . import colab
+        from . import colab, progress
 
+        progress.get().phase("remote", "colab")   # the measurements run on the Colab runtime
         run_dir = colab.run_request(request_file, output, prof)
         if run_dir is None:
             raise click.ClickException("the remote run produced no results")
@@ -1189,8 +1207,73 @@ def run_request(request_file: Path, output: Path) -> Path:
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
                 f.write(summary + "\n")
         _gh_output(run_dir=run_dir, run_id=run_dir.name)
+        progress.get().finish()
         return run_dir
     return _execute(rq.to_run_config(req), output, build_dataset=True).parent
+
+
+@main.group("progress")
+def progress_cmd() -> None:
+    """Progress of a running request: the issue comment, and the LakeDive server's per-run progress record."""
+
+
+@progress_cmd.command("register")
+@click.option("--server", required=True, help="LakeDive server, e.g. https://bench.lakedive.org.")
+@click.option("--issue", type=int, required=True, help="The request's issue number.")
+def progress_register(server: str, issue: int) -> None:
+    """Register a new per-run token for this CI run (CI OIDC token: `id-token: write` on GitHub, LDBENCH_ID_TOKEN
+    on GitLab) and print it. The measurement gets it as LDBENCH_PROGRESS_TOKEN; it can only write this run's
+    progress."""
+    from . import progress
+
+    token = progress.new_token()
+    progress.register(server, issue, token)
+    click.echo(token)
+
+
+@progress_cmd.command("end")
+@click.option("--server", required=True)
+@click.option("--issue", type=int, required=True)
+@click.option("--conclusion", type=click.Choice(["success", "failure", "cancelled", "skipped"]), required=True)
+def progress_end(server: str, issue: int, conclusion: str) -> None:
+    """Mark this CI run's progress record ended (the server forgets the token)."""
+    from . import progress
+
+    progress.end(server, issue, conclusion)
+
+
+@progress_cmd.command("fetch")
+@click.option("--server", required=True)
+@click.option("--issue", type=int, required=True)
+@click.option("--out", type=click.Path(path_type=Path), required=True, help="Where to write the progress JSON.")
+def progress_fetch(server: str, issue: int, out: Path) -> None:
+    """Write the run's progress as the server has it (sanitized) to --out; the run token is LDBENCH_PROGRESS_TOKEN.
+    Leaves --out as it is when the server has none yet."""
+    from . import progress
+
+    token = os.environ.get("LDBENCH_PROGRESS_TOKEN")
+    if not token:
+        raise click.ClickException("LDBENCH_PROGRESS_TOKEN is not set")
+    data = progress.fetch(server, issue, token)
+    if data:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(data) + "\n")
+
+
+@progress_cmd.command("comment")
+@click.option("--file", "path", type=click.Path(path_type=Path), default=None,
+              help="Progress JSON (untrusted: only checked fields are shown). Missing or unreadable: no progress.")
+@click.option("--workflow-url", default=None, help="Link to the workflow run or pipeline job.")
+@click.option("--finished", type=click.Choice(["success", "failure", "cancelled", "skipped"]), default=None,
+              help="Conclusion of the measurement job once it ended.")
+def progress_comment(path: Path | None, workflow_url: str | None, finished: str | None) -> None:
+    """Print the issue comment of a started request (workflow link, progress, marker for the MCP server)."""
+    from . import progress
+
+    if workflow_url and not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::\d+)?/[A-Za-z0-9._~/%-]+", workflow_url):
+        raise click.BadParameter("not a plain https link", param_hint="--workflow-url")
+    data = progress.read(path) if path else None
+    click.echo(progress.comment(data, workflow_url, finished), nl=False)
 
 
 @main.group("colab")

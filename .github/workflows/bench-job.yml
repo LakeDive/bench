@@ -9,7 +9,9 @@
 #     reach a later run.
 #
 # Never add a step that writes to the repository, issues or the site here: results leave this job only as
-# the artifact, which the publish and report jobs of benchmark.yml treat as untrusted data.
+# the artifact, which the publish and report jobs of benchmark.yml treat as untrusted data. While it runs, the
+# harness sends its progress to the LakeDive server with LDBENCH_PROGRESS_TOKEN, a random token that the plan job
+# registered for this run alone: it can write this run's progress and nothing else (no GitHub token is involved).
 name: bench-job
 
 on:
@@ -24,6 +26,8 @@ on:
       untrusted: {type: boolean, default: true}
       # external: an existing cluster (on-prem): its tables live there, no dataset cache here
       cluster_type: {type: string, default: docker}
+      # where the harness sends its progress (LakeDive server /api/progress/<issue>); empty: nowhere
+      progress_url: {type: string, default: ""}
     outputs:
       run_id:
         value: ${{ jobs.bench.outputs.run_id }}
@@ -31,6 +35,9 @@ on:
       COLAB_ADC_JSON:
         required: false
       TRINO_PASSWORD:
+        required: false
+      # per-run token for progress_url only (see the header); not a GitHub or cloud credential
+      LDBENCH_PROGRESS_TOKEN:
         required: false
 
 jobs:
@@ -101,6 +108,9 @@ jobs:
           LDBENCH_COLAB_RESOLVED: ${{ inputs.remote == 'colab' && 'request/resolved.json' || '' }}
           # existing clusters only, and never to untrusted runs (profiles name it in cluster.password_env)
           TRINO_PASSWORD: ${{ !inputs.untrusted && inputs.cluster_type == 'external' && secrets.TRINO_PASSWORD || '' }}
+          # live progress to the LakeDive server (the token can only write this run's progress)
+          LDBENCH_PROGRESS_URL: ${{ inputs.progress_url }}
+          LDBENCH_PROGRESS_TOKEN: ${{ secrets.LDBENCH_PROGRESS_TOKEN }}
         run: uv run ldbench request run request/request.json -o results
       # The driver releases the Colab runtime itself; this covers a cancelled or timed-out job, where the
       # driver is killed before it can (a runtime that was already released makes this a no-op).

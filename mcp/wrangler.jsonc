@@ -32,6 +32,10 @@
     { "pattern": "bench.lakedive.org/callback*", "zone_name": "lakedive.org" },
     { "pattern": "bench.lakedive.org/token*", "zone_name": "lakedive.org" }
   ],
+  // Live progress of running benchmarks (/api/progress): one small table, created by the Worker on first use.
+  "d1_databases": [
+    { "binding": "PROGRESS_DB", "database_name": "lakedive-mcp-progress", "database_id": "66a94c2a-84b8-4d96-acb0-120ea8f810e6" }
+  ],
   "vars": {
     "GITHUB_REPO": "LakeDive/bench",
     "BENCH_SITE_URL": "https://bench.lakedive.org"

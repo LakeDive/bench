@@ -22,6 +22,10 @@ export interface Env {
   GITHUB_CLIENT_SECRET?: string;
   /** 32+ char random secret used to encrypt/sign stateless OAuth codes and bearer tokens. */
   TOKEN_SECRET: string;
+  /** Live progress of running benchmarks: the D1 database on Cloudflare, a SQLite file that server.mjs opens on-prem. */
+  PROGRESS_DB?: unknown;
+  /** On-prem GitLab: the `iss` of its CI OIDC tokens when GitLab's external URL differs from GITLAB_URL. */
+  GITLAB_OIDC_ISSUER?: string;
 }
 
 function providerConfig(env: Env) {
@@ -508,6 +512,164 @@ function deriveIssueStatus(labels: string[], state: string): string {
   return state === "closed" ? "closed" : "pending_approval";
 }
 
+type IssueComment = {
+  body?: string;
+  created_at?: string;
+  user?: { login?: string; type?: string };
+  author_association?: string;
+};
+
+const PROGRESS_PHASES = ["preparing", "measuring", "profiling", "reporting", "remote", "done", "failed"];
+const PROGRESS_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._/:+@-]{0,79}$/;
+const PROGRESS_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const RUNNING_FOR_AT_MOST_MS = 8 * 3600 * 1000; // longer than a measurement job (350 min) plus preparation
+
+/** The progress record of a "Benchmark started" comment (ldbench progress), only known fields with checked values. */
+function sanitizeProgress(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (!PROGRESS_PHASES.includes(String(r.phase))) return null;
+  const int = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e9 ? Math.floor(v) : null);
+  const name = (v: unknown) => (typeof v === "string" && PROGRESS_NAME.test(v) ? v : null);
+  const out: Record<string, unknown> = { phase: r.phase };
+  for (const k of ["done", "total", "round", "rounds", "configuration_index", "configurations", "elapsed_seconds", "eta_seconds"]) {
+    out[k] = int(r[k]);
+  }
+  if (typeof out.done === "number" && typeof out.total === "number" && out.done > out.total) out.done = out.total;
+  out.percent =
+    typeof out.total === "number" && out.total > 0 && typeof out.done === "number"
+      ? Math.round((1000 * out.done) / out.total) / 10
+      : null;
+  for (const k of ["configuration", "query", "detail"]) out[k] = name(r[k]);
+  out.updated_at = typeof r.updated_at === "string" && PROGRESS_TIME.test(r.updated_at) ? r.updated_at : null;
+  return out;
+}
+
+/**
+ * Whether the request's newest run is going on, from the bot's comments: the "Benchmark started" comment (link to
+ * the workflow run or pipeline job, progress kept current while the run goes on) newer than the newest result.
+ * Labels can lag or be missing; the comments are what the workflow always writes.
+ */
+function extractRunState(comments: IssueComment[], cfg: ReturnType<typeof providerConfig>) {
+  const trusted = comments.filter((c) => isTrustedResultComment(c, cfg.isGitLab));
+  const isStarted = (b: string) => b.includes("<!-- ldbench-started -->") || /^Benchmark started: /m.test(b);
+  const started = trusted.filter((c) => isStarted(c.body || ""));
+  const results = trusted.filter((c) => (c.body || "").includes("<!-- ldbench-result -->"));
+  const latestStarted = started[started.length - 1];
+  const latestResult = results[results.length - 1];
+  if (!latestStarted) return { running: false, workflow_url: null as string | null, progress: null as Record<string, unknown> | null };
+  const body = latestStarted.body || "";
+  const startedAt = latestStarted.created_at || "";
+  const newerThanResult = !latestResult || startedAt > (latestResult.created_at || "");
+  const recent = !startedAt || Date.now() - Date.parse(startedAt) < RUNNING_FOR_AT_MOST_MS;
+  const workflowRe = cfg.isGitLab
+    ? new RegExp(`${escapeRegExp(cfg.gitlabBase)}/[^\\s)]+/(?:pipelines|jobs)/\\d+`)
+    : new RegExp(`https://github\\.com/${escapeRegExp(cfg.githubRepo)}/actions/runs/\\d+`);
+  let progress: Record<string, unknown> | null = null;
+  const marker = body.match(/<!-- ldbench-progress (\{[^\n]{0,4000}?\}) -->/);
+  if (marker) {
+    try {
+      progress = sanitizeProgress(JSON.parse(marker[1]));
+    } catch {
+      progress = null;
+    }
+  }
+  return {
+    running: newerThanResult && recent,
+    workflow_url: body.match(workflowRe)?.[0] ?? null,
+    progress,
+  };
+}
+
+/** A run's live record on this server (/api/progress), as the MCP tools show it. */
+type ServerRun = {
+  registered_at: string;
+  workflow_url: string;
+  progress: Record<string, unknown> | null;
+  ended: string | null;
+};
+
+/**
+ * Status, links and progress of a request from its labels, the bot's comments and, when the run reported to this
+ * server, its live record. The live record wins when it is newer than the newest result: it is written by the run
+ * itself and its link comes from the CI's own token. Without one, the "Benchmark started" comment tells.
+ */
+function requestState(
+  labels: string[],
+  state: string,
+  comments: IssueComment[],
+  cfg: ReturnType<typeof providerConfig>,
+  server: ServerRun | null = null,
+) {
+  const links = extractReportLinks(comments, cfg);
+  let status = deriveIssueStatus(labels, state);
+  const results = comments.filter(
+    (c) => (c.body || "").includes("<!-- ldbench-result -->") && isTrustedResultComment(c, cfg.isGitLab),
+  );
+  const latestResultAt = results[results.length - 1]?.created_at || "";
+  if (server && server.registered_at > latestResultAt) {
+    if (!server.ended && status !== "invalid") status = "running";
+    return {
+      status,
+      ...links,
+      workflow_url: server.workflow_url,
+      progress: server.progress ?? (server.ended ? null : { phase: "preparing" }),
+    };
+  }
+  const run = extractRunState(comments, cfg);
+  if (run.running && status !== "invalid") status = "running";
+  return {
+    status,
+    ...links,
+    workflow_url: run.running ? run.workflow_url || links.workflow_url : links.workflow_url || run.workflow_url,
+    progress: run.progress,
+  };
+}
+
+async function fetchIssueComments(
+  cfg: ReturnType<typeof providerConfig>,
+  token: string,
+  issueNum: number,
+): Promise<IssueComment[]> {
+  const res = cfg.isGitLab
+    ? await fetch(
+        `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues/${issueNum}/notes?per_page=100&sort=asc`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      )
+    : await fetch(`https://api.github.com/repos/${cfg.githubRepo}/issues/${issueNum}/comments?per_page=100`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "lakedive-mcp/0.2" },
+      });
+  return res.ok ? ((await res.json()) as IssueComment[]) : [];
+}
+
+/** Statuses whose real state may be "running" while the labels lag (the comments tell). */
+const MAYBE_RUNNING = new Set(["approved_queued", "pending_approval", "running", "failed"]);
+
+/** Open requests per list call whose comments are read to find runs in progress (each read is one subrequest). */
+const LIST_RUN_STATE_CHECKS = 10;
+
+/**
+ * Status (and, for requests that may be running, the workflow link and progress) of a listed request. `budget`
+ * counts the comment reads left for this list call; past it the status comes from the labels alone.
+ */
+async function listedState(
+  env: Env,
+  cfg: ReturnType<typeof providerConfig>,
+  token: string,
+  issueNum: number,
+  labels: string[],
+  state: string,
+  budget: { left: number },
+): Promise<{ status: string; workflow_url?: string | null; progress?: Record<string, unknown> | null }> {
+  const status = deriveIssueStatus(labels, state);
+  const open = state === "open" || state === "opened";
+  if (!open || !MAYBE_RUNNING.has(status) || budget.left <= 0) return { status };
+  budget.left -= 1;
+  const [comments, server] = await Promise.all([fetchIssueComments(cfg, token, issueNum), serverProgress(env, issueNum)]);
+  const st = requestState(labels, state, comments, cfg, server);
+  return { status: st.status, workflow_url: st.workflow_url, progress: st.progress };
+}
+
 /** "jmh" for JMH micro-benchmark requests, "benchmark" for query benchmark requests, null for other issues. */
 function issueKind(labels: string[], body = ""): "benchmark" | "jmh" | null {
   const set = new Set(labels.map((l) => l.toLowerCase()));
@@ -518,7 +680,8 @@ function issueKind(labels: string[], body = ""): "benchmark" | "jmh" | null {
 
 const STATUS_HINT =
   "Requests on gh-standard / gh-distributed and all JMH requests start automatically (a few per person at a time); " +
-  "poll with get_my_benchmark_request until status is done_* or failed, and keep working meanwhile.";
+  "poll with get_my_benchmark_request until status is done_* or failed (while running it reports progress: percent " +
+  "measured and a rough time left; polling every few minutes is enough), and keep working meanwhile.";
 
 // --- MCP Tools (16 tools) ---
 
@@ -714,7 +877,7 @@ const TOOLS = [
   {
     name: "list_my_benchmark_requests",
     description:
-      "List benchmark and JMH requests and UNPUBLISHED runs submitted by the authenticated user (GitHub/GitLab SSO), each with kind and status (pending_approval, approved_queued, running, done_*, failed, invalid). Strictly scoped to the signed-in user's own issues — never exposes other users' unpublished runs.",
+      "List benchmark and JMH requests and UNPUBLISHED runs submitted by the authenticated user (GitHub/GitLab SSO), each with kind and status (pending_approval, approved_queued, running, done_*, failed, invalid); requests that may be running also carry workflow_url and progress (phase, percent, done/total query runs, round, configuration, query, elapsed_seconds, eta_seconds). Strictly scoped to the signed-in user's own issues — never exposes other users' unpublished runs.",
     inputSchema: {
       type: "object",
       properties: {
@@ -726,7 +889,7 @@ const TOOLS = [
   {
     name: "get_my_benchmark_request",
     description:
-      "Fetch full details, bot validation feedback, and UNPUBLISHED benchmark result summaries (summary.md + workflow run URL) for a benchmark request issue created by the authenticated user. Rejects issues created by other users.",
+      "Fetch full details, bot validation feedback, and UNPUBLISHED benchmark result summaries (summary.md + workflow run URL) for a benchmark request issue created by the authenticated user. While it runs: status running, workflow_url (as soon as the run starts) and progress {phase: preparing|measuring|profiling|reporting|remote|done|failed, percent of the query runs measured, done, total, round/rounds, configuration (configuration_index of configurations), query, elapsed_seconds, eta_seconds (rough estimate), updated_at} (null until the first update, a couple of minutes after the start; the percentage covers the measurements, not the builds before them). Rejects issues created by other users.",
     inputSchema: {
       type: "object",
       required: ["issue_number"],
@@ -1752,20 +1915,20 @@ async function handleToolCall(
         author?: { username?: string };
       }>;
       const mine = issues.filter((i) => (i.author?.username || "").toLowerCase() === user.login.toLowerCase());
-      return ok({
-        authenticated_as: user.login,
-        count: mine.length,
-        requests: mine.map((i) => ({
+      const budget = { left: LIST_RUN_STATE_CHECKS };
+      const requests = await Promise.all(
+        mine.map(async (i) => ({
           issue_number: i.iid,
           title: i.title,
           state: i.state,
-          status: deriveIssueStatus(i.labels || [], i.state),
+          ...(await listedState(env, cfg, githubToken, i.iid, i.labels || [], i.state, budget)),
           labels: i.labels || [],
           created_at: i.created_at,
           updated_at: i.updated_at,
           url: i.web_url,
         })),
-      });
+      );
+      return ok({ authenticated_as: user.login, count: mine.length, requests });
     }
 
     // no label filter: benchmark and JMH requests have different labels (GitHub ANDs label filters)
@@ -1798,25 +1961,24 @@ async function handleToolCall(
           issueKind((i.labels || []).map((l) => l.name), i.body || "") !== null,
       )
       .slice(0, limit);
-    return ok({
-      authenticated_as: user.login,
-      count: mine.length,
-      hint: STATUS_HINT,
-      requests: mine.map((i) => {
+    const budget = { left: LIST_RUN_STATE_CHECKS };
+    const requests = await Promise.all(
+      mine.map(async (i) => {
         const lbls = (i.labels || []).map((l) => l.name);
         return {
           issue_number: i.number,
           kind: issueKind(lbls, i.body || ""),
           title: i.title,
           state: i.state,
-          status: deriveIssueStatus(lbls, i.state),
+          ...(await listedState(env, cfg, githubToken, i.number, lbls, i.state, budget)),
           labels: lbls,
           created_at: i.created_at,
           updated_at: i.updated_at,
           url: i.html_url,
         };
       }),
-    });
+    );
+    return ok({ authenticated_as: user.login, count: mine.length, hint: STATUS_HINT, requests });
   }
 
   // --- 13. get_my_benchmark_request (SSO required, strictly own issue + unpublished results) ---
@@ -1847,21 +2009,19 @@ async function handleToolCall(
       if ((issue.author?.username || "").toLowerCase() !== user.login.toLowerCase()) {
         return err(`Access denied: issue #${issueNum} was not created by @${user.login}. Only your own unpublished runs are accessible.`);
       }
-      const notes = notesRes.ok ? ((await notesRes.json()) as Array<{ body?: string; created_at?: string }>) : [];
+      const notes = notesRes.ok ? ((await notesRes.json()) as IssueComment[]) : [];
       const validationComment = [...notes].reverse().find((n) => (n.body || "").includes("<!-- ldbench-request -->"))?.body || null;
       const resultComments = notes
         .filter((n) => (n.body || "").includes("<!-- ldbench-result -->"))
         .map((n) => ({ created_at: n.created_at, markdown: n.body }));
-      const links = extractReportLinks(notes, cfg);
       return ok({
         authenticated_as: user.login,
         issue_number: issue.iid,
         title: issue.title,
         state: issue.state,
-        status: deriveIssueStatus(issue.labels || [], issue.state),
         labels: issue.labels || [],
         url: issue.web_url,
-        ...links,
+        ...requestState(issue.labels || [], issue.state, notes, cfg, await serverProgress(env, issue.iid)),
         request_body: issue.description || "",
         validation_summary: validationComment,
         results: resultComments,
@@ -1890,20 +2050,12 @@ async function handleToolCall(
     if ((issue.user?.login || "").toLowerCase() !== user.login.toLowerCase()) {
       return err(`Access denied: issue #${issueNum} was not created by @${user.login}. Only your own unpublished runs are accessible.`);
     }
-    const comments = commentsRes.ok
-      ? ((await commentsRes.json()) as Array<{
-          body?: string;
-          created_at?: string;
-          user?: { login?: string; type?: string };
-          author_association?: string;
-        }>)
-      : [];
+    const comments = commentsRes.ok ? ((await commentsRes.json()) as IssueComment[]) : [];
     const lbls = (issue.labels || []).map((l) => l.name);
     const validationComment = [...comments].reverse().find((c) => (c.body || "").includes("<!-- ldbench-request -->"))?.body || null;
     const resultComments = comments
       .filter((c) => (c.body || "").includes("<!-- ldbench-result -->") && isTrustedResultComment(c, false))
       .map((c) => ({ created_at: c.created_at, markdown: c.body }));
-    const links = extractReportLinks(comments, cfg);
 
     return ok({
       authenticated_as: user.login,
@@ -1911,11 +2063,10 @@ async function handleToolCall(
       kind: issueKind(lbls, issue.body || ""),
       title: issue.title,
       state: issue.state,
-      status: deriveIssueStatus(lbls, issue.state),
       hint: STATUS_HINT,
       labels: lbls,
       url: issue.html_url,
-      ...links,
+      ...requestState(lbls, issue.state, comments, cfg, await serverProgress(env, issue.number)),
       request_body: issue.body || "",
       validation_summary: validationComment,
       results: resultComments,
@@ -2003,6 +2154,301 @@ async function handleToolCall(
   }
 
   return err(`Unknown tool: ${name}`);
+}
+
+// --- Live progress of running benchmarks (/api/progress) ---
+//
+// The measurement job builds and runs code nobody reviewed, so it gets no GitHub token that could write anything.
+// Instead a trusted job of the same run proves who it is with the CI's OIDC token (GitHub Actions or GitLab CI,
+// audience PROGRESS_AUDIENCE), and registers the SHA-256 of a random per-run token for the request's issue. The
+// measurement job sends its progress with that token. The worst it can do is report wrong progress for its own
+// run. Records are kept per issue (the newest run replaces the one before) and deleted 8 hours after
+// registration, or 1 hour after the run ended.
+
+const PROGRESS_AUDIENCE = "lakedive-bench-progress";
+const PROGRESS_TTL_MS = 8 * 3600 * 1000;
+const PROGRESS_KEEP_AFTER_END_MS = 3600 * 1000;
+const PROGRESS_MIN_INTERVAL_MS = 15 * 1000;
+const PROGRESS_MAX_BODY = 4096;
+const PROGRESS_CONCLUSIONS = ["success", "failure", "cancelled", "skipped"];
+
+type ProgressRecord = {
+  run_id: string;
+  workflow_url: string;
+  token_sha256: string | null;
+  registered_at: number;
+  expires_at: number;
+  updated_at: number | null;
+  progress: Record<string, unknown> | null;
+  ended: string | null;
+};
+
+// The records live in one SQL table: D1 on Cloudflare (the PROGRESS_DB binding in wrangler.jsonc), and on-prem a
+// SQLite file that server.mjs opens (mcp/progress-db.mjs, PROGRESS_DIR) and passes in with the same small API.
+// The same statements run in both. Minimal D1 types: the Worker is type-checked without @cloudflare/workers-types.
+interface ProgressStatement {
+  bind(...values: unknown[]): ProgressStatement;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  run(): Promise<unknown>;
+}
+interface ProgressDb {
+  prepare(sql: string): ProgressStatement;
+}
+
+export const PROGRESS_SCHEMA =
+  "CREATE TABLE IF NOT EXISTS progress (issue INTEGER PRIMARY KEY, rec TEXT NOT NULL, expires_at INTEGER NOT NULL)";
+// One schema check per database object (per isolate on Cloudflare, once on-prem).
+const progressReady = new WeakMap<object, Promise<unknown>>();
+
+async function progressDb(env: Env): Promise<ProgressDb | null> {
+  const db = env.PROGRESS_DB as ProgressDb | undefined;
+  if (!db) return null;
+  let ready = progressReady.get(db);
+  if (!ready) {
+    ready = db.prepare(PROGRESS_SCHEMA).run();
+    progressReady.set(db, ready);
+    ready.catch(() => progressReady.delete(db));
+  }
+  await ready;
+  return db;
+}
+
+// A host with no database (none of the deployments here) keeps the records in this process.
+const memoryProgress = new Map<number, ProgressRecord>();
+
+async function loadProgress(env: Env, issue: number): Promise<ProgressRecord | null> {
+  const db = await progressDb(env);
+  if (db) {
+    const row = await db
+      .prepare("SELECT rec FROM progress WHERE issue = ? AND expires_at > ?")
+      .bind(issue, Date.now())
+      .first<{ rec: string }>();
+    return row ? (JSON.parse(row.rec) as ProgressRecord) : null;
+  }
+  const rec = memoryProgress.get(issue);
+  if (rec && rec.expires_at <= Date.now()) memoryProgress.delete(issue);
+  return rec && rec.expires_at > Date.now() ? rec : null;
+}
+
+async function saveProgress(env: Env, issue: number, rec: ProgressRecord): Promise<void> {
+  const db = await progressDb(env);
+  if (db) {
+    await db
+      .prepare(
+        "INSERT INTO progress (issue, rec, expires_at) VALUES (?, ?, ?) " +
+          "ON CONFLICT(issue) DO UPDATE SET rec = excluded.rec, expires_at = excluded.expires_at",
+      )
+      .bind(issue, JSON.stringify(rec), rec.expires_at)
+      .run();
+    // Expired records go as new ones are written (a few rows at most: one per issue with a run in the last 8 h).
+    await db.prepare("DELETE FROM progress WHERE expires_at <= ?").bind(Date.now()).run();
+    return;
+  }
+  for (const [k, v] of memoryProgress) if (v.expires_at <= Date.now()) memoryProgress.delete(k);
+  memoryProgress.set(issue, rec);
+}
+
+async function sha256Hex(s: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function sameString(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function b64urlBytes(s: string): Uint8Array<ArrayBuffer> {
+  const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4);
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+}
+
+const jwksCache = new Map<string, { at: number; keys: Array<Record<string, unknown>> }>();
+
+async function oidcKeys(jwksUrl: string, refresh: boolean): Promise<Array<Record<string, unknown>>> {
+  const cached = jwksCache.get(jwksUrl);
+  if (cached && !refresh && Date.now() - cached.at < 3600 * 1000) return cached.keys;
+  const res = await fetch(jwksUrl, { headers: { Accept: "application/json", "User-Agent": "lakedive-mcp/0.2" } });
+  if (!res.ok) throw new Error(`JWKS ${res.status}`);
+  const keys = ((await res.json()) as { keys?: Array<Record<string, unknown>> }).keys || [];
+  jwksCache.set(jwksUrl, { at: Date.now(), keys });
+  return keys;
+}
+
+/** The claims of an RS256 CI OIDC token from `issuer` for PROGRESS_AUDIENCE, or null when it doesn't verify. */
+async function verifyOidc(token: string, issuer: string, jwksUrl: string): Promise<Record<string, unknown> | null> {
+  const parts = token.split(".");
+  if (parts.length !== 3 || token.length > 8192) return null;
+  let header: { alg?: string; kid?: string };
+  let claims: Record<string, unknown>;
+  try {
+    header = JSON.parse(new TextDecoder().decode(b64urlBytes(parts[0])));
+    claims = JSON.parse(new TextDecoder().decode(b64urlBytes(parts[1])));
+  } catch {
+    return null;
+  }
+  if (header.alg !== "RS256" || !header.kid) return null;
+  let keys = await oidcKeys(jwksUrl, false);
+  if (!keys.some((k) => k.kid === header.kid)) keys = await oidcKeys(jwksUrl, true);
+  const jwk = keys.find((k) => k.kid === header.kid && k.kty === "RSA");
+  if (!jwk) return null;
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    { kty: "RSA", n: jwk.n as string, e: jwk.e as string, alg: "RS256", ext: true },
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
+  const valid = await crypto.subtle.verify(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    b64urlBytes(parts[2]),
+    new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+  );
+  if (!valid) return null;
+  const now = Date.now() / 1000;
+  const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (claims.iss !== issuer || !aud.includes(PROGRESS_AUDIENCE)) return null;
+  if (typeof claims.exp !== "number" || claims.exp < now - 60) return null;
+  if (typeof claims.nbf === "number" && claims.nbf > now + 60) return null;
+  return claims;
+}
+
+/**
+ * The run that a trusted CI job's OIDC token speaks for: on GitHub a job of benchmark.yml on main of this
+ * repository, on GitLab a job of this project on a protected ref. The run id and the link come from the token.
+ */
+async function trustedRun(
+  env: Env,
+  cfg: ReturnType<typeof providerConfig>,
+  request: Request,
+): Promise<{ run_id: string; workflow_url: string } | null> {
+  const auth = request.headers.get("Authorization") || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  const token = auth.slice(7).trim();
+  try {
+    if (cfg.isGitLab) {
+      const issuer = (env.GITLAB_OIDC_ISSUER || cfg.gitlabBase).replace(/\/+$/, "");
+      const c = await verifyOidc(token, issuer, `${cfg.gitlabBase}/oauth/discovery/keys`);
+      if (!c || c.ref_protected !== "true") return null;
+      if (c.project_path !== cfg.gitlabProject && String(c.project_id) !== cfg.gitlabProject) return null;
+      if (!/^\d+$/.test(String(c.job_id)) || !PROGRESS_NAME.test(String(c.project_path))) return null;
+      return { run_id: String(c.job_id), workflow_url: `${cfg.gitlabBase}/${c.project_path}/-/jobs/${c.job_id}` };
+    }
+    const c = await verifyOidc(
+      token,
+      "https://token.actions.githubusercontent.com",
+      "https://token.actions.githubusercontent.com/.well-known/jwks",
+    );
+    if (!c || c.repository !== cfg.githubRepo) return null;
+    if (c.job_workflow_ref !== `${cfg.githubRepo}/.github/workflows/benchmark.yml@refs/heads/main`) return null;
+    if (!/^\d+$/.test(String(c.run_id))) return null;
+    return { run_id: String(c.run_id), workflow_url: `https://github.com/${cfg.githubRepo}/actions/runs/${c.run_id}` };
+  } catch {
+    return null;
+  }
+}
+
+/** The request's body as JSON, at most PROGRESS_MAX_BODY bytes. */
+async function smallJson(request: Request): Promise<Record<string, unknown> | null> {
+  const text = await request.text();
+  if (text.length > PROGRESS_MAX_BODY) return null;
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * POST /api/progress/register        (CI OIDC token)  {issue, token_sha256}
+ * POST /api/progress/<issue>/end     (CI OIDC token)  {conclusion}
+ * POST /api/progress/<issue>         (run token)      progress (ldbench progress)
+ * GET  /api/progress/<issue>         (run token)      the record without the token hash
+ */
+async function handleProgressApi(request: Request, env: Env, path: string): Promise<Response> {
+  const cfg = providerConfig(env);
+  const noStore = { "Cache-Control": "no-store" };
+  if (path === "/api/progress/register" && request.method === "POST") {
+    const run = await trustedRun(env, cfg, request);
+    if (!run) return apiJson({ error: "a CI OIDC token of the benchmark workflow is required" }, 401);
+    const body = await smallJson(request);
+    const issue = Number(body?.issue);
+    const hash = String(body?.token_sha256 || "");
+    if (!Number.isInteger(issue) || issue <= 0 || issue > 1e9 || !/^[0-9a-f]{64}$/.test(hash)) {
+      return apiJson({ error: "issue and token_sha256 are required" }, 400);
+    }
+    const now = Date.now();
+    await saveProgress(env, issue, {
+      run_id: run.run_id,
+      workflow_url: run.workflow_url,
+      token_sha256: hash,
+      registered_at: now,
+      expires_at: now + PROGRESS_TTL_MS,
+      updated_at: null,
+      progress: null,
+      ended: null,
+    });
+    return apiJson({ issue, run_id: run.run_id, expires_at: new Date(now + PROGRESS_TTL_MS).toISOString() }, 201);
+  }
+  const m = path.match(/^\/api\/progress\/(\d{1,9})(\/end)?$/);
+  if (!m) return apiJson({ error: "not found" }, 404);
+  const issue = Number(m[1]);
+  const rec = await loadProgress(env, issue);
+
+  if (m[2]) {
+    if (request.method !== "POST") return apiJson({ error: "method not allowed" }, 405);
+    const run = await trustedRun(env, cfg, request);
+    if (!run) return apiJson({ error: "a CI OIDC token of the benchmark workflow is required" }, 401);
+    if (!rec || rec.run_id !== run.run_id) return apiJson({ error: "no progress registered for this run" }, 404);
+    const body = await smallJson(request);
+    const conclusion = PROGRESS_CONCLUSIONS.includes(String(body?.conclusion)) ? String(body?.conclusion) : "skipped";
+    const now = Date.now();
+    await saveProgress(env, issue, {
+      ...rec,
+      token_sha256: null,
+      ended: conclusion,
+      expires_at: Math.min(rec.expires_at, now + PROGRESS_KEEP_AFTER_END_MS),
+    });
+    return new Response(null, { status: 204, headers: noStore });
+  }
+
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!rec || !rec.token_sha256 || !token || token.length > 200 || !sameString(await sha256Hex(token), rec.token_sha256)) {
+    return apiJson({ error: "invalid or expired run token" }, 401);
+  }
+  const { token_sha256: _hash, ...visible } = rec;
+  if (request.method === "GET") return apiJson(visible);
+  if (request.method !== "POST") return apiJson({ error: "method not allowed" }, 405);
+  const now = Date.now();
+  if (rec.updated_at && now - rec.updated_at < PROGRESS_MIN_INTERVAL_MS) {
+    return apiJson({ error: "too many updates" }, 429, { "Retry-After": "15" });
+  }
+  const body = await smallJson(request);
+  const progress = sanitizeProgress(body);
+  if (!progress) return apiJson({ error: "progress must be an ldbench progress record of at most 4 KB" }, 400);
+  await saveProgress(env, issue, { ...rec, progress, updated_at: now });
+  return new Response(null, { status: 204, headers: noStore });
+}
+
+/** The live record of the issue's newest run for the MCP tools (never the token hash), null when there is none. */
+async function serverProgress(env: Env, issue: number): Promise<ServerRun | null> {
+  try {
+    const rec = await loadProgress(env, issue);
+    if (!rec) return null;
+    return {
+      registered_at: new Date(rec.registered_at).toISOString(),
+      workflow_url: rec.workflow_url,
+      progress: rec.progress,
+      ended: rec.ended,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export default {
@@ -2125,6 +2571,10 @@ export default {
       });
     }
 
+    if (url.pathname.startsWith("/api/progress/")) {
+      return handleProgressApi(request, env, url.pathname);
+    }
+
     if (url.pathname === "/api/my-runs" && request.method === "GET") {
       const rawCookie = parseCookie(request.headers.get("Cookie"), "ld_session");
       if (!rawCookie) return apiJson({ error: "Not authenticated" }, 401);
@@ -2156,18 +2606,16 @@ export default {
               `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues/${i.iid}/notes?per_page=100&sort=asc`,
               { headers: { Authorization: `Bearer ${sess.gh_token}` } },
             );
-            const notes = notesRes.ok ? ((await notesRes.json()) as Array<{ body?: string }>) : [];
-            const links = extractReportLinks(notes, cfg);
+            const notes = notesRes.ok ? ((await notesRes.json()) as IssueComment[]) : [];
             return {
               issue_number: i.iid,
               title: i.title,
               state: i.state,
-              status: deriveIssueStatus(i.labels || [], i.state),
               labels: i.labels || [],
               created_at: i.created_at,
               updated_at: i.updated_at,
               issue_url: i.web_url,
-              ...links,
+              ...requestState(i.labels || [], i.state, notes, cfg, await serverProgress(env, i.iid)),
             };
           }),
         );
@@ -2205,24 +2653,16 @@ export default {
             `https://api.github.com/repos/${cfg.githubRepo}/issues/${i.number}/comments?per_page=100`,
             { headers: ghHeaders },
           );
-          const comments = commentsRes.ok
-            ? ((await commentsRes.json()) as Array<{
-                body?: string;
-                user?: { login?: string; type?: string };
-                author_association?: string;
-              }>)
-            : [];
-          const links = extractReportLinks(comments, cfg);
+          const comments = commentsRes.ok ? ((await commentsRes.json()) as IssueComment[]) : [];
           return {
             issue_number: i.number,
             title: i.title,
             state: i.state,
-            status: deriveIssueStatus(lbls, i.state),
             labels: lbls,
             created_at: i.created_at,
             updated_at: i.updated_at,
             issue_url: i.html_url,
-            ...links,
+            ...requestState(lbls, i.state, comments, cfg, await serverProgress(env, i.number)),
           };
         }),
       );

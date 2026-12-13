@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import benchmarks, runconfig, sqlgroups, stats, tags, telemetry
+from . import benchmarks, progress, runconfig, sqlgroups, stats, tags, telemetry
 from .util import log, sha256_text, stable_hash
 
 READ_ONLY_STATEMENT = re.compile(r"^\s*(with|select|\(|values|table|show|describe|explain)\b", re.IGNORECASE)
@@ -383,13 +383,20 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
     configurations: dict[str, dict] = {}
     per_config: dict[str, dict] = {}
     multi_layout = len(cfg.layouts) > 1
+    plan = [(tv, lay) for tv in cfg.configurations() for lay in cfg.layouts]
+    prog = progress.get()   # a load test counts levels (user counts) per configuration and round
+    prog.plan(len(plan) * cfg.rounds * len(spec.users), cfg.rounds, len(plan))
+    prog.phase("measuring", "load test")
     for rnd in range(cfg.rounds):
-        for (t, v), lay in ((tv, lay) for tv in cfg.configurations() for lay in cfg.layouts):
+        for i, ((t, v), lay) in enumerate(plan):
             config_id = f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "")
             mode = cfg.access_of(v)
+            prog.at(round=rnd + 1, configuration=config_id, index=i + 1)
+            levels_left = len(spec.users)
             jobs = _load_jobs(bench, cfg.scale_factor, cfg.queries, t.engine, mode)
             if not jobs:
                 log.error("%s: no query can run under load (multi-statement DDL queries are left out)", config_id)
+                prog.advance(levels_left)
                 continue
             log.info("load round %d/%d: %s, users %s, %s per level", rnd + 1, cfg.rounds, config_id, spec.users,
                      f"{spec.duration:.0f}s")
@@ -417,12 +424,15 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                                       spec.drain_timeout)
                             level["round"] = rnd
                             out["levels"].append(level)
+                            levels_left -= 1
+                            prog.advance(1)
                     finally:   # finished levels keep their events when a later one fails
                         out["events"] += driver.events
             except Exception:  # noqa: BLE001
                 log.error("load of %s failed:\n%s", config_id, traceback.format_exc())
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
                                                       "layout": lay, "start_error": traceback.format_exc()[-2000:]})
+                prog.advance(levels_left)
                 continue
             out["telemetry"] = out.get("telemetry", []) + conf.telemetry
             out["telemetry_info"] = conf.telemetry_info

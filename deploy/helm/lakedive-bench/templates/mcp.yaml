@@ -7,7 +7,12 @@ metadata:
     app.kubernetes.io/name: lakedive-mcp
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
+  # One replica: the live progress records (/api/progress) are in a SQLite file in PROGRESS_DIR, opened by this process.
   replicas: 1
+  {{- if .Values.mcp.progress.existingClaim }}
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: lakedive-mcp
@@ -40,6 +45,12 @@ spec:
               value: {{ .Values.mcp.gitlabProject | quote }}
             - name: BENCH_SITE_URL
               value: {{ .Values.mcp.benchSiteUrl | quote }}
+            - name: PROGRESS_DIR
+              value: /var/lib/lakedive-mcp/progress
+            {{- if .Values.mcp.gitlabOidcIssuer }}
+            - name: GITLAB_OIDC_ISSUER
+              value: {{ .Values.mcp.gitlabOidcIssuer | quote }}
+            {{- end }}
             {{- if or .Values.caBundle.openshiftInject .Values.caBundle.existingConfigMap }}
             - name: NODE_EXTRA_CA_CERTS
               value: {{ .Values.caBundle.mountPath | quote }}
@@ -49,15 +60,25 @@ spec:
           envFrom:
             - secretRef:
                 name: {{ .Values.mcp.existingSecret }}
-          {{- if or .Values.caBundle.openshiftInject .Values.caBundle.existingConfigMap }}
           volumeMounts:
+            - name: progress
+              mountPath: /var/lib/lakedive-mcp/progress
+          {{- if or .Values.caBundle.openshiftInject .Values.caBundle.existingConfigMap }}
             - name: trusted-ca
               mountPath: {{ .Values.caBundle.mountPath }}
               subPath: {{ ternary "ca-bundle.crt" .Values.caBundle.key .Values.caBundle.openshiftInject }}
               readOnly: true
           {{- end }}
-      {{- if or .Values.caBundle.openshiftInject .Values.caBundle.existingConfigMap }}
       volumes:
+        - name: progress
+          {{- if .Values.mcp.progress.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.mcp.progress.existingClaim }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: 64Mi
+          {{- end }}
+      {{- if or .Values.caBundle.openshiftInject .Values.caBundle.existingConfigMap }}
         - name: trusted-ca
           configMap:
             name: {{ ternary (printf "%s-trusted-ca" .Release.Name) .Values.caBundle.existingConfigMap .Values.caBundle.openshiftInject }}

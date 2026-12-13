@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import __version__, benchmarks, dataset, machine, runconfig, stack, validate
+from . import __version__, benchmarks, dataset, machine, progress, runconfig, stack, validate
 from .engines import get as get_engine
 from .engines.base import ResolvedTarget
 from .plans import plan_hash
@@ -360,6 +360,21 @@ def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
         "resources": cfg.resources})
 
 
+def _planned_queries(cfg: RunConfig, bench: benchmarks.Benchmark, t: TargetSpec, v: Variant) -> list[str]:
+    """The queries a configuration measures (those that need access control it lacks are left out)."""
+    family = access_family(cfg.access_of(v))
+    out = []
+    for qid in cfg.queries:
+        try:
+            q = bench.query(qid, cfg.scale_factor, t.engine)
+        except Exception:  # noqa: BLE001 - counted; the measurement loop reports the problem
+            out.append(qid)
+            continue
+        if not q.requires or q.requires == family:
+            out.append(qid)
+    return out
+
+
 def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
     started = time.time()
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started)) + "-" + stable_hash(cfg.raw, 6)
@@ -371,13 +386,20 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
     telemetry_cfg = _telemetry_setting(cfg.raw.get("telemetry"))
 
     multi_layout = len(cfg.layouts) > 1
+    plan = [(tv, lay) for tv in cfg.configurations() for lay in cfg.layouts]
+    planned = {i: _planned_queries(cfg, bench, t, v) for i, ((t, v), _lay) in enumerate(plan)}
+    prog = progress.get()
+    prog.plan(sum(len(q) for q in planned.values()) * cfg.rounds, cfg.rounds, len(plan))
+    prog.phase("measuring")
     for rnd in range(cfg.rounds):
-        for (t, v), lay in ((tv, lay) for tv in cfg.configurations() for lay in cfg.layouts):
+        for i, ((t, v), lay) in enumerate(plan):
             manifest = manifests[lay]
             config_id = f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "")
             target = resolved[t.name]
             mode = cfg.access_of(v)
             log.info("round %d/%d: %s (%s %s)", rnd + 1, cfg.rounds, config_id, t.engine, target.version)
+            prog.at(round=rnd + 1, configuration=config_id, index=i + 1)
+            left = len(planned[i])   # units of this configuration not counted yet (a failed start skips them)
             try:
                 opened = open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources,
                                             cfg.timeout, manifest["schema"], mode, layout=lay,
@@ -389,6 +411,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                 log.error("could not start %s: %s", config_id, e)
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
                                                       "layout": lay, "start_error": str(e)[:2000]})
+                prog.advance(left)
                 continue
             configurations[config_id] = conf.record
             try:
@@ -398,15 +421,21 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                         continue  # needs access control this configuration does not have
                     rec = records.setdefault((config_id, qid), QueryRecord(config_id, qid, q.sql, q.override))
                     if rec.status == "error":
+                        left -= 1
+                        prog.advance(1)
                         continue
+                    prog.at(round=rnd + 1, configuration=config_id, index=i + 1, query=qid)
                     measure_query(conf, bench, q, rec, rnd, cfg.warmup, cfg.repetitions, cfg.capture_plans,
                                   cfg.scale_factor)
+                    left -= 1
+                    prog.advance(1)
                     log.info("  %s %s %s", qid, rec.status,
                              f"{rec.executions[-1].get('wall_ms', 0):.0f} ms" if rec.executions else "")
             except Exception:  # noqa: BLE001
                 log.error("run of %s aborted:\n%s", config_id, traceback.format_exc())
             finally:
                 opened.__exit__(None, None, None)
+                prog.advance(max(left, 0))   # an aborted configuration's remaining queries
             if conf.telemetry:
                 telemetry.setdefault(config_id, []).append({"round": rnd, "info": conf.telemetry_info,
                                                             "samples": conf.telemetry})
@@ -416,6 +445,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         # after every measurement, on fresh clusters, so the timings above are unaffected
         from .profiling import run_profile_pass
 
+        prog.phase("profiling")
         profile = run_profile_pass(cfg, bench, resolved, manifests, output_dir / run_id)
 
     results = {

@@ -11,6 +11,12 @@
 #   TRINO_PASSWORD     Basic Auth password for your remote Trino cluster(s)
 #   RESULTS_REPO_URL   e.g. https://oauth2:${GITLAB_TOKEN}@gitlab.internal/data/lakedive-onprem.git
 #   BENCH_SITE_URL     e.g. https://bench.internal.company.com
+# Optional:
+#   LDBENCH_PROGRESS_SERVER  your LakeDive MCP server, e.g. https://lakedive-mcp.internal.company.com: the bot sends
+#                            live progress there (registered with this job's OIDC token below) and the MCP tools
+#                            show it. The server must run with PROVIDER=gitlab for this project (the Helm chart in
+#                            deploy/helm/lakedive-bench routes /api/progress to it), and the schedule must target a
+#                            protected branch such as main.
 
 stages:
   - issues
@@ -29,6 +35,10 @@ issue-bot:
   image: $LAKEDIVE_RUNNER_IMAGE
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "web"
+  # OIDC token for LDBENCH_PROGRESS_SERVER (registers a per-run progress token; unused when that is unset)
+  id_tokens:
+    LDBENCH_ID_TOKEN:
+      aud: lakedive-bench-progress
   script:
     - ldbench gitlab-issue poll
         --gitlab-url "$CI_SERVER_URL"

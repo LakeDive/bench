@@ -47,6 +47,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.issue.number }}
         run: gh issue edit "$NUMBER" -R "$GITHUB_REPOSITORY" --add-label "benchmark" || true
+      # The workflow and the MCP server track a request by these labels; adding a label that does not exist fails,
+      # so they are created here when missing (a repository copy or a deleted label would otherwise hide the status).
+      - name: Make sure the status labels exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          have=$(gh label list -R "$GITHUB_REPOSITORY" --search "benchmark" -L 100 --json name --jq '.[].name')
+          while IFS='|' read -r name color desc; do
+            if ! grep -qxF "$name" <<< "$have"; then
+              gh label create "$name" -R "$GITHUB_REPOSITORY" --color "$color" --description "$desc" \
+                || echo "::warning::could not create the label '$name'"
+            fi
+          done <<'EOF_LABELS'
+          benchmark: approved|5319E7|a maintainer approved the request (write access)
+          benchmark: running|1D76DB|the benchmark is running
+          benchmark: done|0E8A16|the benchmark finished; results are in the issue
+          benchmark: failed|D93F0B|the benchmark failed; edit the issue to run it again
+          benchmark: invalid|E4E669|the request has problems; see the bot's comment
+          EOF_LABELS
       - name: Parse issue form
         id: req
         continue-on-error: true
