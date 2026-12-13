@@ -5,7 +5,8 @@ import { ConfigDiffRow, DrillGroup, DrillQuery, LevelQueries, LoadAnalysis, Load
 import { attributeRows, change, COMPARE_METRICS, highlights, pathNum, Unit } from '../loadCompare';
 import { fmtBytes, fmtTime } from '../utils';
 import { useChartTheme } from '../ui/chartTheme';
-import { Badge, Select, shortId, tableHeadClass } from '../ui/controls';
+import { Badge, MonoId, Select, shortId, tableHeadClass } from '../ui/controls';
+import { Delta } from '../ui/Delta';
 
 /** One load test or replay, or several runs of the same workload side by side (one line / row per run and
  * configuration). Everything comes from each run's load.json (src/ldbench/report/loadreport.py `analysis`). */
@@ -247,6 +248,8 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
           queries behind them differ.
         </div>
       )}
+      {level && <VerdictCard entries={entries} level={level} />}
+
       <RunsCard entries={entries} isReplay={isReplay} />
 
       {levelNames.length > 1 && (
@@ -497,6 +500,95 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
       </Card>
     </div>
   );
+}
+
+/** The verdict first, the way a benchmark run opens: for several runs (the original window first for replays)
+ * how much faster or slower the p95 wall time got and what else moved; for one run, its key numbers. */
+const KPIS: Array<[string, string, Unit, 'higher' | 'lower' | null]> = [
+  ['queries per second', 'summary.qps', 'qps', 'higher'],
+  ['wall p50', 'summary.wall_ms.p50', 'ms', 'lower'],
+  ['wall p95', 'summary.wall_ms.p95', 'ms', 'lower'],
+  ['queued p95', 'summary.queued_ms.p95', 'ms', 'lower'],
+  ['data read', 'summary.input_bytes_total', 'bytes', null],
+  ['time reading data', 'summary.read_ms_total', 'ms', 'lower'],
+  ['cache hit', 'summary.cache_hit_ratio', 'ratio', 'higher'],
+  ['succeeded', 'summary.success_rate', 'ratio', 'higher'],
+];
+
+function VerdictCard({ entries, level }: { entries: Entry[]; level: string }) {
+  const at = (e: Entry) => e.levels.find((l) => l.name === level);
+  const base = entries[0];
+  const others = entries.slice(1).filter((e) => at(e));
+  const kpis = KPIS.filter(([, path]) => entries.some((e) => pathNum(at(e), path) !== null));
+  const tile = (label: string, value: ReactNode, sub?: ReactNode) => (
+    <div key={label} className="rounded-lg border border-line px-3 py-2.5 min-w-0">
+      <div className="text-xs text-muted">{label}</div>
+      <div className="text-lg font-semibold text-fg tabular-nums leading-snug">{value}</div>
+      {sub && <div className="text-[11.5px] tabular-nums leading-snug mt-0.5 space-y-0.5">{sub}</div>}
+    </div>
+  );
+  if (!others.length) {
+    return (
+      <section className="ld-card p-4 grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2.5" aria-label={`Level ${level}`}>
+        {kpis.map(([label, path, unit]) => tile(label, fmtUnit(pathNum(at(base), path), unit)))}
+      </section>
+    );
+  }
+  const p95 = (e: Entry) => pathNum(at(e), 'summary.wall_ms.p95');
+  return (
+    <section className="ld-card px-4 sm:px-5 py-4 space-y-3.5" aria-label="Verdict">
+      {others.map((o) => {
+        const b = p95(base), v = p95(o);
+        const ratio = b && v !== null ? v / b : null;
+        const words = ratio === null ? 'not comparable' : Math.abs(ratio - 1) < 0.05 ? 'about the same' : ratio < 1 ? `${(1 / ratio).toFixed(2)}x faster` : `${ratio.toFixed(2)}x slower`;
+        return (
+          <div key={o.key} className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-5">
+            <Delta neutralBand={0.05} ratio={ratio} size="xl" className="shrink-0 sm:w-28" title={words} />
+            <div className="text-sm font-semibold text-fg leading-relaxed min-w-0">
+              <MonoId value={o.label} className="text-[13px]" /> is{' '}
+              <span className={ratio === null || Math.abs(ratio - 1) < 0.05 ? 'text-fg-2' : ratio < 1 ? 'text-good' : 'text-bad'}>{words}</span> than{' '}
+              <MonoId value={base.label} className="text-[13px]" /> <span className="font-normal text-muted">(p95 wall time at {level})</span>
+            </div>
+          </div>
+        );
+      })}
+      <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2.5">
+        {kpis.map(([label, path, unit, better]) => {
+          const bv = pathNum(at(base), path);
+          const cs = others.map((o) => ({ o, c: change(bv, pathNum(at(o), path), better) }));
+          const chip = (c: ReturnType<typeof change>) =>
+            c.change !== undefined && Math.abs(c.change) >= 0.005 ? <span className={`text-xs font-semibold ${toneOf(c.better)}`}>{signed(c.change)}</span> : null;
+          return others.length === 1
+            ? tile(
+                label,
+                <span className="inline-flex items-baseline gap-1.5">{fmtUnit(cs[0].c.value, unit)} {chip(cs[0].c)}</span>,
+                <span className="text-faint">{base.original ? 'originally' : 'was'} {fmtUnit(bv, unit)}</span>,
+              )
+            : tile(
+                label,
+                fmtUnit(bv, unit),
+                <>
+                  <div className="text-faint">{base.original ? 'originally' : shortLabel(base, entries)}</div>
+                  {cs.map(({ o, c }) => (
+                    <div key={o.key} className="truncate" title={o.label}>
+                      <span className="text-muted">{shortLabel(o, entries)} </span>
+                      <span className="text-fg-2">{fmtUnit(c.value, unit)}</span> {chip(c)}
+                    </div>
+                  ))}
+                </>,
+              );
+        })}
+      </div>
+    </section>
+  );
+}
+
+/** What tells a run apart from the others in a few characters: the values of the attributes that differ. */
+function shortLabel(e: Entry, entries: Entry[]): string {
+  if (e.original) return 'original';
+  const differ = attributeRows(entries.filter((x) => !x.original)).filter((a) => a.differs).map((a) => a.key);
+  const vals = differ.map((k) => (e.attributes?.[k] ? `${k}=${e.attributes[k]}` : null)).filter(Boolean);
+  return vals.length ? vals.join(' ') : shortRun(e.run_id);
 }
 
 function levelText(l?: LoadLevel): string {
