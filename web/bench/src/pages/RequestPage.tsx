@@ -423,8 +423,8 @@ export function RequestPage() {
         <section className="p-4 sm:p-5 space-y-4">
           <SectionTitle n={4}>Labels and cluster notes</SectionTitle>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Field label="Run labels" hint="comma separated" htmlFor="req-labels">
-              {input('req-labels', labels, setLabels, 'rg-v2, fs-cache-on')}
+            <Field label="Run labels" hint="comma separated; key=value labels are attributes compared by key" htmlFor="req-labels">
+              {input('req-labels', labels, setLabels, 'cache=on, worker_memory=16GB, rg-v2')}
             </Field>
             {external && (
               <Field label="Caching" hint="optional" htmlFor="req-caching">

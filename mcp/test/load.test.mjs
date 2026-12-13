@@ -1,0 +1,130 @@
+// Tests of the load test and replay views of the MCP tools (get_run_summary, compare_configs, compare_load_runs)
+// against the compiled Worker, with a fake site serving load.json files:
+//   npx -p typescript tsc src/index.ts --outDir dist --module esnext --target es2022 --moduleResolution bundler --skipLibCheck
+//   node test/load.test.mjs
+import worker from "../dist/index.js";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
+
+const check = (name, cond) => { console.log(cond ? "ok  " : "FAIL", name); if (!cond) process.exitCode = 1; };
+const ORIGIN = "https://bench.test";
+const SECRET = "s".repeat(40);
+const SITE = "https://site.test";
+
+function level(name, { qps, p95, queued, hit, peakQueued, groupQueued }) {
+  return {
+    name, speed: Number(name.slice(1, 2)), multiplier: 1,
+    window_from: "2026-12-13T18:22:00+00:00", window_to: "2026-12-13T18:23:00+00:00",
+    summary: {
+      qps, success_rate: 1, wall_ms: { p50: p95 / 4, p95, p99: p95 * 1.2 }, queued_ms: { p50: queued / 3, p95: queued },
+      lag_ms: { p95: 20 }, cpu_ms_total: 90000, input_bytes_total: 5e9, cache_bytes_total: hit * 5e9, storage_bytes_total: (1 - hit) * 5e9,
+      cache_hit_ratio: hit, cluster: { peak_running: 11, peak_queued: peakQueued, mean_queued: peakQueued / 2, peak_heap_frac: 0.6, cache_hit_ratio: hit },
+    },
+    resource_groups: [
+      { group: "global.bi", queries: 300, queued_ms: { p95: groupQueued }, wall_ms: { p95: p95 }, peak_queued: peakQueued },
+      { group: "global.etl", queries: 80, queued_ms: { p95: 100 }, wall_ms: { p95: 900 }, peak_queued: 1 },
+    ],
+    compare: { wall_ratio: { p50: 1.1, p95: p95 / 1000 }, newly_failed: 0 },
+    timeline: {
+      bucket_s: 5,
+      telemetry: Array.from({ length: 200 }, (_, i) => ({ t: i * 5, running: 6, queued: peakQueued, cache_hit: hit })),
+      latency: Array.from({ length: 12 }, (_, i) => ({ t: i * 5, qps, p95 })),
+      groups: { "global.bi": [{ t: 0, running: 3, queued: 9 }], "global.etl": [{ t: 0, running: 1, queued: 0 }] },
+      group_waits: { "global.bi": [{ t: 0, queued_p95: groupQueued, n: 40 }], "global.etl": [{ t: 0, queued_p95: 100, n: 5 }] },
+    },
+    queries: {
+      slowest: [{ query_id: "q1", resource_group: "global.bi", wall_ms: p95 }, { query_id: "q2", resource_group: "global.etl", wall_ms: 900 }],
+      by_resource_group: [{ name: "global.bi", queries: 300 }],
+    },
+  };
+}
+const entry = (label, attributes, opts) => ({
+  label, run_id: label, config_id: "cluster/default", attributes, notes: `Alluxio cache ${attributes.cache}`,
+  replay_window: { from: "2026-12-13T18:22:00+00:00", to: "2026-12-13T18:23:00+00:00" },
+  levels: [level("s1-m1", opts[0]), level("s2-m1", opts[1])], cluster_profile_flat: { "catalog.iceberg.fs.cache.enabled": attributes.cache === "on" ? "true" : "false" },
+});
+const LOADS = {
+  "/runs/on/load.json": { kind: "replay", workload_id: "w1", replay: { from: "18:22", to: "18:23", speeds: [1, 2], multipliers: [1] },
+    entries: [entry("on", { cache: "on", worker_heap: "3G" }, [{ qps: 9, p95: 2000, queued: 500, hit: 1, peakQueued: 10, groupQueued: 800 }, { qps: 8.7, p95: 32500, queued: 30000, hit: 1, peakQueued: 40, groupQueued: 30000 }])] },
+  "/runs/off/load.json": { kind: "replay", workload_id: "w1", replay: { from: "18:22", to: "18:23", speeds: [1, 2], multipliers: [1] },
+    entries: [entry("off", { cache: "off", worker_heap: "3G" }, [{ qps: 4, p95: 28500, queued: 25000, hit: 0, peakQueued: 228, groupQueued: 26000 }, { qps: 4.1, p95: 60000, queued: 55000, hit: 0, peakQueued: 400, groupQueued: 56000 }])] },
+};
+const fetched = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init = {}) => {
+  const url = String(input);
+  if (url === "https://api.github.com/user") return Response.json({ login: "ana" });
+  if (url.startsWith(SITE)) {
+    const path = url.slice(SITE.length);
+    fetched.push(path);
+    return LOADS[path] ? Response.json(LOADS[path]) : new Response("not found", { status: 404 });
+  }
+  return realFetch(input, init);
+};
+const env = { GITHUB_REPO: "LakeDive/bench", BENCH_SITE_URL: SITE, TOKEN_SECRET: SECRET };
+function seal(obj) {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", createHash("sha256").update(SECRET).digest(), iv);
+  const ct = Buffer.concat([c.update(JSON.stringify(obj)), c.final(), c.getAuthTag()]);
+  return Buffer.concat([iv, ct]).toString("base64url");
+}
+const token = seal({ typ: "mcp_token", v: 2, gh_token: "gho-1", aud: `${ORIGIN}/mcp`, exp: Date.now() + 3600_000 });
+async function tool(name, args) {
+  const res = await worker.fetch(new Request(`${ORIGIN}/mcp`, {
+    method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+  }), env);
+  const body = await res.json();
+  const r = body.result || {};
+  const text = r.content?.[0]?.text || "";
+  return { error: r.isError === true, text, data: r.isError ? null : JSON.parse(text) };
+}
+
+const list = await (await worker.fetch(new Request(`${ORIGIN}/mcp`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }), env)).json();
+const tools = Object.fromEntries(list.result.tools.map((t) => [t.name, t]));
+check("tools/list has compare_load_runs", Boolean(tools.compare_load_runs));
+check("sections offer queries", tools.get_run_summary.inputSchema.properties.sections.items.enum.includes("queries"));
+
+// --- one run: load.json first, attributes, window, sections ---
+fetched.length = 0;
+const one = await tool("get_run_summary", { run_id: "on" });
+check("get_run_summary reads load.json, not result.json", !one.error && fetched.includes("/runs/on/load.json") && !fetched.some((p) => p.endsWith("result.json")));
+const e = one.data.entries[0];
+check("attributes, notes and replay window", e.attributes.cache === "on" && e.notes === "Alluxio cache on" && e.replay_window.from.startsWith("2026-12-13T18:22"));
+check("level window and speed", e.levels[1].speed === 2 && e.levels[0].window_to.startsWith("2026-12-13T18:23"));
+check("default sections leave out timeline and queries", !("timeline" in e.levels[0]) && !("queries" in e.levels[0]));
+const deep = await tool("get_run_summary", { run_id: "on", level: "s1-m1", sections: ["timeline", "queries"], points: 20 });
+const lv = deep.data.entries[0].levels;
+check("level filter", lv.length === 1 && lv[0].name === "s1-m1");
+check("timeline downsampled to the points asked", lv[0].timeline.telemetry.length <= 20 && lv[0].timeline.telemetry.length >= 10);
+check("timeline has queued time per resource group", lv[0].timeline.group_waits["global.bi"][0].queued_p95 === 800);
+check("queries drill-down", lv[0].queries.slowest.length === 2);
+const rg = await tool("get_run_summary", { run_id: "on", sections: ["resource_groups", "timeline", "queries"], resource_group: "global.etl" });
+const rl = rg.data.entries[0].levels[0];
+check("resource_group filter", rl.resource_groups.length === 1 && Object.keys(rl.timeline.group_waits).join() === "global.etl" && rl.queries.slowest.every((q) => q.resource_group === "global.etl"));
+
+// --- compare_load_runs ---
+const cmp = await tool("compare_load_runs", { runs: [{ run_id: "on" }, { run_id: "off" }] });
+check("compare: same workload", !cmp.error && cmp.data.same_workload === true);
+const cache = cmp.data.attributes_diff.find((a) => a.key === "cache");
+check("attributes_diff: differing key first, side by side", cmp.data.attributes_diff[0].key === "cache" && cache.differs && cache.values["run on on"] === "on" && cache.values["run off off"] === "off");
+check("attributes_diff: same key not differing", cmp.data.attributes_diff.find((a) => a.key === "worker_heap").differs === false);
+check("profile_diff names the cache setting", cmp.data.profile_diff.some((p) => p.key === "catalog.iceberg.fs.cache.enabled"));
+const other = cmp.data.comparison.others[0];
+const s1 = other.levels.find((l) => l.level === "s1-m1").metrics;
+check("comparison: qps change and worse", s1.qps.baseline === 9 && s1.qps.value === 4 && s1.qps.better === false && Math.abs(s1.qps.change + 0.5556) < 0.001);
+check("comparison: cache hit ratio drop", s1.cache_hit_ratio.baseline === 1 && s1.cache_hit_ratio.value === 0 && s1.cache_hit_ratio.better === false);
+const bi = other.levels[0].resource_groups.find((g) => g.group === "global.bi");
+check("comparison per resource group", bi.queued_p95_ms.baseline === 800 && bi.queued_p95_ms.value === 26000 && bi.queued_p95_ms.better === false);
+check("highlights sorted by size", other.highlights.length > 3 && Math.abs(other.highlights[0].change) >= Math.abs(other.highlights[other.highlights.length - 1].change));
+check("default compare sections: no timelines", !("timeline" in cmp.data.entries[0].levels[0]));
+const overlay = await tool("compare_load_runs", { runs: [{ run_id: "on" }, { run_id: "off" }], sections: ["timeline"], level: "s2-m1" });
+check("timeline overlay of both runs", overlay.data.entries.length === 2 && overlay.data.entries.every((x) => x.levels.length === 1 && x.levels[0].timeline.latency.length > 0));
+check("compare: one run refused", (await tool("compare_load_runs", { runs: [{ run_id: "on" }] })).error);
+check("compare: the same run twice refused", (await tool("compare_load_runs", { runs: [{ run_id: "on" }, { run_id: "on" }] })).error);
+check("compare: bad run id refused", (await tool("compare_load_runs", { runs: [{ run_id: "on" }, { run_id: "../x" }] })).error);
+check("compare: missing run is an error", (await tool("compare_load_runs", { runs: [{ run_id: "on" }, { run_id: "gone" }] })).error);
+
+// --- compare_configs routes load runs to the same view, from load.json ---
+fetched.length = 0;
+const cc = await tool("compare_configs", { run_a: "on", run_b: "off" });
+check("compare_configs on replays: comparison from load.json", !cc.error && cc.data.comparison.others.length === 1 && !fetched.some((p) => p.endsWith("result.json")));

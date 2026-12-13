@@ -1,7 +1,8 @@
 import { ReactNode, useMemo, useState } from 'react';
 import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Download } from 'lucide-react';
-import { ConfigDiffRow, LoadAnalysis, LoadEntry, LoadLevel, Latency } from '../types';
+import { ConfigDiffRow, DrillGroup, DrillQuery, LevelQueries, LoadAnalysis, LoadEntry, LoadLevel, Latency } from '../types';
+import { attributeRows, change, COMPARE_METRICS, highlights, pathNum, Unit } from '../loadCompare';
 import { fmtBytes, fmtTime } from '../utils';
 import { useChartTheme } from '../ui/chartTheme';
 import { Badge, Select, shortId, tableHeadClass } from '../ui/controls';
@@ -28,6 +29,18 @@ const ci = (l?: Latency, p: 50 | 95 = 95) => {
   return c ? `${v} [${fmtTime(c[0])}, ${fmtTime(c[1])}]` : v;
 };
 const shortRun = (id: string) => id.split('-')[0].slice(4, 13);
+const bps = (v?: number | null) => (v === null || v === undefined ? '–' : `${fmtBytes(v)}/s`);
+const fmtUnit = (v: number | null | undefined, unit: Unit) => {
+  if (v === null || v === undefined) return '–';
+  if (unit === 'ms') return fmtTime(v);
+  if (unit === 'bytes') return fmtBytes(v);
+  if (unit === 'ratio') return pct(v);
+  if (unit === 'x') return `${num(v, 2)}x`;
+  return num(v, unit === 'qps' ? 2 : 0);
+};
+const signed = (c?: number) => (c === undefined ? '' : `${c > 0 ? '+' : ''}${(c * 100).toFixed(Math.abs(c) < 0.1 ? 1 : 0)}%`);
+const toneOf = (better?: boolean) => (better === undefined ? 'text-fg-2' : better ? 'text-good' : 'text-bad');
+const when = (iso?: string | null) => (iso ? iso.replace('T', ' ').replace(/(:\d\d)(\.\d+)?(\+00:00|Z)$/, '$1 UTC').slice(0, 23) : '–');
 
 function entriesOf(sources: LoadSource[]): Entry[] {
   const multi = sources.length > 1;
@@ -36,9 +49,16 @@ function entriesOf(sources: LoadSource[]): Entry[] {
       ...e,
       basePath: s.basePath,
       key: `${e.run_id}/${e.config_id}`,
-      label: multi ? `${shortRun(e.run_id)} ${e.labels?.length ? e.labels.join('+') : e.config_id}` : e.label,
+      label: multi ? `${shortRun(e.run_id)} ${runTag(e)}` : e.label,
     })),
   );
+}
+
+/** What tells a run apart in a comparison: its key=value attributes, else its labels, else its configuration. */
+function runTag(e: LoadEntry): string {
+  const attrs = Object.entries(e.attributes || {}).map(([k, v]) => `${k}=${v}`);
+  if (attrs.length) return attrs.join(' ');
+  return e.labels?.length ? e.labels.join('+') : e.config_id;
 }
 
 function profileDiff(entries: Entry[]): ConfigDiffRow[] {
@@ -167,6 +187,8 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
       pct(cl.peak_heap_frac),
       fmtTime(cl.gc_ms),
       fmtBytes(cl.spilled_bytes),
+      fmtBytes(s?.input_bytes_total),
+      pct(s?.cache_hit_ratio ?? (typeof cl.cache_hit_ratio === 'number' ? cl.cache_hit_ratio : null)),
     ];
   });
   const verdicts = entries.flatMap((e) => (at(e)?.verdict || []).map((v) => `${e.label}: ${v}`));
@@ -182,7 +204,7 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
   const tl = (pick: (p: Record<string, number | null | undefined>) => number | null | undefined, src: 'telemetry' | 'latency' = 'telemetry') =>
     entries.map((e) => ({
       name: e.label,
-      data: ((at(e)?.timeline?.[src] || []) as Array<Record<string, number | null | undefined>>).map((p) => ({ x: p.t as number, y: pick(p) })),
+      data: ((at(e)?.timeline?.[src] || []) as unknown as Array<Record<string, number | null | undefined>>).map((p) => ({ x: p.t as number, y: pick(p) })),
     }));
   const gseries = (key: 'running' | 'queued') =>
     entries
@@ -192,6 +214,14 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
 
   return (
     <div className="space-y-5">
+      {new Set(sources.map((x) => x.analysis.workload_id)).size > 1 && (
+        <div className="ld-card p-3 text-xs text-warn">
+          These runs did different work (another window, filters or levels): levels with the same name are compared, but the
+          queries behind them differ.
+        </div>
+      )}
+      <RunsCard entries={entries} isReplay={isReplay} />
+
       {levelNames.length > 1 && (
         <Card title={isReplay ? 'Speed levels' : 'User levels'} hint={isReplay ? 'multiplier 1x, by speed' : 'where throughput stops growing and latency grows'}>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -203,7 +233,10 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
 
       <Card
         title="Level"
-        hint={entries.length > 1 ? 'one row per run and configuration' : undefined}
+        hint={[
+          isReplay && level ? levelText(entries.map(at).find(Boolean)) : '',
+          entries.length > 1 ? 'one row per run and configuration' : '',
+        ].filter(Boolean).join(' · ') || undefined}
         actions={
           <Select aria-label="Level" value={level} onChange={(e) => setLevel(e.target.value)}>
             {levelNames.map((n) => (
@@ -215,7 +248,7 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
         }
       >
         <Table
-          head={['run', 'executions', 'ok', 'QPS', 'p50 [95% CI]', 'p95 [95% CI]', 'p99', 'queued p95', 'lag p95', 'peak run / queue', 'CPU', 'heap', 'GC', 'spill']}
+          head={['run', 'executions', 'ok', 'QPS', 'p50 [95% CI]', 'p95 [95% CI]', 'p99', 'queued p95', 'lag p95', 'peak run / queue', 'CPU', 'heap', 'GC', 'spill', 'data read', 'cache hit']}
           rows={levelRows}
         />
         {verdicts.length > 0 && (
@@ -225,15 +258,62 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
             ))}
           </ul>
         )}
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 pt-2">
+        <div className="text-xs text-muted pt-1">Seconds from the start of the level{entries.length > 1 ? ', one line per run' : ''}.</div>
+        <h3 className="text-xs font-semibold text-fg-2 pt-1">Throughput and latency</h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          <SeriesChart title="Queries finished per second" series={tl((p) => p.qps, 'latency')} />
+          {entries.length === 1 ? (
+            <SeriesChart
+              title="Queries started and finished per second"
+              series={[
+                { name: 'started', data: (at(entries[0])?.timeline?.latency || []).map((p) => ({ x: p.t, y: p.started_qps })) },
+                { name: 'finished', data: (at(entries[0])?.timeline?.latency || []).map((p) => ({ x: p.t, y: p.qps })) },
+              ]}
+            />
+          ) : (
+            <SeriesChart title="Queries started per second" series={tl((p) => p.started_qps, 'latency')} />
+          )}
+          <SeriesChart title="p95 wall time" yFormat={(v) => fmtTime(v)} series={tl((p) => p.p95, 'latency')} />
+          <SeriesChart title="p95 time in queue" yFormat={(v) => fmtTime(v)} series={tl((p) => p.queued_p95, 'latency')} />
+          <SeriesChart title="Failed queries" series={tl((p) => p.failed, 'latency')} />
+          <SeriesChart title="Completed queries per minute" series={tl((p) => p.done, 'latency')} />
+        </div>
+        <h3 className="text-xs font-semibold text-fg-2 pt-1">Cluster</h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           <SeriesChart title="Running queries" series={tl((p) => p.running)} />
           <SeriesChart title="Queued queries" series={tl((p) => p.queued)} />
+          <SeriesChart title="Blocked queries" series={tl((p) => p.blocked)} />
           <SeriesChart title="CPU load (mean of nodes)" yFormat={(v) => pct(v)} series={tl((p) => p.cpu)} />
+          <SeriesChart title="CPU cores used by the queries" yFormat={(v) => num(v, 1)} series={tl((p) => p.cpu_cores, 'latency')} />
           <SeriesChart title="Heap used (max node)" yFormat={(v) => pct(v)} series={tl((p) => p.heap)} />
-          <SeriesChart title="Completed queries per minute" series={tl((p) => p.done, 'latency')} />
-          <SeriesChart title="p95 wall time" yFormat={(v) => fmtTime(v)} series={tl((p) => p.p95, 'latency')} />
+          <SeriesChart title="Memory pool used" yFormat={(v) => pct(v)} series={tl((p) => p.pool)} />
+          <SeriesChart title="Query memory" yFormat={(v) => fmtBytes(v)} series={tl((p) => p.memory)} />
+          <SeriesChart title="Running splits" series={tl((p) => p.splits)} />
         </div>
+        <h3 className="text-xs font-semibold text-fg-2 pt-1">Data and cache</h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          <SeriesChart title="Data read by the queries" yFormat={(v) => bps(v)} series={tl((p) => p.input_bps, 'latency')} />
+          <SeriesChart title="File system cache hit ratio (cluster)" yFormat={(v) => pct(v)} series={tl((p) => p.cache_hit)} />
+          {entries.length === 1 ? (
+            <SeriesChart
+              title="Read from cache and from storage (cluster)"
+              yFormat={(v) => bps(v)}
+              series={[
+                { name: 'cache', data: (at(entries[0])?.timeline?.telemetry || []).map((p) => ({ x: p.t, y: p.cache_read_bps })) },
+                { name: 'storage', data: (at(entries[0])?.timeline?.telemetry || []).map((p) => ({ x: p.t, y: p.external_read_bps })) },
+              ]}
+            />
+          ) : (
+            <SeriesChart title="Read from storage (cluster)" yFormat={(v) => bps(v)} series={tl((p) => p.external_read_bps)} />
+          )}
+        </div>
+        <p className="text-xs text-muted">
+          Cache charts stay empty when the cluster reports no file system cache (the cache is off, or the Trino version has no
+          cache metrics).
+        </p>
       </Card>
+
+      {entries.length > 1 && level && <ChangesCard entries={entries} level={level} />}
 
       {groups.length > 0 && (
         <Card
@@ -272,6 +352,13 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <SeriesChart title={`Running in ${group}`} stepped series={gseries('running')} />
               <SeriesChart title={`Queued in ${group}`} stepped series={gseries('queued')} />
+              <SeriesChart
+                title={`p95 time in queue in ${group} (by start time)`}
+                yFormat={(v) => fmtTime(v)}
+                series={entries
+                  .filter((e) => at(e)?.timeline?.group_waits?.[group])
+                  .map((e) => ({ name: e.label, data: (at(e)!.timeline!.group_waits![group] || []).map((p) => ({ x: p.t, y: p.queued_p95 })) }))}
+              />
             </div>
           )}
         </Card>
@@ -306,6 +393,8 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
           )}
         </Card>
       )}
+
+      {level && entries.some((e) => at(e)?.queries) && <DrillDown entries={entries} level={level} />}
 
       {topGroups.length > 0 && (
         <Card title={isReplay ? 'SQL groups with the most CPU' : 'Queries with the most CPU'} hint={isReplay ? 'statements that differ only in literals are one group' : undefined}>
@@ -376,6 +465,178 @@ export function LoadView({ sources }: { sources: LoadSource[] }) {
         </div>
       </Card>
     </div>
+  );
+}
+
+function levelText(l?: LoadLevel): string {
+  if (!l) return '';
+  const parts = [`speed ${l.speed ?? 1}x`, `${l.multiplier ?? 1}x copies`];
+  if (l.window_from) parts.push(`window ${when(l.window_from)} to ${when(l.window_to).slice(11)}`);
+  return parts.join(', ');
+}
+
+/** Every run: when, the replayed window and speeds, its notes, and its key=value attributes lined up by key. */
+function RunsCard({ entries, isReplay }: { entries: Entry[]; isReplay: boolean }) {
+  const attrs = attributeRows(entries);
+  const multi = entries.length > 1;
+  if (!multi && !attrs.length && !isReplay) return null;
+  const windowOf = (e: Entry) => {
+    const w = e.replay_window || {};
+    return w.from ? `${when(w.from)} to ${when(w.to).slice(11)}` : '–';
+  };
+  const speeds = (e: Entry) => [...new Set(e.levels.map((l) => `${l.speed ?? 1}x${(l.multiplier ?? 1) > 1 ? `·${l.multiplier}` : ''}`))].join(', ');
+  const rows: ReactNode[][] = [
+    ['started', ...entries.map((e) => when(e.started_at))],
+    ...(isReplay ? [['replayed window', ...entries.map(windowOf)], ['speeds', ...entries.map(speeds)]] : []),
+    ...attrs.map((a) => [
+      <code className={`font-mono ${a.differs ? 'text-accent-text font-semibold' : ''}`}>{a.key}</code>,
+      ...a.values.map((v) => <span className={a.differs ? 'font-semibold text-fg' : 'text-fg-2'}>{v ?? '–'}</span>),
+    ]),
+    ['notes', ...entries.map((e) => <span className="whitespace-normal block max-w-[340px] text-left text-fg-2">{e.notes || '–'}</span>)],
+  ];
+  return (
+    <Card
+      title={multi ? 'Runs' : 'Run'}
+      hint={attrs.length ? 'attributes (key=value) side by side by key, the ones that differ first' : 'add --attr key=value (or key=value run labels) to compare runs by key'}
+    >
+      <Table head={['', ...entries.map((e) => e.label)]} rows={rows} />
+    </Card>
+  );
+}
+
+/** What changed against the first run at one level: the largest changes, then every metric. */
+function ChangesCard({ entries, level }: { entries: Entry[]; level: string }) {
+  const [all, setAll] = useState(false);
+  const top = highlights(entries, level);
+  const at = (e: Entry) => e.levels.find((l) => l.name === level);
+  const base = at(entries[0]);
+  const rows = COMPARE_METRICS.filter(([, , path]) => entries.some((e) => pathNum(at(e), path) !== null)).map(([, label, path, unit, better]) => [
+    label,
+    fmtUnit(pathNum(base, path), unit),
+    ...entries.slice(1).map((e) => {
+      const c = change(pathNum(base, path), pathNum(at(e), path), better);
+      return (
+        <span className={toneOf(c.better)}>
+          {fmtUnit(c.value, unit)} {c.change !== undefined && <span className="text-[11px]">({signed(c.change)})</span>}
+        </span>
+      );
+    }),
+  ]);
+  return (
+    <Card title={`What changed at ${level}`} hint={`against ${entries[0].label}; green is better, red is worse`}
+      actions={<button className="text-xs text-accent-text hover:underline" onClick={() => setAll(!all)}>{all ? 'Largest changes' : 'Every metric'}</button>}>
+      {!all ? (
+        top.length ? (
+          <ul className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+            {top.map((h) => (
+              <li key={`${h.run}/${h.metric}`} className="rounded-lg border border-line p-2.5 text-xs">
+                <div className="text-muted">{entries.length > 2 ? `${h.run} · ` : ''}{h.label}</div>
+                <div className="tabular-nums">
+                  <span className="text-fg-2">{fmtUnit(h.baseline, h.unit)}</span> → <span className={`font-semibold ${toneOf(h.better)}`}>{fmtUnit(h.value, h.unit)}</span>{' '}
+                  <span className={toneOf(h.better)}>{signed(h.change)}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-xs text-muted">No metric changed by 10% or more at this level.</p>
+        )
+      ) : (
+        <Table head={['metric', entries[0].label, ...entries.slice(1).map((e) => e.label)]} rows={rows} />
+      )}
+    </Card>
+  );
+}
+
+const DRILL_LISTS: Array<[keyof LevelQueries, string]> = [
+  ['slowest', 'Slowest'],
+  ['longest_queued', 'Longest in queue'],
+  ['most_input', 'Most data read'],
+  ['most_cpu', 'Most CPU'],
+  ['failed', 'Failed'],
+  ['slower_than_original', 'Slower than originally'],
+];
+const DRILL_GROUPS: Array<[keyof LevelQueries, string]> = [
+  ['by_resource_group', 'By resource group'],
+  ['by_source', 'By source'],
+  ['by_user', 'By user'],
+  ['by_sql_group', 'By SQL group'],
+  ['by_status', 'By status'],
+];
+
+/** The queries of one level to look into, for one run at a time. Every query is in events.csv. */
+function DrillDown({ entries, level }: { entries: Entry[]; level: string }) {
+  const [runKey, setRun] = useState(entries[0].key);
+  const [view, setView] = useState<keyof LevelQueries>('slowest');
+  const e = entries.find((x) => x.key === runKey) || entries[0];
+  const q = e.levels.find((l) => l.name === level)?.queries || {};
+  const isGroup = DRILL_GROUPS.some(([k]) => k === view);
+  const rows = (q[view] || []) as Array<DrillQuery | DrillGroup>;
+  return (
+    <Card
+      title="Drill down"
+      hint={`level ${level}; every query is in events.csv`}
+      actions={
+        <div className="flex flex-wrap gap-2">
+          {entries.length > 1 && (
+            <Select aria-label="Run" value={e.key} onChange={(ev) => setRun(ev.target.value)}>
+              {entries.map((x) => (
+                <option key={x.key} value={x.key}>
+                  {x.label}
+                </option>
+              ))}
+            </Select>
+          )}
+          <Select aria-label="View" value={view} onChange={(ev) => setView(ev.target.value as keyof LevelQueries)}>
+            {[...DRILL_LISTS, ...DRILL_GROUPS].map(([k, label]) => (
+              <option key={k} value={k}>
+                {label}
+              </option>
+            ))}
+          </Select>
+        </div>
+      }
+    >
+      {!rows.length ? (
+        <p className="text-xs text-muted">Nothing to show.</p>
+      ) : isGroup ? (
+        <Table
+          head={['name', 'queries', 'failed', 'wall p50 / p95', 'queued p95', 'CPU', 'data read', 'cache hit']}
+          rows={(rows as DrillGroup[]).map((g) => [
+            <code className="font-mono">{g.name}</code>,
+            num(g.queries),
+            num(g.failed ?? 0),
+            `${fmtTime(g.wall_p50_ms)} / ${fmtTime(g.wall_p95_ms)}`,
+            fmtTime(g.queued_p95_ms),
+            fmtTime(g.cpu_ms),
+            fmtBytes(g.input_bytes),
+            pct(g.cache_hit_ratio),
+          ])}
+        />
+      ) : (
+        <Table
+          head={['query', 'at', 'group', 'source', 'status', 'wall', 'queued', 'CPU', 'data read', 'originally', 'slowdown']}
+          rows={(rows as DrillQuery[]).map((r) => [
+            <span className="font-mono text-[11px]" title={Array.isArray(r.query_ids) ? r.query_ids.join(', ') : String(r.query_ids || '')}>
+              {shortId(r.key || '', 28)}
+              {r.group && <span className="text-faint"> · {r.group}</span>}
+            </span>,
+            `${num(r.t, 1)} s`,
+            r.resource_group || '–',
+            r.source || r.user || '–',
+            <span className={r.status === 'ok' ? '' : 'text-bad'} title={r.error_name}>
+              {r.status || '–'}
+            </span>,
+            fmtTime(r.wall_ms),
+            fmtTime(r.queued_ms),
+            fmtTime(r.cpu_ms),
+            fmtBytes(r.input_bytes),
+            fmtTime(r.orig_wall_ms),
+            r.wall_ratio !== undefined ? `${num(r.wall_ratio, 1)}x` : '–',
+          ])}
+        />
+      )}
+    </Card>
   );
 }
 

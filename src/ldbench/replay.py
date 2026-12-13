@@ -39,7 +39,7 @@ from typing import Any
 import sqlglot
 from sqlglot import exp
 
-from . import benchmarks, load, runconfig, sqlgroups, stats
+from . import benchmarks, live, load, progress, runconfig, sqlgroups, stats
 from .engines.trino import Identity
 from .util import log, sha256_text, stable_hash
 
@@ -658,9 +658,13 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
         source_running = get_engine("trino").start(get_engine("trino").resolve("external"), {}, {},
                                                    cluster={"type": "external", **spec.source_cluster})
     configurations, per_config = {}, {}
+    prog = progress.get()
+    n_configs = len(list(cfg.configurations()))
+    config_index = 0
     for rnd in range(cfg.rounds):
         for t, v in cfg.configurations():
             config_id = f"{t.name}/{v.name}"
+            config_index = config_index % n_configs + 1
             target = get_engine(t.engine).resolve(t.source)
             with runner.open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources,
                                            cfg.timeout, None, None, telemetry=tele, label=f"replay-{config_id}",
@@ -675,6 +679,9 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
                     finally:
                         s.close()
                     log.info("replaying %d of %d queries (skipped %s)", len(window.jobs), window.total, window.skipped)
+                    per_round = sum(len(window.jobs) * m for m in spec.multipliers) * len(spec.speeds)
+                    prog.plan(per_round * n_configs * cfg.rounds, cfg.rounds, n_configs)
+                prog.at(round=rnd + 1, configuration=config_id, index=config_index)
                 out = per_config.setdefault(config_id, {"levels": [], "events": [], "skipped": dict(window.skipped)})
                 jobs = window.jobs
                 if spec.identity == "impersonate":
@@ -687,18 +694,25 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
                         n = sum(1 for j in jobs if j.user in failed)
                         out["skipped"]["impersonation failed"] = n
                         jobs = [j for j in jobs if j.user not in failed]
+                live_stats = live.LiveStats(sampler=conf.sampler, progress=prog)
                 driver = load.Driver(conf, impersonate=spec.identity == "impersonate",
-                                     max_in_flight=spec.max_in_flight, extra_tags=(tag,))
+                                     max_in_flight=spec.max_in_flight, extra_tags=(tag,), listener=live_stats)
                 note = _cluster_note(window.rows, conf.record)
-                for speed in spec.speeds:
-                    for mult in spec.multipliers:
+                # queries left out for this configuration (impersonation) still count as planned work
+                prog.advance((len(window.jobs) - len(jobs)) * sum(spec.multipliers) * len(spec.speeds))
+                n_levels = len(spec.speeds) * len(spec.multipliers)
+                with live.Publisher(live_stats, prog):
+                    for i, (speed, mult) in enumerate((s, m) for s in spec.speeds for m in spec.multipliers):
                         name = f"s{speed:g}-m{mult}" + (f"-r{rnd}" if cfg.rounds > 1 else "")
                         lj = level_jobs(jobs, mult, spec.seed, spec.copy_jitter)
-                        log.info("  level %s: %d queries over %.0f s", name, len(lj),
-                                 (spec.end - spec.start).total_seconds() / speed)
+                        window_s = (spec.end - spec.start).total_seconds() / speed
+                        log.info("  level %s: %d queries over %.0f s", name, len(lj), window_s)
+                        live_stats.level(name, len(lj), index=i + 1, levels=n_levels, speed=speed, multiplier=mult,
+                                         round=rnd + 1, window_from=spec.start.isoformat(),
+                                         window_to=spec.end.isoformat(), expected_s=window_s)
                         level = driver.run_open(lj, name, speed, spec.drain_timeout)
-                        level.update({"multiplier": mult, "round": rnd,
-                                      "window_s": (spec.end - spec.start).total_seconds() / speed})
+                        level.update({"multiplier": mult, "round": rnd, "window_s": window_s,
+                                      "window_from": spec.start.isoformat(), "window_to": spec.end.isoformat()})
                         out["levels"].append(level)
                 out["events"] += driver.events
             out["telemetry"] = out.get("telemetry", []) + conf.telemetry

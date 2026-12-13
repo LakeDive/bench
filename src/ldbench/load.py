@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import benchmarks, progress, runconfig, sqlgroups, stats, tags, telemetry
+from . import benchmarks, live, progress, runconfig, sqlgroups, stats, tags, telemetry
 from .util import log, sha256_text, stable_hash
 
 READ_ONLY_STATEMENT = re.compile(r"^\s*(with|select|\(|values|table|show|describe|explain)\b", re.IGNORECASE)
@@ -68,8 +68,11 @@ def classify_error(name: str | None) -> str:
 
 class Driver:
     def __init__(self, conf, impersonate: bool = False, max_in_flight: int = 256, query_info: bool = True,
-                 extra_tags: tuple[str, ...] = ()):
+                 extra_tags: tuple[str, ...] = (), listener=None):
+        """`listener`: told when a query starts (`started()`) and when its event is recorded (`finished(ev)`),
+        e.g. `live.LiveStats` for the live view of a running replay."""
         self.conf = conf
+        self.listener = listener
         self.impersonate = impersonate
         self.max_in_flight = max_in_flight
         self.query_info = query_info
@@ -124,14 +127,18 @@ class Driver:
         if scheduled is not None:
             ev["lag_ms"] = round((start - scheduled) * 1000, 1)
         ev.update(job.meta)
+        if job.identity is not None and job.identity.source:
+            ev["source"] = job.identity.source
         if self._stop.is_set():   # the level's drain timeout passed before this job could start
             ev.update({"status": "not_started", "end": ev["start"]})
             with self._lock:
                 if len(self.events) < MAX_EVENTS:
                     self.events.append({k: v for k, v in ev.items() if v is not None})
+            self._tell("finished", ev)
             return ev
         with self._lock:
             self._in_flight += 1
+        self._tell("started")
         session = None
         try:
             session = self._session(job)
@@ -153,7 +160,10 @@ class Driver:
                        "queued_ms": st.get("queued_ms"), "cpu_ms": st.get("total_cpu_ms"),
                        "peak_mem": st.get("peak_user_memory_reservation_bytes"),
                        "input_bytes": st.get("physical_input_bytes"), "spilled": st.get("spilled_bytes"),
-                       "planning_ms": st.get("planning_ms")})
+                       "planning_ms": st.get("planning_ms"), "input_rows": st.get("physical_input_positions"),
+                       # Iceberg scans of recent Trino versions: bytes read from the file system cache / storage
+                       "cache_bytes": st.get("scan_bytes_read_cache"),
+                       "storage_bytes": st.get("scan_bytes_read_storage")})
             if groups:
                 ev["resource_group"] = groups
         except Exception as e:  # noqa: BLE001 - a failing query is an event, not a harness failure
@@ -173,7 +183,16 @@ class Driver:
         with self._lock:
             if len(self.events) < MAX_EVENTS:
                 self.events.append(ev)
+        self._tell("finished", ev)
         return ev
+
+    def _tell(self, what: str, *args) -> None:
+        if self.listener is None:
+            return
+        try:
+            getattr(self.listener, what)(*args)
+        except Exception as e:  # noqa: BLE001 - the live view never fails a query
+            log.debug("listener %s: %s", what, e)
 
     def cancel_all(self) -> int:
         with self._lock:
@@ -274,7 +293,18 @@ def summarize_level(events: list[dict], level: dict, samples: list[dict] | None 
         "queued_ms": stats.latency([e["queued_ms"] for e in ok if isinstance(e.get("queued_ms"), (int, float))]),
         "cpu_ms_total": round(sum(e.get("cpu_ms") or 0 for e in ok), 1),
         "lag_ms": stats.latency([e["lag_ms"] for e in measured if isinstance(e.get("lag_ms"), (int, float))]),
+        "started_qps": round(len([e for e in measured if e.get("status") != "not_started"]) / span, 4),
+        "span_s": round(span, 1),
     }
+    # data read by the queries (every finished one): input, and the bytes Iceberg scans read from the file system
+    # cache and from storage (Trino versions that report them)
+    for k in ("input_bytes", "input_rows", "cache_bytes", "storage_bytes", "spilled"):
+        vals = [e[k] for e in measured if isinstance(e.get(k), (int, float))]
+        if vals:
+            out[f"{k}_total" if k != "spilled" else "spilled_bytes_total"] = round(sum(vals))
+    hit = telemetry.cache_hit_ratio(out.get("cache_bytes_total"), out.get("storage_bytes_total"))
+    if hit is not None:
+        out["cache_hit_ratio"] = hit
     for k in ("users", "speed", "multiplier"):
         if k in level:
             out[k] = level[k]
@@ -407,7 +437,8 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                                cluster_profile={"annotations": cfg.raw.get("annotations")}) as conf:
                     configurations[config_id] = conf.record
                     out = per_config.setdefault(config_id, {"levels": [], "events": [], "warmup_errors": {}})
-                    driver = Driver(conf, max_in_flight=spec.max_in_flight)
+                    live_stats = live.LiveStats(sampler=conf.sampler)   # progress counts levels here, not queries
+                    driver = Driver(conf, max_in_flight=spec.max_in_flight, listener=live_stats)
                     try:
                         for _ in range(spec.warmup):   # JIT, caches, metadata: not recorded
                             for j in jobs:
@@ -416,16 +447,19 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                     out["warmup_errors"][j.key] = ev.get("error")
                         driver._end_level()
                         driver.events = [e for e in driver.events if e["level"] != "warmup"]
-                        for users in spec.users:
-                            name = f"r{rnd}-u{users}" if cfg.rounds > 1 else f"u{users}"
-                            streams = user_streams(jobs, users, spec.seed, spec.mix, bench.name, bench.subsets)
-                            log.info("  level %s: %d users", name, users)
-                            level = driver.run_closed(streams, name, spec.duration, spec.ramp, spec.think_time,
-                                                      spec.drain_timeout)
-                            level["round"] = rnd
-                            out["levels"].append(level)
-                            levels_left -= 1
-                            prog.advance(1)
+                        with live.Publisher(live_stats, prog):
+                            for li, users in enumerate(spec.users):
+                                name = f"r{rnd}-u{users}" if cfg.rounds > 1 else f"u{users}"
+                                streams = user_streams(jobs, users, spec.seed, spec.mix, bench.name, bench.subsets)
+                                log.info("  level %s: %d users", name, users)
+                                live_stats.level(name, 0, index=li + 1, levels=len(spec.users), users=users,
+                                                 round=rnd + 1, expected_s=spec.ramp + spec.duration)
+                                level = driver.run_closed(streams, name, spec.duration, spec.ramp, spec.think_time,
+                                                          spec.drain_timeout)
+                                level["round"] = rnd
+                                out["levels"].append(level)
+                                levels_left -= 1
+                                prog.advance(1)
                     finally:   # finished levels keep their events when a later one fails
                         out["events"] += driver.events
             except Exception:  # noqa: BLE001
