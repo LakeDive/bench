@@ -975,7 +975,10 @@ def jmh_request_run(request_file: Path, output: Path) -> None:
 @click.option("--label", "labels", multiple=True, help="With --workload / --same-as: only runs with these labels.")
 def report_cmd(results, out_html, out_md, baseline, workload, same_as, results_dir, labels) -> None:
     """Render one result file, or several merged for comparison; or every run of a load / replay workload."""
-    paths = list(results)
+    from .util import result_file
+
+    # a run directory stands for its result.json.gz (published runs) or result.json
+    paths = [result_file(p) or p / "result.json" if p.is_dir() else p for p in results]
     if workload or same_as:
         from .report import loadreport
 
