@@ -6,6 +6,11 @@ body:
   - type: markdown
     attributes:
       value: |
+        > [!TIP]
+        > **Easier:** fill in the [request page](https://bench.lakedive.org/request) instead. It asks only what it
+        > needs (a pull request number, a branch, an image or two releases), writes the targets for you and opens
+        > this form already filled in.
+
         ## How it works
         1. **Fill in the form** and submit. A bot checks the request and comments exactly what will run (or what to fix).
         2. **It starts on its own** on the free GitHub runner profiles (`gh-standard`, `gh-distributed`), a few
@@ -15,13 +20,15 @@ body:
            the interactive report, and closes the issue. A run is listed on the
            [results site](https://bench.lakedive.org/) only when a maintainer publishes it.
 
-        ### What can I compare?
-        | target | example |
-        |---|---|
-        | a Trino release | `484` |
-        | a published image | `image:ghcr.io/you/trino:my-tag` |
-        | a fork branch or commit | `github:you/trino@my-branch` or `https://github.com/you/trino/tree/my-branch` |
-        | a pull request and its merge base | `pr:12345` and `pr-base:12345` |
+        ### What do I put in Baseline and Change?
+        **Baseline** is what you measure against, **Change** is your build. Write each one in one of these forms:
+
+        | your change is | Baseline | Change |
+        |---|---|---|
+        | a pull request on trinodb/trino | `pr-base:12345` (the commit it branches from) | `pr:12345` |
+        | a branch or commit in your fork (pushed to GitHub) | `github:trinodb/trino@master` or the commit your branch starts from | `github:you/trino@my-branch` or the link `https://github.com/you/trino/tree/my-branch` |
+        | a Trino image you pushed to a public registry | the release it is built from, e.g. `484` | `image:ghcr.io/you/trino:my-tag` |
+        | a newer release | `483` | `484` (or `latest`) |
 
         > [!TIP]
         > Compare against the commit your change is based on (for a PR: `pr-base:<n>`), not against an unrelated
@@ -38,16 +45,16 @@ body:
     id: baseline
     attributes:
       label: Baseline
-      description: What you compare against (first target).
-      placeholder: "pr-base:12345  or  github:trinodb/trino@<commit>  or  484"
+      description: "What you measure against. Pull request: `pr-base:<number>`. Branch: `github:trinodb/trino@master` or the commit your branch starts from. Image or release: a release number such as `484`."
+      placeholder: "pr-base:12345"
     validations:
       required: true
   - type: input
     id: change
     attributes:
       label: Change
-      description: "Your build. Leave it empty for a single target (an existing cluster: baseline `external`)."
-      placeholder: "pr:12345  or  github:you/trino@faster-avg"
+      description: "Your build. Pull request: `pr:<number>`. Branch: `github:<owner>/<repo>@<branch>`. Image: `image:<registry>/<name>:<tag>`. Release: `484`. Leave it empty to run the baseline on its own (an existing cluster: baseline `external`)."
+      placeholder: "pr:12345"
     validations:
       required: false
   - type: input
@@ -220,25 +227,29 @@ body:
   - type: markdown
     attributes:
       value: >
-        **Replay** (cluster profiles of an existing cluster with a `replay` section, e.g. on-prem): replays a window
-        of at most one hour of the cluster's audit table, every read query at its original time as its original user.
-        Leave the audit table empty for a benchmark or load test. The baseline is `external`.
+        **Replay** re-runs up to one hour of the read queries your own Trino cluster already ran, from its audit table,
+        at their original times and as their original users. It needs LakeDive installed next to your cluster
+        ([on-prem guide](https://github.com/LakeDive/bench/blob/main/docs/onprem-airgapped.md)), so it only works on a
+        cluster profile of an existing cluster with a `replay` section; the shared GitHub runners cannot replay.
+        **For a benchmark or a load test, leave every Replay field below empty.** For a replay, the baseline is
+        `external`, the change is empty, and the times are UTC.
   - type: input
     id: replay_table
     attributes:
       label: Replay audit table
-      description: catalog.schema.table; one of the tables the cluster profile lists.
+      description: "catalog.schema.table: the table where the cluster's event listener records finished queries; one of the tables the cluster profile lists."
       placeholder: lake.audit.trino_events
   - type: input
     id: replay_from
     attributes:
       label: Replay from
+      description: Start of the window, UTC.
       placeholder: "2026-11-29T10:00:00Z"
   - type: input
     id: replay_to
     attributes:
       label: Replay to
-      description: At most one hour after the start.
+      description: End of the window, UTC, at most one hour after the start.
       placeholder: "2026-11-29T11:00:00Z"
   - type: textarea
     id: replay_filters
@@ -256,13 +267,13 @@ body:
     id: replay_speed
     attributes:
       label: Replay speed
-      description: Levels, comma separated, at least 1 (2 = twice as fast as recorded).
+      description: "1 = as fast as recorded, 2 = twice as fast; several levels run one after the other, comma separated."
       placeholder: "1,1.5,2"
   - type: input
     id: replay_multiplier
     attributes:
       label: Replay multiplier
-      description: Levels, comma separated (2 = every query sent twice).
+      description: "1 = every query once, 2 = every query sent twice at the same moment; levels comma separated."
       placeholder: "1,2"
   - type: dropdown
     id: replay_identity
