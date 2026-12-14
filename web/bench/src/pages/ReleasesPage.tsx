@@ -10,9 +10,9 @@ import {
   CartesianGrid,
   ReferenceLine,
 } from 'recharts';
-import { ArrowRight, CheckCircle2, Clock, Cpu, GitPullRequest, HardDrive, MemoryStick, Zap } from 'lucide-react';
+import { Activity, ArrowRight, CheckCircle2, Clock, Columns2, Cpu, GitPullRequest, HardDrive, Layers, MemoryStick, Search, Zap } from 'lucide-react';
 import { CommunityRun, ReleasePoint, ReleaseSeries, SiteIndex } from '../types';
-import { fmtBytes, fmtDelta, fmtTime, useJson } from '../utils';
+import { fmtBytes, fmtDelta, fmtTime, makeAxisBytesFormatter, makeAxisTimeFormatter, useJson } from '../utils';
 import { usePageTitle } from '../export';
 import { useChartTheme } from '../ui/chartTheme';
 import { Badge, Checkbox, chipClass, Select, SegmentedControl, SortHeader, buttonClass, tableHeadClass } from '../ui/controls';
@@ -211,104 +211,134 @@ export function ReleasesPage() {
     return vs.length ? [Math.min(...vs), Math.max(...vs)] : null;
   }, [series]);
 
-  const stats: Array<{ label: string; value: number | string | undefined; hint?: string }> = [
-    { label: 'Versions tracked', value: index?.stats.releases, hint: versionsRange ? `Trino ${versionsRange[0]} to ${versionsRange[1]}` : undefined },
-    { label: 'Verified runs', value: index?.stats.verified, hint: index ? `of ${index.stats.runs} published` : undefined },
+  const stats: Array<{ label: string; value: number | string | undefined; hint?: string; icon: typeof Layers }> = [
+    { label: 'Versions tracked', value: index?.stats.releases, hint: versionsRange ? `Trino ${versionsRange[0]} to ${versionsRange[1]}` : undefined, icon: Layers },
+    { label: 'Verified runs', value: index?.stats.verified, hint: index ? `of ${index.stats.runs} published` : undefined, icon: CheckCircle2 },
     {
       label: 'Community runs',
       value: index?.stats.community,
       hint: index ? (index.stats.community_prs ? `${index.stats.community_prs} upstream PRs` : 'PR and branch builds') : undefined,
+      icon: GitPullRequest,
     },
-    { label: 'Query diffs', value: index?.stats.queries, hint: 'per-query comparisons' },
+    { label: 'Query diffs', value: index?.stats.queries, hint: 'per-query comparisons', icon: Activity },
   ];
 
   return (
-    <div className="space-y-6 sm:space-y-10">
-      {/* Header */}
-      <section className="space-y-5 sm:space-y-6">
-        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+    <div className="space-y-6 sm:space-y-8">
+      {/* Hero + KPI strip */}
+      <section className="ld-hero overflow-hidden">
+        <div aria-hidden className="pointer-events-none absolute inset-0 ld-grid-bg opacity-45" />
+        <div className="relative px-5 sm:px-7 pt-5 sm:pt-7 pb-5 flex flex-col lg:flex-row lg:items-end justify-between gap-5">
           <div className="max-w-2xl">
-            <div className="mb-3">
+            <div className="mb-2.5 flex items-center gap-2">
               <Badge tone="accent">Official engine version benchmarks</Badge>
+              {versionsRange && (
+                <span className="text-xs text-muted tabular-nums">
+                  Trino {versionsRange[0]}–{versionsRange[1]}
+                </span>
+              )}
             </div>
-            <h1 className="text-[26px] sm:text-[34px] leading-[1.1] font-semibold tracking-[-0.02em] text-fg">
+            <h1 className="text-[24px] sm:text-[32px] leading-[1.12] font-semibold tracking-[-0.025em] text-fg">
               Trino performance &amp; resource trends
             </h1>
-            <p className="text-sm sm:text-[15px] text-muted mt-2 sm:mt-3 leading-relaxed">
-              Reproducible benchmarks across official releases on shared Apache Iceberg tables, measuring wall time,
-              CPU seconds, peak memory, storage I/O, query plans, and official answer validation.
+            <p className="text-sm text-muted mt-2 leading-relaxed">
+              Reproducible benchmarks on shared Apache Iceberg tables — tracking wall time, CPU seconds, peak memory,
+              storage I/O, query plans, and official answer validation.
             </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Link to="/compare" className={buttonClass('primary', 'md')}>
+              <Columns2 className="w-3.5 h-3.5" aria-hidden /> Compare runs
+            </Link>
+            <Link to="/explore" className={buttonClass('secondary', 'md')}>
+              <Search className="w-3.5 h-3.5" aria-hidden /> Explore queries
+            </Link>
           </div>
         </div>
 
-        <dl className="ld-card grid grid-cols-2 lg:grid-cols-4 gap-px bg-line overflow-hidden">
-          {stats.map((st) => (
-            <div key={st.label} className="bg-surface px-4 sm:px-5 py-3 sm:py-4 min-w-0">
-              <dt className="text-xs text-muted truncate">{st.label}</dt>
-              <dd className="mt-1 text-xl sm:text-[28px] font-semibold tracking-tight text-fg tabular-nums">
-                {st.value == null ? <Skeleton className="h-7 w-14 mt-1" /> : Number(st.value).toLocaleString()}
-              </dd>
-              {st.hint && <dd className="hidden sm:block text-[11px] text-faint mt-0.5 truncate">{st.hint}</dd>}
-            </div>
-          ))}
+        <dl className="relative grid grid-cols-2 lg:grid-cols-4 border-t border-line divide-y lg:divide-y-0 divide-x divide-line bg-surface-2/60">
+          {stats.map((st) => {
+            const Icon = st.icon;
+            return (
+              <div key={st.label} className="px-4 sm:px-6 py-3 sm:py-3.5 min-w-0">
+                <dt className="flex items-center gap-1.5 text-xs text-muted truncate">
+                  <Icon className="w-3.5 h-3.5 text-accent-text shrink-0" aria-hidden />
+                  <span className="truncate">{st.label}</span>
+                </dt>
+                <dd className="mt-1 flex items-baseline gap-2 min-w-0">
+                  <span className="text-xl sm:text-[24px] font-semibold tracking-tight text-fg tabular-nums">
+                    {st.value == null ? <Skeleton className="h-6 w-14 mt-1" /> : Number(st.value).toLocaleString()}
+                  </span>
+                  {st.hint && <span className="hidden sm:inline text-[11px] text-faint truncate">{st.hint}</span>}
+                </dd>
+              </div>
+            );
+          })}
         </dl>
       </section>
 
       {/* Filter & metric controls */}
       <section className="space-y-4 sm:space-y-5" aria-label="Release trends">
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <Select value={selectedBench} onChange={(e) => setSelectedBench(e.target.value)} aria-label="Benchmark" className="sm:hidden w-full">
-            <option value="all">All benchmarks</option>
-            {benchmarks.map((b) => (
-              <option key={b} value={b}>
-                {b}
-              </option>
-            ))}
-          </Select>
-          <div className="hidden sm:flex flex-wrap items-center gap-1.5" role="group" aria-label="Benchmark">
-            <button type="button" aria-pressed={selectedBench === 'all'} onClick={() => setSelectedBench('all')} className={chipClass(selectedBench === 'all', 'shrink-0')}>
-              All benchmarks
-            </button>
-            {benchmarks.map((b) => (
-              <button key={b} type="button" aria-pressed={selectedBench === b} onClick={() => setSelectedBench(b)} className={chipClass(selectedBench === b, 'shrink-0')}>
-                {b}
+        <div className="ld-card p-3 space-y-2.5">
+          <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+            <Select value={selectedBench} onChange={(e) => setSelectedBench(e.target.value)} aria-label="Benchmark" className="sm:hidden w-full">
+              <option value="all">All benchmarks</option>
+              {benchmarks.map((b) => (
+                <option key={b} value={b}>
+                  {b}
+                </option>
+              ))}
+            </Select>
+            <div className="hidden sm:flex flex-wrap items-center gap-1.5" role="group" aria-label="Benchmark">
+              <button type="button" aria-pressed={selectedBench === 'all'} onClick={() => setSelectedBench('all')} className={chipClass(selectedBench === 'all', 'shrink-0')}>
+                All benchmarks
               </button>
-            ))}
+              {benchmarks.map((b) => (
+                <button key={b} type="button" aria-pressed={selectedBench === b} onClick={() => setSelectedBench(b)} className={chipClass(selectedBench === b, 'shrink-0')}>
+                  {b}
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {scaleFactors.length > 1 && (
+                <Select value={selectedSf} onChange={(e) => setSelectedSf(e.target.value)} aria-label="Scale factor">
+                  <option value="all">All scale factors</option>
+                  {scaleFactors.map((sf) => (
+                    <option key={sf} value={sf}>
+                      SF{sf}
+                    </option>
+                  ))}
+                </Select>
+              )}
+              {layouts.length > 1 && (
+                <Select value={selectedLayout} onChange={(e) => setSelectedLayout(e.target.value)} aria-label="Layout">
+                  <option value="all">All layouts</option>
+                  {layouts.map((l) => (
+                    <option key={l} value={l}>
+                      {l}
+                    </option>
+                  ))}
+                </Select>
+              )}
+              <Checkbox checked={normalized} onChange={(v) => set({ norm: v ? '1' : null })} className="px-1">
+                % vs first
+              </Checkbox>
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {scaleFactors.length > 1 && (
-              <Select value={selectedSf} onChange={(e) => setSelectedSf(e.target.value)} aria-label="Scale factor">
-                <option value="all">All scale factors</option>
-                {scaleFactors.map((sf) => (
-                  <option key={sf} value={sf}>
-                    SF{sf}
-                  </option>
-                ))}
-              </Select>
-            )}
-            {layouts.length > 1 && (
-              <Select value={selectedLayout} onChange={(e) => setSelectedLayout(e.target.value)} aria-label="Layout">
-                <option value="all">All layouts</option>
-                {layouts.map((l) => (
-                  <option key={l} value={l}>
-                    {l}
-                  </option>
-                ))}
-              </Select>
-            )}
-            <Checkbox checked={normalized} onChange={(v) => set({ norm: v ? '1' : null })}>
-              % vs first
-            </Checkbox>
-          </div>
-        </div>
 
-        <div>
-          <SegmentedControl
-            ariaLabel="Metric"
-            value={metric}
-            onChange={setMetric}
-            options={METRICS.map(({ key, label, icon: Icon }) => ({ value: key, label, icon: <Icon className="w-3.5 h-3.5" /> }))}
-          />
+          <div className="pt-2.5 border-t border-line flex flex-wrap items-center justify-between gap-2">
+            <SegmentedControl
+              ariaLabel="Metric"
+              value={metric}
+              onChange={setMetric}
+              options={METRICS.map(({ key, label, icon: Icon }) => ({ value: key, label, icon: <Icon className="w-3.5 h-3.5" /> }))}
+            />
+            {!loading && !error && (
+              <span className="text-xs text-faint tabular-nums px-1">
+                Showing {rows.length} {rows.length === 1 ? 'suite' : 'suites'}
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Leaderboard */}
@@ -387,17 +417,20 @@ export function ReleasesPage() {
                         <td className="hidden lg:table-cell px-3 py-3 text-right tabular-nums whitespace-nowrap">
                           {r.best ? (
                             r.best.version === r.last.version ? (
-                              <Badge tone="good">Latest is best</Badge>
+                              <div className="inline-flex flex-col items-end">
+                                <Badge tone="good" icon={<CheckCircle2 className="w-3 h-3" />}>Latest is best</Badge>
+                                <span className="text-[11px] text-faint mt-0.5">Trino {r.best.version}</span>
+                              </div>
                             ) : (
-                              <>
+                              <div className="inline-flex flex-col items-end">
                                 <span className="text-fg font-medium">Trino {r.best.version}</span>
-                                <div className="text-[11px] text-faint">
+                                <span className="text-[11px] text-faint">
                                   {fmtVal(r.best[metric])}
                                   {r.lastVal && r.best[metric] ? (
-                                    <span className="text-bad"> · latest +{((r.lastVal / r.best[metric]! - 1) * 100).toFixed(1)}%</span>
+                                    <span className="text-bad"> · +{((r.lastVal / r.best[metric]! - 1) * 100).toFixed(1)}%</span>
                                   ) : null}
-                                </div>
-                              </>
+                                </span>
+                              </div>
                             )
                           ) : (
                             <span className="text-faint">–</span>
@@ -455,24 +488,25 @@ export function ReleasesPage() {
               Notable release-to-release shifts
               <span className="font-normal text-muted">({activeMetric.label.toLowerCase()})</span>
             </h2>
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 items-stretch">
               {versionJumps.map((j, idx) => (
                 <Link
                   key={idx}
                   to={`/compare?a=${encodeURIComponent(j.fromRun)}&ca=${encodeURIComponent(j.fromCfg)}&b=${encodeURIComponent(
                     j.toRun,
                   )}&cb=${encodeURIComponent(j.toCfg)}`}
-                  className="ld-card group px-3.5 py-3 flex items-center justify-between gap-3 hover:border-line-strong hover:bg-surface-2 transition-colors"
+                  className="ld-card-interactive group px-3.5 py-3 flex flex-col justify-between gap-2.5"
                 >
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-fg line-clamp-2">
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="text-[13px] font-medium text-fg leading-snug line-clamp-2 group-hover:text-accent-text transition-colors">
                       {j.benchmark} <span className="text-muted">SF{j.sf}</span>
                     </div>
-                    <div className="text-[11px] text-faint tabular-nums mt-0.5 inline-flex items-center gap-1">
-                      Trino {j.fromV} <Arrow /> {j.toV}
-                    </div>
+                    <Delta ratio={j.ratio} variant="chip" size="sm" className="shrink-0" />
                   </div>
-                  <Delta ratio={j.ratio} variant="chip" size="sm" />
+                  <div className="text-[11px] text-faint tabular-nums inline-flex items-center gap-1 pt-1.5 border-t border-line/70">
+                    <span>Trino {j.fromV}</span> <Arrow /> <span>{j.toV}</span>
+                    <span className="ml-auto text-muted group-hover:text-accent-text transition-colors">Compare →</span>
+                  </div>
                 </Link>
               ))}
             </div>
@@ -501,16 +535,18 @@ export function ReleasesPage() {
               const lastVal = last?.[metric];
               const change = firstVal && lastVal ? lastVal / firstVal : null;
               const gradId = `grad-${seriesKey(s)}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+              const maxVal = Math.max(0, ...s.points.map((p) => p[metric] ?? 0));
+              const fmtAxisVal = activeMetric.kind === 'time' ? makeAxisTimeFormatter(maxVal) : makeAxisBytesFormatter(maxVal);
 
               return (
                 <article
                   key={seriesKey(s)}
                   id={anchorId(s)}
-                  className="ld-card p-4 sm:p-5 scroll-mt-32 hover:border-line-strong transition-colors target:ring-2 target:ring-accent/40"
+                  className="ld-card p-4 sm:p-5 scroll-mt-24 hover:border-line-strong transition-colors target:ring-2 target:ring-accent/40 flex flex-col"
                 >
                   <div className="flex items-start justify-between gap-3 mb-4">
                     <div className="min-w-0">
-                      <h3 className="font-semibold text-[15px] text-fg">
+                      <h3 className="font-semibold text-[15px] text-fg leading-snug">
                         <Link
                           to={`/benchmarks/${encodeURIComponent(s.benchmark_id)}`}
                           className="hover:text-accent-text transition-colors"
@@ -520,23 +556,21 @@ export function ReleasesPage() {
                         </Link>{' '}
                         <span className="text-muted font-medium">SF{s.scale_factor}</span>
                       </h3>
-                      <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap mt-1.5 text-xs text-faint">
                         <Badge>{s.layout}</Badge>
                         {s.same_run && (
-                          <Badge tone="good" icon={<CheckCircle2 className="w-3 h-3" />}>
-                            Same-machine sweep
-                          </Badge>
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-good" title="All versions ran on the same machine in one sweep">
+                            <CheckCircle2 className="w-3 h-3" aria-hidden /> Same-machine
+                          </span>
                         )}
-                      </div>
-                      <div className="text-xs text-faint mt-2">
-                        {s.profile || s.machine} · {s.common_queries} common queries
+                        <span>· {s.profile || s.machine} · {s.common_queries} queries</span>
                       </div>
                     </div>
 
                     <div className="text-right shrink-0">
                       <Delta ratio={change} size="xl" />
-                      <div className="text-[11px] text-faint tabular-nums mt-1 flex items-center justify-end gap-1">
-                        Trino {first?.version} <Arrow /> {last?.version}
+                      <div className="text-[11px] text-faint tabular-nums mt-0.5 flex items-center justify-end gap-1">
+                        {first?.version} <Arrow /> {last?.version}
                       </div>
                     </div>
                   </div>
@@ -579,9 +613,9 @@ export function ReleasesPage() {
                           axisLine={false}
                           domain={normalized ? ['auto', 'auto'] : undefined}
                           tickFormatter={(v) =>
-                            Number(v) === 0 ? '0' : normalized ? `${Number(v) > 0 ? '+' : ''}${Number(v).toFixed(0)}%` : fmtVal(Number(v))
+                            Number(v) === 0 ? '0' : normalized ? `${Number(v) > 0 ? '+' : ''}${Number(v).toFixed(0)}%` : fmtAxisVal(Number(v))
                           }
-                          width={58}
+                          width={54}
                         />
                         {normalized && <ReferenceLine y={0} stroke={chart.ref} strokeDasharray="3 3" />}
                         <Tooltip
@@ -677,18 +711,18 @@ export function ReleasesPage() {
                 <Link
                   key={c.run_id}
                   to={`/runs/${encodeURIComponent(c.run_id)}`}
-                  className="ld-card p-4 hover:border-line-strong hover:bg-surface-2 transition-colors block"
+                  className="ld-card-interactive p-4 flex flex-col justify-between"
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="font-medium text-[13px] text-fg truncate">{c.pr?.pr_title || c.name}</div>
+                      <div className="font-medium text-[13px] text-fg leading-snug line-clamp-2">{c.pr?.pr_title || c.name}</div>
                       <div className="flex flex-wrap items-center gap-1.5 mt-2">
                         {c.pr?.pull_request && <Badge tone="accent">PR {c.pr.pull_request}</Badge>}
                         {c.ci_passed && <Badge tone="good">Tests passed</Badge>}
                         {c.verified && <Badge tone="good">Verified</Badge>}
                       </div>
                     </div>
-                    <Delta ratio={c.geomean} size="lg" />
+                    <Delta ratio={c.geomean} size="lg" className="shrink-0" />
                   </div>
                   <DeltaBar ratio={c.geomean} range={60} className="mt-3.5" />
                   <div className="text-xs text-faint mt-2.5 flex items-center justify-between gap-2 tabular-nums">

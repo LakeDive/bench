@@ -84,8 +84,8 @@ function BenchmarkCatalogView() {
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {benchIds.map((id) => {
+        <div className={`grid grid-cols-1 md:grid-cols-2 ${benchIds.length === 5 ? 'lg:grid-cols-6' : ''} gap-4`}>
+          {benchIds.map((id, idx) => {
             const b = meta!.benchmarks[id];
             const qEntries = Object.entries(b.queries || {});
             const bRuns = runsByBench.get(id) || [];
@@ -104,29 +104,33 @@ function BenchmarkCatalogView() {
               { label: bRuns.length === 1 ? 'Run' : 'Runs', value: bRuns.length },
               { label: 'Scale factors', value: b.scale_factors.map((sf) => `SF${sf}`).join(' · ') },
             ];
+            const bentoSpan = benchIds.length === 5 ? (idx < 2 ? 'lg:col-span-3' : 'lg:col-span-2') : '';
 
             return (
               <article
                 key={id}
-                className="ld-card p-4 sm:p-5 flex flex-col gap-4 min-w-0 hover:border-line-strong transition-colors"
+                className={`ld-card-interactive p-5 flex flex-col gap-4 min-w-0 ${bentoSpan}`}
               >
                 <div className="space-y-3 min-w-0">
-                  <h2 className="text-[15px] font-semibold text-fg">
-                    <Link to={href} className="hover:text-accent-text transition-colors">
-                      {b.title}
-                    </Link>
-                  </h2>
+                  <div className="flex items-start justify-between gap-2">
+                    <h2 className="text-[16px] font-semibold text-fg leading-snug">
+                      <Link to={href} className="hover:text-accent-text transition-colors">
+                        {b.title}
+                      </Link>
+                    </h2>
+                    <Badge tone="accent" className="shrink-0 tabular-nums">{qEntries.length} queries</Badge>
+                  </div>
 
-                  <dl className="grid grid-cols-4 gap-x-4 gap-y-2">
+                  <dl className="grid grid-cols-4 gap-x-3 gap-y-2 py-2.5 px-3 rounded-lg bg-surface-2 border border-line/70">
                     {facts.map((f) => (
-                      <div key={f.label} className={`min-w-0 ${f.label === 'Scale factors' ? 'col-span-4' : ''}`}>
+                      <div key={f.label} className={`min-w-0 ${f.label === 'Scale factors' ? 'col-span-4 pt-1 border-t border-line/60 flex items-center justify-between gap-2' : ''}`}>
                         <dt className="text-[11px] text-faint">{f.label}</dt>
-                        <dd className="text-sm font-semibold text-fg tabular-nums">{f.value}</dd>
+                        <dd className="text-[13px] font-semibold text-fg tabular-nums">{f.value}</dd>
                       </div>
                     ))}
                   </dl>
 
-                  <p className="text-[13px] text-fg-2 leading-relaxed line-clamp-3">{b.intro || b.short}</p>
+                  <p className="text-[13px] text-fg-2 leading-relaxed">{b.intro || b.short}</p>
 
                   {b.validation && (
                     <div className="text-xs text-muted flex items-start gap-1.5">
