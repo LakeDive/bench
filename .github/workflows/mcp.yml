@@ -25,6 +25,14 @@ jobs:
       - name: Type-check MCP Worker
         working-directory: mcp
         run: npx --yes -p typescript tsc src/index.ts --noEmit --module esnext --target es2022 --moduleResolution bundler --skipLibCheck
+      - name: Test the progress API, the MCP sign-in and the load views
+        working-directory: mcp
+        run: |
+          npx --yes -p typescript tsc src/index.ts --outDir dist --module esnext --target es2022 --moduleResolution bundler --skipLibCheck
+          node --disable-warning=ExperimentalWarning test/progress.test.mjs
+          node --disable-warning=ExperimentalWarning test/onprem.test.mjs
+          node --disable-warning=ExperimentalWarning test/oauth.test.mjs
+          node --disable-warning=ExperimentalWarning test/load.test.mjs
       - name: Deploy lakedive-mcp to Cloudflare Workers
         working-directory: mcp
         env:

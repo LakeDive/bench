@@ -122,6 +122,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      id-token: write   # registers the run's progress token with the LakeDive server (OIDC, nothing else)
     outputs:
       status: ${{ steps.req.outputs.status }}
       runner: ${{ steps.req.outputs.runner }}
@@ -132,6 +133,8 @@ jobs:
       dataset_save: ${{ steps.req.outputs.dataset_save }}
       untrusted: ${{ steps.req.outputs.untrusted }}
       cluster_type: ${{ steps.req.outputs.cluster_type }}
+      progress_url: ${{ steps.progress.outputs.url }}
+      progress_token: ${{ steps.progress.outputs.token }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -166,6 +169,21 @@ jobs:
         run: |
           if [ -n "$REQ_JSON" ]; then uv run ldbench request from-json; else uv run ldbench request from-inputs; fi
           cat request/request.md >> "$GITHUB_STEP_SUMMARY"
+      # A random token for this run alone, registered with the LakeDive server through this job's OIDC token: the
+      # measurement job sends its progress with it (it can write nothing else), the progress job shows it on the
+      # issue and the MCP server reads it. Progress never stops a run: on failure there is just none.
+      - name: Register the progress token
+        id: progress
+        if: steps.req.outputs.status == 'valid' && fromJSON(steps.req.outputs.request).issue
+        continue-on-error: true
+        env:
+          ISSUE: ${{ fromJSON(steps.req.outputs.request).issue }}
+          SERVER: ${{ vars.LDBENCH_PROGRESS_SERVER || 'https://bench.lakedive.org' }}
+        run: |
+          [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "unexpected issue number"; exit 1; }
+          token=$(uv run --no-sync ldbench progress register --server "$SERVER" --issue "$ISSUE")
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+          echo "url=${SERVER%/}/api/progress/$ISSUE" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -179,14 +197,92 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       issues: write
+    outputs:
+      comment_id: ${{ steps.mark.outputs.comment_id }}
     steps:
       - name: Mark issue as running
+        id: mark
         env:
           GH_TOKEN: ${{ github.token }}
           ISSUE: ${{ fromJSON(needs.plan.outputs.request).issue }}
         run: |
-          gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label "benchmark: running" || true
-          gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body "Benchmark started: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          # the MCP server reads the status from these labels: a missing label is created, a failure is shown
+          gh label create "benchmark: running" -R "$GITHUB_REPOSITORY" --color 1D76DB \
+            --description "the benchmark is running" 2>/dev/null || true
+          gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --add-label "benchmark: running" \
+            || echo "::warning::could not add the label 'benchmark: running' to #$ISSUE"
+          # the progress job below keeps this comment current; the MCP server reads the link and progress from it
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body=$(printf '<!-- ldbench-started -->\nBenchmark started: %s\n\n**Progress:** preparing (building targets and datasets).\n' "$url")
+          id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments" -f body="$body" --jq .id)
+          echo "comment_id=$id" >> "$GITHUB_OUTPUT"
+
+  # Shows the measurement's progress on the issue while it runs: the measurement job (no issue access) sends it to
+  # the LakeDive server with the run's progress token; this job reads it back as untrusted data (`ldbench progress
+  # fetch` and `comment` keep only checked fields), edits the "Benchmark started" comment, and ends the server's
+  # record (OIDC) when the measurement ended.
+  progress:
+    needs: [plan, start]
+    if: needs.start.result == 'success' && needs.start.outputs.comment_id != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 380   # longer than the measurement job (bench-job.yml: 350)
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+      id-token: write   # ends the run's progress record on the LakeDive server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - name: Show the progress on the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ needs.start.outputs.comment_id }}
+          ISSUE: ${{ fromJSON(needs.plan.outputs.request).issue }}
+          SERVER: ${{ vars.LDBENCH_PROGRESS_SERVER || 'https://bench.lakedive.org' }}
+          LDBENCH_PROGRESS_TOKEN: ${{ needs.plan.outputs.progress_token }}
+        run: |
+          [[ "$COMMENT_ID" =~ ^[0-9]+$ && "$ISSUE" =~ ^[0-9]+$ ]] || { echo "unexpected comment id or issue"; exit 1; }
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          started=$(date +%s); last_body=""; mkdir -p progress
+          update() {   # $1: the measurement job's conclusion once it ended
+            args=(--workflow-url "$run_url")
+            if [ -s progress/progress.json ]; then args+=(--file progress/progress.json); fi
+            if [ -n "${1:-}" ]; then args+=(--finished "$1"); fi
+            body=$(uv run --no-sync ldbench progress comment "${args[@]}") || return 0
+            if [ "$body" != "$last_body" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID" -f body="$body" >/dev/null \
+                && last_body="$body"
+            fi
+            return 0
+          }
+          fetch() {   # no token (registration failed): the comment shows the link and the phases only
+            if [ -n "$LDBENCH_PROGRESS_TOKEN" ]; then
+              uv run --no-sync ldbench progress fetch --server "$SERVER" --issue "$ISSUE" \
+                --out progress/progress.json 2>/dev/null || true
+            fi
+          }
+          finish() {   # $1: conclusion
+            fetch; update "$1"
+            if [ -n "$LDBENCH_PROGRESS_TOKEN" ]; then
+              uv run --no-sync ldbench progress end --server "$SERVER" --issue "$ISSUE" --conclusion "$1" \
+                || echo "::warning::could not end the progress record on $SERVER"
+            fi
+          }
+          while :; do
+            # the measurement job: "bench / bench" (trusted) or "bench-untrusted / bench", maybe under a caller's prefix
+            jobs=$(gh api "$api/jobs?per_page=100" \
+                   --jq '[.jobs[] | select(.name | test("(^|/ )bench$")) | {status, conclusion}]') || jobs='[]'
+            active=$(jq '[.[] | select(.status != "completed")] | length' <<< "$jobs")
+            ended=$(jq -r '[.[] | select(.status == "completed" and .conclusion != "skipped") | .conclusion]
+                           | first // empty' <<< "$jobs")
+            if [ "$active" = 0 ] && [ -n "$ended" ]; then finish "$ended"; break; fi
+            if [ "$active" = 0 ] && [ $(( $(date +%s) - started )) -gt 900 ]; then finish skipped; break; fi
+            fetch; update
+            sleep 60
+          done
 
   # Trusted runs (maintainer-approved, the workflow form, releases, sweeps): may push source builds to the
   # image cache, save caches and use the Colab credential. The steps are in bench-job.yml.
@@ -202,7 +298,9 @@ jobs:
       dataset_save: ${{ needs.plan.outputs.dataset_save != 'false' }}
       cluster_type: ${{ needs.plan.outputs.cluster_type }}
       untrusted: false
+      progress_url: ${{ needs.plan.outputs.progress_url }}
     secrets:
+      LDBENCH_PROGRESS_TOKEN: ${{ needs.plan.outputs.progress_token }}
       COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}
       # existing clusters (profiles with cluster.type external, e.g. on-prem): the harness login's password
       TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}
@@ -226,6 +324,10 @@ jobs:
       dataset_save: false
       cluster_type: ${{ needs.plan.outputs.cluster_type }}
       untrusted: true
+      progress_url: ${{ needs.plan.outputs.progress_url }}
+    secrets:
+      # only the per-run progress token: it can write this run's progress on the LakeDive server, nothing else
+      LDBENCH_PROGRESS_TOKEN: ${{ needs.plan.outputs.progress_token }}
     permissions:
       contents: read
       packages: read
@@ -273,7 +375,13 @@ jobs:
           git config user.email "ldbench-bot@users.noreply.github.com"
           git add runs unlisted 2>/dev/null || git add -A
           git commit -m "Add $vis run $RUN_ID"
-          for i in 1 2 3 4 5; do git pull --rebase origin results && git push origin HEAD:results && break; sleep $((i * 5)); done
+          pushed=""
+          for i in 1 2 3 4 5; do
+            if git pull --rebase origin results && git push origin HEAD:results; then pushed=1; break; fi
+            sleep $((i * 5))
+          done
+          # a rejected push (e.g. a file over GitHub's 100 MB limit) must fail the job, not look published
+          [ -n "$pushed" ] || { echo "::error::could not push run $RUN_ID to the results branch"; exit 1; }
 
   site:
     needs: publish
@@ -295,6 +403,7 @@ jobs:
     permissions:
       contents: read
       issues: write
+      id-token: write   # ends the run's progress record on the LakeDive server
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -340,10 +449,29 @@ jobs:
             gh issue comment "$issue" -R "$GITHUB_REPOSITORY" --body-file comment.md
             # the auto-approved label counts towards the author's limit of requests in flight
             gh issue edit "$issue" -R "$GITHUB_REPOSITORY" --remove-label "benchmark: running" --remove-label "benchmark: auto-approved" || true
-            if [ "$BENCH" = "success" ]; then label="benchmark: done"; else label="benchmark: failed"; fi
-            gh issue edit "$issue" -R "$GITHUB_REPOSITORY" --add-label "$label" || true
+            if [ "$BENCH" = "success" ]; then label="benchmark: done"; color=0E8A16; else label="benchmark: failed"; color=D93F0B; fi
+            # the MCP server reads the status from this label: a missing label is created, a failure is shown
+            gh label create "$label" -R "$GITHUB_REPOSITORY" --color "$color" 2>/dev/null || true
+            gh issue edit "$issue" -R "$GITHUB_REPOSITORY" --add-label "$label" \
+              || echo "::warning::could not add the label '$label' to #$issue"
             # a finished benchmark closes its request; a failed one stays open so it can be fixed and re-approved
             if [ "$BENCH" = "success" ]; then
               gh issue close "$issue" -R "$GITHUB_REPOSITORY" --reason completed || true
             fi
           fi
+      # Every run that registered a progress token ends its record, also when it failed before measuring, so the
+      # MCP server stops reporting it as running (the progress job usually did this already; ending twice is fine).
+      - name: End the progress record
+        if: always() && needs.plan.outputs.progress_token != ''
+        continue-on-error: true
+        env:
+          ISSUE: ${{ fromJSON(needs.plan.outputs.request).issue }}
+          SERVER: ${{ vars.LDBENCH_PROGRESS_SERVER || 'https://bench.lakedive.org' }}
+          BENCH: ${{ needs.plan.outputs.untrusted == 'true' && needs.bench-untrusted.result || needs.bench.result }}
+        run: |
+          [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "unexpected issue number"; exit 1; }
+          case "$BENCH" in success|failure|cancelled|skipped) ;; *) BENCH=skipped ;; esac
+          oidc=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                 "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=lakedive-bench-progress" | jq -r .value)
+          curl -sSf -X POST "${SERVER%/}/api/progress/$ISSUE/end" -H "Authorization: Bearer $oidc" \
+            -H "Content-Type: application/json" -d "{\"conclusion\":\"$BENCH\"}"

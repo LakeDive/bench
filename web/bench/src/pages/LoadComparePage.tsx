@@ -8,7 +8,7 @@ import { LoadSource, LoadView } from '../components/LoadView';
 import { Badge, Checkbox, PageHeader, Select, shortId } from '../ui/controls';
 import { EmptyState, ErrorState, SkeletonRows } from '../ui/states';
 
-function useLoadAnalyses(paths: string[]): { sources: LoadSource[]; loading: boolean; error: string | null } {
+export function useLoadAnalyses(paths: string[]): { sources: LoadSource[]; loading: boolean; error: string | null } {
   const key = paths.join('|');
   const [state, setState] = useState<{ key: string; sources: LoadSource[]; error: string | null }>({ key: '', sources: [], error: null });
   useEffect(() => {
@@ -48,15 +48,25 @@ export function LoadComparePage() {
     for (const r of loadRuns) if (r.workload_id) m.set(r.workload_id, [...(m.get(r.workload_id) || []), r]);
     return [...m.entries()].sort((a, b) => (b[1][0]?.started_at || '').localeCompare(a[1][0]?.started_at || ''));
   }, [loadRuns]);
+  // `*replay` / `*load`: every run of that kind, e.g. replays of different windows (hours) or filters
+  const anyKind = workload.startsWith('*') ? workload.slice(1) : null;
+  const inWorkload = (r: RunSummary) => (anyKind ? r.kind === anyKind : r.workload_id === workload);
   const candidates = useMemo(
-    () => loadRuns.filter((r) => r.workload_id === workload && (!label || (r.labels || []).includes(label))).sort((a, b) => a.started_at.localeCompare(b.started_at)),
+    () => loadRuns.filter((r) => inWorkload(r) && (!label || (r.labels || []).includes(label))).sort((a, b) => a.started_at.localeCompare(b.started_at)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [loadRuns, workload, label],
   );
   const picked = params.get('runs');
-  const selected = picked ? candidates.filter((r) => picked.split(',').includes(r.run_id)) : candidates;
+  const selected = picked ? candidates.filter((r) => picked.split(',').includes(r.run_id)) : anyKind ? candidates.slice(-2) : candidates;
   const paths = [...selected.map((r) => `/runs/${encodeURIComponent(r.run_id)}`), ...(unlisted ? [`/u/${encodeURIComponent(unlisted)}`] : [])];
-  const { sources, loading, error } = useLoadAnalyses(paths);
-  const labels = [...new Set(loadRuns.filter((r) => r.workload_id === workload).flatMap((r) => r.labels || []))].sort();
+  // every run of the workload (up to 12) is read too: a run keeps its name, color and recorded limits whichever
+  // runs are ticked, and has them on its own page as well
+  const peerRuns = anyKind ? [] : candidates.slice(-12);
+  const all = [...new Set([...paths, ...peerRuns.map((r) => `/runs/${encodeURIComponent(r.run_id)}`)])];
+  const { sources: loaded, loading, error } = useLoadAnalyses(all);
+  const sources = loaded.filter((s) => paths.includes(s.basePath));
+  const peers = loaded.filter((s) => !s.basePath.startsWith('/u/'));
+  const labels = [...new Set(loadRuns.filter(inWorkload).flatMap((r) => r.labels || []))].sort();
   usePageTitle(`Compare load runs ${workload}`);
 
   const set = (patch: Record<string, string | null>) => {
@@ -79,17 +89,19 @@ export function LoadComparePage() {
       <PageHeader
         icon={<Columns2 />}
         title="Compare load tests and replays"
-        description="Runs with the same workload ran the same work: the same benchmark queries and user levels, or the same audit-table window and filters. Each level is shown side by side, with what differs in the cluster profile."
+        description="Runs of the same workload side by side, told apart by their key=value attributes (e.g. cache=on). Replays open next to the window they replayed, as it originally ran."
       />
       <div className="ld-card p-3 space-y-3">
         <div className="flex flex-wrap items-center gap-2">
           <Select aria-label="Workload" value={workload} onChange={(e) => set({ w: e.target.value, runs: null, label: null })}>
             {workloads.map(([w, rs]) => (
               <option key={w} value={w}>
-                {w} · {rs[0]?.kind} · {rs[0]?.benchmark} · {rs.length} run{rs.length === 1 ? '' : 's'}
+                {w} · {[...new Set([rs[0]?.kind, rs[0]?.benchmark].filter(Boolean).map((x) => String(x).toLowerCase()))].join(' · ')} · {rs.length} run{rs.length === 1 ? '' : 's'}
               </option>
             ))}
-            {workload && !workloads.some(([w]) => w === workload) && <option value={workload}>{workload}</option>}
+            <option value="*replay">every replay (different windows or filters)</option>
+            <option value="*load">every load test</option>
+            {workload && !anyKind && !workloads.some(([w]) => w === workload) && <option value={workload}>{workload}</option>}
           </Select>
           <Select aria-label="Label" value={label} onChange={(e) => set({ label: e.target.value || null, runs: null })}>
             <option value="">All labels</option>
@@ -125,7 +137,7 @@ export function LoadComparePage() {
       ) : sources.length === 0 ? (
         <EmptyState title="No load tests or replays selected">Pick a workload and at least one run above.</EmptyState>
       ) : (
-        <LoadView sources={sources} />
+        <LoadView sources={sources} peers={peers} />
       )}
     </div>
   );

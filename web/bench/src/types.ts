@@ -351,10 +351,66 @@ export interface LoadLevelStats {
   queued_ms?: Latency;
   lag_ms?: Latency;
   cpu_ms_total?: number;
+  started_qps?: number;
+  span_s?: number;
+  input_bytes_total?: number | null;
+  input_rows_total?: number | null;
+  cache_bytes_total?: number | null;
+  storage_bytes_total?: number | null;
+  spilled_bytes_total?: number | null;
+  /** share of the bytes read from the file system cache (null: the cluster reported no cache metrics) */
+  cache_hit_ratio?: number | null;
   users?: number;
   speed?: number;
   multiplier?: number;
   cluster?: Record<string, number | Record<string, { peak_running: number; peak_queued: number }>>;
+  read_ms_total?: number | null;
+  net_bytes_total?: number | null;
+  out_bytes_total?: number | null;
+  /** where the wall time went: p50 / p95 / mean per phase (reading is summed over parallel scans) */
+  phases?: Partial<Record<PhaseName, { p50?: number; p95?: number; mean?: number }>> | null;
+  /** what the queries read per table, largest first */
+  tables?: TableRead[] | null;
+  /** replays: the same window as it originally ran, from the audit table (no cluster metrics) */
+  original?: OriginalStats | null;
+}
+
+export type PhaseName = 'queued' | 'resource_wait' | 'analysis' | 'planning' | 'execution' | 'reading';
+
+export interface TableRead {
+  table: string;
+  catalog?: string;
+  schema?: string;
+  queries: number;
+  bytes?: number;
+  rows?: number;
+  read_ms?: number;
+  cache_bytes?: number;
+  storage_bytes?: number;
+  /** share of all bytes read at the level */
+  share?: number;
+  cache_hit_ratio?: number;
+  wall_p95_ms?: number;
+}
+
+export interface OriginalStats {
+  executions: number;
+  ok: number;
+  success_rate?: number;
+  qps?: number;
+  wall_ms?: Latency;
+  queued_ms?: Latency;
+  cpu_ms_total?: number;
+  input_bytes_total?: number;
+  input_rows_total?: number;
+  cache_bytes_total?: number;
+  storage_bytes_total?: number;
+  net_bytes_total?: number;
+  out_bytes_total?: number;
+  read_ms_total?: number;
+  cache_hit_ratio?: number | null;
+  phases?: LoadLevelStats['phases'];
+  tables?: TableRead[] | null;
 }
 
 export interface ResourceGroupRow {
@@ -392,9 +448,106 @@ export interface TimelinePoint {
   t: number;
   running?: number | null;
   queued?: number | null;
+  blocked?: number | null;
   cpu?: number | null;
+  cpu_max?: number | null;
   heap?: number | null;
   pool?: number | null;
+  memory?: number | null;
+  splits?: number | null;
+  cache_hit?: number | null;
+  cache_read_bps?: number | null;
+  external_read_bps?: number | null;
+}
+
+export interface LatencyPoint {
+  t: number;
+  done: number;
+  p95?: number | null;
+  qps?: number | null;
+  started_qps?: number | null;
+  failed?: number | null;
+  queued_p95?: number | null;
+  input_bps?: number | null;
+  cache_bps?: number | null;
+  storage_bps?: number | null;
+  cpu_cores?: number | null;
+  cache_hit?: number | null;
+}
+
+/** One query of a level's drill-down (loadreport.drilldown). */
+export interface DrillQuery {
+  /** seconds from the level start */
+  t: number;
+  key?: string;
+  group?: string;
+  user?: string;
+  source?: string;
+  resource_group?: string;
+  status?: string;
+  error_name?: string;
+  wall_ms?: number;
+  queued_ms?: number;
+  cpu_ms?: number;
+  input_bytes?: number;
+  cache_bytes?: number;
+  storage_bytes?: number;
+  peak_mem?: number;
+  rows?: number;
+  orig_wall_ms?: number;
+  orig_queued_ms?: number;
+  orig_resource_group?: string;
+  query_ids?: string[] | string;
+  wall_ratio?: number;
+}
+
+export interface DrillGroup {
+  name: string;
+  queries: number;
+  failed?: number;
+  wall_p50_ms?: number | null;
+  wall_p95_ms?: number | null;
+  queued_p95_ms?: number | null;
+  cpu_ms?: number;
+  input_bytes?: number;
+  cache_hit_ratio?: number | null;
+  [k: string]: unknown;
+}
+
+export interface LevelQueries {
+  slowest?: DrillQuery[];
+  longest_queued?: DrillQuery[];
+  most_input?: DrillQuery[];
+  most_cpu?: DrillQuery[];
+  failed?: DrillQuery[];
+  slower_than_original?: DrillQuery[];
+  by_user?: DrillGroup[];
+  by_source?: DrillGroup[];
+  by_resource_group?: DrillGroup[];
+  by_status?: DrillGroup[];
+  by_sql_group?: DrillGroup[];
+}
+
+/** Every run against the first, level by level (loadreport.compare_entries). */
+export interface MetricChange {
+  baseline?: number | null;
+  value?: number | null;
+  unit?: string;
+  delta?: number;
+  change?: number;
+  better?: boolean;
+}
+
+export interface LoadCompare {
+  baseline: string;
+  others: Array<{
+    label: string;
+    run_id: string;
+    config_id?: string;
+    attributes?: Record<string, string>;
+    levels: Array<{ level: string; metrics: Record<string, MetricChange>; resource_groups: Array<Record<string, MetricChange | string>> }>;
+    highlights: Array<{ level: string; metric: string; baseline: number | null; value: number | null; unit?: string; change: number; better?: boolean }>;
+  }>;
 }
 
 export interface LoadLevel {
@@ -407,12 +560,20 @@ export interface LoadLevel {
   summary?: LoadLevelStats | null;
   verdict?: string[];
   resource_groups?: ResourceGroupRow[];
+  window_s?: number;
+  window_from?: string;
+  window_to?: string;
   compare?: ReplayCompare | null;
   timeline?: {
+    bucket_s?: number;
     telemetry: TimelinePoint[];
-    latency: Array<{ t: number; done: number; p95?: number | null }>;
+    latency: LatencyPoint[];
     groups: Record<string, Array<{ t: number; running: number; queued: number }>>;
+    group_waits?: Record<string, Array<{ t: number; queued_p95?: number | null; n: number }>>;
+    /** a replay's window as it originally ran, on the replay's time axis (same arrivals, original times) */
+    original?: LatencyPoint[];
   };
+  queries?: LevelQueries;
 }
 
 export interface SqlGroupRow {
@@ -439,7 +600,10 @@ export interface LoadEntry {
   config_id: string;
   version?: string | null;
   labels: string[];
+  /** key=value attributes of the run (e.g. cache=on), lined up by key when runs are compared */
+  attributes?: Record<string, string>;
   notes?: string | null;
+  replay_window?: { from?: string | null; to?: string | null } | null;
   started_at: string;
   levels: LoadLevel[];
   resource_group_limits?: Record<string, Record<string, string | number>>;
@@ -449,6 +613,8 @@ export interface LoadEntry {
   cluster_profile?: { discovered?: Record<string, unknown>; provided?: Record<string, unknown> } | null;
   cluster_profile_flat?: Record<string, string>;
   effective_config?: Record<string, unknown> | null;
+  /** the window of a replay as it originally ran (made on the site from summary.original, not a run) */
+  original?: boolean;
 }
 
 export interface LoadAnalysis {
@@ -463,6 +629,8 @@ export interface LoadAnalysis {
   machine?: { display?: string } | null;
   entries: LoadEntry[];
   profile_diff: ConfigDiffRow[];
+  attributes_diff?: Array<{ key: string; values: Record<string, string | null>; differs: boolean }>;
+  compare?: LoadCompare;
   sql_templates: Record<string, string>;
   files: Record<string, string>;
 }

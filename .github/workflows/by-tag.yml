@@ -41,6 +41,7 @@ permissions:
   pages: write
   id-token: write
   packages: write   # image cache of source builds (GHCR)
+  actions: write    # required by benchmark.yml (delete superseded Maven caches)
 
 jobs:
   plan:
@@ -69,3 +70,4 @@ jobs:
         request: ${{ fromJSON(needs.plan.outputs.requests) }}
     uses: ./.github/workflows/benchmark.yml
     with: {request: "${{ matrix.request }}"}
+    secrets: inherit

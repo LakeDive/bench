@@ -24,7 +24,7 @@ spec:
       http:
         paths:
           {{- if $.Values.mcp.enabled }}
-          {{- range list "/mcp" "/.well-known" "/register" "/authorize" "/callback" "/token" }}
+          {{- range list "/mcp" "/.well-known" "/register" "/authorize" "/callback" "/token" "/api/progress" }}
           - path: {{ . }}
             pathType: Prefix
             backend:

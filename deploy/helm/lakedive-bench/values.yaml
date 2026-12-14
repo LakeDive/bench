@@ -48,6 +48,13 @@ mcp:
   gitlabProject: "data/lakedive-onprem"
   benchSiteUrl: "https://bench.internal.example.com"
   existingSecret: "lakedive-mcp-secrets" # keys: OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, TOKEN_SECRET
+  # The `iss` of GitLab's CI OIDC tokens (its external_url), only when it differs from gitlabUrl.
+  gitlabOidcIssuer: ""
+  # Live progress of running benchmarks (/api/progress, set LDBENCH_PROGRESS_SERVER in .gitlab-ci.yml to this host).
+  # The records are in a SQLite file (progress.sqlite) on an emptyDir, kept across container restarts; name a PersistentVolumeClaim to keep them
+  # across pod replacement too (the Deployment then uses the Recreate strategy).
+  progress:
+    existingClaim: ""
 
 resources:
   requests:

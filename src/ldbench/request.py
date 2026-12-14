@@ -14,7 +14,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from . import benchmarks, profiles, runconfig
+from . import attributes, benchmarks, profiles, runconfig
 from . import manifest as feature_manifest
 
 # Targets allowed in shared runs: releases, published images, GitHub forks/branches/commits
@@ -214,9 +214,9 @@ def validate(req: Request) -> Request:
     if isinstance(req.run_labels, str):
         req.run_labels = [x for x in re.split(r"[,\s]+", req.run_labels) if x]
     req.run_labels = list(dict.fromkeys(req.run_labels or []))
-    bad = [x for x in req.run_labels if not re.fullmatch(r"[A-Za-z0-9._:/-]{1,40}", x)]
-    if bad or len(req.run_labels) > 10:
-        errs.append("run labels: at most 10, each 1-40 characters of letters, digits and . _ : / -")
+    bad = [x for x in req.run_labels if not attributes.valid(x)]
+    if bad or len(req.run_labels) > attributes.MAX:
+        errs.append(f"run labels: at most {attributes.MAX}, {attributes.PATTERN_TEXT}")
     if len(req.resource_groups_config or "") > 100_000 or len(req.caching or "") > 2000:
         errs.append("the resource group configuration is limited to 100 kB and caching to 2000 characters")
     req.labels = feature_manifest.parse_labels(req.labels)
@@ -393,7 +393,7 @@ def to_run_config(req: Request) -> dict:
     ann = {k: v for k, v in (("notes", req.description), ("labels", req.run_labels),
                              ("resource_groups", req.resource_groups_config), ("caching", req.caching)) if v}
     if ann:
-        d["annotations"] = ann
+        d["annotations"] = attributes.annotate(ann)
     if req.replay_table:
         d["replay"] = replay_section(req)
         d["telemetry"] = {"interval": "5s"}

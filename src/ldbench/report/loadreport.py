@@ -14,8 +14,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .. import clusterprofile, stats
-from ..util import read_json
+from .. import attributes, clusterprofile, stats, telemetry
+from ..util import read_json, result_file
 from . import config_diff, fmt_bytes, fmt_ms
 
 MAX_GROUPS = 15
@@ -35,18 +35,21 @@ def entries(results: list[dict]) -> list[dict]:
     for r in results:
         configs = {c["id"]: c for c in r.get("configurations", [])}
         ann = r.get("annotations") or {}
+        plain, _ = attributes.split(ann.get("labels"))
+        attrs = attributes.of(ann)
         several = len(r.get("load_results") or {}) > 1
         for cid, res in (r.get("load_results") or {}).items():
             c = configs.get(cid, {})
             if multi:   # runs are told apart by time and name or labels, configurations by id
-                parts = [_short(r["run_id"]), ann.get("name") or "+".join(ann.get("labels") or []) or None,
-                         cid if several or not (ann.get("name") or ann.get("labels")) else None]
+                tag = ann.get("name") or "+".join(plain) or " ".join(f"{k}={v}" for k, v in attrs.items()) or None
+                parts = [_short(r["run_id"]), tag, cid if several or not tag else None]
                 label = " ".join(p for p in parts if p)
             else:
                 label = cid
             out.append({"run_id": r["run_id"], "run_name": r.get("name"), "config_id": cid, "label": label,
                         "kind": (r.get("run_config") or {}).get("kind"), "version": c.get("version"),
-                        "labels": ann.get("labels") or [], "notes": ann.get("notes"), "started_at": r["started_at"],
+                        "labels": plain, "attributes": attrs, "notes": ann.get("notes"),
+                        "started_at": r["started_at"],
                         "summary": res.get("summary") or [], "groups": res.get("groups") or [],
                         "levels": res.get("levels") or [], "events": res.get("events") or [],
                         "telemetry": res.get("telemetry") or [], "compare": res.get("compare"),
@@ -118,38 +121,196 @@ def verdict(s: dict, compare: dict | None = None) -> list[str]:
         notes.append(f"harness start lag p95 {fmt_ms(lag)}: the load generator was the limit, not the cluster")
     q, w = (s.get("queued_ms") or {}).get("p95"), (s.get("wall_ms") or {}).get("p95")
     if q and w and q > 0.25 * w:
-        notes.append(f"queued time is {q / w * 100:.0f}% of p95 wall time (resource group or memory limits)")
+        ex = ((s.get("phases") or {}).get("execution") or {}).get("p95")
+        notes.append(f"queries waited in the queue: queued p95 {fmt_ms(q)} of wall p95 {fmt_ms(w)}"
+                     + (f"; execution itself took p95 {fmt_ms(ex)}" if ex else ""))
     cl = s.get("cluster") or {}
     if (cl.get("peak_heap_frac") or 0) > 0.9:
         notes.append(f"heap reached {_pct(cl['peak_heap_frac'])} on a node")
     if cl.get("killed_oom"):
         notes.append(f"{cl['killed_oom']:.0f} queries killed for memory")
     if compare and compare.get("wall_ratio", {}).get("p50") and compare["wall_ratio"]["p50"] > 1.2:
-        notes.append(f"median query took {compare['wall_ratio']['p50']:.2f}x its original time")
+        notes.append(f"the median query took {compare['wall_ratio']['p50']:.2f}x its own original time")
     if compare and compare.get("note"):
         notes.append(compare["note"])
     return notes
 
 
 def timeline(e: dict) -> dict:
-    """Series for the charts per level, as offsets (s) from the level's start: telemetry samples, and per-bucket
-    completions and p95 latency from the events. The same level of two runs ran the same work, so their lines
-    can be laid over each other."""
+    """Series for the charts per level, as offsets (s) from the level's start: telemetry samples, and per bucket
+    from the events: completions (per minute and per second), queries started per second, p95 wall and queued
+    time, data read (input, from the cache, from storage) and CPU per second, and queued time per resource group.
+    The same level of two runs ran the same work, so their lines can be laid over each other."""
     out = {}
     for lv in e["levels"]:
         t0, t1 = lv["start"], lv["end"]
-        tel = [{"t": round(s["ts"] - t0, 1), "running": s.get("running"), "queued": s.get("queued"),
-                "cpu": s.get("cpu_load"), "heap": s.get("heap_used_max_frac"), "pool": s.get("pool_reserved_max_frac")}
-               for s in e["telemetry"] if t0 - 5 <= s.get("ts", 0) <= t1 + 5]
+        prev: dict | None = None
+        tel = []
+        for s in e["telemetry"]:
+            if not t0 - 5 <= s.get("ts", 0) <= t1 + 5:
+                continue
+            p = {"t": round(s["ts"] - t0, 1), "running": s.get("running"), "queued": s.get("queued"),
+                 "blocked": s.get("blocked"), "cpu": s.get("cpu_load"), "cpu_max": s.get("cpu_load_max"),
+                 "heap": s.get("heap_used_max_frac"), "pool": s.get("pool_reserved_max_frac"),
+                 "memory": s.get("cluster_total_memory_bytes"), "splits": s.get("running_splits")}
+            if prev is not None:   # the cache's hit ratio between two samples (JMX counters)
+                cached = _delta(s, prev, "cache_read_bytes_total")
+                ext = _delta(s, prev, "external_read_bytes_total")
+                p["cache_hit"] = telemetry.cache_hit_ratio(cached, ext)
+                dt = s["ts"] - prev["ts"]
+                if dt > 0 and cached is not None and ext is not None:
+                    p["cache_read_bps"], p["external_read_bps"] = round(cached / dt), round(ext / dt)
+            prev = s
+            tel.append({k: v for k, v in p.items() if v is not None})
         size = max(1, min(60, round((t1 - t0) / 30)))   # about 30 buckets per level
-        buckets: dict[int, list[float]] = {}
+        buckets: dict[int, dict] = {}
+        groups: dict[str, dict[int, list[float]]] = {}
         for ev in e["events"]:
-            if ev.get("level") == lv["name"] and ev.get("status") == "ok" and "end" in ev:
-                buckets.setdefault(int((ev["end"] - t0) // size), []).append(ev.get("wall_ms") or 0)
-        lat = [{"t": b * size, "done": len(v) * 60 / size, "p95": stats.percentile(sorted(v), 95)}
-               for b, v in sorted(buckets.items()) if b >= 0]
-        out[lv["name"]] = {"telemetry": tel, "latency": lat, "groups": _group_series(e, t0, t1)}
+            if ev.get("level") != lv["name"] or ev.get("status") == "not_started":
+                continue
+            sb = buckets.setdefault(int((ev["start"] - t0) // size), _bucket())
+            sb["started"] += 1
+            if isinstance(ev.get("queued_ms"), (int, float)):
+                sb["queued"].append(ev["queued_ms"])
+                if ev.get("resource_group"):
+                    groups.setdefault(ev["resource_group"], {}).setdefault(int((ev["start"] - t0) // size), []).append(
+                        ev["queued_ms"])
+            if "end" not in ev:
+                continue
+            b = buckets.setdefault(int((ev["end"] - t0) // size), _bucket())
+            b["finished"] += 1
+            if ev.get("status") == "ok":
+                b["walls"].append(ev.get("wall_ms") or 0)
+            else:
+                b["failed"] += 1
+            for k in ("input_bytes", "cache_bytes", "storage_bytes", "cpu_ms"):
+                if isinstance(ev.get(k), (int, float)):
+                    b[k] += ev[k]
+        lat = []
+        for k, b in sorted(buckets.items()):
+            if k < 0:
+                continue
+            row = {"t": k * size, "done": len(b["walls"]) * 60 / size, "p95": _round(stats.percentile(sorted(b["walls"]), 95)),
+                   "qps": round(b["finished"] / size, 3), "started_qps": round(b["started"] / size, 3),
+                   "failed": b["failed"], "queued_p95": _round(stats.percentile(sorted(b["queued"]), 95)),
+                   "input_bps": round(b["input_bytes"] / size), "cache_bps": round(b["cache_bytes"] / size),
+                   "storage_bps": round(b["storage_bytes"] / size), "cpu_cores": round(b["cpu_ms"] / 1000 / size, 3),
+                   "cache_hit": telemetry.cache_hit_ratio(b["cache_bytes"], b["storage_bytes"])}
+            lat.append({k2: v for k2, v in row.items() if v is not None})
+        orig = _original_series(e, lv, size)
+        waits = {g: [{"t": k * size, "queued_p95": _round(stats.percentile(sorted(v), 95)), "n": len(v)}
+                     for k, v in sorted(bs.items()) if k >= 0]
+                 for g, bs in groups.items()}
+        out[lv["name"]] = {"telemetry": tel, "latency": lat, "groups": _group_series(e, t0, t1), "group_waits": waits,
+                           "bucket_s": size, **({"original": orig} if orig else {})}
     return {"label": e["label"], "levels": out}
+
+
+def _original_series(e: dict, lv: dict, size: int) -> list[dict]:
+    """A replay's window as it originally ran, on the replay's time axis: every query starts at its scheduled time
+    (the original arrival, scaled by the speed) and takes its original wall time from the audit table, bucketed as
+    the replay's own latency series is. Empty for load tests and events without the original's numbers."""
+    t0 = lv["start"]
+    buckets: dict[int, dict] = {}
+    for ev in e["events"]:
+        if ev.get("level") != lv["name"] or not isinstance(ev.get("sched"), (int, float)):
+            continue
+        ow = ev.get("orig_wall_ms")
+        if not isinstance(ow, (int, float)):
+            continue
+        sb = buckets.setdefault(int((ev["sched"] - t0) // size), _bucket())
+        sb["started"] += 1
+        if isinstance(ev.get("orig_queued_ms"), (int, float)):
+            sb["queued"].append(ev["orig_queued_ms"])
+        b = buckets.setdefault(int((ev["sched"] + ow / 1000 - t0) // size), _bucket())
+        b["finished"] += 1
+        if str(ev.get("orig_state") or "").upper() == "FINISHED":
+            b["walls"].append(ow)
+        else:
+            b["failed"] += 1
+        for k in ("input_bytes", "cache_bytes", "storage_bytes", "cpu_ms"):
+            if isinstance(ev.get(f"orig_{k}"), (int, float)):
+                b[k] += ev[f"orig_{k}"]
+    out = []
+    for k, b in sorted(buckets.items()):
+        if k < 0:
+            continue
+        row = {"t": k * size, "done": len(b["walls"]) * 60 / size, "p95": _round(stats.percentile(sorted(b["walls"]), 95)),
+               "qps": round(b["finished"] / size, 3), "started_qps": round(b["started"] / size, 3),
+               "failed": b["failed"], "queued_p95": _round(stats.percentile(sorted(b["queued"]), 95)),
+               "input_bps": round(b["input_bytes"] / size), "cpu_cores": round(b["cpu_ms"] / 1000 / size, 3)}
+        out.append({k2: v for k2, v in row.items() if v is not None})
+    return out
+
+
+def _bucket() -> dict:
+    return {"started": 0, "finished": 0, "failed": 0, "walls": [], "queued": [], "input_bytes": 0.0,
+            "cache_bytes": 0.0, "storage_bytes": 0.0, "cpu_ms": 0.0}
+
+
+def _delta(s: dict, prev: dict, key: str) -> float | None:
+    a, b = s.get(key), prev.get(key)
+    return a - b if isinstance(a, (int, float)) and isinstance(b, (int, float)) else None
+
+
+DRILL_TOP = 15
+_DRILL_FIELDS = ("key", "group", "user", "source", "resource_group", "status", "error_name", "wall_ms", "queued_ms",
+                 "cpu_ms", "input_bytes", "cache_bytes", "storage_bytes", "peak_mem", "rows", "orig_wall_ms",
+                 "orig_queued_ms", "orig_resource_group", "query_ids")
+
+
+def drilldown(e: dict, lv: dict) -> dict:
+    """The queries of one level to look into: the slowest, the longest queued, the ones that read the most, the
+    failures, the ones that got much slower than originally (replay), and every query broken down by user, source,
+    resource group and status. Small enough for load.json and the MCP server; every event is in events.csv."""
+    evs = [ev for ev in e["events"] if ev.get("level") == lv["name"]]
+    t0 = lv["start"]
+
+    def brief(ev: dict) -> dict:
+        row = {k: ev[k] for k in _DRILL_FIELDS if ev.get(k) is not None}
+        row["t"] = round(ev["start"] - t0, 1)
+        if isinstance(ev.get("orig_wall_ms"), (int, float)) and ev["orig_wall_ms"] > 0 and ev.get("status") == "ok":
+            row["wall_ratio"] = round(ev["wall_ms"] / ev["orig_wall_ms"], 2)
+        return row
+
+    def top(pool: list[dict], key) -> list[dict]:
+        return [brief(ev) for ev in sorted(pool, key=key, reverse=True)[:DRILL_TOP]]
+
+    ok = [ev for ev in evs if ev.get("status") == "ok"]
+    num = lambda k: (lambda ev: ev.get(k) or 0)
+    slower = [ev for ev in ok if isinstance(ev.get("orig_wall_ms"), (int, float)) and ev["orig_wall_ms"] > 100]
+
+    def breakdown(field: str) -> list[dict]:
+        rows: dict[str, dict] = {}
+        for ev in evs:
+            name = str(ev.get(field) or "–")
+            r = rows.setdefault(name, {"name": name, "queries": 0, "failed": 0, "walls": [], "queued": [],
+                                       "cpu_ms": 0.0, "input_bytes": 0.0, "cache_bytes": 0.0, "storage_bytes": 0.0})
+            r["queries"] += 1
+            if ev.get("status") != "ok":
+                r["failed"] += 1
+            else:
+                r["walls"].append(ev.get("wall_ms") or 0)
+            if isinstance(ev.get("queued_ms"), (int, float)):
+                r["queued"].append(ev["queued_ms"])
+            for k in ("cpu_ms", "input_bytes", "cache_bytes", "storage_bytes"):
+                r[k] += ev.get(k) or 0
+        out = []
+        for r in sorted(rows.values(), key=lambda r: (-r["cpu_ms"], -r["queries"]))[:20]:
+            w, q = sorted(r.pop("walls")), sorted(r.pop("queued"))
+            r.update({"wall_p50_ms": stats.percentile(w, 50), "wall_p95_ms": stats.percentile(w, 95),
+                      "queued_p95_ms": stats.percentile(q, 95),
+                      "cache_hit_ratio": telemetry.cache_hit_ratio(r["cache_bytes"], r["storage_bytes"])})
+            out.append({k: (round(v, 1) if isinstance(v, float) else v) for k, v in r.items() if v is not None})
+        return out
+
+    return {"slowest": top(ok, num("wall_ms")), "longest_queued": top(evs, num("queued_ms")),
+            "most_input": top(ok, num("input_bytes")), "most_cpu": top(ok, num("cpu_ms")),
+            "failed": [brief(ev) for ev in evs if ev.get("status") not in ("ok", "not_started")][:DRILL_TOP],
+            "slower_than_original": top(slower, lambda ev: ev["wall_ms"] / ev["orig_wall_ms"]) if slower else [],
+            "by_user": breakdown("user"), "by_source": breakdown("source"),
+            "by_resource_group": breakdown("resource_group"), "by_status": breakdown("status"),
+            "by_sql_group": breakdown("group")}
 
 
 def _group_series(e: dict, t0: float, t1: float) -> dict[str, list[dict]]:
@@ -177,15 +338,21 @@ def analysis(results: list[dict]) -> dict:
         tl = timeline(e)["levels"]
         out_entries.append({
             "label": e["label"], "run_id": e["run_id"], "config_id": e["config_id"], "version": e.get("version"),
-            "labels": e["labels"], "notes": e.get("notes"), "started_at": e["started_at"],
+            "labels": e["labels"], "attributes": e.get("attributes") or {}, "notes": e.get("notes"),
+            "started_at": e["started_at"],
+            "replay_window": ({"from": (e.get("source") or {}).get("from"), "to": (e.get("source") or {}).get("to")}
+                              if e.get("source") else None),
             "levels": [{**lv, "summary": next((s for s in e["summary"] if s["level"] == lv["name"]), None),
                         "verdict": verdict(next((s for s in e["summary"] if s["level"] == lv["name"]), {}) or {},
                                            (e.get("compare") or {}).get(lv["name"])),
                         "resource_groups": resource_groups(e, lv),
                         "compare": (e.get("compare") or {}).get(lv["name"]),
                         "timeline": {"telemetry": _downsample(tl[lv["name"]]["telemetry"]),
-                                     "latency": tl[lv["name"]]["latency"],
-                                     "groups": {g: _downsample(v) for g, v in tl[lv["name"]]["groups"].items()}}}
+                                     "latency": tl[lv["name"]]["latency"], "bucket_s": tl[lv["name"]]["bucket_s"],
+                                     "groups": {g: _downsample(v) for g, v in tl[lv["name"]]["groups"].items()},
+                                     "group_waits": tl[lv["name"]]["group_waits"],
+                                     **({"original": tl[lv["name"]]["original"]} if "original" in tl[lv["name"]] else {})},
+                        "queries": drilldown(e, lv)}
                        for lv in e["levels"]],
             "resource_group_limits": group_limits(e),
             "sql_groups": e["groups"][:50],
@@ -201,8 +368,163 @@ def analysis(results: list[dict]) -> dict:
             "names": [r.get("name") for r in results], "benchmark": r0.get("benchmark"), "load": r0.get("load"),
             "replay": r0.get("replay"), "machine": r0.get("machine"), "entries": out_entries,
             "profile_diff": profile_diff(es), "sql_templates": templates,
+            "attributes_diff": attributes.diff({e["label"]: e.get("attributes") or {} for e in es}),
+            "compare": compare_entries(out_entries) if len(out_entries) > 1 else None,
+            # replays of one window: every run against the window as it originally ran
+            "compare_original": _compare_original(out_entries),
             "files": {"events": "events.csv", "telemetry": "telemetry.csv", "resource_groups": "resource_groups.csv",
                       "sql_groups": "sql_groups.csv", "result": "result.json"}}
+
+
+def _compare_original(es: list[dict]) -> dict | None:
+    windows = {json.dumps(e.get("replay_window"), sort_keys=True) for e in es}
+    orig = original_entry(es[0]) if es and len(windows) == 1 else None
+    return compare_entries([orig, *es]) if orig else None
+
+
+# What the comparison of runs looks at, per level: (name, path in the level, unit, which way is better).
+# The MCP server (mcp/src/index.ts COMPARE_METRICS) and the site use the same list.
+COMPARE_METRICS = [
+    ("qps", "summary.qps", "1/s", "higher"),
+    ("success_rate", "summary.success_rate", "ratio", "higher"),
+    ("wall_p50_ms", "summary.wall_ms.p50", "ms", "lower"),
+    ("wall_p95_ms", "summary.wall_ms.p95", "ms", "lower"),
+    ("wall_p99_ms", "summary.wall_ms.p99", "ms", "lower"),
+    ("queued_p50_ms", "summary.queued_ms.p50", "ms", "lower"),
+    ("queued_p95_ms", "summary.queued_ms.p95", "ms", "lower"),
+    ("lag_p95_ms", "summary.lag_ms.p95", "ms", "lower"),
+    ("analysis_p95_ms", "summary.phases.analysis.p95", "ms", "lower"),
+    ("planning_p95_ms", "summary.phases.planning.p95", "ms", "lower"),
+    ("execution_p95_ms", "summary.phases.execution.p95", "ms", "lower"),
+    ("resource_wait_p95_ms", "summary.phases.resource_wait.p95", "ms", "lower"),
+    ("cpu_ms_total", "summary.cpu_ms_total", "ms", "lower"),
+    ("input_bytes_total", "summary.input_bytes_total", "bytes", None),
+    ("input_rows_total", "summary.input_rows_total", "rows", None),
+    ("read_ms_total", "summary.read_ms_total", "ms", "lower"),
+    ("net_bytes_total", "summary.net_bytes_total", "bytes", None),
+    ("out_bytes_total", "summary.out_bytes_total", "bytes", None),
+    ("cache_bytes_total", "summary.cache_bytes_total", "bytes", None),
+    ("storage_bytes_total", "summary.storage_bytes_total", "bytes", "lower"),
+    ("cache_hit_ratio", "summary.cache_hit_ratio", "ratio", "higher"),
+    ("peak_running", "summary.cluster.peak_running", "queries", None),
+    ("peak_queued", "summary.cluster.peak_queued", "queries", "lower"),
+    ("mean_queued", "summary.cluster.mean_queued", "queries", "lower"),
+    ("mean_cpu_load", "summary.cluster.mean_cpu_load", "ratio", None),
+    ("peak_cpu_load", "summary.cluster.peak_cpu_load", "ratio", None),
+    ("peak_heap_frac", "summary.cluster.peak_heap_frac", "ratio", "lower"),
+    ("peak_pool_frac", "summary.cluster.peak_pool_frac", "ratio", "lower"),
+    ("peak_cluster_memory_bytes", "summary.cluster.peak_cluster_memory_bytes", "bytes", "lower"),
+    ("gc_ms", "summary.cluster.gc_ms", "ms", "lower"),
+    ("spilled_bytes", "summary.cluster.spilled_bytes", "bytes", "lower"),
+    ("cluster_cache_hit_ratio", "summary.cluster.cache_hit_ratio", "ratio", "higher"),
+    ("killed_oom", "summary.cluster.killed_oom", "queries", "lower"),
+    ("replay_wall_ratio_p50", "compare.wall_ratio.p50", "x", "lower"),
+    ("replay_wall_ratio_p95", "compare.wall_ratio.p95", "x", "lower"),
+    ("replay_newly_failed", "compare.newly_failed", "queries", "lower"),
+]
+GROUP_METRICS = [("queries", "queries", None), ("queued_p95_ms", "queued_ms.p95", "lower"),
+                 ("wall_p95_ms", "wall_ms.p95", "lower"), ("peak_queued", "peak_queued", "lower"),
+                 ("time_at_limit", "time_at_limit", None), ("rejected", "rejected", "lower"),
+                 ("cpu_ms", "cpu_ms", "lower")]
+
+
+# Per table, what the comparison looks at: (name, key in a table row, which way is better).
+TABLE_METRICS = [("queries", "queries", None), ("bytes", "bytes", None), ("rows", "rows", None),
+                 ("read_ms", "read_ms", "lower"), ("cache_hit_ratio", "cache_hit_ratio", "higher"),
+                 ("storage_bytes", "storage_bytes", "lower"), ("wall_p95_ms", "wall_p95_ms", "lower")]
+MAX_COMPARE_TABLES = 25
+
+
+def original_entry(e: dict) -> dict | None:
+    """A replay's window as it originally ran, shaped like an entry (levels with a summary) so that it can be
+    compared with the replays: only what the audit table has (latency, queueing, CPU, data read, cache, tables)."""
+    levels = [{"name": lv["name"], "speed": 1, "multiplier": 1, "window_from": lv.get("window_from"),
+               "window_to": lv.get("window_to"), "summary": (lv.get("summary") or {}).get("original"),
+               "resource_groups": []}
+              for lv in e.get("levels") or [] if (lv.get("summary") or {}).get("original")]
+    if not levels:
+        return None
+    return {"label": "original", "run_id": e.get("run_id"), "config_id": "original", "original": True,
+            "attributes": {}, "notes": "the window as it originally ran (from the audit table)",
+            "replay_window": e.get("replay_window"), "levels": levels}
+
+
+def compare_tables(base: list[dict] | None, other: list[dict] | None) -> list[dict]:
+    """Per table of either side (largest baseline reads first): each TABLE_METRICS value with its change."""
+    b = {t["table"]: t for t in base or []}
+    o = {t["table"]: t for t in other or []}
+    names = sorted(set(b) | set(o), key=lambda n: (-((b.get(n) or o.get(n) or {}).get("bytes") or 0), n))
+    rows = []
+    for name in names[:MAX_COMPARE_TABLES]:
+        row = {"table": name}
+        for metric, key, better in TABLE_METRICS:
+            bv, ov = _get(b.get(name), key), _get(o.get(name), key)
+            if bv is not None or ov is not None:
+                row[metric] = {"baseline": bv, "value": ov, **_change(bv, ov, better)}
+        rows.append(row)
+    return rows
+
+
+def _get(d: dict | None, path: str):
+    for part in path.split("."):
+        if not isinstance(d, dict):
+            return None
+        d = d.get(part)
+    return d if isinstance(d, (int, float)) and not isinstance(d, bool) else None
+
+
+def _change(base: float | None, other: float | None, better: str | None) -> dict:
+    out: dict = {}
+    if base is None or other is None:
+        return out
+    out["delta"] = round(other - base, 4)
+    if base:
+        out["change"] = round((other - base) / abs(base), 4)
+    if better and other != base:
+        out["better"] = (other > base) == (better == "higher")
+    return out
+
+
+def compare_entries(es: list[dict], min_change: float = 0.1) -> dict:
+    """Every run (and configuration) against the first, level by level: each metric of COMPARE_METRICS with the
+    values, the change and whether it is better; every resource group; the attributes and profile fields that
+    differ; and the highlights (changes of at least `min_change`, largest first) that tell what happened."""
+    base = es[0]
+    out = {"baseline": base["label"], "others": []}
+    for e in es[1:]:
+        levels, highlights = [], []
+        for lv in e["levels"]:
+            b = next((x for x in base["levels"] if x["name"] == lv["name"]), None)
+            if b is None:
+                continue
+            metrics = {}
+            for name, path, unit, better in COMPARE_METRICS:
+                bv, ov = _get(b, path), _get(lv, path)
+                if bv is None and ov is None:
+                    continue
+                metrics[name] = {"baseline": bv, "value": ov, "unit": unit, **_change(bv, ov, better)}
+                c = metrics[name].get("change")
+                if c is not None and abs(c) >= min_change and better:
+                    highlights.append({"level": lv["name"], "metric": name, "baseline": bv, "value": ov, "unit": unit,
+                                       "change": c, "better": metrics[name].get("better")})
+            groups = []
+            bg = {g["group"]: g for g in b.get("resource_groups") or []}
+            for g in lv.get("resource_groups") or []:
+                ref = bg.get(g["group"])
+                row = {"group": g["group"]}
+                for name, path, better in GROUP_METRICS:
+                    bv, ov = _get(ref, path), _get(g, path)
+                    if bv is not None or ov is not None:
+                        row[name] = {"baseline": bv, "value": ov, **_change(bv, ov, better)}
+                groups.append(row)
+            levels.append({"level": lv["name"], "metrics": metrics, "resource_groups": groups,
+                           "tables": compare_tables((b.get("summary") or {}).get("tables"),
+                                                    (lv.get("summary") or {}).get("tables"))})
+        highlights.sort(key=lambda h: -abs(h["change"]))
+        out["others"].append({"label": e["label"], "run_id": e["run_id"], "config_id": e["config_id"],
+                              "attributes": e.get("attributes") or {}, "levels": levels,
+                              "highlights": highlights[:20]})
+    return out
 
 
 def _csv(path: Path, rows: list[dict], first: tuple[str, ...] = ()) -> None:
@@ -217,18 +539,18 @@ def _csv(path: Path, rows: list[dict], first: tuple[str, ...] = ()) -> None:
 
 
 def export(result_paths: list[Path], out: Path, max_events: int | None = None) -> list[Path]:
-    """load.json plus CSV files (events, telemetry, resource groups, SQL groups) of one or more runs, for agents,
+    """load.json plus CSV files (events, telemetry, resource groups, SQL groups, tables) of one or more runs, for agents,
     notebooks and spreadsheets."""
     results = [read_json(Path(p)) for p in result_paths]
     out.mkdir(parents=True, exist_ok=True)
     a = analysis(results)
     (out / "load.json").write_text(json.dumps(a, separators=(",", ":"), default=str))
-    events, tel, rgs, groups = [], [], [], []
+    events, tel, rgs, groups, tables = [], [], [], [], []
     for e in entries(results):
         base = {"run_id": e["run_id"], "config_id": e["config_id"], "label": e["label"]}
         events += [{**base, **ev} for ev in e["events"]]
         for s in e["telemetry"]:
-            row = {**base, **{k: v for k, v in s.items() if k not in ("groups", "states")}}
+            row = {**base, **{k: v for k, v in s.items() if k not in ("groups", "states", "group_limits")}}
             for g, (running, queued) in (s.get("groups") or {}).items():
                 row[f"group:{g}:running"], row[f"group:{g}:queued"] = running, queued
             for st, n in (s.get("states") or {}).items():
@@ -240,6 +562,9 @@ def export(result_paths: list[Path], out: Path, max_events: int | None = None) -
                 rgs.append({**base, "level": lv["name"], **{k: v for k, v in g.items() if k not in ("queued_ms", "wall_ms")},
                             "queued_p50_ms": q.get("p50"), "queued_p95_ms": q.get("p95"),
                             "wall_p50_ms": w.get("p50"), "wall_p95_ms": w.get("p95")})
+            summ = next((x for x in e["summary"] if x.get("level") == lv["name"]), None) or {}
+            for source, rows in (("run", summ.get("tables")), ("original", (summ.get("original") or {}).get("tables"))):
+                tables += [{**base, "level": lv["name"], "source": source, **t} for t in rows or []]
         groups += [{**base, **g} for g in e["groups"]]
     if max_events is not None:
         events = events[:max_events]
@@ -247,7 +572,8 @@ def export(result_paths: list[Path], out: Path, max_events: int | None = None) -
     for name, rows, first in (("events.csv", events, ("run_id", "config_id", "level", "key", "group", "user", "status")),
                               ("telemetry.csv", tel, ("run_id", "config_id", "ts")),
                               ("resource_groups.csv", rgs, ("run_id", "config_id", "level", "group")),
-                              ("sql_groups.csv", groups, ("run_id", "config_id", "group"))):
+                              ("sql_groups.csv", groups, ("run_id", "config_id", "group")),
+                              ("tables.csv", tables, ("run_id", "config_id", "level", "source", "table"))):
         _csv(out / name, rows, first)
         files.append(out / name)
     return files
@@ -284,6 +610,11 @@ def group_limits(e: dict) -> dict[str, dict]:
         for k, v in lim.items():
             if k in names:
                 cur.setdefault(names[k], v)
+    for s in e.get("telemetry") or []:   # groups Trino created during the run, read by the sampler
+        for path, lim in (s.get("group_limits") or {}).items():
+            cur = out.setdefault(path, {})
+            for k, v in lim.items():
+                cur.setdefault(k, v)
     return out
 
 
@@ -555,9 +886,11 @@ def same_workload(results_dir: Path, workload: str | None = None, same_as: Path 
     """Result files under `results_dir` (any depth) of the workload `workload`, or of the run `same_as`;
     with `labels`, only runs that have all of them. Oldest first."""
     if same_as:
-        workload = read_json(Path(same_as) if Path(same_as).is_file() else Path(same_as) / "result.json")["workload_id"]
+        workload = read_json(Path(same_as) if Path(same_as).is_file() else result_file(Path(same_as))
+                             or Path(same_as) / "result.json")["workload_id"]
     found = []
-    for p in sorted(Path(results_dir).rglob("result.json")):
+    paths = list(Path(results_dir).rglob("result.json")) + list(Path(results_dir).rglob("result.json.gz"))
+    for p in sorted(paths):
         try:
             r = read_json(p)
         except (OSError, ValueError):
@@ -565,3 +898,7 @@ def same_workload(results_dir: Path, workload: str | None = None, same_as: Path 
         if r.get("workload_id") == workload and set(labels) <= set((r.get("annotations") or {}).get("labels") or []):
             found.append((r.get("started_at") or "", p))
     return [p for _, p in sorted(found)]
+
+
+def _round(v: float | None, digits: int = 1) -> float | None:
+    return None if v is None else round(v, digits)

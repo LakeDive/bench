@@ -192,10 +192,12 @@ export function DocsPage() {
                   body: <p>Checks targets, benchmark, SF, profile, and posts the exact run plan to the issue.</p>,
                 },
                 {
-                  title: 'Maintainer approves',
+                  title: 'Starts automatically',
                   body: (
                     <p>
-                      Adding <C>benchmark: approved</C> runs the benchmark and posts results back to the issue.
+                      On the free GitHub runners (<C>gh-standard</C>, <C>gh-distributed</C>) it starts on its own, a few
+                      requests per person at a time. Only <C>colab-highmem</C> waits until a maintainer adds{' '}
+                      <C>benchmark: approved</C>. Results are posted back to the issue.
                     </p>
                   ),
                 },
@@ -237,7 +239,7 @@ export function DocsPage() {
                       [
                         'Profiles',
                         'gh-standard, gh-distributed, colab-highmem',
-                        <>Use <C>colab-highmem</C> (50 GB RAM) for SF10 and memory-intensive suites.</>,
+                        <><C>gh-standard</C> runs SF1 and SF10 and starts automatically. <C>colab-highmem</C> (50 GB RAM) is for memory-intensive suites and needs approval.</>,
                       ],
                       [
                         'Repetitions',
@@ -292,8 +294,9 @@ uv run ldbench compare 483 484 -b tpch -q quick -n 3 # compare two releases loca
             description={
               <>
                 Connect your AI coding agent to <C>https://bench.lakedive.org/mcp</C> (or your own on-prem MCP
-                container for GitLab). It uses standard <strong className="font-medium text-fg">OAuth 2.0 + PKCE</strong>{' '}
-                so you sign in with your own GitHub/GitLab account. Your agent can explore every benchmark and query SQL,
+                container for GitLab). Every tool needs sign-in: the server follows the MCP authorization spec{' '}
+                (<strong className="font-medium text-fg">OAuth 2.1 + PKCE</strong>, discovery and client registration), so
+                your client opens the sign-in by itself and you sign in with your own GitHub/GitLab account. Your agent can explore every benchmark and query SQL,
                 diagnose query plans and profiling data, inspect{' '}
                 <strong className="font-medium text-fg">your own unpublished runs</strong> (strictly scoped to your
                 account), and open new benchmark issues under your real identity.

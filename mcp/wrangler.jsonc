@@ -3,10 +3,22 @@
   "name": "lakedive-mcp",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-30",
+  // Free plan: 500 MB/day of Observability data (logs + traces together).
   "observability": {
     "enabled": true,
+    "logs": {
+      "enabled": true,
+      // Keep every line the Worker writes itself: the per-user usage lines (event = "mcp_request",
+      // "mcp_token_issued", "browser_login") are small and only useful unsampled.
+      "head_sampling_rate": 1,
+      // Drop the automatic per-request log. It is most of the volume, and it stores the request headers,
+      // including the Authorization bearer token.
+      "invocation_logs": false
+    },
     "traces": {
-      "enabled": true
+      "enabled": true,
+      // 1% of requests, enough to look at latency without filling the daily allowance.
+      "head_sampling_rate": 0.01
     }
   },
   "routes": [
@@ -19,6 +31,10 @@
     { "pattern": "bench.lakedive.org/authorize*", "zone_name": "lakedive.org" },
     { "pattern": "bench.lakedive.org/callback*", "zone_name": "lakedive.org" },
     { "pattern": "bench.lakedive.org/token*", "zone_name": "lakedive.org" }
+  ],
+  // Live progress of running benchmarks (/api/progress): one small table, created by the Worker on first use.
+  "d1_databases": [
+    { "binding": "PROGRESS_DB", "database_name": "lakedive-mcp-progress", "database_id": "66a94c2a-84b8-4d96-acb0-120ea8f810e6" }
   ],
   "vars": {
     "GITHUB_REPO": "LakeDive/bench",

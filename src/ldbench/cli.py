@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -281,11 +282,13 @@ def check_sql(benchmark, target, engine, access_control) -> None:
 
 # ---------------------------------------------------------------- running
 def _finish(result_path: Path) -> None:
+    from .util import read_json
+
     run_dir = result_path.parent
     report.write_report([result_path], run_dir / "report.html", run_dir / "summary.md")
     from .report import loadreport
 
-    if loadreport.is_load(json.loads(result_path.read_text())):
+    if loadreport.is_load(read_json(result_path)):
         loadreport.export([result_path], run_dir)   # load.json + CSV files for agents and notebooks
     summary = (run_dir / "summary.md").read_text()
     click.echo(summary)
@@ -304,10 +307,12 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
 
     try:
         if cfg_dict.get("replay"):
-            from . import replay
+            from . import progress, replay
 
+            progress.get().phase("measuring", "replay")
             path = replay.run_replay(cfg_dict, output)
             _finish(path)
+            progress.get().finish()
             return path
         cfg = runconfig.from_dict(cfg_dict)
         if cfg_dict.get("load"):   # check the load section before anything is pulled or built
@@ -336,6 +341,10 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     import re as _re
     from concurrent.futures import ThreadPoolExecutor
 
+    from . import progress
+
+    progress.get().phase("preparing", "targets and datasets")
+
     def is_pull(t) -> bool:
         return bool(_re.fullmatch(r"(?:latest|(?:release:|trino:)?\d+|image:.+)", t.source.strip()))
 
@@ -359,7 +368,9 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
             raise click.ClickException(str(e)) from e
     else:
         path = runner.run_benchmark(cfg, output)
+    progress.get().phase("reporting")
     _finish(path)
+    progress.get().finish()
     return path
 
 
@@ -475,6 +486,8 @@ for _opt in reversed(_compare_options):
 _annotation_options = [
     click.option("--notes", default=None, help="What this run tests or changed (stored with the run)."),
     click.option("--label", "labels", multiple=True, help="Label of the run (repeatable), e.g. rg-v2."),
+    click.option("--attr", "attrs", multiple=True,
+                 help="Attribute of the run as key=value (repeatable), e.g. cache=on: compared side by side by key."),
     click.option("--resource-groups-file", default=None, type=click.Path(exists=True),
                  help="Resource group configuration of the cluster (file stored with the run)."),
     click.option("--catalog-config", multiple=True, type=click.Path(exists=True),
@@ -495,12 +508,26 @@ def annotation_options(f):
 
 
 def _annotations(kw: dict, name: str | None = None) -> dict:
-    a = {"name": name, "notes": kw.pop("notes", None), "labels": list(kw.pop("labels", ()) or []),
+    a = {"name": name, "notes": kw.pop("notes", None),
+         "labels": [*(kw.pop("labels", ()) or []), *_attr_labels(kw.pop("attrs", ()))],
          "resource_groups": kw.pop("resource_groups_file", None),
          "catalog_config": list(kw.pop("catalog_config", ()) or []) or None,
          "config_properties": kw.pop("config_properties", None), "caching": kw.pop("caching", None),
          "resource_groups_db": kw.pop("resource_groups_db", None)}
-    return {k: v for k, v in a.items() if v}
+    from . import attributes
+
+    return attributes.annotate({k: v for k, v in a.items() if v})
+
+
+def _attr_labels(attrs) -> list[str]:
+    from . import attributes
+
+    out = []
+    for a in attrs or ():
+        if not attributes.ATTRIBUTE.match(a):
+            raise click.BadParameter(f"{a!r}: give key=value ({attributes.PATTERN_TEXT})", param_hint="--attr")
+        out.append(a)
+    return out
 
 
 @main.command("load")
@@ -616,7 +643,9 @@ def _replay_dict(kw: dict, description: str | None = None, labels=(), resource_g
     ann = {k: v for k, v in (("notes", description), ("labels", list(labels or [])),
                              ("resource_groups", resource_groups), ("caching", caching)) if v}
     if ann:
-        d["annotations"] = {**(d.get("annotations") or {}), **ann}
+        from . import attributes
+
+        d["annotations"] = attributes.annotate({**(d.get("annotations") or {}), **ann})
     if name:
         d["name"] = name
     return d
@@ -644,12 +673,18 @@ def replay_plan(json_out, **kw) -> None:
 @click.option("--name", default=None, help="Title of the run.")
 @click.option("--notes", default=None, help="What this run tests or changed (stored with the run).")
 @click.option("--label", "labels", multiple=True, help="Label of the run (repeatable), e.g. rg-v2.")
+@click.option("--attr", "attrs", multiple=True,
+              help="Attribute of the run as key=value (repeatable), e.g. --attr cache=on --attr worker_memory=16GB: "
+                   "runs are compared side by side by key.")
 @click.option("--resource-groups-file", default=None, type=click.Path(exists=True),
               help="Resource group configuration of the cluster (stored with the run).")
 @click.option("--caching", default=None, help="Caching of the cluster, e.g. 'alluxio fs cache 200GB/worker'.")
 @click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
-def replay_run(name, notes, labels, resource_groups_file, caching, output, **kw) -> None:
-    """Replay the window at its original arrival times (open loop) and compare with the original executions."""
+def replay_run(name, notes, labels, attrs, resource_groups_file, caching, output, **kw) -> None:
+    """Replay the window at its original arrival times (open loop) and compare with the original executions.
+    Run it again with another window (--from / --to), speeds or multipliers, or after changing the cluster, and
+    describe each run with --notes and --attr key=value to compare them side by side."""
+    labels = [*labels, *_attr_labels(attrs)]
     _execute(_replay_dict(kw, notes, labels, resource_groups_file, caching, name), output, False)
 
 
@@ -669,8 +704,9 @@ def runs_export(runs, out, workload, results_dir) -> None:
     """Write load.json (everything the report shows, as JSON) and events / telemetry / resource_groups /
     sql_groups CSV files of load and replay runs, for agents, notebooks and spreadsheets."""
     from .report import loadreport
+    from .util import result_file
 
-    paths = [p if p.is_file() else p / "result.json" for p in runs]
+    paths = [p if p.is_file() else result_file(p) or p / "result.json" for p in runs]
     if workload:
         paths += loadreport.same_workload(results_dir, workload)
     if not paths:
@@ -689,12 +725,16 @@ def runs_export(runs, out, workload, results_dir) -> None:
 @click.option("--add-notes", default=None, help="Append to the notes.")
 @click.option("--label", "labels", multiple=True, help="Add a label (repeatable).")
 @click.option("--remove-label", "removed", multiple=True, help="Remove a label (repeatable).")
+@click.option("--attr", "attrs", multiple=True, help="Set an attribute key=value (repeatable), e.g. cache=on.")
+@click.option("--remove-attr", "removed_attrs", multiple=True, help="Remove the attribute with this key (repeatable).")
 @click.option("--name", default=None, help="Display name of the run in reports.")
-def runs_annotate(run, notes, add_notes, labels, removed, name) -> None:
-    """Edit the notes and labels of a run (a run directory or its result.json) and render its report again."""
-    from .util import read_json, write_json
+def runs_annotate(run, notes, add_notes, labels, removed, attrs, removed_attrs, name) -> None:
+    """Edit the notes, labels and key=value attributes of a run (a run directory or its result.json) and render its
+    report again."""
+    from . import attributes
+    from .util import read_json, result_file, write_json, write_json_gz
 
-    path = run if run.is_file() else run / "result.json"
+    path = run if run.is_file() else result_file(run) or run / "result.json"
     r = read_json(path)
     a = r.setdefault("annotations", {})
     if notes is not None:
@@ -704,10 +744,16 @@ def runs_annotate(run, notes, add_notes, labels, removed, name) -> None:
     if name:
         a["name"] = name
     a["labels"] = [x for x in dict.fromkeys([*(a.get("labels") or []), *labels]) if x not in removed]
+    # key=value labels are attributes; --attr sets one, --remove-attr drops one
+    moved = attributes.annotate({**a, "labels": [*a["labels"], *_attr_labels(attrs)]})
+    moved["attributes"] = {k: v for k, v in (moved.get("attributes") or {}).items() if k not in removed_attrs}
+    a.clear()
+    a.update({k: v for k, v in moved.items() if v or k == "labels"})
+    a.setdefault("labels", [])
     a["edited_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    write_json(path, r)
+    (write_json_gz if path.suffix == ".gz" else write_json)(path, r)
     _finish(path)
-    click.echo(f"{path}: labels {a['labels']}, notes {a.get('notes', '')!r}")
+    click.echo(f"{path}: labels {a['labels']}, attributes {a.get('attributes', {})}, notes {a.get('notes', '')!r}")
 
 
 @main.command("discover")
@@ -857,6 +903,8 @@ def init_onprem(provider, profile, host, kubernetes_namespace, image_registry, c
             "# LDBENCH_KUBECONFIG (type File: kubernetes profiles), DOCKER_AUTH_CONFIG (the private registry's login)\n\n"
             "issue-bot:\n  image: $LAKEDIVE_RUNNER_IMAGE\n"
             "  rules:\n    - if: $CI_PIPELINE_SOURCE == \"schedule\" || $CI_PIPELINE_SOURCE == \"web\"\n"
+            "  # live progress in the MCP server: set the CI/CD variable LDBENCH_PROGRESS_SERVER to its URL\n"
+            "  id_tokens:\n    LDBENCH_ID_TOKEN:\n      aud: lakedive-bench-progress\n"
             "  script:\n    - ldbench gitlab-issue poll --gitlab-url \"$CI_SERVER_URL\" "
             "--project-id \"$CI_PROJECT_ID\" --token \"$GITLAB_TOKEN\" "
             "--results-repo \"$RESULTS_REPO_URL\" --site-url \"$BENCH_SITE_URL\" -o results\n"
@@ -1055,7 +1103,10 @@ def jmh_request_run(request_file: Path, output: Path) -> None:
 @click.option("--label", "labels", multiple=True, help="With --workload / --same-as: only runs with these labels.")
 def report_cmd(results, out_html, out_md, baseline, workload, same_as, results_dir, labels) -> None:
     """Render one result file, or several merged for comparison; or every run of a load / replay workload."""
-    paths = list(results)
+    from .util import result_file
+
+    # a run directory stands for its result.json.gz (published runs) or result.json
+    paths = [result_file(p) or p / "result.json" if p.is_dir() else p for p in results]
     if workload or same_as:
         from .report import loadreport
 
@@ -1094,7 +1145,7 @@ def data_cmd() -> None:
 
 @data_cmd.command("build")
 @click.option("--results", "results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
-              required=True, help="Directory containing runs/<run_id>/result.json.")
+              required=True, help="Directory containing runs/<run_id>/result.json.gz (or result.json).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("web/bench/public"), show_default=True)
 @click.option("--repo", default=None, help="owner/name for links (default: $GITHUB_REPOSITORY).")
 def data_build(results_dir: Path, out: Path, repo: str | None) -> None:
@@ -1109,7 +1160,7 @@ def site_cmd() -> None:
 
 @site_cmd.command("build")
 @click.option("--results", "results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
-              required=True, help="Directory containing runs/<run_id>/result.json.")
+              required=True, help="Directory containing runs/<run_id>/result.json.gz (or result.json).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("web/bench/public"), show_default=True)
 @click.option("--repo", default=None, help="owner/name for links (default: $GITHUB_REPOSITORY).")
 def site_build(results_dir: Path, out: Path, repo: str | None) -> None:
@@ -1306,7 +1357,13 @@ def request_prepare(request_file: Path, out: Path) -> None:
 @click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
 def request_run(request_file: Path, output: Path) -> None:
     """Run a validated request (builds the dataset if needed)."""
-    run_request(request_file, output)
+    from . import progress
+
+    try:
+        run_request(request_file, output)
+    except BaseException:
+        progress.get().finish(ok=False)
+        raise
 
 
 def run_request(request_file: Path, output: Path) -> Path:
@@ -1321,8 +1378,9 @@ def run_request(request_file: Path, output: Path) -> Path:
     prof = profiles.cluster(req.profile)
     if prof.get("remote") and not os.environ.get("LDBENCH_ON_REMOTE"):
         # the profile's machine is elsewhere (a Colab runtime): run the request there and fetch the results
-        from . import colab
+        from . import colab, progress
 
+        progress.get().phase("remote", "colab")   # the measurements run on the Colab runtime
         run_dir = colab.run_request(request_file, output, prof)
         if run_dir is None:
             raise click.ClickException("the remote run produced no results")
@@ -1332,8 +1390,73 @@ def run_request(request_file: Path, output: Path) -> Path:
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
                 f.write(summary + "\n")
         _gh_output(run_dir=run_dir, run_id=run_dir.name)
+        progress.get().finish()
         return run_dir
     return _execute(rq.to_run_config(req), output, build_dataset=True).parent
+
+
+@main.group("progress")
+def progress_cmd() -> None:
+    """Progress of a running request: the issue comment, and the LakeDive server's per-run progress record."""
+
+
+@progress_cmd.command("register")
+@click.option("--server", required=True, help="LakeDive server, e.g. https://bench.lakedive.org.")
+@click.option("--issue", type=int, required=True, help="The request's issue number.")
+def progress_register(server: str, issue: int) -> None:
+    """Register a new per-run token for this CI run (CI OIDC token: `id-token: write` on GitHub, LDBENCH_ID_TOKEN
+    on GitLab) and print it. The measurement gets it as LDBENCH_PROGRESS_TOKEN; it can only write this run's
+    progress."""
+    from . import progress
+
+    token = progress.new_token()
+    progress.register(server, issue, token)
+    click.echo(token)
+
+
+@progress_cmd.command("end")
+@click.option("--server", required=True)
+@click.option("--issue", type=int, required=True)
+@click.option("--conclusion", type=click.Choice(["success", "failure", "cancelled", "skipped"]), required=True)
+def progress_end(server: str, issue: int, conclusion: str) -> None:
+    """Mark this CI run's progress record ended (the server forgets the token)."""
+    from . import progress
+
+    progress.end(server, issue, conclusion)
+
+
+@progress_cmd.command("fetch")
+@click.option("--server", required=True)
+@click.option("--issue", type=int, required=True)
+@click.option("--out", type=click.Path(path_type=Path), required=True, help="Where to write the progress JSON.")
+def progress_fetch(server: str, issue: int, out: Path) -> None:
+    """Write the run's progress as the server has it (sanitized) to --out; the run token is LDBENCH_PROGRESS_TOKEN.
+    Leaves --out as it is when the server has none yet."""
+    from . import progress
+
+    token = os.environ.get("LDBENCH_PROGRESS_TOKEN")
+    if not token:
+        raise click.ClickException("LDBENCH_PROGRESS_TOKEN is not set")
+    data = progress.fetch(server, issue, token)
+    if data:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(data) + "\n")
+
+
+@progress_cmd.command("comment")
+@click.option("--file", "path", type=click.Path(path_type=Path), default=None,
+              help="Progress JSON (untrusted: only checked fields are shown). Missing or unreadable: no progress.")
+@click.option("--workflow-url", default=None, help="Link to the workflow run or pipeline job.")
+@click.option("--finished", type=click.Choice(["success", "failure", "cancelled", "skipped"]), default=None,
+              help="Conclusion of the measurement job once it ended.")
+def progress_comment(path: Path | None, workflow_url: str | None, finished: str | None) -> None:
+    """Print the issue comment of a started request (workflow link, progress, marker for the MCP server)."""
+    from . import progress
+
+    if workflow_url and not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::\d+)?/[A-Za-z0-9._~/%-]+", workflow_url):
+        raise click.BadParameter("not a plain https link", param_hint="--workflow-url")
+    data = progress.read(path) if path else None
+    click.echo(progress.comment(data, workflow_url, finished), nl=False)
 
 
 @main.group("colab")

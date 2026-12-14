@@ -116,6 +116,16 @@ helm upgrade --install lakedive-bench deploy/helm/lakedive-bench \
   --set caBundle.openshiftInject=true   # OpenShift auto CA (or caBundle.existingConfigMap=<name> on K8s)
 ```
 
+### Live progress of running benchmarks (optional)
+
+With the MCP server deployed, set the CI/CD variable `LDBENCH_PROGRESS_SERVER` to its URL (e.g.
+`https://bench.internal.company.com`). The bot then sends live progress (percent done, query, estimated time left)
+to it with a per-run token, registered with the job's GitLab OIDC token (`id_tokens:` in `.gitlab-ci.yml`, GitLab
+15.7+), and `get_my_benchmark_request` / `list_my_benchmark_requests` show it. The server accepts only jobs of
+`mcp.gitlabProject` on protected branches. If GitLab's external URL differs from `mcp.gitlabUrl`, set
+`mcp.gitlabOidcIssuer` to it. The records are in a SQLite file in the MCP pod (no database server) on an `emptyDir`; set
+`mcp.progress.existingClaim` to keep them across pod replacement. Without the variable, runs work as before and progress shows in the issue's note.
+
 ---
 
 ## What does not work air-gapped

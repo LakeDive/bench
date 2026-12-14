@@ -14,16 +14,20 @@ Works on-prem / air-gapped with zero extra servers via a scheduled GitLab CI job
 
 from __future__ import annotations
 
+import os
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote
 
 import requests
 
+from . import progress
 from . import request as rq
 from .util import log
 
 MARKER = "<!-- ldbench-request -->"
+PROGRESS_EVERY = 60.0   # seconds between edits of the progress note
 
 
 class GitLabClient:
@@ -56,8 +60,51 @@ class GitLabClient:
         else:
             self._req("POST", f"/issues/{iid}/notes", json={"body": body})
 
-    def add_comment(self, iid: int, body: str) -> None:
-        self._req("POST", f"/issues/{iid}/notes", json={"body": body})
+    def add_comment(self, iid: int, body: str) -> int | None:
+        note = self._req("POST", f"/issues/{iid}/notes", json={"body": body})
+        return (note or {}).get("id")
+
+    def edit_comment(self, iid: int, note_id: int, body: str) -> None:
+        self._req("PUT", f"/issues/{iid}/notes/{int(note_id)}", json={"body": body})
+
+
+class ProgressNote:
+    """Posts the "Benchmark started" note (with the pipeline job link) and keeps its progress current from the
+    progress file while the run goes on in this process, like the progress job of benchmark.yml on GitHub."""
+
+    def __init__(self, gl: GitLabClient, iid: int, path: Path, job_url: str | None):
+        self.gl, self.iid, self.path, self.job_url = gl, iid, path, job_url
+        self.note_id: int | None = None
+        self.last = ""
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._loop, name="progress-note", daemon=True)
+
+    def _update(self, finished: str | None = None) -> None:
+        body = progress.comment(progress.read(self.path), self.job_url, finished)
+        if body == self.last:
+            return
+        try:
+            if self.note_id is None:
+                self.note_id = self.gl.add_comment(self.iid, body)
+            else:
+                self.gl.edit_comment(self.iid, self.note_id, body)
+            self.last = body
+        except requests.RequestException as e:   # progress never fails a run
+            log.warning("issue #%d: could not update the progress note: %s", self.iid, e)
+
+    def _loop(self) -> None:
+        while not self.stop_event.wait(PROGRESS_EVERY):
+            self._update()
+
+    def __enter__(self) -> Self:
+        self._update()
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop_event.set()
+        self.thread.join(timeout=30)
+        self._update("failure" if exc_type else "success")
 
     def label_added_by(self, iid: int, label: str) -> dict | None:
         """The user who last added `label` to the issue (resource label events), None if unknown."""
@@ -86,6 +133,27 @@ class GitLabClient:
             payload["state_event"] = state_event
         if payload:
             self._req("PUT", f"/issues/{iid}", json=payload)
+
+
+def _progress_server(iid: int, verify: bool | str = True) -> tuple[str, str] | None:
+    """(progress URL, run token) when the LakeDive server takes live progress: LDBENCH_PROGRESS_SERVER is set and
+    the job has an OIDC token for it (`id_tokens: LDBENCH_ID_TOKEN` in .gitlab-ci.yml). None otherwise."""
+    server = os.environ.get("LDBENCH_PROGRESS_SERVER")
+    if not server or not os.environ.get("LDBENCH_ID_TOKEN"):
+        return None
+    token = progress.new_token()
+    try:
+        return progress.register(server, iid, token, verify=verify), token
+    except (requests.RequestException, ValueError) as e:   # progress never stops a run
+        log.warning("issue #%d: could not register progress with %s: %s", iid, server, e)
+        return None
+
+
+def _end_progress(iid: int, conclusion: str, verify: bool | str = True) -> None:
+    try:
+        progress.end(os.environ["LDBENCH_PROGRESS_SERVER"], iid, conclusion, verify=verify)
+    except (requests.RequestException, ValueError, KeyError) as e:
+        log.warning("issue #%d: could not end the progress record: %s", iid, e)
 
 
 def handle_issue(gl: GitLabClient, issue: dict, output: Path, results_repo: str | None = None,
@@ -139,7 +207,21 @@ def handle_issue(gl: GitLabClient, issue: dict, output: Path, results_repo: str 
         req_file = output / f"issue-{iid}-request.json"
         req_file.parent.mkdir(parents=True, exist_ok=True)
         req_file.write_text(req.to_json())
-        run_dir = _cli.run_request(req_file, output)   # the same entry point as the GitHub workflow
+        progress_file = output / f"issue-{iid}-progress.json"
+        progress_file.unlink(missing_ok=True)
+        server = _progress_server(iid, gl.verify)   # the same TLS settings as for GitLab (internal CA, --insecure)
+        reporter = progress.Reporter(server[0], server[1], verify=gl.verify) if server else None
+        progress.reset(progress.Progress(progress_file, reporter=reporter))
+        conclusion = "failure"
+        try:
+            with ProgressNote(gl, iid, progress_file, os.environ.get("CI_JOB_URL")):
+                run_dir = _cli.run_request(req_file, output)   # the same entry point as the GitHub workflow
+            conclusion = "success"
+        finally:
+            progress.reset()
+            if reporter:
+                reporter.close()
+                _end_progress(iid, conclusion, gl.verify)
         link = ""
         if results_repo:   # listed when a maintainer added `benchmark: publish`, else unlisted with a share link
             token = push_results(run_dir, results_repo, unlisted=not should_publish)

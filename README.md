@@ -1,10 +1,17 @@
 # LakeDive Bench (`lakedive-bench` / `ldbench`)
 
+[![ci](https://github.com/LakeDive/bench/actions/workflows/ci.yml/badge.svg)](https://github.com/LakeDive/bench/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Open-source benchmarks for analytical query engines on **Apache Iceberg** and lakehouse tables: standard TPC-H, TPC-DS and
 ClickBench workloads plus LakeDive's own recursive-query and access-control benchmarks, run against
 any Trino build (releases, custom registry images, forks, branches, pull requests, or existing on-prem clusters),
 with results checked against official answers, full resource telemetry, and an interactive React dashboard.
 JMH micro-benchmarks from Trino's test sources can be compared between two builds the same way.
+
+One of LakeDive's main goals is to make it easy for **AI coding agents to improve query engines**: an agent can
+request a benchmark of its change, read the verified results and plan diffs, and iterate, all through the
+[LakeDive MCP server](#built-for-ai-coding-agents).
 
 **Organization:** https://lakedive.org ·
 **Results site:** https://bench.lakedive.org ·
@@ -12,6 +19,27 @@ JMH micro-benchmarks from Trino's test sources can be compared between two build
 **Guides:** [getting started](docs/getting-started.md) · [on-prem & air-gapped](docs/onprem-airgapped.md) · [benchmarks, data and queries](docs/benchmarks.md) · [hardware and funding](docs/funding.md) · [governance](GOVERNANCE.md) · [AGENTS.md](AGENTS.md)
 
 > Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results.
+
+## Built for AI coding agents
+
+Improving a query engine safely needs a tight loop: change the code, measure it on real workloads, see exactly
+which queries and plans moved, and try again. LakeDive Bench gives an AI coding agent that whole loop through the
+**LakeDive MCP server** at `https://bench.lakedive.org/mcp` (Claude, Codex, Cursor and other MCP clients;
+GitHub or GitLab sign-in, so requests are opened under the developer's own account):
+
+1. **Request a benchmark** of any Trino branch, fork or pull request against its base (`open_benchmark_issue`,
+   `open_jmh_issue`). Requests on the shared runners start automatically.
+2. **Read verified results**: per-query wall time, CPU, memory and input bytes with confidence intervals, checked
+   against official answers (`get_run_summary`, `compare_configs`).
+3. **Find the cause**: query plan diffs, flame graphs and the largest regressions across all published runs
+   (`get_query_plan_diff`, `get_run_profiling`, `explore_query_changes`).
+4. **Learn the workloads**: every benchmark and its 218 queries, with plain-English descriptions and tags
+   (`list_benchmarks`, `search_queries_catalog`).
+
+The same reviewed profiles and fair-measurement rules apply to agents and people, so an agent cannot tune the
+benchmark to flatter its change. Branch and pull request runs are listed on the
+[community page](https://bench.lakedive.org/community). Setup and the full tool list: [mcp/README.md](mcp/README.md).
+[AGENTS.md](AGENTS.md) is the guide for agents that change this repository.
 
 ## Scope today
 
@@ -34,19 +62,21 @@ JMH micro-benchmarks from Trino's test sources can be compared between two build
 
 ## How to run a benchmark
 
-### 1. From an issue (recommended, no setup)
+### 1. From the request page (recommended, no setup)
 
-1. Open [a benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml):
+1. Fill in the [request page](https://bench.lakedive.org/request): pick what your change is (a Trino pull request,
+   a branch or commit, a Docker image or two releases) and the page writes the targets and opens a prefilled issue.
+   Or open [the issue form](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml) directly:
    description, baseline and change (release, image, fork branch or pull request), benchmark, scale factor,
    table layouts, cluster profile, repetitions, queries (`all`, `quick`, tags like `tag:window` or a
    list), an optional query filter (regular expression, e.g. `avg\s*\(`), settings variants and
    access control (`opa`, `opa-batched`).
 2. A bot checks the request and comments what will run.
-3. Requests on the free GitHub runner profiles (`gh-standard`, `gh-distributed`) start at once, a few per person
-   at a time, as untrusted code (read-only token, no secrets, nothing saved to shared caches). Others (`colab-highmem`)
-   wait until a maintainer adds `benchmark: approved`; only a maintainer's `benchmark: publish` puts a run on
-   `bench.lakedive.org`, all others become unlisted runs with a share link.
-4. The run happens on GitHub / Colab; the bot posts the summary and a link to the report, and closes the issue.
+3. On the free GitHub runner profiles (`gh-standard`, `gh-distributed`) it **starts automatically, no approval
+   needed**, a few requests per person at a time. These runs are treated as untrusted code (read-only token, no
+   secrets, nothing saved to shared caches). Only `colab-highmem` waits until a maintainer adds `benchmark: approved`.
+4. The bot posts the summary and a link to the report, and closes the issue. The report is an unlisted run with a
+   share link; only a maintainer's `benchmark: publish` puts a run on `bench.lakedive.org`.
 
 ### 2. From the Actions tab (maintainers)
 
@@ -73,6 +103,45 @@ uv run ldbench jmh pr-base:31502 pr:31502 -m trino-spi -b BenchmarkFloatingPoint
 ```
 
 Results go to `results/<run_id>/{result.json,report.html,summary.md}`; open `report.html`.
+
+## Architecture and flow
+
+LakeDive Bench is one codebase that runs in two places: the **hosted service** (this repository, GitHub Actions,
+bench.lakedive.org) and **on-prem installs** next to a company's own Trino clusters. Both have the same four parts:
+
+| part | what it does | hosted | on-prem |
+|---|---|---|---|
+| **Requests** | an issue form the bot reads (`request.py` validates every field) | issues on [LakeDive/bench](https://github.com/LakeDive/bench/issues) | issues in your own private GitLab or GitHub project, generated by `init-onprem` (no fork of this repository) |
+| **Runner** | `ldbench` in the `ghcr.io/lakedive/runner` image: gets the targets, the data and a Trino cluster, measures, reports | GitHub Actions on free runners (`gh-standard`, `gh-distributed`) or a Google Colab runtime (`colab-highmem`) | your CI runner, against your existing cluster (target `external`) or clusters it starts |
+| **Results** | one folder per run (`result.json.gz`, `summary.md`, load and profile files) on a `results` branch | `results` branch of this repository | `results` branch of your project |
+| **Site + MCP** | the React site (`web/bench`) built from the results branch, and the MCP server (`mcp/`) that lets agents open requests and read every run | bench.lakedive.org on Cloudflare Pages, MCP at `https://bench.lakedive.org/mcp` | one Helm release (`deploy/helm/lakedive-bench`) with the `bench-site` and `mcp` images on your own domain |
+
+### From request to results
+
+```
+ 1. request    the site's request page, the issue form, an agent (MCP open_benchmark_issue) or the CLI
+                 └─ opens an issue in the deployment's repository
+ 2. check      the bot validates the issue and comments exactly what will run (or what to fix)
+ 3. approve    hosted free runners start on their own (as untrusted code: read-only token, no secrets);
+               Colab and on-prem profiles wait for a maintainer's `benchmark: approved` label
+ 4. run        prepare targets and datasets → one fresh cluster per configuration → measure
+                 └─ live progress (percent, query, time left) to the site's server, shown by the MCP tools
+ 5. report     the bot posts the summary and a share link (an unlisted run) in the issue and closes it
+ 6. publish    a maintainer's `benchmark: publish` copies the run to `runs/<id>/` on the results branch
+ 7. read       the site rebuilds from the results branch; the MCP server reads the same files
+```
+
+### What differs on-prem
+
+- **Your cluster, your traffic.** Profiles of an existing cluster (`cluster.type: external`) measure the Trino version
+  the cluster runs and can **replay** a window of its audit table (the cluster's own queries
+  at their original times and users). The hosted service has no cluster of yours, so replay exists only on-prem.
+- **Nothing to build or fork.** The three images are pre-built (`ghcr.io/lakedive/runner`, `bench-site`, `mcp`);
+  in an air-gapped network you mirror them once to your registry. Upgrading is a new image tag.
+- **Everything runs inside.** Requests, runs, results, the site and the MCP server (with GitLab or GitHub SSO) all
+  run in your own project and network.
+
+Setup: [docs/onprem-airgapped.md](docs/onprem-airgapped.md).
 
 ## How it works
 
@@ -311,6 +380,9 @@ src/ldbench/
 scripts/                  query generation from the official tools, overrides, docs
 deploy/kubernetes/        service account grant for a Kubernetes namespace (cluster type kubernetes)
 docs/                     how-to, benchmarks, funding, research and plan
+.github/                  GitHub Actions workflows and issue forms (the hosted service)
+.gitlab-ci.yml .gitlab/   GitLab CI and issue template for on-prem and air-gapped installs
+                          (docs/onprem-airgapped.md)
 ```
 
 ## Adding an engine or connector

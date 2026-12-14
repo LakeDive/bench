@@ -1,0 +1,88 @@
+# Publish a finished benchmark run again from the `results` artifact of its Actions run,
+# without measuring it again: for a run whose publish step failed, or to make an unlisted run public.
+# Maintainers only (workflow_dispatch). Actions keeps the artifact for its retention period.
+name: republish
+
+on:
+  workflow_dispatch:
+    inputs:
+      actions_run_id:
+        description: "Actions run id of the benchmark workflow run (the number in .../actions/runs/<id>)"
+        required: true
+      visibility:
+        description: "public (listed on bench.lakedive.org) or unlisted (share link only)"
+        type: choice
+        options: [public, unlisted]
+        default: public
+
+permissions:
+  contents: write
+  actions: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: publish-results
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check input
+        env:
+          ACTIONS_RUN_ID: ${{ inputs.actions_run_id }}
+        run: '[[ "$ACTIONS_RUN_ID" =~ ^[0-9]{1,20}$ ]] || { echo "::error::actions_run_id must be a number"; exit 1; }'
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: {ref: results, path: results-branch}
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      # The artifact is data written by the code under test: the run id inside it is checked before use.
+      - uses: actions/download-artifact@v4
+        with:
+          name: results
+          path: artifact
+          run-id: ${{ inputs.actions_run_id }}
+          github-token: ${{ github.token }}
+      - name: Commit run to the results branch
+        env:
+          VISIBILITY: ${{ inputs.visibility }}
+        run: |
+          shopt -s nullglob
+          dirs=(artifact/results/*/)
+          [ "${#dirs[@]}" -eq 1 ] || { echo "::error::expected one run in the artifact, found ${#dirs[@]}"; exit 1; }
+          RUN_ID=$(basename "${dirs[0]}")
+          [[ "$RUN_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{5,79}$ ]] || { echo "::error::unexpected run id"; exit 1; }
+          if [ "$VISIBILITY" = "public" ]; then
+            uv run ldbench publish "artifact/results/$RUN_ID" --results-repo results-branch
+            # a run that was unlisted before is now public: drop the unlisted copy
+            rm -rf "results-branch/unlisted/$RUN_ID"
+          else
+            uv run ldbench publish "artifact/results/$RUN_ID" --results-repo results-branch --unlisted --token-out share_token.txt
+            rm -f share_token.txt
+          fi
+          cd results-branch
+          git config user.name "ldbench-bot"
+          git config user.email "ldbench-bot@users.noreply.github.com"
+          git add -A runs unlisted 2>/dev/null || git add -A
+          git diff --cached --quiet && { echo "run $RUN_ID is already published as it is"; exit 0; }
+          git commit -m "Republish $VISIBILITY run $RUN_ID"
+          pushed=""
+          for i in 1 2 3 4 5; do
+            if git pull --rebase origin results && git push origin HEAD:results; then pushed=1; break; fi
+            sleep $((i * 5))
+          done
+          [ -n "$pushed" ] || { echo "::error::could not push run $RUN_ID to the results branch"; exit 1; }
+          echo "Published $VISIBILITY run $RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+
+  site:
+    needs: publish
+    uses: ./.github/workflows/site.yml
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write

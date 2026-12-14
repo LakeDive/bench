@@ -396,10 +396,10 @@ Findings that shaped the implementation:
   versions run in one job on one machine, so they are comparable with each other.
 
 Shared runs (first GitHub runs, November 2026): benchmark requests come from an issue form
-(approved by a maintainer with a label) or the workflow form; they can only choose reviewed
-cluster profiles, presets and variants. Results go to the `results` branch and the site at
-https://bench.lakedive.org/. A sweep of every 10th release (414..484) on one
-GitHub runner showed TPC-H SF1 getting about 29% faster (geomean) from 414 to 484.
+(automatic on the free GitHub runners, otherwise approved by a maintainer with a label) or the
+workflow form; they can only choose reviewed cluster profiles, presets and variants. Results go
+to the `results` branch and the site at https://bench.lakedive.org/. A sweep of every 10th release
+(414..484) on one GitHub runner showed TPC-H SF1 getting about 29% faster (geomean) from 414 to 484.
 
 Not done yet (next steps): storage-level request logging and pruning analysis (section
 3.5), a second engine (DuckDB or Spark via SQLGlot translation), Iceberg ScanReport

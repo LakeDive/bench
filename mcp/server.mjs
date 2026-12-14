@@ -3,8 +3,11 @@
  */
 import http from "node:http";
 import worker from "./dist/index.js";
+import { progressDb } from "./progress-db.mjs";
 
 const PORT = Number(process.env.PORT || 8787);
+// Live progress of running benchmarks (/api/progress): a SQLite file in PROGRESS_DIR, else an in-memory database.
+const env = { ...process.env, PROGRESS_DB: progressDb(process.env) };
 
 const server = http.createServer(async (req, res) => {
   const proto = req.headers["x-forwarded-proto"] || "http";
@@ -18,7 +21,7 @@ const server = http.createServer(async (req, res) => {
     headers: req.headers,
     body: req.method === "GET" || req.method === "HEAD" ? undefined : body,
   });
-  const webRes = await worker.fetch(webReq, process.env);
+  const webRes = await worker.fetch(webReq, env);
   const outHeaders = {};
   for (const [k, v] of webRes.headers.entries()) {
     if (k.toLowerCase() !== "set-cookie") outHeaders[k] = v;
@@ -30,4 +33,6 @@ const server = http.createServer(async (req, res) => {
   res.end(buf);
 });
 
-server.listen(PORT, () => console.log(`LakeDive MCP listening on :${PORT} (provider=${process.env.PROVIDER || "github"})`));
+server.listen(PORT, () => console.log(
+    `LakeDive MCP listening on :${PORT} (provider=${process.env.PROVIDER || "github"}, progress ${process.env.PROGRESS_DIR ? `in ${env.PROGRESS_DB.path}` : "in memory"})`,
+  ));

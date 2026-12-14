@@ -22,6 +22,10 @@ export interface Env {
   GITHUB_CLIENT_SECRET?: string;
   /** 32+ char random secret used to encrypt/sign stateless OAuth codes and bearer tokens. */
   TOKEN_SECRET: string;
+  /** Live progress of running benchmarks: the D1 database on Cloudflare, a SQLite file that server.mjs opens on-prem. */
+  PROGRESS_DB?: unknown;
+  /** On-prem GitLab: the `iss` of its CI OIDC tokens when GitLab's external URL differs from GITLAB_URL. */
+  GITLAB_OIDC_ISSUER?: string;
 }
 
 function providerConfig(env: Env) {
@@ -47,13 +51,6 @@ const PRESETS = ["quick", "standard", "thorough"] as const;
 const VARIANTS = ["defaults", "access-control", "dynamic-filtering", "large-dynamic-filters", "resource-groups"] as const;
 const LOAD_PRESETS = ["no", "quick", "standard", "capacity"] as const;
 const ACCESS_CONTROLS = ["defaults", "opa", "opa-batched"] as const;
-
-const AUTH_REQUIRED_TOOLS = new Set([
-  "open_benchmark_issue",
-  "open_jmh_issue",
-  "list_my_benchmark_requests",
-  "get_my_benchmark_request",
-]);
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -107,7 +104,14 @@ async function seal(payload: Record<string, unknown>, secret: string): Promise<s
   return b64uEncode(combined);
 }
 
-type SealType = "oauth_state" | "oauth_code" | "mcp_token" | "browser_session";
+type SealType =
+  | "oauth_state"
+  | "oauth_code"
+  | "oauth_client"
+  | "oauth_request"
+  | "mcp_token"
+  | "mcp_refresh"
+  | "browser_session";
 
 async function unseal<T = Record<string, unknown>>(
   token: string,
@@ -385,6 +389,40 @@ async function getAuthenticatedUser(
   return { login: u.login, name: u.name, avatar_url: u.avatar_url };
 }
 
+// --- Usage logging (who calls the MCP server, which tool, with what outcome) ---
+//
+// One structured JSON line per POST /mcp and per OAuth sign-in. Workers Logs indexes the fields, so usage per
+// user is a query: filter `event = "mcp_request"`, group by `login`. Tokens are never logged; `client_id` is a
+// short SHA-256 prefix of the bearer token that tells two clients of the same user apart.
+
+const LOGIN_CACHE_TTL_MS = 60 * 60_000;
+const LOGIN_CACHE_ERROR_TTL_MS = 5 * 60_000;
+const LOGIN_CACHE_MAX = 500;
+const loginCache = new Map<string, { login: string | null; exp: number }>();
+
+/**
+ * GitHub/GitLab login for a token. New MCP tokens carry the login (sealed at /token), so this only calls the
+ * provider for tokens issued before that, once per token per isolate (cached in memory, keyed by a hash).
+ */
+async function resolveLogin(cfg: ReturnType<typeof providerConfig>, ghToken: string): Promise<string | null> {
+  const key = await sha256B64u(ghToken);
+  const now = Date.now();
+  const hit = loginCache.get(key);
+  if (hit && hit.exp > now) return hit.login;
+  const user = await getAuthenticatedUser(cfg, ghToken).catch(() => ({ error: "fetch failed" }));
+  const login = "error" in user ? null : user.login;
+  if (loginCache.size >= LOGIN_CACHE_MAX) {
+    const oldest = loginCache.keys().next().value;
+    if (oldest !== undefined) loginCache.delete(oldest);
+  }
+  loginCache.set(key, { login, exp: now + (login ? LOGIN_CACHE_TTL_MS : LOGIN_CACHE_ERROR_TTL_MS) });
+  return login;
+}
+
+function logUsage(event: string, fields: Record<string, unknown>): void {
+  console.log(JSON.stringify({ event, ...fields }));
+}
+
 function parseCookie(header: string | null, name: string): string | null {
   if (!header) return null;
   for (const part of header.split(";")) {
@@ -474,6 +512,233 @@ function deriveIssueStatus(labels: string[], state: string): string {
   return state === "closed" ? "closed" : "pending_approval";
 }
 
+type IssueComment = {
+  body?: string;
+  created_at?: string;
+  user?: { login?: string; type?: string };
+  author_association?: string;
+};
+
+const PROGRESS_PHASES = ["preparing", "measuring", "profiling", "reporting", "remote", "done", "failed"];
+const PROGRESS_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._/:+@-]{0,79}$/;
+const PROGRESS_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const RUNNING_FOR_AT_MOST_MS = 8 * 3600 * 1000; // longer than a measurement job (350 min) plus preparation
+
+/** The progress record of a "Benchmark started" comment (ldbench progress), only known fields with checked values. */
+function sanitizeProgress(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (!PROGRESS_PHASES.includes(String(r.phase))) return null;
+  const int = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e9 ? Math.floor(v) : null);
+  const name = (v: unknown) => (typeof v === "string" && PROGRESS_NAME.test(v) ? v : null);
+  const out: Record<string, unknown> = { phase: r.phase };
+  for (const k of ["done", "total", "round", "rounds", "configuration_index", "configurations", "elapsed_seconds", "eta_seconds"]) {
+    out[k] = int(r[k]);
+  }
+  if (typeof out.done === "number" && typeof out.total === "number" && out.done > out.total) out.done = out.total;
+  out.percent =
+    typeof out.total === "number" && out.total > 0 && typeof out.done === "number"
+      ? Math.round((1000 * out.done) / out.total) / 10
+      : null;
+  for (const k of ["configuration", "query", "detail"]) out[k] = name(r[k]);
+  out.updated_at = typeof r.updated_at === "string" && PROGRESS_TIME.test(r.updated_at) ? r.updated_at : null;
+  const live = sanitizeLive(r.live);
+  if (live) out.live = live;
+  return out;
+}
+
+const LIVE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})?$/;
+const LIVE_STATUSES = ["ok", "error", "timeout", "rejected", "cancelled", "not_started"];
+
+/**
+ * The live view of a running load test or replay level (src/ldbench/live.py, sanitized there too): known fields,
+ * numbers in range, checked names, bounded lists. Untrusted: the measurement job runs code nobody reviewed.
+ */
+function sanitizeLive(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const num = (v: unknown, hi = 1e18) => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= hi ? Math.round(v * 1e4) / 1e4 : null);
+  const int = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e18 ? Math.floor(v) : null);
+  const name = (v: unknown) => (typeof v === "string" && PROGRESS_NAME.test(v) ? v : null);
+  const out: Record<string, unknown> = { level: name(r.level) };
+  for (const k of ["index", "levels", "users", "multiplier", "round", "level_elapsed_seconds", "planned", "started", "finished", "in_flight", "cpu_ms", "input_bytes", "input_rows", "cache_bytes", "storage_bytes"]) out[k] = int(r[k]);
+  for (const k of ["speed", "qps", "qps_avg", "wall_p50_ms", "wall_p95_ms", "queued_p95_ms", "lag_p95_ms"]) out[k] = num(r[k]);
+  out.cache_hit_ratio = num(r.cache_hit_ratio, 1);
+  for (const k of ["window_from", "window_to"]) out[k] = typeof r[k] === "string" && LIVE_TIME.test(r[k] as string) ? r[k] : null;
+  if (r.status && typeof r.status === "object") {
+    const st: Record<string, number> = {};
+    for (const k of LIVE_STATUSES) {
+      const n = int((r.status as Record<string, unknown>)[k]);
+      if (n !== null) st[k] = n;
+    }
+    out.status = st;
+  }
+  if (r.cluster && typeof r.cluster === "object") {
+    const c = r.cluster as Record<string, unknown>;
+    const cl: Record<string, number> = {};
+    for (const k of ["running", "queued", "blocked", "nodes", "memory_bytes", "running_splits", "sample_age_seconds", "cache_read_bytes", "external_read_bytes", "memory_cache_hits", "memory_cache_misses"]) {
+      const v = int(c[k]);
+      if (v !== null) cl[k] = v;
+    }
+    for (const k of ["cpu_load", "cpu_load_max", "heap_frac", "pool_frac", "cache_hit_ratio"]) {
+      const v = num(c[k], 100);
+      if (v !== null) cl[k] = v;
+    }
+    out.cluster = cl;
+  }
+  if (Array.isArray(r.groups)) {
+    const groups = [];
+    for (const g of r.groups.slice(0, 12)) {
+      if (!g || typeof g !== "object") continue;
+      const gg = g as Record<string, unknown>;
+      const n = name(gg.name);
+      if (!n) continue;
+      const row: Record<string, unknown> = { name: n };
+      for (const k of ["running", "queued", "finished", "failed"]) if (int(gg[k]) !== null) row[k] = int(gg[k]);
+      for (const k of ["wait_avg_ms", "wait_p95_ms"]) if (num(gg[k]) !== null) row[k] = num(gg[k]);
+      groups.push(row);
+    }
+    if (groups.length) out.groups = groups;
+  }
+  if (r.series && typeof r.series === "object" && Array.isArray((r.series as Record<string, unknown>).t)) {
+    const se = r.series as Record<string, unknown>;
+    const n = Math.min((se.t as unknown[]).length, 40);
+    const series: Record<string, unknown> = { bucket_seconds: num(se.bucket_seconds) };
+    for (const k of ["t", "qps", "running", "queued", "wall_p95_ms"]) {
+      const vals = Array.isArray(se[k]) ? (se[k] as unknown[]) : [];
+      series[k] = Array.from({ length: n }, (_, i) => num(vals[i]));
+    }
+    out.series = series;
+  }
+  for (const k of Object.keys(out)) if (out[k] === null) delete out[k];
+  return out.level ? out : null;
+}
+
+/**
+ * Whether the request's newest run is going on, from the bot's comments: the "Benchmark started" comment (link to
+ * the workflow run or pipeline job, progress kept current while the run goes on) newer than the newest result.
+ * Labels can lag or be missing; the comments are what the workflow always writes.
+ */
+function extractRunState(comments: IssueComment[], cfg: ReturnType<typeof providerConfig>) {
+  const trusted = comments.filter((c) => isTrustedResultComment(c, cfg.isGitLab));
+  const isStarted = (b: string) => b.includes("<!-- ldbench-started -->") || /^Benchmark started: /m.test(b);
+  const started = trusted.filter((c) => isStarted(c.body || ""));
+  const results = trusted.filter((c) => (c.body || "").includes("<!-- ldbench-result -->"));
+  const latestStarted = started[started.length - 1];
+  const latestResult = results[results.length - 1];
+  if (!latestStarted) return { running: false, workflow_url: null as string | null, progress: null as Record<string, unknown> | null };
+  const body = latestStarted.body || "";
+  const startedAt = latestStarted.created_at || "";
+  const newerThanResult = !latestResult || startedAt > (latestResult.created_at || "");
+  const recent = !startedAt || Date.now() - Date.parse(startedAt) < RUNNING_FOR_AT_MOST_MS;
+  const workflowRe = cfg.isGitLab
+    ? new RegExp(`${escapeRegExp(cfg.gitlabBase)}/[^\\s)]+/(?:pipelines|jobs)/\\d+`)
+    : new RegExp(`https://github\\.com/${escapeRegExp(cfg.githubRepo)}/actions/runs/\\d+`);
+  let progress: Record<string, unknown> | null = null;
+  const marker = body.match(/<!-- ldbench-progress (\{[^\n]{0,16000}?\}) -->/);
+  if (marker) {
+    try {
+      progress = sanitizeProgress(JSON.parse(marker[1]));
+    } catch {
+      progress = null;
+    }
+  }
+  return {
+    running: newerThanResult && recent,
+    workflow_url: body.match(workflowRe)?.[0] ?? null,
+    progress,
+  };
+}
+
+/** A run's live record on this server (/api/progress), as the MCP tools show it. */
+type ServerRun = {
+  registered_at: string;
+  workflow_url: string;
+  progress: Record<string, unknown> | null;
+  ended: string | null;
+};
+
+/**
+ * Status, links and progress of a request from its labels, the bot's comments and, when the run reported to this
+ * server, its live record. The live record wins when it is newer than the newest result: it is written by the run
+ * itself and its link comes from the CI's own token. Without one, the "Benchmark started" comment tells.
+ */
+function requestState(
+  labels: string[],
+  state: string,
+  comments: IssueComment[],
+  cfg: ReturnType<typeof providerConfig>,
+  server: ServerRun | null = null,
+) {
+  const links = extractReportLinks(comments, cfg);
+  let status = deriveIssueStatus(labels, state);
+  const results = comments.filter(
+    (c) => (c.body || "").includes("<!-- ldbench-result -->") && isTrustedResultComment(c, cfg.isGitLab),
+  );
+  const latestResultAt = results[results.length - 1]?.created_at || "";
+  if (server && server.registered_at > latestResultAt) {
+    if (!server.ended && status !== "invalid") status = "running";
+    return {
+      status,
+      ...links,
+      workflow_url: server.workflow_url,
+      progress: server.progress ?? (server.ended ? null : { phase: "preparing" }),
+    };
+  }
+  const run = extractRunState(comments, cfg);
+  if (run.running && status !== "invalid") status = "running";
+  return {
+    status,
+    ...links,
+    workflow_url: run.running ? run.workflow_url || links.workflow_url : links.workflow_url || run.workflow_url,
+    progress: run.progress,
+  };
+}
+
+async function fetchIssueComments(
+  cfg: ReturnType<typeof providerConfig>,
+  token: string,
+  issueNum: number,
+): Promise<IssueComment[]> {
+  const res = cfg.isGitLab
+    ? await fetch(
+        `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues/${issueNum}/notes?per_page=100&sort=asc`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      )
+    : await fetch(`https://api.github.com/repos/${cfg.githubRepo}/issues/${issueNum}/comments?per_page=100`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "lakedive-mcp/0.2" },
+      });
+  return res.ok ? ((await res.json()) as IssueComment[]) : [];
+}
+
+/** Statuses whose real state may be "running" while the labels lag (the comments tell). */
+const MAYBE_RUNNING = new Set(["approved_queued", "pending_approval", "running", "failed"]);
+
+/** Open requests per list call whose comments are read to find runs in progress (each read is one subrequest). */
+const LIST_RUN_STATE_CHECKS = 10;
+
+/**
+ * Status (and, for requests that may be running, the workflow link and progress) of a listed request. `budget`
+ * counts the comment reads left for this list call; past it the status comes from the labels alone.
+ */
+async function listedState(
+  env: Env,
+  cfg: ReturnType<typeof providerConfig>,
+  token: string,
+  issueNum: number,
+  labels: string[],
+  state: string,
+  budget: { left: number },
+): Promise<{ status: string; workflow_url?: string | null; progress?: Record<string, unknown> | null }> {
+  const status = deriveIssueStatus(labels, state);
+  const open = state === "open" || state === "opened";
+  if (!open || !MAYBE_RUNNING.has(status) || budget.left <= 0) return { status };
+  budget.left -= 1;
+  const [comments, server] = await Promise.all([fetchIssueComments(cfg, token, issueNum), serverProgress(env, issueNum)]);
+  const st = requestState(labels, state, comments, cfg, server);
+  return { status: st.status, workflow_url: st.workflow_url, progress: st.progress };
+}
+
 /** "jmh" for JMH micro-benchmark requests, "benchmark" for query benchmark requests, null for other issues. */
 function issueKind(labels: string[], body = ""): "benchmark" | "jmh" | null {
   const set = new Set(labels.map((l) => l.toLowerCase()));
@@ -484,9 +749,18 @@ function issueKind(labels: string[], body = ""): "benchmark" | "jmh" | null {
 
 const STATUS_HINT =
   "Requests on gh-standard / gh-distributed and all JMH requests start automatically (a few per person at a time); " +
-  "poll with get_my_benchmark_request until status is done_* or failed, and keep working meanwhile.";
+  "poll with get_my_benchmark_request until status is done_* or failed (while running it reports progress: percent " +
+  "measured and a rough time left; polling every few minutes is enough), and keep working meanwhile.";
 
 // --- MCP Tools (16 tools) ---
+
+const LOAD_SECTIONS = ["summary", "resource_groups", "compare", "sql_groups", "tables", "timeline", "queries", "profile"] as const;
+const LOAD_SECTIONS_TEXT =
+  "Load tests and replays: what to return (default summary, resource_groups, compare, sql_groups; for several runs summary, resource_groups, compare). " +
+  "timeline: series over time per level (running / queued / blocked queries, CPU, heap, memory pool, splits, file system cache hit ratio and bytes, " +
+  "finished and started queries per second, p95 latency and queued time, input / cache / storage bytes per second, and queued time per resource group). " +
+  "tables: every table read (up to 40; summary carries the top 10) with queries, bytes, rows, read time, share of all bytes, cache and storage bytes, cache hit ratio and p95 wall of the queries that read it, for the run and for the original window of a replay. " +
+  "queries: drill-down (slowest, longest queued, most input, most CPU, failed, slower than originally; breakdowns by user, source, resource group, status and SQL group).";
 
 const TOOLS = [
   // 1. Discovery & Catalog
@@ -586,7 +860,7 @@ const TOOLS = [
   {
     name: "get_run_summary",
     description:
-      "Get detailed results for a published run: configuration totals (wall, CPU, input bytes, peak memory), geomean deltas, plan changes, config_diff (differing Trino settings), dataset layout, commit manifest, and optionally per-query results and actual executed SQL. For load tests and replays (kind load / replay): per configuration and level the throughput, latency percentiles, queued time, failures, harness lag, cluster peaks and a verdict; how every resource group behaved (limits, running / queued, time at its limit, queued and wall percentiles, rejections); a replay's comparison with the original executions; the costliest SQL groups; the cluster profile; and download URLs of load.json and the events / telemetry / resource_groups / sql_groups CSV files.",
+      "Get detailed results for a published run: configuration totals (wall, CPU, input bytes, peak memory), geomean deltas, plan changes, config_diff (differing Trino settings), dataset layout, commit manifest, and optionally per-query results and actual executed SQL. For load tests and replays (kind load / replay): per configuration and level the throughput, latency percentiles, queued time, failures, harness lag, cluster peaks and a verdict; how every resource group behaved (limits, running / queued, time at its limit, queued and wall percentiles, rejections); a replay's comparison with the original executions; the replay window (from / to), speed and multiplier of every level; the run's notes and key=value attributes (e.g. cache=on); totals of input, cache and storage bytes with the cache hit ratio; data read per table, catalog and schema (queries, bytes, rows, read time, cache hit ratio: the hot tables); where the time went (queued, resource wait, analysis, planning, execution, reading); for a replay, the window as it originally ran from the audit table and comparison_with_original against it (the default view of a replay); the costliest SQL groups; the cluster profile; time series and a query drill-down on request (sections); and download URLs of load.json and the events / telemetry / resource_groups / sql_groups CSV files. To see what changed between replays or load tests, use compare_load_runs.",
     inputSchema: {
       type: "object",
       required: ["run_id"],
@@ -599,16 +873,18 @@ const TOOLS = [
         level: { type: "string", description: "Load tests and replays: only this level (e.g. u4, s1-m1)." },
         sections: {
           type: "array",
-          items: { type: "string", enum: ["summary", "resource_groups", "compare", "sql_groups", "timeline", "profile"] },
-          description: "Load tests and replays: what to return (default summary, resource_groups, compare, sql_groups).",
+          items: { type: "string", enum: [...LOAD_SECTIONS] },
+          description: LOAD_SECTIONS_TEXT,
         },
+        resource_group: { type: "string", description: "Load tests and replays: only this resource group (e.g. global.bi)." },
+        points: { type: "integer", minimum: 10, maximum: 300, default: 60, description: "Load tests and replays: points per timeline series." },
       },
     },
   },
   {
     name: "compare_configs",
     description:
-      "Compare any two configurations (from the same run or two different runs, published or unlisted) on wall, CPU, input bytes, peak memory, or any Trino metric (e.g. planning_ms, scan_data_files, opa_requests). Returns geomean, totals/peaks, per-SQL-tag impact breakdown, top improvements, top regressions, plan diffs, and a shareable compare URL (published runs only). For load tests and replays (ideally of the same workload_id) it returns every level of both runs side by side with resource groups and the cluster profile fields that differ; config_a / config_b are not needed then.",
+      "Compare any two configurations (from the same run or two different runs, published or unlisted) on wall, CPU, input bytes, peak memory, or any Trino metric (e.g. planning_ms, scan_data_files, opa_requests). Returns geomean, totals/peaks, per-SQL-tag impact breakdown, top improvements, top regressions, plan diffs, and a shareable compare URL (published runs only). For load tests and replays (ideally of the same workload_id) it returns the same as compare_load_runs for the two runs; config_a / config_b are not needed then.",
     inputSchema: {
       type: "object",
       properties: {
@@ -622,6 +898,32 @@ const TOOLS = [
         tag: { type: "string", description: "Optional SQL tag filter." },
         only_changed: { type: "boolean", default: false, description: "Only include queries with >=5% change, plan diff, or failure." },
         limit: { type: "integer", minimum: 1, maximum: 100, default: 30 },
+        level: { type: "string", description: "Load tests and replays: only this level (e.g. s1-m1)." },
+        sections: { type: "array", items: { type: "string", enum: [...LOAD_SECTIONS] }, description: LOAD_SECTIONS_TEXT },
+        resource_group: { type: "string", description: "Load tests and replays: only this resource group." },
+        points: { type: "integer", minimum: 10, maximum: 300, default: 60, description: "Load tests and replays: points per timeline series." },
+      },
+    },
+  },
+  {
+    name: "compare_load_runs",
+    description:
+      "Compare 2 to 6 load tests or replays (published or unlisted) to see what changed between them and what it did. Returns: attributes_diff (the runs' key=value attributes side by side by key, e.g. cache=on / cache=off, differing keys first) and profile_diff (cluster settings that differ); replay windows; comparison against the first run per level with every metric (throughput, success rate, wall and queued percentiles, harness lag, CPU, input / cache / storage bytes, cache hit ratio, peak running and queued, CPU load, heap, memory pool, cluster memory, GC, spill, OOM kills, replay slowdown against the original, phase p95s, read time, network and output bytes) as baseline, value, delta, relative change and whether it is better, per table (bytes, rows, read time, cache hit ratio), the same per resource group (queued and wall p95, peak queued, time at its limit, rejections), and highlights (the largest changes); for replays of one window also comparison_with_original, every run against the window as it originally ran; and each run's levels. Add sections timeline for the series over time of every run to overlay, or queries for each run's drill-down. Levels with the same name ran the same work when the runs have the same workload_id (the same replay window, filters and levels). Typical loop: open_benchmark_issue with a replay and run_labels like cache=off, wait with get_my_benchmark_request, then compare_load_runs with the earlier run.",
+    inputSchema: {
+      type: "object",
+      required: ["runs"],
+      properties: {
+        runs: {
+          type: "array",
+          minItems: 2,
+          maxItems: 6,
+          description: "The runs, the first is the baseline: each {run_id} (published) or {share_token} (unlisted).",
+          items: { type: "object", properties: { run_id: { type: "string" }, share_token: { type: "string" } } },
+        },
+        level: { type: "string", description: "Only this level (e.g. s1-m1)." },
+        sections: { type: "array", items: { type: "string", enum: [...LOAD_SECTIONS] }, description: LOAD_SECTIONS_TEXT },
+        resource_group: { type: "string", description: "Only this resource group (e.g. global.bi)." },
+        points: { type: "integer", minimum: 10, maximum: 300, default: 60, description: "Points per timeline series." },
       },
     },
   },
@@ -680,7 +982,7 @@ const TOOLS = [
   {
     name: "list_my_benchmark_requests",
     description:
-      "List benchmark and JMH requests and UNPUBLISHED runs submitted by the authenticated user (GitHub/GitLab SSO), each with kind and status (pending_approval, approved_queued, running, done_*, failed, invalid). Strictly scoped to the signed-in user's own issues — never exposes other users' unpublished runs.",
+      "List benchmark and JMH requests and UNPUBLISHED runs submitted by the authenticated user (GitHub/GitLab SSO), each with kind and status (pending_approval, approved_queued, running, done_*, failed, invalid); requests that may be running also carry workflow_url and progress (phase, percent, done/total query runs, round, configuration, query, elapsed_seconds, eta_seconds). Strictly scoped to the signed-in user's own issues — never exposes other users' unpublished runs.",
     inputSchema: {
       type: "object",
       properties: {
@@ -692,7 +994,7 @@ const TOOLS = [
   {
     name: "get_my_benchmark_request",
     description:
-      "Fetch full details, bot validation feedback, and UNPUBLISHED benchmark result summaries (summary.md + workflow run URL) for a benchmark request issue created by the authenticated user. Rejects issues created by other users.",
+      "Fetch full details, bot validation feedback, and UNPUBLISHED benchmark result summaries (summary.md + workflow run URL) for a benchmark request issue created by the authenticated user. While it runs: status running, workflow_url (as soon as the run starts) and progress {phase: preparing|measuring|profiling|reporting|remote|done|failed, percent of the query runs measured, done, total, round/rounds, configuration (configuration_index of configurations), query, elapsed_seconds, eta_seconds (rough estimate), updated_at} (null until the first update, a couple of minutes after the start; the percentage covers the measurements, not the builds before them). During a load test or replay level, progress.live also says what is happening now: level, speed, multiplier, the replay window, planned / started / finished queries, in_flight, qps (last minute) and qps_avg, wall / queued / harness lag p95 (last minute), CPU, input / cache / storage bytes and cache hit ratio so far; cluster {running, queued, blocked, nodes, cpu_load, heap_frac, pool_frac, memory_bytes, running_splits, file system cache hit ratio and bytes}; groups (per resource group running, queued, finished, failed, wait avg and p95 ms); and series (qps, running, queued, p95 over the level). Rejects issues created by other users.",
     inputSchema: {
       type: "object",
       required: ["issue_number"],
@@ -717,9 +1019,11 @@ const TOOLS = [
         level: { type: "string", description: "Load tests and replays: only this level (e.g. u4, s1-m1)." },
         sections: {
           type: "array",
-          items: { type: "string", enum: ["summary", "resource_groups", "compare", "sql_groups", "timeline", "profile"] },
-          description: "Load tests and replays: what to return (default summary, resource_groups, compare, sql_groups).",
+          items: { type: "string", enum: [...LOAD_SECTIONS] },
+          description: LOAD_SECTIONS_TEXT,
         },
+        resource_group: { type: "string", description: "Load tests and replays: only this resource group (e.g. global.bi)." },
+        points: { type: "integer", minimum: 10, maximum: 300, default: 60, description: "Load tests and replays: points per timeline series." },
       },
     },
   },
@@ -762,7 +1066,7 @@ const TOOLS = [
           description:
             "Load test instead of one query at a time: concurrent users in levels (quick: 1 and 4 users; standard: 1-8; capacity: up to 16, larger profiles) with cluster telemetry and per-resource-group behavior. Combine with variants=resource-groups to compare resource group settings. Read it with get_unlisted_run_summary(share_token=...).",
         },
-        run_labels: { type: "string", description: "Optional labels of the run, comma separated (find and compare runs by them)." },
+        run_labels: { type: "string", description: "Optional labels of the run, comma separated (find and compare runs by them). A label key=value is an attribute of the run, e.g. cache=on, worker_memory=16GB, rg=v2: compare_load_runs and the site line runs up by key, so give runs you compare the same keys. The issue description is stored as the run's notes." },
         resource_groups_config: { type: "string", description: "Optional, existing clusters: the cluster's resource group JSON, stored with the run." },
         caching: { type: "string", description: "Optional, existing clusters: the cluster's caching, e.g. 'alluxio fs cache 200GB/worker'." },
         replay_table: { type: "string", description: "Replay instead of a benchmark: catalog.schema.table of the audit table (one the profile's replay section lists; baseline `external`)." },
@@ -939,51 +1243,254 @@ function renderIssueBody(args: Record<string, unknown>): string {
 
 /* Load tests and replays (run kinds `load` / `replay`) are runs like any other: list_published_runs lists them,
  * get_run_summary / get_unlisted_run_summary and compare_configs return their level results from load.json. */
-type LoadEntryJson = Record<string, unknown> & { label: string; levels: Array<Record<string, unknown>>; cluster_profile_flat?: Record<string, string> };
-type LoadJson = Record<string, unknown> & { entries: LoadEntryJson[]; workload_id?: string };
+type LoadEntryJson = Record<string, unknown> & { label: string; levels: Array<Record<string, unknown>>; cluster_profile_flat?: Record<string, string>; attributes?: Record<string, string> };
+type LoadJson = Record<string, unknown> & { entries: LoadEntryJson[]; workload_id?: string; replay?: Record<string, unknown> };
 
 const LOAD_KINDS = new Set(["load", "replay"]);
+
+/* What a comparison of load tests and replays looks at per level: [name, path in the level, unit, which way is
+ * better]. The same list as COMPARE_METRICS in src/ldbench/report/loadreport.py (which also writes `compare` into
+ * load.json when several runs are exported together). */
+const COMPARE_METRICS: Array<[string, string, string, "higher" | "lower" | null]> = [
+  ["qps", "summary.qps", "1/s", "higher"],
+  ["success_rate", "summary.success_rate", "ratio", "higher"],
+  ["wall_p50_ms", "summary.wall_ms.p50", "ms", "lower"],
+  ["wall_p95_ms", "summary.wall_ms.p95", "ms", "lower"],
+  ["wall_p99_ms", "summary.wall_ms.p99", "ms", "lower"],
+  ["queued_p50_ms", "summary.queued_ms.p50", "ms", "lower"],
+  ["queued_p95_ms", "summary.queued_ms.p95", "ms", "lower"],
+  ["lag_p95_ms", "summary.lag_ms.p95", "ms", "lower"],
+  ["analysis_p95_ms", "summary.phases.analysis.p95", "ms", "lower"],
+  ["planning_p95_ms", "summary.phases.planning.p95", "ms", "lower"],
+  ["execution_p95_ms", "summary.phases.execution.p95", "ms", "lower"],
+  ["resource_wait_p95_ms", "summary.phases.resource_wait.p95", "ms", "lower"],
+  ["cpu_ms_total", "summary.cpu_ms_total", "ms", "lower"],
+  ["input_bytes_total", "summary.input_bytes_total", "bytes", null],
+  ["input_rows_total", "summary.input_rows_total", "rows", null],
+  ["read_ms_total", "summary.read_ms_total", "ms", "lower"],
+  ["net_bytes_total", "summary.net_bytes_total", "bytes", null],
+  ["out_bytes_total", "summary.out_bytes_total", "bytes", null],
+  ["cache_bytes_total", "summary.cache_bytes_total", "bytes", null],
+  ["storage_bytes_total", "summary.storage_bytes_total", "bytes", "lower"],
+  ["cache_hit_ratio", "summary.cache_hit_ratio", "ratio", "higher"],
+  ["peak_running", "summary.cluster.peak_running", "queries", null],
+  ["peak_queued", "summary.cluster.peak_queued", "queries", "lower"],
+  ["mean_queued", "summary.cluster.mean_queued", "queries", "lower"],
+  ["mean_cpu_load", "summary.cluster.mean_cpu_load", "ratio", null],
+  ["peak_cpu_load", "summary.cluster.peak_cpu_load", "ratio", null],
+  ["peak_heap_frac", "summary.cluster.peak_heap_frac", "ratio", "lower"],
+  ["peak_pool_frac", "summary.cluster.peak_pool_frac", "ratio", "lower"],
+  ["peak_cluster_memory_bytes", "summary.cluster.peak_cluster_memory_bytes", "bytes", "lower"],
+  ["gc_ms", "summary.cluster.gc_ms", "ms", "lower"],
+  ["spilled_bytes", "summary.cluster.spilled_bytes", "bytes", "lower"],
+  ["cluster_cache_hit_ratio", "summary.cluster.cache_hit_ratio", "ratio", "higher"],
+  ["killed_oom", "summary.cluster.killed_oom", "queries", "lower"],
+  ["replay_wall_ratio_p50", "compare.wall_ratio.p50", "x", "lower"],
+  ["replay_wall_ratio_p95", "compare.wall_ratio.p95", "x", "lower"],
+  ["replay_newly_failed", "compare.newly_failed", "queries", "lower"],
+];
+const GROUP_METRICS: Array<[string, string, "higher" | "lower" | null]> = [
+  ["queries", "queries", null], ["queued_p95_ms", "queued_ms.p95", "lower"], ["wall_p95_ms", "wall_ms.p95", "lower"],
+  ["peak_queued", "peak_queued", "lower"], ["time_at_limit", "time_at_limit", null], ["rejected", "rejected", "lower"],
+  ["cpu_ms", "cpu_ms", "lower"],
+];
+
+/* Per table: [name, key in a table row, which way is better] (TABLE_METRICS in loadreport.py). */
+const TABLE_METRICS: Array<[string, string, "higher" | "lower" | null]> = [
+  ["queries", "queries", null], ["bytes", "bytes", null], ["rows", "rows", null], ["read_ms", "read_ms", "lower"],
+  ["cache_hit_ratio", "cache_hit_ratio", "higher"], ["storage_bytes", "storage_bytes", "lower"],
+  ["wall_p95_ms", "wall_p95_ms", "lower"],
+];
+const MAX_COMPARE_TABLES = 25;
+
+type TableRow = Record<string, unknown> & { table: string };
+
+/** Per table of either side (largest baseline reads first): each TABLE_METRICS value with its change. */
+function compareTables(base: unknown, other: unknown) {
+  const rows = (v: unknown) => new Map((Array.isArray(v) ? (v as TableRow[]) : []).filter((t) => t && t.table).map((t) => [String(t.table), t]));
+  const b = rows(base), o = rows(other);
+  const size = (n: string) => Number((b.get(n) ?? o.get(n))?.bytes) || 0;
+  const names = [...new Set([...b.keys(), ...o.keys()])].sort((x, y) => size(y) - size(x) || x.localeCompare(y));
+  return names.slice(0, MAX_COMPARE_TABLES).map((name) => {
+    const row: Record<string, unknown> = { table: name };
+    for (const [metric, key, better] of TABLE_METRICS) {
+      const bv = pathNum(b.get(name), key), ov = pathNum(o.get(name), key);
+      if (bv !== null || ov !== null) row[metric] = { baseline: bv, value: ov, ...change(bv, ov, better) };
+    }
+    return row;
+  });
+}
+
+/** A replay's window as it originally ran (from the audit table), shaped like an entry to compare with. */
+function originalEntry(e: LoadEntryJson): LoadEntryJson | null {
+  const levels = e.levels
+    .filter((lv) => (lv.summary as Record<string, unknown> | undefined)?.original)
+    .map((lv) => ({ name: lv.name, speed: 1, multiplier: 1, window_from: lv.window_from, window_to: lv.window_to,
+                    summary: (lv.summary as Record<string, unknown>).original, resource_groups: [] }));
+  if (!levels.length) return null;
+  return { label: "original", run_id: e.run_id, attributes: {}, original: true, levels };
+}
+
+/** Replays of one window, each against the window as it originally ran; null for load tests or mixed windows. */
+function compareWithOriginal(entries: LoadEntryJson[], levelFilter: string | null) {
+  const windows = new Set(entries.map((e) => JSON.stringify(e.replay_window ?? null)));
+  const orig = entries.length && windows.size === 1 ? originalEntry(entries[0]) : null;
+  return orig ? compareLoadEntries([orig, ...entries], levelFilter) : null;
+}
+
+function pathNum(d: unknown, path: string): number | null {
+  let cur = d;
+  for (const part of path.split(".")) {
+    if (!cur || typeof cur !== "object") return null;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return typeof cur === "number" && Number.isFinite(cur) ? cur : null;
+}
+
+function change(base: number | null, other: number | null, better: "higher" | "lower" | null) {
+  const out: Record<string, unknown> = {};
+  if (base === null || other === null) return out;
+  out.delta = Math.round((other - base) * 1e4) / 1e4;
+  if (base) out.change = Math.round(((other - base) / Math.abs(base)) * 1e4) / 1e4;
+  if (better && other !== base) out.better = (other > base) === (better === "higher");
+  return out;
+}
+
+/** Every entry against the first, level by level (levels with the same name ran the same work). */
+function compareLoadEntries(entries: LoadEntryJson[], levelFilter: string | null, minChange = 0.1) {
+  const base = entries[0];
+  return {
+    baseline: base.label,
+    others: entries.slice(1).map((e) => {
+      const highlights: Array<Record<string, unknown>> = [];
+      const levels = e.levels
+        .filter((lv) => !levelFilter || lv.name === levelFilter)
+        .flatMap((lv) => {
+          const b = base.levels.find((x) => x.name === lv.name);
+          if (!b) return [];
+          const metrics: Record<string, unknown> = {};
+          for (const [name, path, unit, better] of COMPARE_METRICS) {
+            const bv = pathNum(b, path), ov = pathNum(lv, path);
+            if (bv === null && ov === null) continue;
+            const c = change(bv, ov, better);
+            metrics[name] = { baseline: bv, value: ov, unit, ...c };
+            if (better && typeof c.change === "number" && Math.abs(c.change) >= minChange) {
+              highlights.push({ level: lv.name, metric: name, baseline: bv, value: ov, unit, change: c.change, better: c.better });
+            }
+          }
+          const bg = new Map(((b.resource_groups as Array<Record<string, unknown>>) || []).map((g) => [String(g.group), g]));
+          const groups = ((lv.resource_groups as Array<Record<string, unknown>>) || []).map((g) => {
+            const ref = bg.get(String(g.group));
+            const row: Record<string, unknown> = { group: g.group };
+            for (const [name, path, better] of GROUP_METRICS) {
+              const bv = pathNum(ref, path), ov = pathNum(g, path);
+              if (bv !== null || ov !== null) row[name] = { baseline: bv, value: ov, ...change(bv, ov, better) };
+            }
+            return row;
+          });
+          const sum = (x: Record<string, unknown>) => (x.summary as Record<string, unknown> | undefined)?.tables;
+          return [{ level: lv.name, metrics, resource_groups: groups, tables: compareTables(sum(b), sum(lv)) }];
+        });
+      highlights.sort((x, y) => Math.abs(Number(y.change)) - Math.abs(Number(x.change)));
+      return { label: e.label, run_id: e.run_id, attributes: e.attributes || {}, levels, highlights: highlights.slice(0, 20) };
+    }),
+  };
+}
+
+function downsamplePoints<T>(points: T[] | undefined, n: number): T[] {
+  if (!Array.isArray(points)) return [];
+  const step = Math.max(1, Math.ceil(points.length / n));
+  return points.filter((_, i) => i % step === 0);
+}
 
 async function loadRunsView(
   siteUrl: string,
   refs: Array<{ path: string; label: string }>,
   args: Record<string, unknown>,
+  preloaded: Map<string, LoadJson> = new Map(),
 ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
   const loaded: Array<{ ref: { path: string; label: string }; data: LoadJson }> = [];
   for (const ref of refs) {
-    const res = await fetchSiteJson<LoadJson>(siteUrl, `${ref.path}/load.json`);
+    const pre = preloaded.get(ref.path);
+    const res = pre ? { data: pre, status: 200 } : await fetchSiteJson<LoadJson>(siteUrl, `${ref.path}/load.json`);
     if (!res.data) return err(`No load data for ${ref.label} (${res.status})`);
     loaded.push({ ref, data: res.data });
   }
   const downloads = (path: string) => Object.fromEntries(
-    ["load.json", "events.csv", "telemetry.csv", "resource_groups.csv", "sql_groups.csv", "result.json"]
+    ["load.json", "events.csv", "telemetry.csv", "resource_groups.csv", "sql_groups.csv", "tables.csv", "result.json"]
       .map((f) => [f.replace(/\.(json|csv)$/, ""), `${siteUrl}${path}/${f}`]));
   const levelFilter = args.level ? String(args.level) : null;
+  const groupFilter = args.resource_group ? String(args.resource_group) : null;
+  const points = Math.min(Math.max(Number(args.points) || 60, 10), 300);
+  const multi = loaded.length > 1;
   const want = new Set<string>(Array.isArray(args.sections) && args.sections.length
-    ? args.sections.map(String) : ["summary", "resource_groups", "compare", "sql_groups"]);
+    ? args.sections.map(String) : multi ? ["summary", "resource_groups", "compare"] : ["summary", "resource_groups", "compare", "sql_groups"]);
+  const timeline = (t: Record<string, unknown> | undefined) => {
+    if (!t) return undefined;
+    const pick = <T,>(m: Record<string, T[]> | undefined) =>
+      Object.fromEntries(Object.entries(m || {}).filter(([g]) => !groupFilter || g === groupFilter).map(([g, v]) => [g, downsamplePoints(v, points)]));
+    return {
+      bucket_s: t.bucket_s,
+      telemetry: downsamplePoints(t.telemetry as unknown[], points),
+      latency: downsamplePoints(t.latency as unknown[], points),
+      groups: pick(t.groups as Record<string, unknown[]>),
+      group_waits: pick(t.group_waits as Record<string, unknown[]>),
+      fields: {
+        telemetry: "t (s from the level start), running, queued, blocked queries; cpu / cpu_max load; heap, pool (fraction of the max); memory bytes; splits; cache_hit (fraction of bytes read from the file system cache), cache_read_bps / external_read_bps",
+        latency: "per bucket of bucket_s seconds from the query events: qps finished, started_qps, done per minute, p95 wall ms, queued_p95 ms, failed, input_bps / cache_bps / storage_bps bytes per second, cpu_cores, cache_hit",
+        groups: "per resource group: running, queued over time (telemetry)",
+        group_waits: "per resource group: queued_p95 ms of the queries started in each bucket, n queries",
+      },
+    };
+  };
+  const queries = (q: Record<string, unknown> | undefined) => {
+    if (!q || !groupFilter) return q;
+    const keep = (rows: unknown) => (Array.isArray(rows) ? rows.filter((r) => (r as Record<string, unknown>).resource_group === groupFilter) : rows);
+    return Object.fromEntries(Object.entries(q).map(([k, v]) => [k, k.startsWith("by_") ? v : keep(v)]));
+  };
+  const tablesOf = (summary: unknown) => {
+    const s = (summary || {}) as Record<string, unknown>;
+    return { run: s.tables, original: (s.original as Record<string, unknown> | undefined)?.tables };
+  };
+  const trimTables = (summary: unknown, n: number) => {
+    if (!summary || typeof summary !== "object") return summary;
+    const s = { ...(summary as Record<string, unknown>) };
+    if (Array.isArray(s.tables)) s.tables = s.tables.slice(0, n);
+    if (s.original && typeof s.original === "object") {
+      const o = { ...(s.original as Record<string, unknown>) };
+      if (Array.isArray(o.tables)) o.tables = o.tables.slice(0, n);
+      s.original = o;
+    }
+    return s;
+  };
   const shape = (e: LoadEntryJson) => ({
-    label: e.label, run_id: e.run_id, config_id: e.config_id, version: e.version, labels: e.labels, notes: e.notes,
+    label: e.label, run_id: e.run_id, config_id: e.config_id, version: e.version, labels: e.labels,
+    attributes: e.attributes, notes: e.notes, replay_window: e.replay_window,
     levels: e.levels.filter((lv) => !levelFilter || lv.name === levelFilter).map((lv) => ({
       name: lv.name, users: lv.users, speed: lv.speed, multiplier: lv.multiplier,
-      ...(want.has("summary") ? { summary: lv.summary, verdict: lv.verdict } : {}),
-      ...(want.has("resource_groups") ? { resource_groups: lv.resource_groups } : {}),
+      window_from: lv.window_from, window_to: lv.window_to, started_at: typeof lv.start === "number" ? new Date(lv.start * 1000).toISOString() : undefined,
+      ...(want.has("summary") ? { summary: trimTables(lv.summary, want.has("tables") ? 40 : 10), verdict: lv.verdict } : {}),
+      ...(want.has("tables") && !want.has("summary") ? { tables: tablesOf(lv.summary) } : {}),
+      ...(want.has("resource_groups") ? { resource_groups: groupFilter ? (lv.resource_groups as Array<Record<string, unknown>> | undefined)?.filter((g) => g.group === groupFilter) : lv.resource_groups } : {}),
       ...(want.has("compare") && lv.compare ? { compare: lv.compare } : {}),
-      ...(want.has("timeline") ? { timeline: lv.timeline } : {}),
+      ...(want.has("timeline") ? { timeline: timeline(lv.timeline as Record<string, unknown>) } : {}),
+      ...(want.has("queries") ? { queries: queries(lv.queries as Record<string, unknown>) } : {}),
     })),
     ...(want.has("resource_groups") ? { resource_group_limits: e.resource_group_limits } : {}),
     ...(want.has("sql_groups") ? { sql_groups: (e.sql_groups as unknown[] | undefined)?.slice(0, 20) } : {}),
     ...(want.has("profile") ? { cluster_profile: e.cluster_profile } : {}),
     ...(e.skipped ? { skipped: e.skipped } : {}),
   });
-  if (loaded.length === 1) {
+  if (!multi) {
     const { ref, data } = loaded[0];
     return ok({
       kind: data.kind, workload_id: data.workload_id, names: data.names, benchmark: data.benchmark, load: data.load,
-      replay: data.replay, machine: data.machine, profile_diff: data.profile_diff,
+      replay: data.replay, machine: data.machine, profile_diff: data.profile_diff, attributes_diff: data.attributes_diff,
       ...(want.has("sql_groups") ? { sql_templates: data.sql_templates } : {}),
       entries: data.entries.map(shape),
+      ...(want.has("compare") ? { comparison_with_original: compareWithOriginal(data.entries, levelFilter) } : {}),
       downloads: downloads(ref.path),
-      hint: "Runs with the same workload_id ran the same work: compare them with compare_configs (run_a, run_b).",
+      hint: "For a replay, comparison_with_original is the run against the window as it originally ran (faster or slower, more or less data, cache). summary.tables lists the tables read most, with the cache hit ratio; summary.phases says where the time went. sections tables, timeline (series over time) and queries (slowest, longest queued, most input, failed, slower than originally, by user / source / resource group / status / SQL group) go deeper. Compare runs with compare_load_runs; runs with the same workload_id ran the same work.",
     });
   }
   const workloads = [...new Set(loaded.map((l) => l.data.workload_id))];
@@ -994,10 +1501,25 @@ async function loadRunsView(
     .map((k) => ({ key: k, values: Object.fromEntries(entries.map((e, i) => [e.label, flat[i][k] ?? null])) }))
     .filter((row) => new Set(Object.values(row.values)).size > 1)
     .slice(0, 100);
+  const attrs = entries.map((e) => (e.attributes || {}) as Record<string, string>);
+  const attrKeys = [...new Set(attrs.flatMap((a) => Object.keys(a)))].sort();
+  const attributesDiff = attrKeys
+    .map((k) => {
+      const values = Object.fromEntries(entries.map((e, i) => [e.label, attrs[i][k] ?? null]));
+      return { key: k, values, differs: new Set(Object.values(values)).size > 1 };
+    })
+    .sort((a, b) => Number(b.differs) - Number(a.differs) || a.key.localeCompare(b.key));
   return ok({
     same_workload: workloads.length === 1, workload_ids: workloads,
-    entries: entries.map(shape), profile_diff: profileDiff,
+    replay_windows: Object.fromEntries(loaded.map((l) => [l.ref.label, l.data.replay ? { from: l.data.replay.from, to: l.data.replay.to, speeds: l.data.replay.speeds, multipliers: l.data.replay.multipliers } : null])),
+    attributes_diff: attributesDiff, profile_diff: profileDiff,
+    comparison: compareLoadEntries(entries, levelFilter),
+    comparison_with_original: compareWithOriginal(entries, levelFilter),
+    entries: entries.map(shape),
     downloads: Object.fromEntries(loaded.map((l) => [l.ref.label, downloads(l.ref.path)])),
+    hint: (workloads.length === 1 ? "" : "The runs replayed different windows or filters (different workload_id): compare them with care. ") +
+      "comparison_with_original (replays of one window) is every run against the window as it originally ran, from the audit table: only what the audit has (latency, queueing, phases, CPU, data read, cache, tables; no cluster metrics). " +
+      "comparison.others[].highlights lists the largest changes against the first run (change = relative, better = in the good direction); attributes_diff and profile_diff say what was different. A null value means the run did not report that metric (cache metrics are null when the cluster has no file system cache). Runs right after a cluster restart are slower (cold JVM and caches): compare like with like. Add sections timeline or queries to look deeper.",
   });
 }
 
@@ -1303,11 +1825,17 @@ async function handleToolCall(
       if (!idSeg) return err("Invalid run_id");
     }
     const basePath = isUnlisted ? `/u/${encodeURIComponent(idSeg)}` : `/runs/${encodeURIComponent(idSeg)}`;
+    const runLabel = isUnlisted ? "unlisted run" : `run ${idSeg}`;
+    // load tests and replays: load.json is small and already analysed, so read it first (result.json can be large)
+    const load = await fetchSiteJson<LoadJson>(siteUrl, `${basePath}/load.json`);
+    if (load.data && Array.isArray(load.data.entries)) {
+      return loadRunsView(siteUrl, [{ path: basePath, label: runLabel }], args, new Map([[basePath, load.data]]));
+    }
     const res = await fetchSiteJson<RawResult>(siteUrl, `${basePath}/result.json`);
     if (!res.data) return err(`${isUnlisted ? "Unlisted run" : "Run"} ${idSeg} not found (${res.status})`);
     const data = res.data;
     if (LOAD_KINDS.has(String((data as { run_config?: { kind?: string } }).run_config?.kind || ""))) {
-      return loadRunsView(siteUrl, [{ path: basePath, label: isUnlisted ? "unlisted run" : `run ${idSeg}` }], args);
+      return loadRunsView(siteUrl, [{ path: basePath, label: runLabel }], args);
     }
     const configs = data.configurations || [];
     const baseId =
@@ -1435,6 +1963,22 @@ async function handleToolCall(
     });
   }
 
+  // --- compare_load_runs ---
+  if (name === "compare_load_runs") {
+    const list = Array.isArray(args.runs) ? args.runs.slice(0, 7) : [];
+    if (list.length < 2 || list.length > 6) return err("runs: give 2 to 6 runs, each {run_id} or {share_token}");
+    const refs: Array<{ path: string; label: string }> = [];
+    for (const r of list) {
+      const o = (r && typeof r === "object" ? r : { run_id: r }) as Record<string, unknown>;
+      const ref = runBasePath(o.run_id, o.share_token);
+      if ("error" in ref) return err(ref.error);
+      if (refs.some((x) => x.path === ref.path)) continue;
+      refs.push({ ...ref, label: ref.label === "unlisted run" ? `unlisted run ${refs.length + 1}` : ref.label });
+    }
+    if (refs.length < 2) return err("runs: give at least 2 different runs");
+    return loadRunsView(siteUrl, refs, { sections: ["summary", "resource_groups"], ...args });
+  }
+
   // --- 8. compare_configs ---
   if (name === "compare_configs") {
     const refA = runBasePath(args.run_a, args.share_token_a);
@@ -1452,6 +1996,13 @@ async function handleToolCall(
     const tagFilter = args.tag ? String(args.tag) : null;
     const onlyChanged = args.only_changed === true;
     const limit = Math.min(Math.max(Number(args.limit) || 30, 1), 100);
+
+    // load tests and replays: compare their load.json files (no need to read result.json)
+    const loadRefs = sameRun ? [refA] : [refA, refB];
+    const loads = await Promise.all(loadRefs.map((r) => fetchSiteJson<LoadJson>(siteUrl, `${r.path}/load.json`)));
+    if (loads.every((l) => l.data && Array.isArray(l.data.entries))) {
+      return loadRunsView(siteUrl, loadRefs, args, new Map(loadRefs.map((r, i) => [r.path, loads[i].data as LoadJson])));
+    }
 
     const [resA, resB, metaRes] = await Promise.all([
       fetchSiteJson<RawResult>(siteUrl, `${refA.path}/result.json`),
@@ -1718,20 +2269,20 @@ async function handleToolCall(
         author?: { username?: string };
       }>;
       const mine = issues.filter((i) => (i.author?.username || "").toLowerCase() === user.login.toLowerCase());
-      return ok({
-        authenticated_as: user.login,
-        count: mine.length,
-        requests: mine.map((i) => ({
+      const budget = { left: LIST_RUN_STATE_CHECKS };
+      const requests = await Promise.all(
+        mine.map(async (i) => ({
           issue_number: i.iid,
           title: i.title,
           state: i.state,
-          status: deriveIssueStatus(i.labels || [], i.state),
+          ...(await listedState(env, cfg, githubToken, i.iid, i.labels || [], i.state, budget)),
           labels: i.labels || [],
           created_at: i.created_at,
           updated_at: i.updated_at,
           url: i.web_url,
         })),
-      });
+      );
+      return ok({ authenticated_as: user.login, count: mine.length, requests });
     }
 
     // no label filter: benchmark and JMH requests have different labels (GitHub ANDs label filters)
@@ -1764,25 +2315,24 @@ async function handleToolCall(
           issueKind((i.labels || []).map((l) => l.name), i.body || "") !== null,
       )
       .slice(0, limit);
-    return ok({
-      authenticated_as: user.login,
-      count: mine.length,
-      hint: STATUS_HINT,
-      requests: mine.map((i) => {
+    const budget = { left: LIST_RUN_STATE_CHECKS };
+    const requests = await Promise.all(
+      mine.map(async (i) => {
         const lbls = (i.labels || []).map((l) => l.name);
         return {
           issue_number: i.number,
           kind: issueKind(lbls, i.body || ""),
           title: i.title,
           state: i.state,
-          status: deriveIssueStatus(lbls, i.state),
+          ...(await listedState(env, cfg, githubToken, i.number, lbls, i.state, budget)),
           labels: lbls,
           created_at: i.created_at,
           updated_at: i.updated_at,
           url: i.html_url,
         };
       }),
-    });
+    );
+    return ok({ authenticated_as: user.login, count: mine.length, hint: STATUS_HINT, requests });
   }
 
   // --- 13. get_my_benchmark_request (SSO required, strictly own issue + unpublished results) ---
@@ -1813,21 +2363,19 @@ async function handleToolCall(
       if ((issue.author?.username || "").toLowerCase() !== user.login.toLowerCase()) {
         return err(`Access denied: issue #${issueNum} was not created by @${user.login}. Only your own unpublished runs are accessible.`);
       }
-      const notes = notesRes.ok ? ((await notesRes.json()) as Array<{ body?: string; created_at?: string }>) : [];
+      const notes = notesRes.ok ? ((await notesRes.json()) as IssueComment[]) : [];
       const validationComment = [...notes].reverse().find((n) => (n.body || "").includes("<!-- ldbench-request -->"))?.body || null;
       const resultComments = notes
         .filter((n) => (n.body || "").includes("<!-- ldbench-result -->"))
         .map((n) => ({ created_at: n.created_at, markdown: n.body }));
-      const links = extractReportLinks(notes, cfg);
       return ok({
         authenticated_as: user.login,
         issue_number: issue.iid,
         title: issue.title,
         state: issue.state,
-        status: deriveIssueStatus(issue.labels || [], issue.state),
         labels: issue.labels || [],
         url: issue.web_url,
-        ...links,
+        ...requestState(issue.labels || [], issue.state, notes, cfg, await serverProgress(env, issue.iid)),
         request_body: issue.description || "",
         validation_summary: validationComment,
         results: resultComments,
@@ -1856,20 +2404,12 @@ async function handleToolCall(
     if ((issue.user?.login || "").toLowerCase() !== user.login.toLowerCase()) {
       return err(`Access denied: issue #${issueNum} was not created by @${user.login}. Only your own unpublished runs are accessible.`);
     }
-    const comments = commentsRes.ok
-      ? ((await commentsRes.json()) as Array<{
-          body?: string;
-          created_at?: string;
-          user?: { login?: string; type?: string };
-          author_association?: string;
-        }>)
-      : [];
+    const comments = commentsRes.ok ? ((await commentsRes.json()) as IssueComment[]) : [];
     const lbls = (issue.labels || []).map((l) => l.name);
     const validationComment = [...comments].reverse().find((c) => (c.body || "").includes("<!-- ldbench-request -->"))?.body || null;
     const resultComments = comments
       .filter((c) => (c.body || "").includes("<!-- ldbench-result -->") && isTrustedResultComment(c, false))
       .map((c) => ({ created_at: c.created_at, markdown: c.body }));
-    const links = extractReportLinks(comments, cfg);
 
     return ok({
       authenticated_as: user.login,
@@ -1877,11 +2417,10 @@ async function handleToolCall(
       kind: issueKind(lbls, issue.body || ""),
       title: issue.title,
       state: issue.state,
-      status: deriveIssueStatus(lbls, issue.state),
       hint: STATUS_HINT,
       labels: lbls,
       url: issue.html_url,
-      ...links,
+      ...requestState(lbls, issue.state, comments, cfg, await serverProgress(env, issue.number)),
       request_body: issue.body || "",
       validation_summary: validationComment,
       results: resultComments,
@@ -1971,74 +2510,865 @@ async function handleToolCall(
   return err(`Unknown tool: ${name}`);
 }
 
+// --- Live progress of running benchmarks (/api/progress) ---
+//
+// The measurement job builds and runs code nobody reviewed, so it gets no GitHub token that could write anything.
+// Instead a trusted job of the same run proves who it is with the CI's OIDC token (GitHub Actions or GitLab CI,
+// audience PROGRESS_AUDIENCE), and registers the SHA-256 of a random per-run token for the request's issue. The
+// measurement job sends its progress with that token. The worst it can do is report wrong progress for its own
+// run. Records are kept per issue (the newest run replaces the one before) and deleted 8 hours after
+// registration, or 1 hour after the run ended.
+
+const PROGRESS_AUDIENCE = "lakedive-bench-progress";
+const PROGRESS_TTL_MS = 8 * 3600 * 1000;
+const PROGRESS_KEEP_AFTER_END_MS = 3600 * 1000;
+const PROGRESS_MIN_INTERVAL_MS = 15 * 1000;
+const PROGRESS_MAX_BODY = 16384;   // with the live view of load tests and replays (about 3-6 KB)
+const PROGRESS_CONCLUSIONS = ["success", "failure", "cancelled", "skipped"];
+
+type ProgressRecord = {
+  run_id: string;
+  workflow_url: string;
+  token_sha256: string | null;
+  registered_at: number;
+  expires_at: number;
+  updated_at: number | null;
+  progress: Record<string, unknown> | null;
+  ended: string | null;
+};
+
+// The records live in one SQL table: D1 on Cloudflare (the PROGRESS_DB binding in wrangler.jsonc), and on-prem a
+// SQLite file that server.mjs opens (mcp/progress-db.mjs, PROGRESS_DIR) and passes in with the same small API.
+// The same statements run in both. Minimal D1 types: the Worker is type-checked without @cloudflare/workers-types.
+interface ProgressStatement {
+  bind(...values: unknown[]): ProgressStatement;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  run(): Promise<unknown>;
+}
+interface ProgressDb {
+  prepare(sql: string): ProgressStatement;
+}
+
+export const PROGRESS_SCHEMA =
+  "CREATE TABLE IF NOT EXISTS progress (issue INTEGER PRIMARY KEY, rec TEXT NOT NULL, expires_at INTEGER NOT NULL)";
+// One schema check per database object (per isolate on Cloudflare, once on-prem).
+const progressReady = new WeakMap<object, Promise<unknown>>();
+
+async function progressDb(env: Env): Promise<ProgressDb | null> {
+  const db = env.PROGRESS_DB as ProgressDb | undefined;
+  if (!db) return null;
+  let ready = progressReady.get(db);
+  if (!ready) {
+    ready = db.prepare(PROGRESS_SCHEMA).run();
+    progressReady.set(db, ready);
+    ready.catch(() => progressReady.delete(db));
+  }
+  await ready;
+  return db;
+}
+
+// A host with no database (none of the deployments here) keeps the records in this process.
+const memoryProgress = new Map<number, ProgressRecord>();
+
+async function loadProgress(env: Env, issue: number): Promise<ProgressRecord | null> {
+  const db = await progressDb(env);
+  if (db) {
+    const row = await db
+      .prepare("SELECT rec FROM progress WHERE issue = ? AND expires_at > ?")
+      .bind(issue, Date.now())
+      .first<{ rec: string }>();
+    return row ? (JSON.parse(row.rec) as ProgressRecord) : null;
+  }
+  const rec = memoryProgress.get(issue);
+  if (rec && rec.expires_at <= Date.now()) memoryProgress.delete(issue);
+  return rec && rec.expires_at > Date.now() ? rec : null;
+}
+
+async function saveProgress(env: Env, issue: number, rec: ProgressRecord): Promise<void> {
+  const db = await progressDb(env);
+  if (db) {
+    await db
+      .prepare(
+        "INSERT INTO progress (issue, rec, expires_at) VALUES (?, ?, ?) " +
+          "ON CONFLICT(issue) DO UPDATE SET rec = excluded.rec, expires_at = excluded.expires_at",
+      )
+      .bind(issue, JSON.stringify(rec), rec.expires_at)
+      .run();
+    // Expired records go as new ones are written (a few rows at most: one per issue with a run in the last 8 h).
+    await db.prepare("DELETE FROM progress WHERE expires_at <= ?").bind(Date.now()).run();
+    return;
+  }
+  for (const [k, v] of memoryProgress) if (v.expires_at <= Date.now()) memoryProgress.delete(k);
+  memoryProgress.set(issue, rec);
+}
+
+async function sha256Hex(s: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function sameString(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function b64urlBytes(s: string): Uint8Array<ArrayBuffer> {
+  const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4);
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+}
+
+const jwksCache = new Map<string, { at: number; keys: Array<Record<string, unknown>> }>();
+
+async function oidcKeys(jwksUrl: string, refresh: boolean): Promise<Array<Record<string, unknown>>> {
+  const cached = jwksCache.get(jwksUrl);
+  if (cached && !refresh && Date.now() - cached.at < 3600 * 1000) return cached.keys;
+  const res = await fetch(jwksUrl, { headers: { Accept: "application/json", "User-Agent": "lakedive-mcp/0.2" } });
+  if (!res.ok) throw new Error(`JWKS ${res.status}`);
+  const keys = ((await res.json()) as { keys?: Array<Record<string, unknown>> }).keys || [];
+  jwksCache.set(jwksUrl, { at: Date.now(), keys });
+  return keys;
+}
+
+/** The claims of an RS256 CI OIDC token from `issuer` for PROGRESS_AUDIENCE, or null when it doesn't verify. */
+async function verifyOidc(token: string, issuer: string, jwksUrl: string): Promise<Record<string, unknown> | null> {
+  const parts = token.split(".");
+  if (parts.length !== 3 || token.length > 8192) return null;
+  let header: { alg?: string; kid?: string };
+  let claims: Record<string, unknown>;
+  try {
+    header = JSON.parse(new TextDecoder().decode(b64urlBytes(parts[0])));
+    claims = JSON.parse(new TextDecoder().decode(b64urlBytes(parts[1])));
+  } catch {
+    return null;
+  }
+  if (header.alg !== "RS256" || !header.kid) return null;
+  let keys = await oidcKeys(jwksUrl, false);
+  if (!keys.some((k) => k.kid === header.kid)) keys = await oidcKeys(jwksUrl, true);
+  const jwk = keys.find((k) => k.kid === header.kid && k.kty === "RSA");
+  if (!jwk) return null;
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    { kty: "RSA", n: jwk.n as string, e: jwk.e as string, alg: "RS256", ext: true },
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
+  const valid = await crypto.subtle.verify(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    b64urlBytes(parts[2]),
+    new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+  );
+  if (!valid) return null;
+  const now = Date.now() / 1000;
+  const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (claims.iss !== issuer || !aud.includes(PROGRESS_AUDIENCE)) return null;
+  if (typeof claims.exp !== "number" || claims.exp < now - 60) return null;
+  if (typeof claims.nbf === "number" && claims.nbf > now + 60) return null;
+  return claims;
+}
+
+/**
+ * The run that a trusted CI job's OIDC token speaks for: on GitHub a job of benchmark.yml on main of this
+ * repository, on GitLab a job of this project on a protected ref. The run id and the link come from the token.
+ */
+async function trustedRun(
+  env: Env,
+  cfg: ReturnType<typeof providerConfig>,
+  request: Request,
+): Promise<{ run_id: string; workflow_url: string } | null> {
+  const auth = request.headers.get("Authorization") || "";
+  if (!auth.startsWith("Bearer ")) return null;
+  const token = auth.slice(7).trim();
+  try {
+    if (cfg.isGitLab) {
+      const issuer = (env.GITLAB_OIDC_ISSUER || cfg.gitlabBase).replace(/\/+$/, "");
+      const c = await verifyOidc(token, issuer, `${cfg.gitlabBase}/oauth/discovery/keys`);
+      if (!c || c.ref_protected !== "true") return null;
+      if (c.project_path !== cfg.gitlabProject && String(c.project_id) !== cfg.gitlabProject) return null;
+      if (!/^\d+$/.test(String(c.job_id)) || !PROGRESS_NAME.test(String(c.project_path))) return null;
+      return { run_id: String(c.job_id), workflow_url: `${cfg.gitlabBase}/${c.project_path}/-/jobs/${c.job_id}` };
+    }
+    const c = await verifyOidc(
+      token,
+      "https://token.actions.githubusercontent.com",
+      "https://token.actions.githubusercontent.com/.well-known/jwks",
+    );
+    if (!c || c.repository !== cfg.githubRepo) return null;
+    if (c.job_workflow_ref !== `${cfg.githubRepo}/.github/workflows/benchmark.yml@refs/heads/main`) return null;
+    if (!/^\d+$/.test(String(c.run_id))) return null;
+    return { run_id: String(c.run_id), workflow_url: `https://github.com/${cfg.githubRepo}/actions/runs/${c.run_id}` };
+  } catch {
+    return null;
+  }
+}
+
+/** The request's body as JSON, at most PROGRESS_MAX_BODY bytes. */
+async function smallJson(request: Request): Promise<Record<string, unknown> | null> {
+  const text = await request.text();
+  if (text.length > PROGRESS_MAX_BODY) return null;
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * POST /api/progress/register        (CI OIDC token)  {issue, token_sha256}
+ * POST /api/progress/<issue>/end     (CI OIDC token)  {conclusion}
+ * POST /api/progress/<issue>         (run token)      progress (ldbench progress)
+ * GET  /api/progress/<issue>         (run token)      the record without the token hash
+ */
+async function handleProgressApi(request: Request, env: Env, path: string): Promise<Response> {
+  const cfg = providerConfig(env);
+  const noStore = { "Cache-Control": "no-store" };
+  if (path === "/api/progress/register" && request.method === "POST") {
+    const run = await trustedRun(env, cfg, request);
+    if (!run) return apiJson({ error: "a CI OIDC token of the benchmark workflow is required" }, 401);
+    const body = await smallJson(request);
+    const issue = Number(body?.issue);
+    const hash = String(body?.token_sha256 || "");
+    if (!Number.isInteger(issue) || issue <= 0 || issue > 1e9 || !/^[0-9a-f]{64}$/.test(hash)) {
+      return apiJson({ error: "issue and token_sha256 are required" }, 400);
+    }
+    const now = Date.now();
+    await saveProgress(env, issue, {
+      run_id: run.run_id,
+      workflow_url: run.workflow_url,
+      token_sha256: hash,
+      registered_at: now,
+      expires_at: now + PROGRESS_TTL_MS,
+      updated_at: null,
+      progress: null,
+      ended: null,
+    });
+    return apiJson({ issue, run_id: run.run_id, expires_at: new Date(now + PROGRESS_TTL_MS).toISOString() }, 201);
+  }
+  const m = path.match(/^\/api\/progress\/(\d{1,9})(\/end)?$/);
+  if (!m) return apiJson({ error: "not found" }, 404);
+  const issue = Number(m[1]);
+  const rec = await loadProgress(env, issue);
+
+  if (m[2]) {
+    if (request.method !== "POST") return apiJson({ error: "method not allowed" }, 405);
+    const run = await trustedRun(env, cfg, request);
+    if (!run) return apiJson({ error: "a CI OIDC token of the benchmark workflow is required" }, 401);
+    if (!rec || rec.run_id !== run.run_id) return apiJson({ error: "no progress registered for this run" }, 404);
+    const body = await smallJson(request);
+    const conclusion = PROGRESS_CONCLUSIONS.includes(String(body?.conclusion)) ? String(body?.conclusion) : "skipped";
+    const now = Date.now();
+    await saveProgress(env, issue, {
+      ...rec,
+      token_sha256: null,
+      ended: conclusion,
+      expires_at: Math.min(rec.expires_at, now + PROGRESS_KEEP_AFTER_END_MS),
+    });
+    return new Response(null, { status: 204, headers: noStore });
+  }
+
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!rec || !rec.token_sha256 || !token || token.length > 200 || !sameString(await sha256Hex(token), rec.token_sha256)) {
+    return apiJson({ error: "invalid or expired run token" }, 401);
+  }
+  const { token_sha256: _hash, ...visible } = rec;
+  if (request.method === "GET") return apiJson(visible);
+  if (request.method !== "POST") return apiJson({ error: "method not allowed" }, 405);
+  const now = Date.now();
+  if (rec.updated_at && now - rec.updated_at < PROGRESS_MIN_INTERVAL_MS) {
+    return apiJson({ error: "too many updates" }, 429, { "Retry-After": "15" });
+  }
+  const body = await smallJson(request);
+  const progress = sanitizeProgress(body);
+  if (!progress) return apiJson({ error: "progress must be an ldbench progress record of at most 16 KB" }, 400);
+  await saveProgress(env, issue, { ...rec, progress, updated_at: now });
+  return new Response(null, { status: 204, headers: noStore });
+}
+
+/** The live record of the issue's newest run for the MCP tools (never the token hash), null when there is none. */
+async function serverProgress(env: Env, issue: number): Promise<ServerRun | null> {
+  try {
+    const rec = await loadProgress(env, issue);
+    if (!rec) return null;
+    return {
+      registered_at: new Date(rec.registered_at).toISOString(),
+      workflow_url: rec.workflow_url,
+      progress: rec.progress,
+      ended: rec.ended,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// --- MCP authorization (MCP spec "Authorization": OAuth 2.1 + PKCE, RFC 9728, RFC 8414, RFC 7591, RFC 8707) ---
+//
+// This server is the OAuth authorization server for its MCP clients and signs people in with GitHub or GitLab
+// behind it. Every MCP request needs a bearer token; without one the answer is 401 with a WWW-Authenticate header
+// that points at the protected resource metadata, from which a client finds the rest (discovery, registration,
+// sign-in). Everything is stateless: clients, codes and tokens are AES-GCM sealed with TOKEN_SECRET.
+//
+// Access tokens live an hour and come with a 30-day refresh token. A refresh checks that GitHub/GitLab still accepts
+// the sign-in (and renews the provider's own token where it expires, as GitLab's do after two hours), so a sign-in
+// that the provider revoked ends with invalid_grant and the client signs in again instead of failing every call.
+
+const MCP_SCOPE = "mcp";
+const ACCESS_TOKEN_TTL_MS = 3600_000;
+const REFRESH_TOKEN_TTL_MS = 30 * 24 * 3600_000;
+/** Renew the provider's token at a refresh when it expires within this time (longer than an access token lives). */
+const PROVIDER_RENEW_MARGIN_MS = ACCESS_TOKEN_TTL_MS + 10 * 60_000;
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
+
+/** The GitHub/GitLab token behind a sign-in. gh_refresh and gh_exp are set when the provider's tokens expire. */
+interface ProviderGrant {
+  gh_token: string;
+  gh_refresh?: string | null;
+  gh_exp?: number | null;
+}
+
+interface McpAccessToken extends ProviderGrant {
+  login?: string | null;
+  /** The resource the token is for (`<origin>/mcp`). Tokens issued before audiences were added have none. */
+  aud?: string;
+  client_id?: string;
+}
+
+interface McpRefreshToken extends ProviderGrant {
+  login?: string | null;
+  aud: string;
+  client_id: string;
+}
+
+interface RegisteredClient {
+  client_id: string;
+  client_name: string;
+  /** null for client ids issued before registrations were sealed (`lakedive-mcp-xxxxxxxx`). */
+  redirect_uris: string[] | null;
+}
+
+function mcpResource(origin: string): string {
+  return `${origin}/mcp`;
+}
+
+function protectedResourceMetadataUrl(origin: string): string {
+  return `${origin}/.well-known/oauth-protected-resource/mcp`;
+}
+
+/** 401 for /mcp: tells the client where to sign in (RFC 9728 section 5.1, RFC 6750 section 3). */
+function mcpUnauthorized(origin: string, error?: "invalid_token", description?: string): Response {
+  const params = [`resource_metadata="${protectedResourceMetadataUrl(origin)}"`, `scope="${MCP_SCOPE}"`];
+  if (error) params.push(`error="${error}"`);
+  if (description) params.push(`error_description="${description.replace(/["\\]/g, "")}"`);
+  return json(
+    { jsonrpc: "2.0", id: null, error: { code: -32001, message: description || "Sign-in required (OAuth)" } },
+    401,
+    { "WWW-Authenticate": `Bearer ${params.join(", ")}`, "Access-Control-Expose-Headers": "WWW-Authenticate" },
+  );
+}
+
+function oauthError(error: string, description: string, status = 400): Response {
+  return json({ error, error_description: description }, status, { "Cache-Control": "no-store" });
+}
+
+function isLoopbackHost(host: string): boolean {
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+const FORBIDDEN_REDIRECT_SCHEMES = new Set(["javascript:", "data:", "file:", "vbscript:", "about:", "blob:", "ftp:", "ws:", "wss:"]);
+
+/** A redirect URI a client may register: https, http on a loopback address, or an app's own scheme (vscode:, cursor:). */
+function validRedirectUri(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length > 2000 || /[\x00-\x20\x7f]/.test(raw)) return null;
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (u.hash || u.username || u.password) return null;
+  if (u.protocol === "https:") return u.hostname ? raw : null;
+  if (u.protocol === "http:") return isLoopbackHost(u.hostname) ? raw : null;
+  if (FORBIDDEN_REDIRECT_SCHEMES.has(u.protocol)) return null;
+  return /^[a-z][a-z0-9+.-]*:$/.test(u.protocol) ? raw : null;
+}
+
+/** Whether `requested` is one of the registered redirect URIs (a loopback one may use any port, RFC 8252 7.3). */
+function redirectAllowed(registered: string[], requested: string): boolean {
+  if (registered.includes(requested)) return true;
+  let r: URL;
+  try {
+    r = new URL(requested);
+  } catch {
+    return false;
+  }
+  if (r.protocol !== "http:" || !isLoopbackHost(r.hostname)) return false;
+  return registered.some((reg) => {
+    try {
+      const g = new URL(reg);
+      return g.protocol === "http:" && g.hostname === r.hostname && g.pathname === r.pathname && g.search === r.search;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** Stateless dynamic client registration (RFC 7591): the registration itself is sealed into the client_id. */
+async function registerClient(body: Record<string, unknown>, secret: string): Promise<Response> {
+  const rawUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+  if (rawUris.length === 0 || rawUris.length > 10) {
+    return oauthError("invalid_redirect_uri", "redirect_uris must list 1 to 10 URIs");
+  }
+  const uris: string[] = [];
+  for (const raw of rawUris) {
+    const ok = validRedirectUri(raw);
+    if (!ok) return oauthError("invalid_redirect_uri", `redirect URI not allowed: ${String(raw).slice(0, 200)}`);
+    uris.push(ok);
+  }
+  const authMethod = body.token_endpoint_auth_method;
+  if (authMethod !== undefined && authMethod !== "none") {
+    return oauthError("invalid_client_metadata", "only public clients (token_endpoint_auth_method none) are supported");
+  }
+  const name = typeof body.client_name === "string" && body.client_name.trim() ? body.client_name.trim().slice(0, 100) : "MCP client";
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const sealed = await seal({ typ: "oauth_client", redirect_uris: uris, client_name: name, iat: issuedAt }, secret);
+  return json(
+    {
+      client_id: `ldc_${sealed}`,
+      client_id_issued_at: issuedAt,
+      client_name: name,
+      redirect_uris: uris,
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      scope: MCP_SCOPE,
+    },
+    201,
+    { "Cache-Control": "no-store" },
+  );
+}
+
+async function lookupClient(clientId: string, secret: string): Promise<RegisteredClient | null> {
+  if (clientId.startsWith("ldc_")) {
+    const c = await unseal<{ redirect_uris?: string[]; client_name?: string }>(clientId.slice(4), secret, "oauth_client");
+    if (!c || !Array.isArray(c.redirect_uris) || c.redirect_uris.length === 0) return null;
+    return { client_id: clientId, client_name: c.client_name || "MCP client", redirect_uris: c.redirect_uris };
+  }
+  // Registered before registrations were sealed. They still work, with the redirect URI checked by its form only
+  // and shown on the consent page.
+  if (/^lakedive-mcp-[0-9a-f]{8}$/.test(clientId)) return { client_id: clientId, client_name: "MCP client", redirect_uris: null };
+  return null;
+}
+
+/** The resource indicator (RFC 8707) when it names this server's MCP endpoint (with or without a trailing slash). */
+function resourceMatches(requested: string | null, origin: string): boolean {
+  if (!requested) return true;
+  return requested.replace(/\/+$/, "") === mcpResource(origin);
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
+}
+
+// No form-action in the CSP: browsers apply it to the redirects after the form (to GitHub/GitLab, or back to the
+// client's own redirect URI), which it would block.
+function htmlPage(title: string, body: string, status = 200, extra: Record<string, string> = {}): Response {
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:10vh auto;padding:0 1.25rem;color:#111}h1{font-size:1.4rem}code{background:#f2f2f2;padding:.1rem .3rem;border-radius:4px;word-break:break-all}.muted{color:#555;font-size:.9rem}button{font:inherit;padding:.55rem 1.1rem;border-radius:6px;border:1px solid #999;background:#fff;cursor:pointer;margin-right:.5rem}button.primary{background:#111;color:#fff;border-color:#111}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}code{background:#222}.muted{color:#aaa}button{background:#222;color:#eee}button.primary{background:#eee;color:#111}}</style></head><body>${body}</body></html>`;
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Frame-Options": "DENY",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+      "Referrer-Policy": "no-referrer",
+      ...extra,
+    },
+  });
+}
+
+function authorizeErrorPage(message: string): Response {
+  return htmlPage("Sign-in error", `<h1>LakeDive sign-in failed</h1><p>${escapeHtml(message)}</p><p class="muted">Start the sign-in again from your MCP client.</p>`, 400);
+}
+
+function consentCookieHeader(value: string, origin: string, maxAgeSeconds: number): string {
+  const secure = origin.startsWith("https://") ? "; Secure" : "";
+  return `ld_consent=${encodeURIComponent(value)}; HttpOnly; SameSite=Strict; Path=/authorize; Max-Age=${maxAgeSeconds}${secure}`;
+}
+
+function redirectWithParams(target: string, params: Record<string, string>): Response {
+  const u = new URL(target);
+  for (const [k, v] of Object.entries(params)) if (v) u.searchParams.set(k, v);
+  return new Response(null, { status: 302, headers: { Location: u.toString(), "Cache-Control": "no-store" } });
+}
+
+interface PendingAuthorization {
+  client_id: string;
+  client_name: string;
+  redirect_uri: string;
+  client_state: string;
+  code_challenge: string;
+  resource: string;
+  nonce: string;
+}
+
+/**
+ * GET /authorize: checks the request and asks the person to confirm which client is signing in before sending them
+ * to GitHub/GitLab. Without this page anyone could register a client and send a sign-in link that hands them the
+ * person's provider token (MCP spec, "Confused deputy": consent for each dynamically registered client).
+ */
+async function authorizeGet(url: URL, env: Env, origin: string): Promise<Response> {
+  const cfg = providerConfig(env);
+  const q = url.searchParams;
+  const client = await lookupClient(q.get("client_id") || "", env.TOKEN_SECRET);
+  if (!client) return authorizeErrorPage("Unknown client. Remove the LakeDive server from your MCP client and add it again.");
+  let redirectUri = q.get("redirect_uri") || "";
+  if (client.redirect_uris) {
+    if (!redirectUri && client.redirect_uris.length === 1) redirectUri = client.redirect_uris[0];
+    if (!redirectUri || !redirectAllowed(client.redirect_uris, redirectUri)) {
+      return authorizeErrorPage("The redirect URI is not one this client registered.");
+    }
+  } else if (!validRedirectUri(redirectUri)) {
+    return authorizeErrorPage("Missing or invalid redirect URI.");
+  }
+  const clientState = q.get("state") || "";
+  const fail = (error: string, description: string) =>
+    redirectWithParams(redirectUri, { error, error_description: description, state: clientState, iss: origin });
+  if (q.get("response_type") !== "code") return fail("unsupported_response_type", "response_type must be code");
+  const codeChallenge = q.get("code_challenge") || "";
+  if (!/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge) || (q.get("code_challenge_method") || "plain") !== "S256") {
+    return fail("invalid_request", "PKCE with code_challenge_method=S256 is required");
+  }
+  const resource = q.get("resource");
+  if (!resourceMatches(resource, origin)) return fail("invalid_target", `resource must be ${mcpResource(origin)}`);
+
+  const nonce = b64uEncode(crypto.getRandomValues(new Uint8Array(16)));
+  const pending: PendingAuthorization = {
+    client_id: client.client_id,
+    client_name: client.client_name,
+    redirect_uri: redirectUri,
+    client_state: clientState,
+    code_challenge: codeChallenge,
+    resource: mcpResource(origin),
+    nonce,
+  };
+  const sealed = await seal({ typ: "oauth_request", ...pending, exp: Date.now() + 10 * 60_000 }, env.TOKEN_SECRET);
+  let target = redirectUri;
+  try {
+    const r = new URL(redirectUri);
+    target = r.protocol === "http:" || r.protocol === "https:" ? r.host : `${r.protocol}//${r.host}`;
+  } catch {
+    /* validated above */
+  }
+  const provider = cfg.isGitLab ? "GitLab" : "GitHub";
+  const body = `<h1>Sign in to LakeDive Bench</h1>
+<p><strong>${escapeHtml(client.client_name)}</strong> wants to use the LakeDive MCP server (<code>${escapeHtml(mcpResource(origin))}</code>) as you. You sign in with ${provider}; the client gets a LakeDive token, and requests you make through it are opened under your ${provider} account.</p>
+<p>After sign-in you go back to <code>${escapeHtml(target)}</code>.</p>
+<p class="muted">Continue only if you started this sign-in from your own MCP client.</p>
+<form method="post" action="/authorize"><input type="hidden" name="request" value="${escapeHtml(sealed)}">
+<button class="primary" type="submit" name="decision" value="approve">Continue with ${provider}</button><button type="submit" name="decision" value="deny">Cancel</button></form>`;
+  return htmlPage("Sign in to LakeDive Bench", body, 200, { "Set-Cookie": consentCookieHeader(nonce, origin, 600) });
+}
+
+/** POST /authorize: the person's answer on the consent page. */
+async function authorizePost(request: Request, env: Env, origin: string): Promise<Response> {
+  const cfg = providerConfig(env);
+  const reqOrigin = request.headers.get("Origin");
+  const site = request.headers.get("Sec-Fetch-Site");
+  if ((reqOrigin && reqOrigin !== origin && reqOrigin !== "null") || (site && site !== "same-origin")) {
+    return authorizeErrorPage("The sign-in form must be sent from this site.");
+  }
+  const form = await request.formData().catch(() => null);
+  const pending = await unseal<PendingAuthorization>(String(form?.get("request") || ""), env.TOKEN_SECRET, "oauth_request");
+  const cookieNonce = parseCookie(request.headers.get("Cookie"), "ld_consent");
+  if (!pending || !cookieNonce || !sameString(cookieNonce, pending.nonce)) {
+    return authorizeErrorPage("This sign-in page expired or was opened in another browser.");
+  }
+  const clear = consentCookieHeader("", origin, 0);
+  if (form?.get("decision") !== "approve") {
+    const res = redirectWithParams(pending.redirect_uri, { error: "access_denied", state: pending.client_state, iss: origin });
+    res.headers.append("Set-Cookie", clear);
+    return res;
+  }
+  const nonce = b64uEncode(crypto.getRandomValues(new Uint8Array(16)));
+  const state = await seal(
+    {
+      typ: "oauth_state",
+      flow: "mcp",
+      nonce,
+      client_id: pending.client_id,
+      redirect_uri: pending.redirect_uri,
+      client_state: pending.client_state,
+      code_challenge: pending.code_challenge,
+      resource: pending.resource,
+      exp: Date.now() + 10 * 60_000,
+    },
+    env.TOKEN_SECRET,
+  );
+  const authUrl = new URL(cfg.authorizeUrl);
+  authUrl.searchParams.set("client_id", cfg.clientId);
+  authUrl.searchParams.set("redirect_uri", `${origin}/callback`);
+  authUrl.searchParams.set("scope", cfg.scope);
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("state", state);
+  const headers = new Headers({ Location: authUrl.toString(), "Cache-Control": "no-store" });
+  headers.append("Set-Cookie", clear);
+  headers.append("Set-Cookie", oauthNonceCookieHeader(nonce, origin, 600));
+  return new Response(null, { status: 302, headers });
+}
+
+/** Exchanges a provider authorization code or refresh token at GitHub/GitLab. */
+async function providerToken(
+  cfg: ReturnType<typeof providerConfig>,
+  origin: string,
+  params: { code: string } | { refresh_token: string },
+): Promise<ProviderGrant | { error: string }> {
+  const body: Record<string, string> = {
+    client_id: cfg.clientId,
+    client_secret: cfg.clientSecret,
+    redirect_uri: `${origin}/callback`,
+    ...("code" in params
+      ? { grant_type: "authorization_code", code: params.code }
+      : { grant_type: "refresh_token", refresh_token: params.refresh_token }),
+  };
+  const res = await fetch(cfg.tokenUrl, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    error?: string;
+  };
+  if (!data.access_token) return { error: data.error || `token endpoint answered ${res.status}` };
+  return {
+    gh_token: data.access_token,
+    gh_refresh: data.refresh_token || null,
+    gh_exp: typeof data.expires_in === "number" && data.expires_in > 0 ? Date.now() + data.expires_in * 1000 : null,
+  };
+}
+
+/**
+ * The provider grant, renewed at the provider when it expires within `marginMs` and has a refresh token.
+ * null when it expired (or is about to) and can't be renewed.
+ */
+async function freshProviderGrant(
+  cfg: ReturnType<typeof providerConfig>,
+  origin: string,
+  grant: ProviderGrant,
+  marginMs: number,
+): Promise<ProviderGrant | null> {
+  if (!grant.gh_exp || grant.gh_exp - Date.now() > marginMs) return grant;
+  if (!grant.gh_refresh) return grant.gh_exp > Date.now() ? grant : null;
+  const renewed = await providerToken(cfg, origin, { refresh_token: grant.gh_refresh }).catch(() => ({ error: "fetch failed" }));
+  if ("error" in renewed) return grant.gh_exp > Date.now() + 60_000 ? grant : null;
+  return { gh_token: renewed.gh_token, gh_refresh: renewed.gh_refresh || grant.gh_refresh, gh_exp: renewed.gh_exp };
+}
+
+type ProviderTokenState = "ok" | "revoked" | "unknown";
+const PROVIDER_STATE_OK_TTL_MS = 5 * 60_000;
+const PROVIDER_STATE_REVOKED_TTL_MS = 10 * 60_000;
+const providerStateCache = new Map<string, { state: ProviderTokenState; exp: number }>();
+
+/**
+ * Whether GitHub/GitLab still accepts a provider token: "revoked" when it answers 401 (the person revoked the app,
+ * the token expired, or the provider replaced it), "unknown" when it can't be reached. Cached per isolate.
+ */
+async function providerTokenState(
+  cfg: ReturnType<typeof providerConfig>,
+  token: string,
+  useCache = true,
+): Promise<ProviderTokenState> {
+  const key = await sha256B64u(token);
+  const now = Date.now();
+  const hit = providerStateCache.get(key);
+  if (useCache && hit && hit.exp > now) return hit.state;
+  let state: ProviderTokenState = "unknown";
+  try {
+    const res = cfg.isGitLab
+      ? await fetch(`${cfg.gitlabBase}/api/v4/user`, { headers: { Authorization: `Bearer ${token}` } })
+      : await fetch("https://api.github.com/user", {
+          headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "lakedive-mcp/0.3" },
+        });
+    state = res.ok ? "ok" : res.status === 401 ? "revoked" : "unknown";
+  } catch {
+    state = "unknown";
+  }
+  if (state !== "unknown") rememberProviderState(key, state);
+  return state;
+}
+
+function rememberProviderState(key: string, state: ProviderTokenState): void {
+  if (providerStateCache.size >= LOGIN_CACHE_MAX) {
+    const oldest = providerStateCache.keys().next().value;
+    if (oldest !== undefined) providerStateCache.delete(oldest);
+  }
+  providerStateCache.set(key, { state, exp: Date.now() + (state === "ok" ? PROVIDER_STATE_OK_TTL_MS : PROVIDER_STATE_REVOKED_TTL_MS) });
+}
+
+/** A tool result that says GitHub/GitLab refused the token: the sign-in is no longer valid. */
+function providerRejectedToken(result: { isError?: boolean; content: Array<{ text: string }> }): boolean {
+  if (!result.isError) return false;
+  const text = result.content.map((c) => c.text).join("\n");
+  return /\b(GitHub|GitLab) (auth|API) error \(401\)|Bad credentials|invalid_token/.test(text);
+}
+
+async function issueMcpTokens(
+  env: Env,
+  origin: string,
+  grant: ProviderGrant,
+  login: string | null,
+  clientId: string,
+): Promise<{ access_token: string; refresh_token: string; expires_in: number }> {
+  const now = Date.now();
+  const aud = mcpResource(origin);
+  // An access token never outlives the provider token inside it; the refresh renews both.
+  const accessExp = grant.gh_exp ? Math.max(now + 60_000, Math.min(now + ACCESS_TOKEN_TTL_MS, grant.gh_exp - 60_000)) : now + ACCESS_TOKEN_TTL_MS;
+  const access = await seal(
+    { typ: "mcp_token", v: 2, gh_token: grant.gh_token, login, aud, client_id: clientId, exp: accessExp },
+    env.TOKEN_SECRET,
+  );
+  const refresh = await seal(
+    {
+      typ: "mcp_refresh",
+      gh_token: grant.gh_token,
+      gh_refresh: grant.gh_refresh || null,
+      gh_exp: grant.gh_exp || null,
+      login,
+      aud,
+      client_id: clientId,
+      exp: now + REFRESH_TOKEN_TTL_MS,
+    },
+    env.TOKEN_SECRET,
+  );
+  return { access_token: access, refresh_token: refresh, expires_in: Math.floor((accessExp - now) / 1000) };
+}
+
+async function tokenRequestParams(request: Request): Promise<Record<string, string>> {
+  const ct = (request.headers.get("Content-Type") || "").toLowerCase();
+  const out: Record<string, string> = {};
+  if (ct.includes("application/json")) {
+    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(body || {})) if (typeof v === "string") out[k] = v;
+    return out;
+  }
+  const form = await request.formData().catch(() => null);
+  form?.forEach((v, k) => {
+    if (typeof v === "string") out[k] = v;
+  });
+  return out;
+}
+
+/** POST /token: authorization_code (PKCE S256) and refresh_token grants. */
+async function tokenEndpoint(request: Request, env: Env, origin: string): Promise<Response> {
+  const cfg = providerConfig(env);
+  const p = await tokenRequestParams(request);
+  if (!resourceMatches(p.resource || null, origin)) return oauthError("invalid_target", `resource must be ${mcpResource(origin)}`);
+
+  if (p.grant_type === "authorization_code") {
+    const code = await unseal<ProviderGrant & { code_challenge?: string; client_id?: string; redirect_uri?: string }>(
+      p.code || "",
+      env.TOKEN_SECRET,
+      "oauth_code",
+    );
+    if (!code?.gh_token) return oauthError("invalid_grant", "invalid or expired code");
+    if (!code.code_challenge || !p.code_verifier || !sameString(await sha256B64u(p.code_verifier), code.code_challenge)) {
+      return oauthError("invalid_grant", "PKCE verification failed");
+    }
+    if (code.client_id && p.client_id && p.client_id !== code.client_id) return oauthError("invalid_grant", "code was issued to another client");
+    if (code.redirect_uri && p.redirect_uri && p.redirect_uri !== code.redirect_uri) return oauthError("invalid_grant", "redirect_uri does not match");
+    // The login is sealed into the token so POST /mcp can log who is calling without asking the provider.
+    const login = await resolveLogin(cfg, code.gh_token);
+    const tokens = await issueMcpTokens(env, origin, code, login, code.client_id || p.client_id || "");
+    logUsage("mcp_token_issued", {
+      login,
+      grant: "authorization_code",
+      client_id: (await sha256B64u(tokens.access_token)).slice(0, 10),
+      user_agent: request.headers.get("User-Agent") || null,
+    });
+    return json({ ...tokens, token_type: "Bearer", scope: MCP_SCOPE }, 200, { "Cache-Control": "no-store" });
+  }
+
+  if (p.grant_type === "refresh_token") {
+    const rt = await unseal<McpRefreshToken>(p.refresh_token || "", env.TOKEN_SECRET, "mcp_refresh");
+    if (!rt?.gh_token || rt.aud !== mcpResource(origin)) return oauthError("invalid_grant", "invalid or expired refresh token");
+    if (p.client_id && rt.client_id && p.client_id !== rt.client_id) return oauthError("invalid_grant", "refresh token was issued to another client");
+    const grant = await freshProviderGrant(cfg, origin, rt, PROVIDER_RENEW_MARGIN_MS);
+    if (!grant) return oauthError("invalid_grant", "the GitHub/GitLab sign-in expired; sign in again");
+    if ((await providerTokenState(cfg, grant.gh_token, false)) === "revoked") {
+      return oauthError("invalid_grant", "GitHub/GitLab no longer accepts this sign-in; sign in again");
+    }
+    const tokens = await issueMcpTokens(env, origin, grant, rt.login || null, rt.client_id);
+    logUsage("mcp_token_issued", {
+      login: rt.login || null,
+      grant: "refresh_token",
+      client_id: (await sha256B64u(tokens.access_token)).slice(0, 10),
+      user_agent: request.headers.get("User-Agent") || null,
+    });
+    return json({ ...tokens, token_type: "Bearer", scope: MCP_SCOPE }, 200, { "Cache-Control": "no-store" });
+  }
+
+  return oauthError("unsupported_grant_type", "grant_type must be authorization_code or refresh_token");
+}
+
+function protectedResourceMetadata(origin: string): Record<string, unknown> {
+  return {
+    resource: mcpResource(origin),
+    resource_name: "LakeDive Bench MCP server",
+    authorization_servers: [origin],
+    scopes_supported: [MCP_SCOPE],
+    bearer_methods_supported: ["header"],
+    resource_documentation: "https://bench.lakedive.org/docs?tab=mcp",
+  };
+}
+
+function authorizationServerMetadata(origin: string): Record<string, unknown> {
+  return {
+    issuer: origin,
+    authorization_endpoint: `${origin}/authorize`,
+    token_endpoint: `${origin}/token`,
+    registration_endpoint: `${origin}/register`,
+    scopes_supported: [MCP_SCOPE],
+    response_types_supported: ["code"],
+    response_modes_supported: ["query"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none"],
+    authorization_response_iss_parameter_supported: true,
+    service_documentation: "https://bench.lakedive.org/docs?tab=mcp",
+  };
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
     const url = new URL(request.url);
     const origin = url.origin;
 
-    // 1. OAuth 2.0 discovery metadata (RFC 9728 + RFC 8414) for MCP clients
-    if (url.pathname === "/.well-known/oauth-protected-resource") {
-      return json({
-        resource: `${origin}/mcp`,
-        authorization_servers: [origin],
-        scopes_supported: ["public_repo", "read:user"],
-      });
+    // 1. OAuth discovery metadata for MCP clients. RFC 9728 at the root and at the path of the resource (the MCP
+    //    spec's well-known URI for /mcp); RFC 8414 at the root and, for clients that insert the resource path, under it.
+    if (url.pathname === "/.well-known/oauth-protected-resource" || url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+      return json(protectedResourceMetadata(origin));
     }
-    if (url.pathname === "/.well-known/oauth-authorization-server") {
-      return json({
-        issuer: origin,
-        authorization_endpoint: `${origin}/authorize`,
-        token_endpoint: `${origin}/token`,
-        registration_endpoint: `${origin}/register`,
-        response_types_supported: ["code"],
-        grant_types_supported: ["authorization_code"],
-        code_challenge_methods_supported: ["S256"],
-        token_endpoint_auth_methods_supported: ["none"],
-      });
+    if (url.pathname === "/.well-known/oauth-authorization-server" || url.pathname === "/.well-known/oauth-authorization-server/mcp") {
+      return json(authorizationServerMetadata(origin));
     }
 
-    // 2. Dynamic Client Registration (stateless)
+    // 2. Dynamic Client Registration (RFC 7591), stateless: the registration is sealed into the client_id.
     if (url.pathname === "/register" && request.method === "POST") {
-      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-      return json(
-        {
-          client_id: `lakedive-mcp-${crypto.randomUUID().slice(0, 8)}`,
-          client_name: body.client_name || "MCP Client",
-          redirect_uris: body.redirect_uris || [],
-          grant_types: ["authorization_code"],
-          response_types: ["code"],
-          token_endpoint_auth_method: "none",
-        },
-        201,
-      );
+      const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body || typeof body !== "object") return oauthError("invalid_client_metadata", "the body must be a JSON object");
+      return registerClient(body, env.TOKEN_SECRET);
     }
 
-    // 3. OAuth Authorize -> GitHub or GitLab SSO
-    if (url.pathname === "/authorize" && request.method === "GET") {
-      const cfg = providerConfig(env);
-      const redirectUri = url.searchParams.get("redirect_uri") || "";
-      const clientState = url.searchParams.get("state") || "";
-      const codeChallenge = url.searchParams.get("code_challenge") || "";
-      if (!redirectUri) return json({ error: "invalid_request", error_description: "missing redirect_uri" }, 400);
-      const state = await seal(
-        {
-          typ: "oauth_state",
-          redirect_uri: redirectUri,
-          client_state: clientState,
-          code_challenge: codeChallenge,
-          exp: Date.now() + 10 * 60_000,
-        },
-        env.TOKEN_SECRET,
-      );
-      const authUrl = new URL(cfg.authorizeUrl);
-      authUrl.searchParams.set("client_id", cfg.clientId);
-      authUrl.searchParams.set("redirect_uri", `${origin}/callback`);
-      authUrl.searchParams.set("scope", cfg.scope);
-      authUrl.searchParams.set("response_type", "code");
-      authUrl.searchParams.set("state", state);
-      return Response.redirect(authUrl.toString(), 302);
-    }
+    // 3. OAuth Authorize: the consent page (GET), then on to GitHub or GitLab (POST).
+    if (url.pathname === "/authorize" && request.method === "GET") return authorizeGet(url, env, origin);
+    if (url.pathname === "/authorize" && request.method === "POST") return authorizePost(request, env, origin);
 
     // 3b. Browser OAuth Login / Logout / Me / My Runs (same GitHub/GitLab OAuth App, HttpOnly sealed cookie)
     if (url.pathname === "/api/auth/login" && request.method === "GET") {
@@ -2091,19 +3421,35 @@ export default {
       });
     }
 
+    if (url.pathname.startsWith("/api/progress/")) {
+      return handleProgressApi(request, env, url.pathname);
+    }
+
     if (url.pathname === "/api/my-runs" && request.method === "GET") {
       const rawCookie = parseCookie(request.headers.get("Cookie"), "ld_session");
       if (!rawCookie) return apiJson({ error: "Not authenticated" }, 401);
-      const sess = await unseal<{ gh_token: string; login: string }>(rawCookie, env.TOKEN_SECRET, "browser_session");
+      const sess = await unseal<ProviderGrant & { login: string; name?: string; avatar_url?: string; exp?: number }>(
+        rawCookie,
+        env.TOKEN_SECRET,
+        "browser_session",
+      );
       if (!sess?.gh_token) return apiJson({ error: "Session expired" }, 401);
 
       const cfg = providerConfig(env);
-      const user = await getAuthenticatedUser(cfg, sess.gh_token);
+      // GitLab tokens expire after two hours: renew with the refresh token kept in the session.
+      const grant = await freshProviderGrant(cfg, origin, sess, 5 * 60_000);
+      if (!grant) return apiJson({ error: "Session expired" }, 401, { "Set-Cookie": sessionCookieHeader("", origin, 0) });
+      const renewedCookie =
+        grant.gh_token !== sess.gh_token
+          ? { "Set-Cookie": sessionCookieHeader(await seal({ ...sess, ...grant, typ: "browser_session" }, env.TOKEN_SECRET), origin, Math.max(60, Math.floor(((sess.exp || Date.now()) - Date.now()) / 1000))) }
+          : undefined;
+      const ghTok = grant.gh_token;
+      const user = await getAuthenticatedUser(cfg, ghTok);
       if ("error" in user) return apiJson({ error: user.error }, 401);
 
       if (cfg.isGitLab) {
         const listUrl = `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues?labels=benchmark&author_username=${encodeURIComponent(user.login)}&state=all&per_page=30`;
-        const res = await fetch(listUrl, { headers: { Authorization: `Bearer ${sess.gh_token}` } });
+        const res = await fetch(listUrl, { headers: { Authorization: `Bearer ${ghTok}` } });
         if (!res.ok) return apiJson({ error: `GitLab API error (${res.status})` }, 502);
         const issues = (await res.json()) as Array<{
           iid: number;
@@ -2120,28 +3466,26 @@ export default {
           mine.slice(0, 20).map(async (i) => {
             const notesRes = await fetch(
               `${cfg.gitlabBase}/api/v4/projects/${encodeURIComponent(cfg.gitlabProject)}/issues/${i.iid}/notes?per_page=100&sort=asc`,
-              { headers: { Authorization: `Bearer ${sess.gh_token}` } },
+              { headers: { Authorization: `Bearer ${ghTok}` } },
             );
-            const notes = notesRes.ok ? ((await notesRes.json()) as Array<{ body?: string }>) : [];
-            const links = extractReportLinks(notes, cfg);
+            const notes = notesRes.ok ? ((await notesRes.json()) as IssueComment[]) : [];
             return {
               issue_number: i.iid,
               title: i.title,
               state: i.state,
-              status: deriveIssueStatus(i.labels || [], i.state),
               labels: i.labels || [],
               created_at: i.created_at,
               updated_at: i.updated_at,
               issue_url: i.web_url,
-              ...links,
+              ...requestState(i.labels || [], i.state, notes, cfg, await serverProgress(env, i.iid)),
             };
           }),
         );
-        return apiJson({ authenticated_as: user.login, requests: enriched });
+        return apiJson({ authenticated_as: user.login, requests: enriched }, 200, renewedCookie);
       }
 
       const ghHeaders = {
-        Authorization: `Bearer ${sess.gh_token}`,
+        Authorization: `Bearer ${ghTok}`,
         Accept: "application/vnd.github+json",
         "User-Agent": "lakedive-mcp/0.2",
       };
@@ -2171,31 +3515,23 @@ export default {
             `https://api.github.com/repos/${cfg.githubRepo}/issues/${i.number}/comments?per_page=100`,
             { headers: ghHeaders },
           );
-          const comments = commentsRes.ok
-            ? ((await commentsRes.json()) as Array<{
-                body?: string;
-                user?: { login?: string; type?: string };
-                author_association?: string;
-              }>)
-            : [];
-          const links = extractReportLinks(comments, cfg);
+          const comments = commentsRes.ok ? ((await commentsRes.json()) as IssueComment[]) : [];
           return {
             issue_number: i.number,
             title: i.title,
             state: i.state,
-            status: deriveIssueStatus(lbls, i.state),
             labels: lbls,
             created_at: i.created_at,
             updated_at: i.updated_at,
             issue_url: i.html_url,
-            ...links,
+            ...requestState(lbls, i.state, comments, cfg, await serverProgress(env, i.number)),
           };
         }),
       );
-      return apiJson({ authenticated_as: user.login, requests: enriched });
+      return apiJson({ authenticated_as: user.login, requests: enriched }, 200, renewedCookie);
     }
 
-    // 4. OAuth Callback -> handles both Browser SSO (sets HttpOnly cookie) and MCP PKCE flow
+    // 4. OAuth Callback -> handles both Browser SSO (sets HttpOnly cookie) and the MCP sign-in (code for the client)
     if (url.pathname === "/callback" && request.method === "GET") {
       const cfg = providerConfig(env);
       const providerCode = url.searchParams.get("code") || "";
@@ -2204,40 +3540,31 @@ export default {
         flow?: string;
         next?: string;
         nonce?: string;
+        client_id?: string;
         redirect_uri?: string;
         client_state?: string;
         code_challenge?: string;
+        resource?: string;
       }>(stateRaw, env.TOKEN_SECRET, "oauth_state");
       if (!providerCode || !state) return json({ error: "invalid_request", error_description: "invalid or expired state" }, 400);
 
-      if (state.flow === "browser") {
-        const cookieNonce = parseCookie(request.headers.get("Cookie"), "ld_oauth_nonce");
-        if (!cookieNonce || !state.nonce || cookieNonce !== state.nonce) {
-          return apiJson({ error: "invalid_request", error_description: "OAuth login CSRF check failed" }, 400);
-        }
+      // Both flows: the browser that comes back must be the one that started (login CSRF).
+      const cookieNonce = parseCookie(request.headers.get("Cookie"), "ld_oauth_nonce");
+      if (!cookieNonce || !state.nonce || !sameString(cookieNonce, state.nonce)) {
+        return apiJson({ error: "invalid_request", error_description: "OAuth login CSRF check failed; start the sign-in again" }, 400);
       }
 
-      const tokenRes = await fetch(cfg.tokenUrl, {
-        method: "POST",
-        headers: { Accept: "application/json", "Content-Type": "application/json" },
-        body: JSON.stringify({
-          client_id: cfg.clientId,
-          client_secret: cfg.clientSecret,
-          code: providerCode,
-          grant_type: "authorization_code",
-          redirect_uri: `${origin}/callback`,
-        }),
-      });
-      const tokenData = (await tokenRes.json()) as { access_token?: string; error?: string };
-      if (!tokenData.access_token) return json({ error: "access_denied", error_description: tokenData.error || "OAuth failed" }, 401);
+      const grant = await providerToken(cfg, origin, { code: providerCode }).catch(() => ({ error: "fetch failed" }));
+      if ("error" in grant) return json({ error: "access_denied", error_description: grant.error || "OAuth failed" }, 401);
 
       if (state.flow === "browser") {
-        const user = await getAuthenticatedUser(cfg, tokenData.access_token);
+        const user = await getAuthenticatedUser(cfg, grant.gh_token);
         if ("error" in user) return apiJson({ error: "access_denied", error_description: user.error }, 401);
+        logUsage("browser_login", { login: user.login, provider: cfg.isGitLab ? "gitlab" : "github" });
         const cookieVal = await seal(
           {
             typ: "browser_session",
-            gh_token: tokenData.access_token,
+            ...grant,
             login: user.login,
             name: user.name,
             avatar_url: user.avatar_url,
@@ -2252,89 +3579,152 @@ export default {
         return new Response(null, { status: 302, headers });
       }
 
-      if (!state.redirect_uri) return json({ error: "invalid_request", error_description: "missing redirect_uri" }, 400);
+      if (state.flow !== "mcp" || !state.redirect_uri || !state.client_id) {
+        return json({ error: "invalid_request", error_description: "start the sign-in again" }, 400);
+      }
       const authCode = await seal(
         {
           typ: "oauth_code",
-          gh_token: tokenData.access_token,
+          ...grant,
+          client_id: state.client_id,
+          redirect_uri: state.redirect_uri,
           code_challenge: state.code_challenge,
+          resource: state.resource,
           exp: Date.now() + 5 * 60_000,
         },
         env.TOKEN_SECRET,
       );
-      const back = new URL(state.redirect_uri);
-      back.searchParams.set("code", authCode);
-      if (state.client_state) back.searchParams.set("state", state.client_state);
-      return Response.redirect(back.toString(), 302);
+      const res = redirectWithParams(state.redirect_uri, { code: authCode, state: state.client_state || "", iss: origin });
+      res.headers.append("Set-Cookie", oauthNonceCookieHeader("", origin, 0));
+      return res;
     }
 
-    // 5. Token exchange (PKCE S256 verified)
-    if (url.pathname === "/token" && request.method === "POST") {
-      const form = await request.formData().catch(() => null);
-      const code = String(form?.get("code") || "");
-      const verifier = String(form?.get("code_verifier") || "");
-      const payload = await unseal<{ gh_token: string; code_challenge?: string }>(code, env.TOKEN_SECRET, "oauth_code");
-      if (!payload) return json({ error: "invalid_grant" }, 400);
-      if (payload.code_challenge) {
-        const expected = await sha256B64u(verifier);
-        if (expected !== payload.code_challenge) return json({ error: "invalid_grant", error_description: "PKCE mismatch" }, 400);
-      }
-      const accessToken = await seal(
-        { typ: "mcp_token", gh_token: payload.gh_token, exp: Date.now() + 7 * 24 * 3600_000 },
-        env.TOKEN_SECRET,
-      );
-      return json({ access_token: accessToken, token_type: "Bearer", expires_in: 7 * 24 * 3600 });
-    }
+    // 5. Token endpoint: authorization_code (PKCE S256) and refresh_token
+    if (url.pathname === "/token" && request.method === "POST") return tokenEndpoint(request, env, origin);
 
-    // 6. Streamable HTTP MCP Endpoint
-    if (url.pathname === "/mcp" && request.method === "POST") {
+    // 6. Streamable HTTP MCP endpoint. Every request needs a valid bearer token (MCP authorization); without one
+    //    the 401 tells the client where to sign in.
+    if (url.pathname === "/mcp") {
+      const started = Date.now();
+      const cfg = providerConfig(env);
       const authHeader = request.headers.get("Authorization") || "";
-      let ghToken: string | null = null;
-      if (authHeader.startsWith("Bearer ")) {
-        const decrypted = await unseal<{ gh_token: string }>(authHeader.slice(7).trim(), env.TOKEN_SECRET, "mcp_token");
-        ghToken = decrypted?.gh_token ?? null;
+      const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      const clientId = bearer ? (await sha256B64u(bearer)).slice(0, 10) : null;
+      let login: string | null = null;
+      let auth: "none" | "token" | "invalid_token" | "provider_revoked" = "none";
+      let method: string | null = null;
+      let tool: string | null = null;
+      let clientInfo: { name?: string; version?: string } | null = null;
+      const done = (res: Response, outcome: string): Response => {
+        logUsage("mcp_request", {
+          login,
+          auth,
+          client_id: clientId,
+          http_method: request.method,
+          method,
+          tool,
+          outcome,
+          status: res.status,
+          duration_ms: Date.now() - started,
+          ...(clientInfo ? { client_name: clientInfo.name ?? null, client_version: clientInfo.version ?? null } : {}),
+          user_agent: request.headers.get("User-Agent") || null,
+        });
+        return res;
+      };
+
+      if (!bearer) return done(mcpUnauthorized(origin), "auth_required");
+      const token = await unseal<McpAccessToken>(bearer, env.TOKEN_SECRET, "mcp_token");
+      if (!token?.gh_token || (token.aud && token.aud !== mcpResource(origin))) {
+        auth = "invalid_token";
+        return done(mcpUnauthorized(origin, "invalid_token", "The access token is invalid or expired"), "invalid_token");
       }
+      const ghToken = token.gh_token;
+      login = token.login || (await resolveLogin(cfg, ghToken));
+      if ((await providerTokenState(cfg, ghToken)) === "revoked") {
+        auth = "provider_revoked";
+        return done(
+          mcpUnauthorized(origin, "invalid_token", `${cfg.isGitLab ? "GitLab" : "GitHub"} no longer accepts this sign-in; sign in again`),
+          "provider_revoked",
+        );
+      }
+      auth = "token";
+
+      // This server does not offer the optional server-to-client SSE stream, so GET (and DELETE) on /mcp must answer
+      // 405 (MCP Streamable HTTP transport). Answering 200 made clients that open the stream reconnect in a tight loop.
+      if (request.method !== "POST") {
+        return done(new Response(null, { status: 405, headers: { ...CORS_HEADERS, Allow: "POST, OPTIONS" } }), "method_not_allowed");
+      }
+
       const rpc = (await request.json().catch(() => null)) as { id?: unknown; method?: string; params?: Record<string, unknown> } | null;
-      if (!rpc || !rpc.method) return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 400);
+      method = rpc?.method || null;
+      tool = method === "tools/call" ? String(rpc?.params?.name || "") : null;
+      clientInfo = (method === "initialize" ? rpc?.params?.clientInfo : null) as { name?: string; version?: string } | null;
+
+      if (!rpc || !rpc.method) {
+        return done(json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 400), "invalid_request");
+      }
+      // Notifications (no id) get 202 and no body.
+      if (rpc.id === undefined || rpc.method.startsWith("notifications/")) {
+        return done(new Response(null, { status: 202, headers: CORS_HEADERS }), "ok");
+      }
 
       if (rpc.method === "initialize") {
-        return json({
-          jsonrpc: "2.0",
-          id: rpc.id,
-          result: {
-            protocolVersion: "2025-03-26",
-            capabilities: { tools: {} },
-            serverInfo: { name: "lakedive-mcp", version: "0.2.0" },
-          },
-        });
+        const asked = String(rpc.params?.protocolVersion || "");
+        return done(
+          json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(asked) ? asked : SUPPORTED_PROTOCOL_VERSIONS[0],
+              capabilities: { tools: {} },
+              serverInfo: { name: "lakedive-mcp", version: "0.3.0" },
+            },
+          }),
+          "ok",
+        );
       }
-      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202, headers: CORS_HEADERS });
+      if (rpc.method === "ping") return done(json({ jsonrpc: "2.0", id: rpc.id, result: {} }), "ok");
       if (rpc.method === "tools/list") {
-        return json({ jsonrpc: "2.0", id: rpc.id, result: { tools: TOOLS } });
+        return done(json({ jsonrpc: "2.0", id: rpc.id, result: { tools: TOOLS } }), "ok");
       }
       if (rpc.method === "tools/call") {
         const toolName = String(rpc.params?.name || "");
         const toolArgs = (rpc.params?.arguments as Record<string, unknown>) || {};
-        if (AUTH_REQUIRED_TOOLS.has(toolName) && !ghToken) {
-          return json(
-            { jsonrpc: "2.0", id: rpc.id, error: { code: -32001, message: "SSO authentication required" } },
-            401,
-            { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` },
+        let result: Awaited<ReturnType<typeof handleToolCall>>;
+        try {
+          result = await handleToolCall(toolName, toolArgs, env, ghToken);
+        } catch (e) {
+          done(new Response(null, { status: 500 }), "exception");
+          console.error(JSON.stringify({ event: "mcp_tool_exception", tool: toolName, error: String(e) }));
+          throw e;
+        }
+        // GitHub/GitLab refused the token during the call: tell the client to sign in again instead of
+        // returning the provider's "Bad credentials" as a tool result, which clients don't act on.
+        if (providerRejectedToken(result) && (await providerTokenState(cfg, ghToken, false)) === "revoked") {
+          auth = "provider_revoked";
+          return done(
+            mcpUnauthorized(origin, "invalid_token", `${cfg.isGitLab ? "GitLab" : "GitHub"} no longer accepts this sign-in; sign in again`),
+            "provider_revoked",
           );
         }
-        const result = await handleToolCall(toolName, toolArgs, env, ghToken);
-        return json({ jsonrpc: "2.0", id: rpc.id, result });
+        return done(json({ jsonrpc: "2.0", id: rpc.id, result }), result.isError ? "tool_error" : "ok");
       }
-      return json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: `Method not found: ${rpc.method}` } }, 404);
+      // A JSON-RPC error with HTTP 200: a 404 on /mcp means "session gone" to Streamable HTTP clients, which then
+      // start over (VS Code did, on its `ping` and `server/discover`).
+      return done(
+        json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: `Method not found: ${rpc.method}` } }),
+        "method_not_found",
+      );
     }
 
     // 7. Health / info page
     return json({
       service: "LakeDive MCP Server",
-      version: "0.2.0",
+      version: "0.3.0",
       tools: TOOLS.length,
       mcp_endpoint: `${origin}/mcp`,
-      oauth_metadata: `${origin}/.well-known/oauth-protected-resource`,
+      auth: "OAuth 2.1 sign-in with GitHub or GitLab, required for every MCP request",
+      oauth_metadata: protectedResourceMetadataUrl(origin),
       docs: "https://bench.lakedive.org/docs?tab=mcp",
     });
   },
