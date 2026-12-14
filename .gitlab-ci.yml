@@ -24,7 +24,7 @@ stages:
 
 variables:
   # Bump this single image tag whenever LakeDive/bench releases an update (zero git merge conflicts!):
-  LAKEDIVE_RUNNER_IMAGE: "registry.internal/lakedive/runner:v0.1.0"
+  LAKEDIVE_RUNNER_IMAGE: "registry.internal/lakedive/runner:v0.2.0"
   LDBENCH_PROFILES_DIR: "$CI_PROJECT_DIR/profiles"
 
 # Create a 1-minute GitLab CI Schedule (Build -> Pipeline schedules) targeting `main`.
@@ -56,7 +56,7 @@ issue-bot:
 # Optional: serve the LakeDive Bench UI on GitLab Pages (or build & deploy via deploy/helm/lakedive-bench on K8s).
 pages:
   stage: pages
-  image: registry.internal/lakedive/bench-builder:v0.1.0
+  image: registry.internal/lakedive/bench-builder:v0.2.0
   rules:
     - if: $CI_COMMIT_BRANCH == "results"
   script:
