@@ -261,7 +261,7 @@ export function RequestPage() {
   const problems: string[] = [];
   if (noReplayProfile) problems.push('This site has no cluster to replay: replay needs LakeDive installed next to your own Trino cluster.');
   else if (!profile) problems.push('No cluster profile can run this.');
-  if (!external && !targets.length) {
+  if (!external && !noReplayProfile && !targets.length) {
     problems.push(
       mode === 'pr'
         ? 'Enter the Trino pull request: its number or its link.'
@@ -272,8 +272,8 @@ export function RequestPage() {
             : 'Enter at least the baseline release, e.g. 483.',
     );
   }
-  if (!external && mode === 'pr' && prNumber.trim() && !pr) problems.push('Use the pull request number (24123) or its link (https://github.com/trinodb/trino/pull/24123).');
-  for (const t of badTargets) problems.push(`"${t}" is not a target the bot accepts; see the examples under the field.`);
+  if (!external && !noReplayProfile && mode === 'pr' && prNumber.trim() && !pr) problems.push('Use the pull request number (24123) or its link (https://github.com/trinodb/trino/pull/24123).');
+  if (!noReplayProfile) for (const t of badTargets) problems.push(`"${t}" is not a target the bot accepts; see the examples under the field.`);
   if (kind !== 'replay' && queryMode === 'custom' && !customQueries.trim()) problems.push('Enter the query names, e.g. q01,q06,q17.');
   if (kind === 'load' && presetUsers > maxUsers) problems.push(`Load test ${loadPreset} runs ${presetUsers} users; ${profile} allows ${maxUsers} for ${benchmark}.`);
   if (kind === 'replay' && profile && (!from || !to)) problems.push('Pick the start and the end of the window (at most one hour, UTC).');
