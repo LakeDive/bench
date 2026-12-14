@@ -215,11 +215,13 @@ def check_sql(benchmark, target, engine, access_control) -> None:
 
 # ---------------------------------------------------------------- running
 def _finish(result_path: Path) -> None:
+    from .util import read_json
+
     run_dir = result_path.parent
     report.write_report([result_path], run_dir / "report.html", run_dir / "summary.md")
     from .report import loadreport
 
-    if loadreport.is_load(json.loads(result_path.read_text())):
+    if loadreport.is_load(read_json(result_path)):
         loadreport.export([result_path], run_dir)   # load.json + CSV files for agents and notebooks
     summary = (run_dir / "summary.md").read_text()
     click.echo(summary)
@@ -621,8 +623,9 @@ def runs_export(runs, out, workload, results_dir) -> None:
     """Write load.json (everything the report shows, as JSON) and events / telemetry / resource_groups /
     sql_groups CSV files of load and replay runs, for agents, notebooks and spreadsheets."""
     from .report import loadreport
+    from .util import result_file
 
-    paths = [p if p.is_file() else p / "result.json" for p in runs]
+    paths = [p if p.is_file() else result_file(p) or p / "result.json" for p in runs]
     if workload:
         paths += loadreport.same_workload(results_dir, workload)
     if not paths:
@@ -648,9 +651,9 @@ def runs_annotate(run, notes, add_notes, labels, removed, attrs, removed_attrs, 
     """Edit the notes, labels and key=value attributes of a run (a run directory or its result.json) and render its
     report again."""
     from . import attributes
-    from .util import read_json, write_json
+    from .util import read_json, result_file, write_json, write_json_gz
 
-    path = run if run.is_file() else run / "result.json"
+    path = run if run.is_file() else result_file(run) or run / "result.json"
     r = read_json(path)
     a = r.setdefault("annotations", {})
     if notes is not None:
@@ -667,7 +670,7 @@ def runs_annotate(run, notes, add_notes, labels, removed, attrs, removed_attrs, 
     a.update({k: v for k, v in moved.items() if v or k == "labels"})
     a.setdefault("labels", [])
     a["edited_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    write_json(path, r)
+    (write_json_gz if path.suffix == ".gz" else write_json)(path, r)
     _finish(path)
     click.echo(f"{path}: labels {a['labels']}, attributes {a.get('attributes', {})}, notes {a.get('notes', '')!r}")
 
@@ -972,7 +975,10 @@ def jmh_request_run(request_file: Path, output: Path) -> None:
 @click.option("--label", "labels", multiple=True, help="With --workload / --same-as: only runs with these labels.")
 def report_cmd(results, out_html, out_md, baseline, workload, same_as, results_dir, labels) -> None:
     """Render one result file, or several merged for comparison; or every run of a load / replay workload."""
-    paths = list(results)
+    from .util import result_file
+
+    # a run directory stands for its result.json.gz (published runs) or result.json
+    paths = [result_file(p) or p / "result.json" if p.is_dir() else p for p in results]
     if workload or same_as:
         from .report import loadreport
 
@@ -1011,7 +1017,7 @@ def data_cmd() -> None:
 
 @data_cmd.command("build")
 @click.option("--results", "results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
-              required=True, help="Directory containing runs/<run_id>/result.json.")
+              required=True, help="Directory containing runs/<run_id>/result.json.gz (or result.json).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("web/bench/public"), show_default=True)
 @click.option("--repo", default=None, help="owner/name for links (default: $GITHUB_REPOSITORY).")
 def data_build(results_dir: Path, out: Path, repo: str | None) -> None:
@@ -1026,7 +1032,7 @@ def site_cmd() -> None:
 
 @site_cmd.command("build")
 @click.option("--results", "results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
-              required=True, help="Directory containing runs/<run_id>/result.json.")
+              required=True, help="Directory containing runs/<run_id>/result.json.gz (or result.json).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("web/bench/public"), show_default=True)
 @click.option("--repo", default=None, help="owner/name for links (default: $GITHUB_REPOSITORY).")
 def site_build(results_dir: Path, out: Path, repo: str | None) -> None:

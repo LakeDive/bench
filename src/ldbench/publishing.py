@@ -3,6 +3,9 @@
 Every kind of run (benchmark, load, replay, JMH-free runs of any profile) is published the same way, by the GitHub
 workflow (`ldbench publish`) and by the GitLab bot (`push_results`): listed under `runs/<run_id>/`, or unlisted under
 `unlisted/<run_id>/` with a secret share token (the site serves it at `/u/<token>` and lists it nowhere).
+
+The run's result.json is stored gzip-compressed as `result.json.gz`: plan texts of recursive or many-join queries
+make it hundreds of MB, over GitHub's 100 MB file limit. Readers use `util.read_json`, which takes both.
 """
 
 from __future__ import annotations
@@ -13,39 +16,51 @@ import tempfile
 import time
 from pathlib import Path
 
-from .util import log, read_json, run, write_json
+from .util import log, read_json, result_file, run, write_json_gz
 
 # files of a run directory that go to the results repository (besides result.json)
 RUN_FILES = ("summary.md", "load.json", "events.csv", "telemetry.csv", "resource_groups.csv", "sql_groups.csv")
 
+# GitHub rejects a push with any file over 100 MB; stop before committing one, with a message that says which
+MAX_FILE_BYTES = 95 * 1024 * 1024
+
+
+def _check_sizes(dest: Path) -> None:
+    big = [(p, p.stat().st_size) for p in dest.rglob("*") if p.is_file() and p.stat().st_size > MAX_FILE_BYTES]
+    if big:
+        listed = ", ".join(f"{p.relative_to(dest)} ({n / 2**20:.0f} MB)" for p, n in big)
+        raise RuntimeError(f"files too large for the results branch (GitHub's limit is 100 MB): {listed}")
+
 
 def publish_run(run_dir: Path, results_repo: Path, unlisted: bool) -> tuple[Path, str | None]:
-    """Copy result.json, summary.md, load-test files and profiles into a results repository checkout; returns the
-    destination and, for unlisted runs, the share token (kept when the run was published unlisted before)."""
+    """Copy result.json (gzip-compressed), summary.md, load-test files and profiles into a results repository
+    checkout; returns the destination and, for unlisted runs, the share token (kept when the run was published
+    unlisted before). Raises when a file would exceed GitHub's file size limit."""
     dest = results_repo / ("unlisted" if unlisted else "runs") / run_dir.name
     dest.mkdir(parents=True, exist_ok=True)
     token: str | None = None
-    src = run_dir / "result.json"
-    if src.exists():
+    src = result_file(run_dir)
+    if src:
+        data = read_json(src)
         if unlisted:
-            data = read_json(src)
             existing = None
-            if (dest / "result.json").exists():
+            prev = result_file(dest)
+            if prev:
                 try:
-                    existing = read_json(dest / "result.json").get("share_token")
+                    existing = read_json(prev).get("share_token")
                 except (OSError, ValueError):
                     existing = None
             token = str(data.get("share_token") or existing or secrets.token_urlsafe(16))
             data["share_token"] = token
             data["visibility"] = "unlisted"
-            write_json(dest / "result.json", data)
-        else:
-            shutil.copy(src, dest / "result.json")
+        write_json_gz(dest / "result.json.gz", data)
+        (dest / "result.json").unlink(missing_ok=True)   # an earlier, uncompressed copy of the same run
     for f in RUN_FILES:
         if (run_dir / f).exists():
             shutil.copy(run_dir / f, dest / f)
     if (run_dir / "profiles").is_dir():
         shutil.copytree(run_dir / "profiles", dest / "profiles", dirs_exist_ok=True)
+    _check_sizes(dest)
     return dest, token
 
 
