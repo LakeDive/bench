@@ -256,15 +256,27 @@ uv run ldbench replay plan --profile my-trino --table lake.audit.trino_events \
     --from 2026-11-29T10:00:00Z --to 2026-11-29T11:00:00Z --filter 'sources=superset; !users=svc_backup'
 uv run ldbench replay run --profile my-trino --table lake.audit.trino_events \
     --from 2026-11-29T10:00:00Z --to 2026-11-29T11:00:00Z --speed 1,1.5,2 --multiplier 1,2 \
-    --label rg-v2 --notes "adhoc hardConcurrencyLimit 20 -> 40" --resource-groups-file resource-groups.json
+    --label rg-v2 --attr cache=on --attr worker_memory=16GB \
+    --notes "adhoc hardConcurrencyLimit 20 -> 40" --resource-groups-file resource-groups.json
 ```
+
+Run it again with another window (`--from` / `--to`, any hour of the table, at most one hour long), other speeds
+or multipliers, or after changing the cluster (cache off, more worker memory, other resource groups), and give
+every run the same attribute keys with their own values (`--attr cache=off`): runs you compare are lined up by key.
+On the request form, a run label `key=value` is such an attribute. `ldbench runs annotate <run> --attr k=v
+--remove-attr k` changes them later.
 
 `replay plan` runs nothing: it shows how many queries the window has, what each filter removed, what the read-only
 check skipped, the original concurrency per minute and the costliest SQL groups. The audit table is the one your
 event listener writes (columns `metadata_queryid`, `createtime`, `metadata_query`, `context_user`,
 `context_source`, `context_clienttags`, `context_catalog`, `context_schema_`, `context_querytype`,
 `iometadata_output_table`, `statistics_*`, `failureinfo_*`, ...); `statistics_*` durations are read as seconds
-(`time_unit: ms` in the profile if yours are milliseconds).
+(`time_unit: ms` in the profile if yours are milliseconds). With `iometadata_inputs` (the event's
+`ioMetadata.inputs`, as JSON) the replay also knows what the original queries read from each table, including the
+bytes Iceberg read from the file system cache; `statistics_physicalinputrows`, `statistics_internalnetworkbytes`,
+`statistics_outputbytes`, `statistics_physicalinputreadtime`, `statistics_analysistime`,
+`statistics_planningtime`, `statistics_executiontime` and `statistics_resourcewaitingtime` add the rest. Columns
+your table lacks are left out of the comparison ("not measured"), never guessed.
 
 What a replay does:
 
@@ -281,7 +293,21 @@ What a replay does:
 - per level (speed x multiplier) reports throughput, latency, queued time, harness start lag (high lag means
   the harness was the limit), cluster peaks, and the comparison with the original run: wall-time ratio, queries
   2x slower, queries that fail now but did not before, other row counts, and queries that landed in another
-  resource group. A replay on another cluster than the recorded one is marked "different cluster".
+  resource group. A replay on another cluster than the recorded one is marked "different cluster";
+- per level, where the time went (queued, resource wait, analysis, planning, execution, reading) and what was read
+  from each table: queries, bytes, rows, read time, share of all bytes, bytes from the file system cache and from
+  storage with the cache hit ratio (the hot tables), rolled up per catalog and schema. Load tests get the same;
+- the window as it originally ran (from the audit table) is the default baseline of a replay: the report, the
+  site, `load.json` (`compare_original`) and the MCP (`comparison_with_original`) put every replay of that window
+  next to it, metric by metric and table by table. Cluster metrics (CPU, heap, JMX) exist only for the replays.
+
+While a replay or load test runs, its progress (on the request's issue, in `get_my_benchmark_request` and in the
+log) shows, besides queries done of planned, percent and time left, what is happening in the level: speed and
+window, queries planned / started / finished and in flight, queries per second in the last minute, p95 wall,
+queued and harness lag, CPU and data read so far with the file system cache hit ratio, the cluster's running /
+queued / blocked queries, CPU, heap, memory pool and cache reads, and per resource group running, queued,
+finished, failed and the average and p95 time in queue. It comes from the measurement job through the same
+per-run progress token, and readers keep only known numbers and names.
 
 A replay holds production user names, resource groups and SQL templates (no literal values with `store_sql: hash`).
 It is published where the deployment publishes its runs: an on-prem deployment's own site.
@@ -289,7 +315,7 @@ It is published where the deployment publishes its runs: an on-prem deployment's
 ### Reading the results and resource groups
 
 - **Per level**: queries per second, p50 / p95 [95% interval] / p99, queued p95, harness lag p95, peak running /
-  queued, CPU, heap, GC, spill, and a list of what went wrong (failures, rejections, timeouts, queue time over a
+  queued, CPU, heap, GC, spill, data read and the file system cache hit ratio, and a list of what went wrong (failures, rejections, timeouts, queue time over a
   quarter of the wall time, heap over 90%).
 - **Resource groups**: per group and level, the configured limits (from the variant, the request's resource group
   configuration, or the cluster's JMX for groups with `jmxExport: true`), peak and mean running and queued
@@ -298,17 +324,31 @@ It is published where the deployment publishes its runs: an on-prem deployment's
   one line per run. Running and queued per group come from `system.runtime.queries`, so they work without
   `jmxExport`. The harness's own sampling queries use the source `ldbench-telemetry`; give them a selector of their
   own (as `variants/resource-groups.yaml` does) so they never take a slot of a limited group.
+- **Over time**: per level, charts of queries finished and started per second, p95 wall and queued time, failures,
+  running / queued / blocked queries, CPU load and cores, heap, memory pool, query memory, splits, data read per
+  second, and the file system cache hit ratio with bytes read from cache and from storage (from Trino's
+  `alluxiocachestats` JMX beans and each query's `bytesReadFromCache` / `bytesReadExternally`), and per resource
+  group the p95 time in queue.
+- **Drill down**: per level the slowest queries, the longest in queue, the most data, the most CPU, the failed, and
+  for replays the ones much slower than originally; and every query broken down by resource group, source, user,
+  SQL group and status.
 - **SQL groups**: statements that differ only in literals are one group; the report ranks them by CPU, with
   their share in the original run for replays.
 - **Side by side**: runs with the same `workload_id` did the same work. On the site: **Runs of this workload** on
-  the run page (or Compare with a load run), choose runs or a label. From your machine: `ldbench report --workload
+  the run page (or Compare with a load run), choose runs or a label, or "every replay" to compare replays of
+  different windows. The page lines up the runs' attributes by key, overlays every chart (one line per run), and
+  shows what changed against the first run (the largest changes, or every metric, green better and red worse). From your machine: `ldbench report --workload
   <id> --results-dir results --label rg-v2` (or `--same-as <run>`). Both list the cluster profile fields that
   differ. `ldbench runs annotate <run> --label x --add-notes "..."` adds labels and notes later.
 - **Downloads for agents and notebooks**: every load and replay run has `load.json` (everything the run page shows)
-  and `events.csv`, `telemetry.csv`, `resource_groups.csv`, `sql_groups.csv`, next to `result.json` on the site
+  and `events.csv`, `telemetry.csv`, `resource_groups.csv`, `sql_groups.csv`, `tables.csv`, next to `result.json` on the site
   (and in the run directory; `ldbench runs export <run> [--workload <id> --out DIR]`). The MCP tools
-  `get_run_summary` / `get_unlisted_run_summary` return the analysis and these download URLs, `compare_configs`
-  compares two load runs, `list_published_runs(kind="load" | "replay", workload_id=...)` finds them.
+  `get_run_summary` / `get_unlisted_run_summary` return the analysis and these download URLs (sections `timeline`
+  and `queries` for the series and the drill-down), `compare_load_runs` compares 2 to 6 runs (attributes and
+  cluster settings that differ, every metric per level and resource group against the first run with its change,
+  and the largest changes), `list_published_runs(kind="load" | "replay", workload_id=...)` finds them. So an agent
+  can open a replay with `open_benchmark_issue` (run labels `cache=off`), follow it with
+  `get_my_benchmark_request`, and compare it with the earlier run.
 
 ## Exploring results
 

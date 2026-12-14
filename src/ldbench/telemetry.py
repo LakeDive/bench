@@ -6,6 +6,8 @@ and of replay sources) reads:
 * the `jmx` catalog: QueryManager (running, queued, blocked, waiting for resources, drivers, cumulative
   completed / failed counters), ClusterMemoryManager and the general memory pool, per node CPU load, heap, GC
   count and time, spilled bytes, running splits of the task executor, and every resource group (running, queued);
+* the file system cache of the catalogs (Alluxio cache stats: reads and bytes served from the cache and from
+  storage, per catalog, summed over nodes) and the in-memory blob cache (hits and misses), when they are on;
 * `system.runtime.queries` counted by state and resource group (works without the jmx catalog, and for groups
   without `jmxExport`);
 * the harness's own CPU use and the number of queries it has in flight, so a saturated load generator is visible.
@@ -17,6 +19,7 @@ query events of load and replay runs.
 
 from __future__ import annotations
 
+import math
 import re
 import resource
 import threading
@@ -40,6 +43,16 @@ TASK_EXECUTORS = ("trino.execution.executor.dedicated:name=threadperdrivertaskex
                   "trino.execution.executor.timesharing:name=timesharingtaskexecutor",
                   "trino.execution.executor:name=taskexecutor")
 MAX_GROUPS = 50
+_GROUP_LIMIT_COLUMNS = {"hardconcurrencylimit": "hardConcurrencyLimit", "softconcurrencylimit": "softConcurrencyLimit",
+                        "maxqueuedqueries": "maxQueued", "softmemorylimitbytes": "softMemoryLimitBytes",
+                        "schedulingpolicy": "schedulingPolicy", "schedulingweight": "schedulingWeight"}
+GROUPS_EVERY_S = 30.0   # how often to look for resource groups that Trino created since the last look
+# file system cache: Trino >= 477 (blob cache manager) and older versions (fs.cache in the catalog)
+FS_CACHE_PREFIXES = ("io.trino.blob.cache.alluxio:", "io.trino.filesystem.alluxio:")
+MEMORY_CACHE_PREFIXES = ("io.trino.blob.cache.memory:", "io.trino.filesystem.memory:")
+_FS_CACHE_COLUMNS = {"cachereads.alltime.count": "cache_reads_total", "cachereads.alltime.total": "cache_read_bytes_total",
+                     "externalreads.alltime.count": "external_reads_total",
+                     "externalreads.alltime.total": "external_read_bytes_total"}
 
 _QM_COLUMNS = {"runningqueries": "running", "queuedqueries": "queued", "fullyblockedqueries": "blocked",
                "waitingforresourcesqueries": "waiting_for_resources", "runningdrivers": "running_drivers",
@@ -103,6 +116,7 @@ class Sampler:
         self._thread: threading.Thread | None = None
         self._session = None
         self._overhead: list[float] = []
+        self._limits_seen: set[str] = set()
 
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -159,15 +173,54 @@ class Sampler:
             else:
                 self.missing.append(key)
         self.tables["gc"] = sorted(t for t in names if t.startswith("java.lang:") and "type=garbagecollector" in t)
-        groups = sorted(t for t in names if t.startswith("trino.execution.resourcegroups:")
-                        and "type=internalresourcegroup" in t)
-        self.tables["groups"] = groups[:MAX_GROUPS]
+        self._add_groups(names)
+        self.tables["fs_cache"] = sorted(t for t in names if t.startswith(FS_CACHE_PREFIXES)
+                                         and "type=alluxiocachestats" in t)[:20]
+        self.tables["memory_cache"] = sorted(t for t in names if t.startswith(MEMORY_CACHE_PREFIXES))[:20]
+
+    def _add_groups(self, names) -> None:
+        # Trino exports a resource group's bean only once a query has used the group, so after a restart
+        # most groups are missing at the start of a run; _loop looks again every GROUPS_EVERY_S.
+        found = sorted(t for t in names if t.startswith("trino.execution.resourcegroups:")
+                       and "type=internalresourcegroup" in t)
+        known = self.tables.setdefault("groups", [])
+        known.extend(t for t in found if t not in known and len(known) < MAX_GROUPS)
+
+    def _rediscover_groups(self) -> None:
+        try:
+            _, rows = self._rows("SELECT table_name FROM jmx.information_schema.tables WHERE table_schema = 'current' "
+                                 "AND table_name LIKE 'trino.execution.resourcegroups:%'")
+        except Exception as e:  # noqa: BLE001
+            self._error(f"resource groups: {e}")
+            return
+        self._add_groups({r[0] for r in rows})
+
+    def _group_limits(self, beans: list[str]) -> dict[str, dict]:
+        """The configured limits of groups seen for the first time. Trino creates a group's bean only once a query
+        uses it, so the cluster profile, read before the run, often misses them; read here, they come with the run."""
+        out: dict[str, dict] = {}
+        for g in beans:
+            self._limits_seen.add(g)
+            try:
+                cols, rows = self._rows(f"SELECT * FROM jmx.current.{_quote(g)}")
+            except Exception as e:  # noqa: BLE001
+                self._error(f"{g}: {e}")
+                continue
+            if rows:
+                row = dict(zip(cols, rows[0]))
+                lim = {k: row[c] for c, k in _GROUP_LIMIT_COLUMNS.items() if row.get(c) is not None}
+                if lim:
+                    out[group_name(g)] = lim
+        return out
 
     def _loop(self) -> None:
         cpu0, t0 = _cpu_seconds(), time.monotonic()
-        next_at = time.monotonic()
+        next_at = groups_at = time.monotonic()
         while not self._stop.is_set():
             started = time.monotonic()
+            if started - groups_at >= GROUPS_EVERY_S and "jmx catalog" not in " ".join(self.missing):
+                groups_at = started
+                self._rediscover_groups()
             sample = self.sample()
             cpu1, t1 = _cpu_seconds(), time.monotonic()
             sample["client_cpu_cores"] = round((cpu1 - cpu0) / (t1 - t0), 3) if t1 > t0 else None
@@ -265,6 +318,24 @@ class Sampler:
             s["running_splits"] = sum(v for v in vals if v is not None)
         each("task_executor", executor)
 
+        def fs_cache(_t, cols, rows):
+            for r in rows:   # one row per node
+                row = dict(zip(cols, r))
+                for c, k in _FS_CACHE_COLUMNS.items():
+                    v = _num(row.get(c))
+                    if v is not None and math.isfinite(v):
+                        s[k] = s.get(k, 0.0) + v
+        each("fs_cache", fs_cache)
+
+        def memory_cache(_t, cols, rows):
+            for r in rows:
+                row = dict(zip(cols, r))
+                for c, k in (("hitcount", "memory_cache_hits_total"), ("misscount", "memory_cache_misses_total")):
+                    v = _num(row.get(c))
+                    if v is not None:
+                        s[k] = s.get(k, 0.0) + v
+        each("memory_cache", memory_cache)
+
         if t.get("groups"):
             groups: dict[str, list] = {}
             try:
@@ -279,6 +350,9 @@ class Sampler:
                 s["groups"] = groups
             except Exception as e:  # noqa: BLE001
                 self._error(f"resource groups: {e}")
+            limits = self._group_limits([g for g in t["groups"] if g not in self._limits_seen])
+            if limits:
+                s["group_limits"] = limits
 
         try:   # works without the jmx catalog; also gives resource groups that are not exported to JMX
             _, rows = self._rows("SELECT array_join(coalesce(resource_group_id, ARRAY[]), '.'), state, count(*) "
@@ -292,11 +366,20 @@ class Sampler:
                     cur = by_group.setdefault(str(g), [0, 0])
                     cur[1 if st in ("QUEUED", "WAITING_FOR_RESOURCES") else 0] += int(n)
             s["states"] = states
-            if "groups" not in s and by_group:
-                s["groups"] = by_group
+            if by_group:   # groups Trino has not exported to JMX yet count from the query list
+                merged = s.setdefault("groups", {})
+                for g, v in by_group.items():
+                    merged.setdefault(g, v)
         except Exception as e:  # noqa: BLE001
             self._error(f"system.runtime.queries: {e}")
         return s
+
+
+def cache_hit_ratio(cached: float | None, external: float | None) -> float | None:
+    """Share of the bytes read that came from the file system cache."""
+    if cached is None or external is None or cached + external <= 0:
+        return None
+    return round(cached / (cached + external), 4)
 
 
 def _cpu_seconds() -> float:
@@ -332,7 +415,15 @@ def window(samples: list[dict], start: float | None = None, end: float | None = 
            "gc_ms": delta("gc_ms_total"), "gc_count": delta("gc_count_total"),
            "spilled_bytes": delta("spilled_bytes_total"), "killed_oom": delta("killed_oom_total"),
            "insufficient_resources": delta("insufficient_resources_total"),
-           "peak_client_cpu_cores": peak("client_cpu_cores"), "peak_client_in_flight": peak("client_in_flight")}
+           "peak_client_cpu_cores": peak("client_cpu_cores"), "peak_client_in_flight": peak("client_in_flight"),
+           "cache_read_bytes": delta("cache_read_bytes_total"),
+           "external_read_bytes": delta("external_read_bytes_total"),
+           "cache_reads": delta("cache_reads_total"), "external_reads": delta("external_reads_total"),
+           "memory_cache_hits": delta("memory_cache_hits_total"),
+           "memory_cache_misses": delta("memory_cache_misses_total")}
+    hit = cache_hit_ratio(out.get("cache_read_bytes"), out.get("external_read_bytes"))
+    if hit is not None:
+        out["cache_hit_ratio"] = hit
     groups: dict[str, dict] = {}
     for s in ss:
         for g, (running, queued) in (s.get("groups") or {}).items():

@@ -35,7 +35,7 @@ _DURATION_UNITS = {"ns": 1e-6, "us": 1e-3, "ms": 1.0, "s": 1e3, "m": 6e4, "h": 3
 _SIZE_UNITS = {"B": 1, "kB": 1e3, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12, "PB": 1e15}
 
 # QueryStats fields kept from /v1/query/{id}. Durations -> *_ms, data sizes -> *_bytes.
-_DURATIONS = ["elapsedTime", "queuedTime", "analysisTime", "planningTime", "executionTime",
+_DURATIONS = ["elapsedTime", "queuedTime", "resourceWaitingTime", "analysisTime", "planningTime", "executionTime",
               "totalCpuTime", "totalScheduledTime", "totalBlockedTime", "physicalInputReadTime"]
 _SIZES = ["peakUserMemoryReservation", "peakTotalMemoryReservation", "spilledDataSize",
           "physicalInputDataSize", "processedInputDataSize", "rawInputDataSize",
@@ -86,7 +86,74 @@ def extract_stats(info: dict) -> dict[str, Any]:
     if inputs:
         out["inputs"] = inputs
     out.update(_scan_metrics(qs))
+    tables = table_scans(info)
+    if tables:
+        out["tables"] = tables
     return {k: v for k, v in out.items() if v is not None}
+
+
+_SCAN_TABLE = re.compile(r"^([^:\s]+):([^.\s]+)\.([^$@\s]+)")
+MAX_TABLES = 20
+
+
+def scan_table_name(descriptor_table: str) -> str:
+    """`iceberg:tpch.lineitem$data@123` (a scan node's table) -> `iceberg.tpch.lineitem`."""
+    m = _SCAN_TABLE.match(descriptor_table or "")
+    return ".".join(m.groups()) if m else str(descriptor_table)[:120]
+
+
+def _scan_nodes(node: dict, out: dict[str, str]) -> None:
+    table = (node.get("descriptor") or {}).get("table")
+    if table and node.get("id") is not None:
+        out[str(node["id"])] = scan_table_name(table)
+    for child in node.get("children") or []:
+        _scan_nodes(child, out)
+
+
+def table_scans(info: dict) -> list[dict]:
+    """What each table scan read, summed per table: bytes and rows from storage, the time reading them, and the
+    bytes Iceberg read from the file system cache and from storage. Scans are matched to tables through the scan
+    nodes of each stage's plan (operator summaries only name the stage and the plan node)."""
+    nodes: dict[tuple[str, str], str] = {}
+    for stage in ((info.get("stages") or {}).get("stages") or []):
+        rep = (stage.get("plan") or {}).get("jsonRepresentation")
+        if not rep:
+            continue
+        try:
+            found: dict[str, str] = {}
+            _scan_nodes(json.loads(rep), found)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        sid = str(stage.get("stageId", "")).rsplit(".", 1)[-1]
+        for node_id, table in found.items():
+            nodes[(sid, node_id)] = table
+    columns: dict[str, int] = {}
+    for i in info.get("inputs") or []:
+        name = f"{i.get('catalogName')}.{i.get('schema')}.{i.get('table')}"
+        columns[name] = max(columns.get(name, 0), len(i.get("columns") or []))
+    only = next(iter(columns)) if len(columns) == 1 else None
+    out: dict[str, dict] = {}
+    for op in (info.get("queryStats") or {}).get("operatorSummaries") or []:
+        table = nodes.get((str(op.get("stageId")), str(op.get("planNodeId"))))
+        if table is None:
+            if not only or "Scan" not in str(op.get("operatorType", "")):
+                continue
+            table = only
+        t = out.setdefault(table, {"table": table, "bytes": 0.0, "rows": 0, "read_ms": 0.0})
+        t["bytes"] += _size_bytes(op.get("physicalInputDataSize")) or 0
+        t["rows"] += op.get("physicalInputPositions") or 0
+        t["read_ms"] += _duration_ms(op.get("physicalInputReadTime")) or 0
+        for name, key in (("bytesReadFromCache", "cache_bytes"), ("bytesReadExternally", "storage_bytes"),
+                          ("dataFiles", "data_files")):
+            total = ((op.get("connectorMetrics") or {}).get(name) or {})
+            total = total.get("total") if isinstance(total, dict) else None
+            if isinstance(total, (int, float)):
+                t[key] = t.get(key, 0) + total
+    for name, t in out.items():
+        if name in columns:
+            t["columns"] = columns[name]
+        t["read_ms"] = round(t["read_ms"], 1)
+    return sorted(out.values(), key=lambda t: -t["bytes"])[:MAX_TABLES]
 
 
 # Connector metrics reported by table scans (Iceberg connector in recent Trino versions),

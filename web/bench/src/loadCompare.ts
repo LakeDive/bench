@@ -1,0 +1,102 @@
+import { LoadEntry, LoadLevel, MetricChange } from './types';
+
+/** What a comparison of load tests and replays looks at per level: [name, label, path in the level, unit, which way
+ * is better]. The same list as COMPARE_METRICS in src/ldbench/report/loadreport.py and the MCP server. */
+export type Unit = 'ms' | 'bytes' | 'ratio' | 'qps' | 'count' | 'x';
+export const COMPARE_METRICS: Array<[string, string, string, Unit, 'higher' | 'lower' | null]> = [
+  ['qps', 'queries per second', 'summary.qps', 'qps', 'higher'],
+  ['success_rate', 'succeeded', 'summary.success_rate', 'ratio', 'higher'],
+  ['wall_p50_ms', 'wall p50', 'summary.wall_ms.p50', 'ms', 'lower'],
+  ['wall_p95_ms', 'wall p95', 'summary.wall_ms.p95', 'ms', 'lower'],
+  ['wall_p99_ms', 'wall p99', 'summary.wall_ms.p99', 'ms', 'lower'],
+  ['queued_p50_ms', 'queued p50', 'summary.queued_ms.p50', 'ms', 'lower'],
+  ['queued_p95_ms', 'queued p95', 'summary.queued_ms.p95', 'ms', 'lower'],
+  ['lag_p95_ms', 'harness lag p95', 'summary.lag_ms.p95', 'ms', 'lower'],
+  ['analysis_p95_ms', 'analysis p95', 'summary.phases.analysis.p95', 'ms', 'lower'],
+  ['planning_p95_ms', 'planning p95', 'summary.phases.planning.p95', 'ms', 'lower'],
+  ['execution_p95_ms', 'execution p95', 'summary.phases.execution.p95', 'ms', 'lower'],
+  ['resource_wait_p95_ms', 'resource wait p95', 'summary.phases.resource_wait.p95', 'ms', 'lower'],
+  ['cpu_ms_total', 'CPU time', 'summary.cpu_ms_total', 'ms', 'lower'],
+  ['input_bytes_total', 'data read', 'summary.input_bytes_total', 'bytes', null],
+  ['input_rows_total', 'rows read', 'summary.input_rows_total', 'count', null],
+  ['read_ms_total', 'time reading data', 'summary.read_ms_total', 'ms', 'lower'],
+  ['net_bytes_total', 'exchanged between nodes', 'summary.net_bytes_total', 'bytes', null],
+  ['out_bytes_total', 'returned to clients', 'summary.out_bytes_total', 'bytes', null],
+  ['cache_bytes_total', 'read from cache', 'summary.cache_bytes_total', 'bytes', null],
+  ['storage_bytes_total', 'read from storage', 'summary.storage_bytes_total', 'bytes', 'lower'],
+  ['cache_hit_ratio', 'cache hit ratio (queries)', 'summary.cache_hit_ratio', 'ratio', 'higher'],
+  ['peak_running', 'peak running', 'summary.cluster.peak_running', 'count', null],
+  ['peak_queued', 'peak queued', 'summary.cluster.peak_queued', 'count', 'lower'],
+  ['mean_queued', 'mean queued', 'summary.cluster.mean_queued', 'count', 'lower'],
+  ['mean_cpu_load', 'mean CPU load', 'summary.cluster.mean_cpu_load', 'ratio', null],
+  ['peak_cpu_load', 'peak CPU load', 'summary.cluster.peak_cpu_load', 'ratio', null],
+  ['peak_heap_frac', 'peak heap', 'summary.cluster.peak_heap_frac', 'ratio', 'lower'],
+  ['peak_pool_frac', 'peak memory pool', 'summary.cluster.peak_pool_frac', 'ratio', 'lower'],
+  ['peak_cluster_memory_bytes', 'peak query memory', 'summary.cluster.peak_cluster_memory_bytes', 'bytes', 'lower'],
+  ['gc_ms', 'GC time', 'summary.cluster.gc_ms', 'ms', 'lower'],
+  ['spilled_bytes', 'spilled', 'summary.cluster.spilled_bytes', 'bytes', 'lower'],
+  ['cluster_cache_hit_ratio', 'cache hit ratio (cluster)', 'summary.cluster.cache_hit_ratio', 'ratio', 'higher'],
+  ['killed_oom', 'killed for memory', 'summary.cluster.killed_oom', 'count', 'lower'],
+  ['replay_wall_ratio_p50', 'slowdown vs original p50', 'compare.wall_ratio.p50', 'x', 'lower'],
+  ['replay_wall_ratio_p95', 'slowdown vs original p95', 'compare.wall_ratio.p95', 'x', 'lower'],
+  ['replay_newly_failed', 'newly failing', 'compare.newly_failed', 'count', 'lower'],
+];
+
+export function pathNum(d: unknown, path: string): number | null {
+  let cur: unknown = d;
+  for (const part of path.split('.')) {
+    if (!cur || typeof cur !== 'object') return null;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return typeof cur === 'number' && Number.isFinite(cur) ? cur : null;
+}
+
+export function change(base: number | null, other: number | null, better: 'higher' | 'lower' | null): MetricChange {
+  const out: MetricChange = { baseline: base, value: other };
+  if (base === null || other === null) return out;
+  out.delta = other - base;
+  if (base) out.change = (other - base) / Math.abs(base);
+  if (better && other !== base) out.better = other > base === (better === 'higher');
+  return out;
+}
+
+export interface Highlight {
+  run: string;
+  metric: string;
+  label: string;
+  unit: Unit;
+  baseline: number | null;
+  value: number | null;
+  change: number;
+  better?: boolean;
+}
+
+/** The largest changes of every run against the first at one level (|change| >= minChange, metrics with a direction). */
+export function highlights(entries: Array<LoadEntry & { label: string }>, level: string, minChange = 0.1, limit = 12): Highlight[] {
+  const at = (e: LoadEntry): LoadLevel | undefined => e.levels.find((l) => l.name === level);
+  const base = entries[0] && at(entries[0]);
+  if (!base) return [];
+  const out: Highlight[] = [];
+  for (const e of entries.slice(1)) {
+    const lv = at(e);
+    if (!lv) continue;
+    for (const [metric, label, path, unit, better] of COMPARE_METRICS) {
+      const c = change(pathNum(base, path), pathNum(lv, path), better);
+      if (better && typeof c.change === 'number' && Math.abs(c.change) >= minChange) {
+        out.push({ run: e.label, metric, label, unit, baseline: c.baseline ?? null, value: c.value ?? null, change: c.change, better: c.better });
+      }
+    }
+  }
+  return out.sort((a, b) => Math.abs(b.change) - Math.abs(a.change)).slice(0, limit);
+}
+
+/** key=value attributes of the runs side by side by key, the keys whose values differ first. */
+export function attributeRows(entries: Array<LoadEntry & { label: string }>): Array<{ key: string; values: Array<string | null>; differs: boolean }> {
+  const keys = [...new Set(entries.flatMap((e) => Object.keys(e.attributes || {})))].sort();
+  return keys
+    .map((key) => {
+      const values = entries.map((e) => e.attributes?.[key] ?? null);
+      return { key, values, differs: new Set(values).size > 1 };
+    })
+    .sort((a, b) => Number(b.differs) - Number(a.differs) || a.key.localeCompare(b.key));
+}

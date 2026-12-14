@@ -403,6 +403,8 @@ for _opt in reversed(_compare_options):
 _annotation_options = [
     click.option("--notes", default=None, help="What this run tests or changed (stored with the run)."),
     click.option("--label", "labels", multiple=True, help="Label of the run (repeatable), e.g. rg-v2."),
+    click.option("--attr", "attrs", multiple=True,
+                 help="Attribute of the run as key=value (repeatable), e.g. cache=on: compared side by side by key."),
     click.option("--resource-groups-file", default=None, type=click.Path(exists=True),
                  help="Resource group configuration of the cluster (file stored with the run)."),
     click.option("--catalog-config", multiple=True, type=click.Path(exists=True),
@@ -423,12 +425,26 @@ def annotation_options(f):
 
 
 def _annotations(kw: dict, name: str | None = None) -> dict:
-    a = {"name": name, "notes": kw.pop("notes", None), "labels": list(kw.pop("labels", ()) or []),
+    a = {"name": name, "notes": kw.pop("notes", None),
+         "labels": [*(kw.pop("labels", ()) or []), *_attr_labels(kw.pop("attrs", ()))],
          "resource_groups": kw.pop("resource_groups_file", None),
          "catalog_config": list(kw.pop("catalog_config", ()) or []) or None,
          "config_properties": kw.pop("config_properties", None), "caching": kw.pop("caching", None),
          "resource_groups_db": kw.pop("resource_groups_db", None)}
-    return {k: v for k, v in a.items() if v}
+    from . import attributes
+
+    return attributes.annotate({k: v for k, v in a.items() if v})
+
+
+def _attr_labels(attrs) -> list[str]:
+    from . import attributes
+
+    out = []
+    for a in attrs or ():
+        if not attributes.ATTRIBUTE.match(a):
+            raise click.BadParameter(f"{a!r}: give key=value ({attributes.PATTERN_TEXT})", param_hint="--attr")
+        out.append(a)
+    return out
 
 
 @main.command("load")
@@ -544,7 +560,9 @@ def _replay_dict(kw: dict, description: str | None = None, labels=(), resource_g
     ann = {k: v for k, v in (("notes", description), ("labels", list(labels or [])),
                              ("resource_groups", resource_groups), ("caching", caching)) if v}
     if ann:
-        d["annotations"] = {**(d.get("annotations") or {}), **ann}
+        from . import attributes
+
+        d["annotations"] = attributes.annotate({**(d.get("annotations") or {}), **ann})
     if name:
         d["name"] = name
     return d
@@ -572,12 +590,18 @@ def replay_plan(json_out, **kw) -> None:
 @click.option("--name", default=None, help="Title of the run.")
 @click.option("--notes", default=None, help="What this run tests or changed (stored with the run).")
 @click.option("--label", "labels", multiple=True, help="Label of the run (repeatable), e.g. rg-v2.")
+@click.option("--attr", "attrs", multiple=True,
+              help="Attribute of the run as key=value (repeatable), e.g. --attr cache=on --attr worker_memory=16GB: "
+                   "runs are compared side by side by key.")
 @click.option("--resource-groups-file", default=None, type=click.Path(exists=True),
               help="Resource group configuration of the cluster (stored with the run).")
 @click.option("--caching", default=None, help="Caching of the cluster, e.g. 'alluxio fs cache 200GB/worker'.")
 @click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
-def replay_run(name, notes, labels, resource_groups_file, caching, output, **kw) -> None:
-    """Replay the window at its original arrival times (open loop) and compare with the original executions."""
+def replay_run(name, notes, labels, attrs, resource_groups_file, caching, output, **kw) -> None:
+    """Replay the window at its original arrival times (open loop) and compare with the original executions.
+    Run it again with another window (--from / --to), speeds or multipliers, or after changing the cluster, and
+    describe each run with --notes and --attr key=value to compare them side by side."""
+    labels = [*labels, *_attr_labels(attrs)]
     _execute(_replay_dict(kw, notes, labels, resource_groups_file, caching, name), output, False)
 
 
@@ -617,9 +641,13 @@ def runs_export(runs, out, workload, results_dir) -> None:
 @click.option("--add-notes", default=None, help="Append to the notes.")
 @click.option("--label", "labels", multiple=True, help="Add a label (repeatable).")
 @click.option("--remove-label", "removed", multiple=True, help="Remove a label (repeatable).")
+@click.option("--attr", "attrs", multiple=True, help="Set an attribute key=value (repeatable), e.g. cache=on.")
+@click.option("--remove-attr", "removed_attrs", multiple=True, help="Remove the attribute with this key (repeatable).")
 @click.option("--name", default=None, help="Display name of the run in reports.")
-def runs_annotate(run, notes, add_notes, labels, removed, name) -> None:
-    """Edit the notes and labels of a run (a run directory or its result.json) and render its report again."""
+def runs_annotate(run, notes, add_notes, labels, removed, attrs, removed_attrs, name) -> None:
+    """Edit the notes, labels and key=value attributes of a run (a run directory or its result.json) and render its
+    report again."""
+    from . import attributes
     from .util import read_json, write_json
 
     path = run if run.is_file() else run / "result.json"
@@ -632,10 +660,16 @@ def runs_annotate(run, notes, add_notes, labels, removed, name) -> None:
     if name:
         a["name"] = name
     a["labels"] = [x for x in dict.fromkeys([*(a.get("labels") or []), *labels]) if x not in removed]
+    # key=value labels are attributes; --attr sets one, --remove-attr drops one
+    moved = attributes.annotate({**a, "labels": [*a["labels"], *_attr_labels(attrs)]})
+    moved["attributes"] = {k: v for k, v in (moved.get("attributes") or {}).items() if k not in removed_attrs}
+    a.clear()
+    a.update({k: v for k, v in moved.items() if v or k == "labels"})
+    a.setdefault("labels", [])
     a["edited_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     write_json(path, r)
     _finish(path)
-    click.echo(f"{path}: labels {a['labels']}, notes {a.get('notes', '')!r}")
+    click.echo(f"{path}: labels {a['labels']}, attributes {a.get('attributes', {})}, notes {a.get('notes', '')!r}")
 
 
 @main.command("discover")

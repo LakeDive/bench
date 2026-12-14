@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import benchmarks, progress, runconfig, sqlgroups, stats, tags, telemetry
+from . import benchmarks, live, progress, runconfig, sqlgroups, stats, tags, telemetry
 from .util import log, sha256_text, stable_hash
 
 READ_ONLY_STATEMENT = re.compile(r"^\s*(with|select|\(|values|table|show|describe|explain)\b", re.IGNORECASE)
@@ -68,8 +68,11 @@ def classify_error(name: str | None) -> str:
 
 class Driver:
     def __init__(self, conf, impersonate: bool = False, max_in_flight: int = 256, query_info: bool = True,
-                 extra_tags: tuple[str, ...] = ()):
+                 extra_tags: tuple[str, ...] = (), listener=None):
+        """`listener`: told when a query starts (`started()`) and when its event is recorded (`finished(ev)`),
+        e.g. `live.LiveStats` for the live view of a running replay."""
         self.conf = conf
+        self.listener = listener
         self.impersonate = impersonate
         self.max_in_flight = max_in_flight
         self.query_info = query_info
@@ -124,20 +127,24 @@ class Driver:
         if scheduled is not None:
             ev["lag_ms"] = round((start - scheduled) * 1000, 1)
         ev.update(job.meta)
+        if job.identity is not None and job.identity.source:
+            ev["source"] = job.identity.source
         if self._stop.is_set():   # the level's drain timeout passed before this job could start
             ev.update({"status": "not_started", "end": ev["start"]})
             with self._lock:
                 if len(self.events) < MAX_EVENTS:
                     self.events.append({k: v for k, v in ev.items() if v is not None})
+            self._tell("finished", ev)
             return ev
         with self._lock:
             self._in_flight += 1
+        self._tell("started")
         session = None
         try:
             session = self._session(job)
             with self._lock:
                 self._active.add(session)
-            wall, rows, qids, st, groups = 0.0, 0, [], {}, None
+            wall, rows, qids, st, groups, tables = 0.0, 0, [], {}, None, {}
             for stmt in job.statements:
                 r = session.execute(stmt, keep_rows=False)
                 wall += r.wall_ms
@@ -147,13 +154,23 @@ class Driver:
                 for k, v in (r.engine_stats or {}).items():
                     if isinstance(v, (int, float)):
                         st[k] = st.get(k, 0) + v
+                for t in (r.engine_stats or {}).get("tables") or []:
+                    add_table(tables, t.get("table"), t)
                 rg = (getattr(session, "last_info", {}) or {}).get("resourceGroupId")
                 groups = ".".join(rg) if isinstance(rg, list) else groups
             ev.update({"status": "ok", "wall_ms": round(wall, 1), "rows": rows, "query_ids": qids,
                        "queued_ms": st.get("queued_ms"), "cpu_ms": st.get("total_cpu_ms"),
                        "peak_mem": st.get("peak_user_memory_reservation_bytes"),
                        "input_bytes": st.get("physical_input_bytes"), "spilled": st.get("spilled_bytes"),
-                       "planning_ms": st.get("planning_ms")})
+                       "planning_ms": st.get("planning_ms"), "input_rows": st.get("physical_input_positions"),
+                       # Iceberg scans of recent Trino versions: bytes read from the file system cache / storage
+                       "cache_bytes": st.get("scan_bytes_read_cache"),
+                       "storage_bytes": st.get("scan_bytes_read_storage"),
+                       # where the wall time went, and what moved besides the scans
+                       "rwait_ms": st.get("resource_waiting_ms"), "analysis_ms": st.get("analysis_ms"),
+                       "exec_ms": st.get("execution_ms"), "read_ms": st.get("physical_input_read_ms"),
+                       "net_bytes": st.get("internal_network_input_bytes"), "out_bytes": st.get("output_bytes"),
+                       "drivers": st.get("total_drivers"), "tables": compact_tables(tables) or None})
             if groups:
                 ev["resource_group"] = groups
         except Exception as e:  # noqa: BLE001 - a failing query is an event, not a harness failure
@@ -173,7 +190,16 @@ class Driver:
         with self._lock:
             if len(self.events) < MAX_EVENTS:
                 self.events.append(ev)
+        self._tell("finished", ev)
         return ev
+
+    def _tell(self, what: str, *args) -> None:
+        if self.listener is None:
+            return
+        try:
+            getattr(self.listener, what)(*args)
+        except Exception as e:  # noqa: BLE001 - the live view never fails a query
+            log.debug("listener %s: %s", what, e)
 
     def cancel_all(self) -> int:
         with self._lock:
@@ -253,6 +279,109 @@ class Driver:
 
 
 # ---------------------------------------------------------------- summaries
+TABLE_KEYS = {"bytes": "b", "rows": "r", "read_ms": "ms", "cache_bytes": "c", "storage_bytes": "s"}
+MAX_EVENT_TABLES = 12
+
+
+def add_table(acc: dict, name: Any, t: dict) -> None:
+    """Sum one scan's table stats (as engines report them: bytes, rows, read_ms, cache_bytes, storage_bytes)."""
+    if not name:
+        return
+    cur = acc.setdefault(str(name), {})
+    for k in TABLE_KEYS:
+        v = t.get(k)
+        if isinstance(v, (int, float)):
+            cur[k] = cur.get(k, 0) + v
+
+
+def compact_tables(acc: dict) -> list[dict]:
+    """Per-table stats of one query, with short keys (t, b, r, ms, c, s) to keep events small."""
+    rows = sorted(acc.items(), key=lambda kv: -(kv[1].get("bytes") or 0))[:MAX_EVENT_TABLES]
+    return [{"t": name, **{TABLE_KEYS[k]: (round(v, 1) if isinstance(v, float) else v) for k, v in t.items()}}
+            for name, t in rows]
+
+
+def expand_tables(compact: Any) -> list[dict]:
+    """The other way: [{t, b, r, ...}] -> [{table, bytes, rows, ...}]; ignores anything malformed."""
+    back = {v: k for k, v in TABLE_KEYS.items()}
+    out = []
+    for t in compact if isinstance(compact, list) else []:
+        if isinstance(t, dict) and t.get("t"):
+            out.append({"table": str(t["t"]), **{back[k]: v for k, v in t.items()
+                                                  if k in back and isinstance(v, (int, float))}})
+    return out
+
+
+PHASES = (("queued", "queued_ms"), ("resource_wait", "rwait_ms"), ("analysis", "analysis_ms"),
+          ("planning", "planning_ms"), ("execution", "exec_ms"), ("reading", "read_ms"))
+MAX_TABLE_ROWS = 40
+
+
+def phases(events: list[dict], prefix: str = "") -> dict:
+    """Where the wall time went: p50 / p95 / mean of each phase Trino reports (reading is summed over the scans,
+    so it can exceed the wall time of a parallel query)."""
+    out = {}
+    for name, key in PHASES:
+        lat = stats.latency([e[prefix + key] for e in events if isinstance(e.get(prefix + key), (int, float))])
+        if lat:
+            out[name] = {k: lat[k] for k in ("p50", "p95", "mean") if k in lat}
+    return out
+
+
+def table_breakdown(events: list[dict], field: str = "tables", top: int = MAX_TABLE_ROWS) -> list[dict]:
+    """Per table, over the queries of a level: how many queries read it, the bytes and rows they read, the time
+    reading, the bytes from the file system cache and from storage, and the p95 wall time of those queries."""
+    acc: dict[str, dict] = {}
+    walls: dict[str, list] = {}
+    wall_key = "orig_wall_ms" if field.startswith("orig_") else "wall_ms"
+    for e in events:
+        for t in expand_tables(e.get(field)):
+            cur = acc.setdefault(t["table"], {"table": t["table"], "queries": 0})
+            cur["queries"] += 1
+            for k in TABLE_KEYS:
+                if isinstance(t.get(k), (int, float)):
+                    cur[k] = cur.get(k, 0) + t[k]
+            if isinstance(e.get(wall_key), (int, float)):
+                walls.setdefault(t["table"], []).append(e[wall_key])
+    total = sum(t.get("bytes") or 0 for t in acc.values()) or None
+    rows = []
+    for name, t in acc.items():
+        lat = stats.latency(walls.get(name, []))
+        hit = telemetry.cache_hit_ratio(t.get("cache_bytes"), t.get("storage_bytes"))
+        catalog, _, rest = name.partition(".")
+        rows.append({**{k: (round(v) if isinstance(v, float) else v) for k, v in t.items()},
+                     "catalog": catalog, "schema": f"{catalog}.{rest.partition('.')[0]}" if rest else catalog,
+                     "share": round((t.get("bytes") or 0) / total, 4) if total else None,
+                     "cache_hit_ratio": hit, "wall_p95_ms": lat.get("p95") if lat else None})
+    rows.sort(key=lambda r: (-(r.get("bytes") or 0), -r["queries"]))
+    return [{k: v for k, v in r.items() if v is not None} for r in rows[:top]]
+
+
+def original_summary(events: list[dict], level: dict) -> dict:
+    """The same window as it originally ran (replay): from the audit table's statistics of each query."""
+    ev = [e for e in events if "orig_state" in e and (e.get("copy") or 0) == 0]
+    if not ev:
+        return {}
+    ok = [e for e in ev if str(e.get("orig_state")).upper() == "FINISHED" and not e.get("orig_error_name")]
+    window = level.get("window_s") and level["window_s"] * (level.get("speed") or 1)
+    out: dict[str, Any] = {"executions": len(ev), "ok": len(ok),
+                           "success_rate": round(len(ok) / len(ev), 4),
+                           "qps": round(len(ok) / window, 4) if window else None,
+                           "wall_ms": stats.latency([e["orig_wall_ms"] for e in ok
+                                                     if isinstance(e.get("orig_wall_ms"), (int, float))]),
+                           "queued_ms": stats.latency([e["orig_queued_ms"] for e in ok
+                                                       if isinstance(e.get("orig_queued_ms"), (int, float))]),
+                           "cpu_ms_total": round(sum(e.get("orig_cpu_ms") or 0 for e in ok), 1) or None}
+    for k in ("input_bytes", "input_rows", "cache_bytes", "storage_bytes", "net_bytes", "out_bytes", "read_ms"):
+        vals = [e["orig_" + k] for e in ev if isinstance(e.get("orig_" + k), (int, float))]
+        if vals:
+            out[f"{k}_total"] = round(sum(vals))
+    out["cache_hit_ratio"] = telemetry.cache_hit_ratio(out.get("cache_bytes_total"), out.get("storage_bytes_total"))
+    out["phases"] = phases(ok, "orig_") or None
+    out["tables"] = table_breakdown(ev, "orig_tables") or None
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def summarize_level(events: list[dict], level: dict, samples: list[dict] | None = None) -> dict:
     """What one level did: throughput, latency percentiles, failures, harness lag, cluster peaks."""
     ev = [e for e in events if e.get("level") == level["name"]]
@@ -274,7 +403,25 @@ def summarize_level(events: list[dict], level: dict, samples: list[dict] | None 
         "queued_ms": stats.latency([e["queued_ms"] for e in ok if isinstance(e.get("queued_ms"), (int, float))]),
         "cpu_ms_total": round(sum(e.get("cpu_ms") or 0 for e in ok), 1),
         "lag_ms": stats.latency([e["lag_ms"] for e in measured if isinstance(e.get("lag_ms"), (int, float))]),
+        "started_qps": round(len([e for e in measured if e.get("status") != "not_started"]) / span, 4),
+        "span_s": round(span, 1),
     }
+    # data read by the queries (every finished one): input, and the bytes Iceberg scans read from the file system
+    # cache and from storage (Trino versions that report them)
+    for k in ("input_bytes", "input_rows", "cache_bytes", "storage_bytes", "spilled"):
+        vals = [e[k] for e in measured if isinstance(e.get(k), (int, float))]
+        if vals:
+            out[f"{k}_total" if k != "spilled" else "spilled_bytes_total"] = round(sum(vals))
+    hit = telemetry.cache_hit_ratio(out.get("cache_bytes_total"), out.get("storage_bytes_total"))
+    if hit is not None:
+        out["cache_hit_ratio"] = hit
+    for k in ("net_bytes", "out_bytes", "read_ms"):
+        vals = [e[k] for e in measured if isinstance(e.get(k), (int, float))]
+        if vals:
+            out[f"{k}_total"] = round(sum(vals))
+    out["phases"] = phases(ok) or None
+    out["tables"] = table_breakdown(measured) or None
+    out["original"] = original_summary(measured, level) or None
     for k in ("users", "speed", "multiplier"):
         if k in level:
             out[k] = level[k]
@@ -407,7 +554,8 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                                cluster_profile={"annotations": cfg.raw.get("annotations")}) as conf:
                     configurations[config_id] = conf.record
                     out = per_config.setdefault(config_id, {"levels": [], "events": [], "warmup_errors": {}})
-                    driver = Driver(conf, max_in_flight=spec.max_in_flight)
+                    live_stats = live.LiveStats(sampler=conf.sampler)   # progress counts levels here, not queries
+                    driver = Driver(conf, max_in_flight=spec.max_in_flight, listener=live_stats)
                     try:
                         for _ in range(spec.warmup):   # JIT, caches, metadata: not recorded
                             for j in jobs:
@@ -416,16 +564,19 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                     out["warmup_errors"][j.key] = ev.get("error")
                         driver._end_level()
                         driver.events = [e for e in driver.events if e["level"] != "warmup"]
-                        for users in spec.users:
-                            name = f"r{rnd}-u{users}" if cfg.rounds > 1 else f"u{users}"
-                            streams = user_streams(jobs, users, spec.seed, spec.mix, bench.name, bench.subsets)
-                            log.info("  level %s: %d users", name, users)
-                            level = driver.run_closed(streams, name, spec.duration, spec.ramp, spec.think_time,
-                                                      spec.drain_timeout)
-                            level["round"] = rnd
-                            out["levels"].append(level)
-                            levels_left -= 1
-                            prog.advance(1)
+                        with live.Publisher(live_stats, prog):
+                            for li, users in enumerate(spec.users):
+                                name = f"r{rnd}-u{users}" if cfg.rounds > 1 else f"u{users}"
+                                streams = user_streams(jobs, users, spec.seed, spec.mix, bench.name, bench.subsets)
+                                log.info("  level %s: %d users", name, users)
+                                live_stats.level(name, 0, index=li + 1, levels=len(spec.users), users=users,
+                                                 round=rnd + 1, expected_s=spec.ramp + spec.duration)
+                                level = driver.run_closed(streams, name, spec.duration, spec.ramp, spec.think_time,
+                                                          spec.drain_timeout)
+                                level["round"] = rnd
+                                out["levels"].append(level)
+                                levels_left -= 1
+                                prog.advance(1)
                     finally:   # finished levels keep their events when a later one fails
                         out["events"] += driver.events
             except Exception:  # noqa: BLE001

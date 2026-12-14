@@ -1,9 +1,10 @@
 import { Link } from 'react-router-dom';
 import { ArrowLeft, Columns2, EyeOff, FileJson, Gauge, History } from 'lucide-react';
-import { LoadAnalysis, RawResult } from '../types';
+import { isLoadKind, LoadAnalysis, RawResult, RunSummary } from '../types';
 import { useJson } from '../utils';
 import { usePageTitle } from '../export';
 import { LoadView } from '../components/LoadView';
+import { useLoadAnalyses } from './LoadComparePage';
 import { Badge, buttonClass, PageHeader } from '../ui/controls';
 import { ErrorState, SkeletonRows } from '../ui/states';
 
@@ -16,13 +17,23 @@ export function LoadRunPage({ res, basePath, unlisted }: { res: RawResult; baseP
   const req = res.run_config?.request;
   const raw = res as unknown as { replay?: LoadAnalysis['replay']; load?: LoadAnalysis['load'] };
   const workload = res.workload_id;
+  // the other runs of the workload give this run the name, color and recorded limits it has on the compare page
+  const { data: runs, loading: runsLoading } = useJson<RunSummary[]>(workload ? '/data/runs.json' : null, []);
+  const peerPaths = runs
+    .filter((r) => isLoadKind(r.kind) && r.workload_id === workload)
+    .sort((a, b) => a.started_at.localeCompare(b.started_at))
+    .slice(-12)
+    .map((r) => `/runs/${encodeURIComponent(r.run_id)}`);
+  const { sources: peerSources, loading: peersLoading } = useLoadAnalyses(peerPaths);
   const compareHref = workload
     ? `/compare?w=${encodeURIComponent(workload)}&a=${encodeURIComponent(unlisted ? `u:${basePath.split('/').pop()}` : res.run_id)}`
     : null;
-  const duration = res.duration_seconds ? `${Math.round(res.duration_seconds / 60)} min` : null;
+  const duration = res.duration_seconds ? (res.duration_seconds < 120 ? `${Math.round(res.duration_seconds)} s` : `${Math.round(res.duration_seconds / 60)} min`) : null;
   const what =
     kind === 'replay'
-      ? `Replay of ${raw.replay?.table || 'the audit table'} from ${raw.replay?.from || '?'} to ${raw.replay?.to || '?'}: ${raw.replay?.selected ?? '?'} queries, identity ${raw.replay?.identity || 'impersonate'}.`
+      ? `Replays the ${raw.replay?.selected ?? '?'} queries that ran ${span(raw.replay?.from, raw.replay?.to)}, read from ${raw.replay?.table || 'the audit table'}, ${
+          (raw.replay?.identity || 'impersonate') === 'impersonate' ? 'each as the user who ran it' : 'all as one user'
+        }.`
       : `${res.benchmark?.title} SF${res.benchmark?.scale_factor}, layout ${res.benchmark?.layout}: users ${(raw.load?.users || []).join(', ')}, ${Math.round(raw.load?.duration || 0)} s per level.`;
 
   return (
@@ -40,7 +51,7 @@ export function LoadRunPage({ res, basePath, unlisted }: { res: RawResult; baseP
         title={res.name || res.run_id}
         description={
           <>
-            {what} {ann.notes && <span className="block mt-1 text-fg-2">{ann.notes}</span>}
+            {what}
           </>
         }
         actions={
@@ -67,7 +78,7 @@ export function LoadRunPage({ res, basePath, unlisted }: { res: RawResult; baseP
               {l}
             </Badge>
           ))}
-          <span className="text-muted">{res.machine?.display}</span>
+          <span className="text-muted">{res.machine?.display?.replace(/,\s*https?:\/\/\S+$/, '')}</span>
           <span className="text-faint">· {(res.started_at || '').replace('T', ' ').slice(0, 16)}</span>
           {duration && <span className="text-faint">· {duration}</span>}
           {req?.issue && req.repo && (
@@ -77,15 +88,22 @@ export function LoadRunPage({ res, basePath, unlisted }: { res: RawResult; baseP
           )}
         </div>
       </PageHeader>
-      {loading ? (
+      {loading || (workload && (runsLoading || (peerPaths.length > 0 && peersLoading))) ? (
         <div className="ld-card">
           <SkeletonRows rows={6} cols={6} />
         </div>
       ) : error || !analysis ? (
         <ErrorState detail={error || 'load.json is missing'} />
       ) : (
-        <LoadView sources={[{ analysis, basePath }]} />
+        <LoadView sources={[{ analysis, basePath }]} peers={peerSources.length > 1 ? peerSources : undefined} />
       )}
     </div>
   );
+}
+
+/** "2026-12-13 19:02 to 19:03 UTC" from two ISO times (the date once when both fall on one day). */
+function span(from?: string | null, to?: string | null): string {
+  const f = (iso?: string | null) => (iso ? new Date(iso).toISOString().slice(0, 16).replace('T', ' ') : '?');
+  const a = f(from), b = f(to);
+  return a.slice(0, 10) === b.slice(0, 10) ? `${a} to ${b.slice(11)} UTC` : `${a} to ${b} UTC`;
 }

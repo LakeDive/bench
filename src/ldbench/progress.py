@@ -12,6 +12,10 @@ GitLab bot does the same in its own process. Readers treat progress as untrusted
 known fields with checked values, and `comment()` renders the issue comment (with the sanitized JSON in a marker
 the MCP server can also read).
 
+Load tests and replays add a live view (`live()`, built by `live.LiveStats`): the current level's throughput,
+latency, resource groups, cluster state, data read and cache, and a short series; replays count every replayed
+query as a unit.
+
 The unit of progress is one query on one configuration in one round (its warmups and repetitions together);
 load tests count configurations. The percentage covers the measurements; preparation (builds, datasets) and the
 profile pass are phases without a percentage.
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -43,6 +48,7 @@ WRITE_EVERY = 5.0     # seconds between file writes (phase and configuration cha
 LOG_EVERY = 60.0      # seconds between progress log lines
 POST_EVERY = 60.0     # seconds between updates sent to the server
 POST_MIN_GAP = 16.0   # the server takes one update per run every 15 s
+LIVE_POST_EVERY = 20.0   # load tests and replays with a live view: closer to live
 AUDIENCE = "lakedive-bench-progress"   # audience of the CI OIDC token (the server checks it)
 
 
@@ -63,6 +69,7 @@ class Progress:
         self.measured_at_start = 0
         self._written = 0.0
         self._logged = 0.0
+        self._lock = threading.RLock()   # load tests and replays report from many query threads
 
     # ------------------------------------------------------------------ reporting
     def phase(self, name: str, detail: str | None = None) -> None:
@@ -88,7 +95,15 @@ class Progress:
         self._emit(force=moved, log_line=moved)
 
     def advance(self, n: int = 1) -> None:
-        self.state["done"] = min(self.state["done"] + max(int(n), 0), self.state["total"])
+        with self._lock:
+            self.state["done"] = min(self.state["done"] + max(int(n), 0), self.state["total"])
+            self._emit()
+
+    def live(self, snapshot: dict[str, Any]) -> None:
+        """The live view of a load test or replay level (see live.py); sent closer to live than other progress."""
+        self.state["live"] = snapshot
+        if self.reporter and self.reporter.every > LIVE_POST_EVERY:
+            self.reporter.every = LIVE_POST_EVERY
         self._emit()
 
     def finish(self, ok: bool = True) -> None:
@@ -114,6 +129,10 @@ class Progress:
         return s
 
     def _emit(self, force: bool = False, log_line: bool = False) -> None:
+        with self._lock:
+            self._emit_locked(force, log_line)
+
+    def _emit_locked(self, force: bool, log_line: bool) -> None:
         now = self.clock()
         if log_line or now - self._logged >= LOG_EVERY:
             self._logged = now
@@ -216,7 +235,7 @@ def reset(p: Progress | None = None) -> None:
 
 # ---------------------------------------------------------------------- reading (untrusted data)
 def _int(v, lo: int = 0, hi: int = 10**9) -> int | None:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
         return None
     v = int(v)
     return v if lo <= v <= hi else None
@@ -240,7 +259,73 @@ def sanitize(data: Any) -> dict[str, Any] | None:
     for k in ("started_at", "updated_at"):
         v = data.get(k)
         out[k] = v if isinstance(v, str) and _ISO.match(v) else None
+    live = sanitize_live(data.get("live"))
+    if live:
+        out["live"] = live
     return out
+
+
+_ISO_ANY = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})?$")
+_LIVE_INTS = ("index", "levels", "users", "multiplier", "round", "level_elapsed_seconds", "planned", "started", "finished",
+              "in_flight", "cpu_ms", "input_bytes", "input_rows", "cache_bytes", "storage_bytes")
+_LIVE_NUMS = ("speed", "qps", "qps_avg", "wall_p50_ms", "wall_p95_ms", "queued_p95_ms", "lag_p95_ms")
+_CLUSTER_INTS = ("running", "queued", "blocked", "nodes", "memory_bytes", "running_splits", "sample_age_seconds",
+                 "cache_read_bytes", "external_read_bytes", "memory_cache_hits", "memory_cache_misses")
+_CLUSTER_FRACS = ("cpu_load", "cpu_load_max", "heap_frac", "pool_frac", "cache_hit_ratio")
+_BIG = 10**18
+
+
+def _num(v, lo: float = 0.0, hi: float = 1e12) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        return None
+    return round(float(v), 4) if lo <= v <= hi else None
+
+
+def sanitize_live(data: Any) -> dict[str, Any] | None:
+    """The live view of a load test or replay (live.LiveStats.snapshot): known fields only, numbers in range,
+    names checked, lists bounded."""
+    if not isinstance(data, dict):
+        return None
+    lvl = data.get("level")
+    out: dict[str, Any] = {"level": lvl if isinstance(lvl, str) and _NAME.match(lvl) else None}
+    for k in _LIVE_INTS:
+        out[k] = _int(data.get(k), 0, _BIG)
+    for k in _LIVE_NUMS:
+        out[k] = _num(data.get(k))
+    out["cache_hit_ratio"] = _num(data.get("cache_hit_ratio"), 0, 1)
+    for k in ("window_from", "window_to"):
+        v = data.get(k)
+        out[k] = v if isinstance(v, str) and _ISO_ANY.match(v) else None
+    st = data.get("status")
+    if isinstance(st, dict):
+        out["status"] = {k: n for k in ("ok", "error", "timeout", "rejected", "cancelled", "not_started")
+                         if (n := _int(st.get(k), 0, _BIG)) is not None}
+    cl = data.get("cluster")
+    if isinstance(cl, dict):
+        c = {k: _int(cl.get(k), 0, _BIG) for k in _CLUSTER_INTS}
+        c.update({k: _num(cl.get(k), 0, 100) for k in _CLUSTER_FRACS})
+        out["cluster"] = {k: v for k, v in c.items() if v is not None}
+    groups = []
+    for g in (data.get("groups") or [])[:12] if isinstance(data.get("groups"), list) else []:
+        if not isinstance(g, dict) or not isinstance(g.get("name"), str) or not _NAME.match(g["name"]):
+            continue
+        row = {"name": g["name"]}
+        for k in ("running", "queued", "finished", "failed"):
+            row[k] = _int(g.get(k), 0, _BIG)
+        for k in ("wait_avg_ms", "wait_p95_ms"):
+            row[k] = _num(g.get(k))
+        groups.append({k: v for k, v in row.items() if v is not None})
+    if groups:
+        out["groups"] = groups
+    se = data.get("series")
+    if isinstance(se, dict) and isinstance(se.get("t"), list):
+        n = min(len(se["t"]), 40)
+        series: dict[str, Any] = {"bucket_seconds": _num(se.get("bucket_seconds"))}
+        for k in ("t", "qps", "running", "queued", "wall_p95_ms"):
+            vals = se.get(k) if isinstance(se.get(k), list) else []
+            series[k] = [_num(v) for v in vals[:n]] + [None] * (n - len(vals[:n]))
+        out["series"] = series
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def _duration(seconds: int | None) -> str:
@@ -266,6 +351,17 @@ def line(s: dict[str, Any]) -> str:
                      f"{s.get('configurations')})")
     if s.get("query"):
         parts.append(f"query {s['query']}")
+    lv = s.get("live") or {}
+    if lv.get("level"):
+        cl = lv.get("cluster") or {}
+        bits = [f"level {lv['level']}"]
+        if lv.get("qps") is not None:
+            bits.append(f"{lv['qps']:g} queries/s")
+        if cl.get("running") is not None:
+            bits.append(f"{cl['running']:.0f} running / {cl.get('queued', 0):.0f} queued")
+        if lv.get("wall_p95_ms") is not None:
+            bits.append(f"p95 {lv['wall_p95_ms'] / 1000:.1f} s")
+        parts.append(", ".join(bits))
     t = f"running {_duration(s.get('elapsed_seconds'))}"
     if s.get("eta_seconds") is not None:
         t += f", about {_duration(s['eta_seconds'])} left"
@@ -297,10 +393,73 @@ def comment(data: Any, workflow_url: str | None, finished: str | None = None) ->
         if s.get("eta_seconds") is not None:
             out.append("")
             out.append("_The time left is an estimate from the queries measured so far._")
+        if s.get("live"):
+            out += ["", *live_markdown(s["live"])]
         out.append(f"<!-- {PROGRESS_MARKER} {json.dumps(s, separators=(',', ':'))} -->")
     elif not finished:
         out.append("**Progress:** preparing (building targets and datasets).")
     return "\n".join(out) + "\n"
+
+
+def _bytes(v: float | None) -> str:
+    if v is None:
+        return "–"
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if abs(v) < 1000 or unit == "TB":
+            return f"{v:.0f} {unit}" if unit == "B" else f"{v:.1f} {unit}"
+        v /= 1000
+    return "–"
+
+
+def _ms(v: float | None) -> str:
+    return "–" if v is None else (f"{v:.0f} ms" if v < 1000 else f"{v / 1000:.1f} s")
+
+
+def _frac(v: float | None) -> str:
+    return "–" if v is None else f"{v * 100:.0f}%"
+
+
+def live_markdown(lv: dict[str, Any]) -> list[str]:
+    """The live view of a sanitized progress record as Markdown (issue comment, `ldbench progress show`)."""
+    cl = lv.get("cluster") or {}
+    st = lv.get("status") or {}
+    head = f"**Live, level `{lv.get('level')}`**"
+    if lv.get("speed") is not None:
+        head += f" (speed {lv['speed']:g}x, multiplier {lv.get('multiplier') or 1}x)"
+    elif lv.get("users") is not None:
+        head += f" ({lv['users']} users)"
+    if lv.get("window_from") and lv.get("window_to"):
+        head += f", replaying {lv['window_from']} to {lv['window_to']}"
+    problems = ", ".join(f"{k} {v}" for k, v in st.items() if k != "ok")
+    planned = f" of {lv['planned']}" if lv.get("planned") else ""
+    queries = f"{lv.get('finished', 0)}{planned} finished, {lv.get('in_flight', 0)} in flight"
+    latency = (f"p50 {_ms(lv.get('wall_p50_ms'))}, p95 {_ms(lv.get('wall_p95_ms'))}, "
+               f"queued p95 {_ms(lv.get('queued_p95_ms'))}")
+    cluster = (f"{cl.get('running', '–')} running, {cl.get('queued', '–')} queued, CPU {_frac(cl.get('cpu_load'))}, "
+               f"heap {_frac(cl.get('heap_frac'))}, memory pool {_frac(cl.get('pool_frac'))}")
+    data = f"{_bytes(lv.get('input_bytes'))} read, {lv.get('input_rows', 0):,} rows, CPU {_ms(lv.get('cpu_ms'))}"
+    rows = [
+        ("queries", queries + (f", {problems}" if problems else "")),
+        ("throughput", f"{lv.get('qps', 0):g} queries/s now, {lv.get('qps_avg', 0):g} on average"),
+        ("latency (last minute)", latency),
+        ("cluster", cluster),
+        ("data", data),
+    ]
+    hit = lv.get("cache_hit_ratio") if lv.get("cache_hit_ratio") is not None else cl.get("cache_hit_ratio")
+    if hit is not None:
+        cached = lv.get("cache_bytes") or cl.get("cache_read_bytes")
+        storage = lv.get("storage_bytes") or cl.get("external_read_bytes")
+        text = f"{_frac(hit)} of the bytes from the cache ({_bytes(cached)} cached, {_bytes(storage)} from storage)"
+        rows.append(("cache", text))
+    out = [head, "", "| | |", "|---|---|", *(f"| {k} | {v} |" for k, v in rows)]
+    groups = lv.get("groups") or []
+    if groups:
+        out += ["", "| resource group | running | queued | finished | failed | wait avg / p95 |",
+                "|---|---:|---:|---:|---:|---:|"]
+        for g in groups:
+            out.append(f"| `{g['name']}` | {g.get('running', '–')} | {g.get('queued', '–')} | {g.get('finished', 0)} | "
+                       f"{g.get('failed', 0)} | {_ms(g.get('wait_avg_ms'))} / {_ms(g.get('wait_p95_ms'))} |")
+    return out
 
 
 def read(path: Path) -> dict[str, Any] | None:
