@@ -35,6 +35,8 @@ const HEADINGS: Array<[string, string]> = [
   ['replay_speed', 'Replay speed'],
   ['replay_multiplier', 'Replay multiplier'],
   ['replay_identity', 'Replay identity'],
+  ['replay_source', 'Replay source'],
+  ['replay_client_tags', 'Replay client tags'],
 ];
 
 const sfsOf = (p: ProfileMeta | undefined, bench: string): string[] => {
@@ -79,6 +81,8 @@ export function RequestPage() {
   const [speed, setSpeed] = useState('1');
   const [multiplier, setMultiplier] = useState('1');
   const [identity, setIdentity] = useState('impersonate');
+  const [sourceFrom, setSourceFrom] = useState('audit');
+  const [clientTagsFrom, setClientTagsFrom] = useState('audit');
   const [copied, setCopied] = useState<'cli' | 'mcp' | 'body' | null>(null);
 
   const available = useMemo(
@@ -136,6 +140,8 @@ export function RequestPage() {
           replay_speed: speed.trim() || '1',
           replay_multiplier: multiplier.trim() || '1',
           replay_identity: identity,
+          replay_source: sourceFrom,
+          replay_client_tags: clientTagsFrom,
         }),
     run_labels: labels.trim(),
     ...(external ? { resource_groups_config: rgConfig.trim(), caching: caching.trim() } : {}),
@@ -172,7 +178,7 @@ export function RequestPage() {
   const cli =
     kind === 'replay'
       ? `uv run ldbench replay run --profile ${profile} --table ${table || '<table>'} --from ${from || '<from>'} --to ${to || '<to>'}` +
-        `${filters.trim() ? ` --filter ${q(filters.trim().split('\n').join('; '))}` : ''} --speed ${speed || 1} --multiplier ${multiplier || 1} --identity ${identity}` +
+        `${filters.trim() ? ` --filter ${q(filters.trim().split('\n').join('; '))}` : ''} --speed ${speed || 1} --multiplier ${multiplier || 1} --identity ${identity} --source-from ${sourceFrom} --client-tags-from ${clientTagsFrom}` +
         `${description.trim() ? ` --notes ${q(description.trim())}` : ''}${labelFlags}`
       : `uv run ldbench ${kind === 'load' ? 'load' : 'compare'} ${targets.join(' ') || '<targets>'} -b ${benchmark} --sf ${sf} -q ${q(queries)}` +
         `${kind === 'load' ? ` --users ${(meta?.load_presets?.[loadPreset]?.users || [1, 4]).join(',')} --duration ${meta?.load_presets?.[loadPreset]?.duration || '1m'}` : ''}` +
@@ -323,7 +329,7 @@ export function RequestPage() {
               )}
               <Field label="Settings variants" htmlFor="req-variants">
                 <Select id="req-variants" className="w-full" value={variants} onChange={(e) => setVariants(e.target.value)}>
-                  <option value="none">none</option>
+                  <option value="ignore">ignore</option>
                   {Object.entries(meta?.variants || {}).map(([v, d]) => (
                     <option key={v} value={v} title={d.title}>
                       {v}
@@ -409,6 +415,18 @@ export function RequestPage() {
                       {i}
                     </option>
                   ))}
+                </Select>
+              </Field>
+              <Field label="Source" hint="audit: as originally; ignore: client default" htmlFor="req-source">
+                <Select id="req-source" className="w-full" value={sourceFrom} onChange={(e) => setSourceFrom(e.target.value)}>
+                  <option value="audit">audit</option>
+                  <option value="ignore">ignore</option>
+                </Select>
+              </Field>
+              <Field label="Client tags" hint="audit: as originally; ignore: replay tag only" htmlFor="req-client-tags">
+                <Select id="req-client-tags" className="w-full" value={clientTagsFrom} onChange={(e) => setClientTagsFrom(e.target.value)}>
+                  <option value="audit">audit</option>
+                  <option value="ignore">ignore</option>
                 </Select>
               </Field>
             </div>

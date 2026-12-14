@@ -247,7 +247,8 @@ window (**from** / **to**, at most one hour), **filters** (one per line: `field=
 leaves out; `^...` is a regex; e.g. `sources=superset,tableau`, `!users=svc_backup`, `states=FINISHED,FAILED`,
 `min_wall_time=1s`; fields: users, sources, query_types, states, error_types, error_names, catalogs, client_tags,
 resource_groups, trinonames, environments, server_addresses), **speed** and **multiplier** levels and the
-**identity**. Run labels, notes ("What are you testing?"), the cluster's resource group configuration and caching
+**identity**, and whether queries are sent with their original **source** and **client tags** (`audit`, the
+default) or without them (`ignore`). Run labels, notes ("What are you testing?"), the cluster's resource group configuration and caching
 are stored with the run. From your machine, the same request:
 
 ```bash
@@ -255,7 +256,7 @@ export TRINO_PASSWORD=...        # the profile's login; OPA must allow it to imp
 uv run ldbench replay plan --profile my-trino --table lake.audit.trino_events \
     --from 2026-11-29T10:00:00Z --to 2026-11-29T11:00:00Z --filter 'sources=superset; !users=svc_backup'
 uv run ldbench replay run --profile my-trino --table lake.audit.trino_events \
-    --from 2026-11-29T10:00:00Z --to 2026-11-29T11:00:00Z --speed 1,1.5,2 --multiplier 1,2 \
+    --from 2026-11-29T10:00:00Z --to 2026-11-29T11:00:00Z --speed 1,1.5,2 --multiplier 1,2 --source-from ignore \
     --label rg-v2 --attr cache=on --attr worker_memory=16GB \
     --notes "adhoc hardConcurrencyLimit 20 -> 40" --resource-groups-file resource-groups.json
 ```
@@ -288,6 +289,9 @@ What a replay does:
   fails with `strict_identity: true` in the profile);
 - starts every query at its original offset divided by the speed, as its original user with its source, client
   tags, catalog, schema, time zone and client info, so resource group selectors and OPA see the same identity.
+  `source_from: ignore` leaves the source to the client's default and `client_tags_from: ignore` sends only the replay
+  tag (`--source-from ignore`, `--client-tags-from ignore`; request fields **Replay source** and **Replay client
+  tags**), to see where the cluster's selectors send queries that do not name themselves;
   Session properties are not in the table; session property managers on the cluster still apply. Each query also
   gets the client tag `ldbench-replay=<run id>`, and rows with that tag are left out of later replays;
 - per level (speed x multiplier) reports throughput, latency, queued time, harness start lag (high lag means

@@ -80,7 +80,7 @@ on:
         options: ["no", quick, standard, capacity]
         default: "no"
       replay:
-        description: "Replay (profiles with a replay section): table=<catalog.schema.table>; from=<time>; to=<time>; speed=1,2; multiplier=1; identity=impersonate; then filters, e.g. sources=superset; !users=svc"
+        description: "Replay (profiles with a replay section): table=<catalog.schema.table>; from=<time>; to=<time>; speed=1,2; multiplier=1; identity=impersonate; source_from=audit; client_tags_from=audit; then filters, e.g. sources=superset; !users=svc"
         default: ""
       run_labels:
         description: "Labels of the run, comma separated, to find and compare runs by (e.g. rg-v2)"
