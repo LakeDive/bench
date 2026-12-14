@@ -174,10 +174,14 @@ export function Select({
 }: SelectHTMLAttributes<HTMLSelectElement> & { children: ReactNode }) {
   return (
     <div className={`relative inline-flex ${className}`}>
-      <select {...rest} className={`${fieldClass} appearance-none w-full pl-2.5 pr-7 font-medium cursor-pointer`}>
+      <select
+        {...rest}
+        style={{ appearance: 'none', WebkitAppearance: 'none', MozAppearance: 'none', ...rest.style }}
+        className={`${fieldClass} appearance-none w-full pl-2.5 pr-7 font-medium cursor-pointer`}
+      >
         {children}
       </select>
-      <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-faint" />
+      <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-faint" aria-hidden />
     </div>
   );
 }
@@ -231,17 +235,21 @@ export function PageHeader({
   children?: ReactNode;
 }) {
   return (
-    <header className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+    <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
       <div className="min-w-0">
-        <h1 className="flex items-center gap-2.5 text-[22px] sm:text-2xl font-semibold tracking-tight text-fg">
-          {icon && <span className="grid place-items-center w-7 h-7 rounded-lg bg-raised text-accent-text ring-1 ring-inset ring-line [&>svg]:w-4 [&>svg]:h-4">{icon}</span>}
+        <h1 className="flex items-center gap-2.5 text-[22px] sm:text-[26px] leading-tight font-semibold tracking-[-0.02em] text-fg">
+          {icon && (
+            <span className="grid place-items-center w-8 h-8 rounded-lg bg-accent/10 text-accent-text ring-1 ring-inset ring-accent/20 [&>svg]:w-4 [&>svg]:h-4 shrink-0">
+              {icon}
+            </span>
+          )}
           {title}
         </h1>
         {description && <p className="mt-1.5 text-sm text-muted max-w-3xl leading-relaxed">{description}</p>}
         {children}
       </div>
       {actions && <div className="flex flex-wrap items-center gap-2 shrink-0">{actions}</div>}
-    </header>
+    </div>
   );
 }
 
