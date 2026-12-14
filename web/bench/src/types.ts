@@ -570,6 +570,8 @@ export interface LoadLevel {
     latency: LatencyPoint[];
     groups: Record<string, Array<{ t: number; running: number; queued: number }>>;
     group_waits?: Record<string, Array<{ t: number; queued_p95?: number | null; n: number }>>;
+    /** a replay's window as it originally ran, on the replay's time axis (same arrivals, original times) */
+    original?: LatencyPoint[];
   };
   queries?: LevelQueries;
 }

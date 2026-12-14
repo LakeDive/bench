@@ -350,8 +350,8 @@ def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
     if (cfg.cluster or {}).get("type") == "external" and record:
         cl = (record.get("effective_config") or {}).get("cluster") or {}
         env = cl.get("environment") or "external"
-        display = (f"External Trino {record.get('version')} {env} ({cl.get('workers', '?')}w/{cl.get('nodes', '?')}n), "
-                   f"{cl.get('url', '')}")
+        # no coordinator URL: the display is published with the run, and an internal address is nobody's business
+        display = f"External Trino {record.get('version')} {env} ({cl.get('workers', '?')}w/{cl.get('nodes', '?')}n)"
         return {"display": display, "fingerprint": stable_hash(["external", env, cl.get("url"), cl.get("nodes")], 12),
                 "profile": cfg.raw.get("profile") or f"external-{env}", "external": True}
     return machine.describe(topology={

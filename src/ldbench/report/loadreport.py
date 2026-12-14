@@ -121,14 +121,16 @@ def verdict(s: dict, compare: dict | None = None) -> list[str]:
         notes.append(f"harness start lag p95 {fmt_ms(lag)}: the load generator was the limit, not the cluster")
     q, w = (s.get("queued_ms") or {}).get("p95"), (s.get("wall_ms") or {}).get("p95")
     if q and w and q > 0.25 * w:
-        notes.append(f"queued time is {q / w * 100:.0f}% of p95 wall time (resource group or memory limits)")
+        ex = ((s.get("phases") or {}).get("execution") or {}).get("p95")
+        notes.append(f"queries waited in the queue: queued p95 {fmt_ms(q)} of wall p95 {fmt_ms(w)}"
+                     + (f"; execution itself took p95 {fmt_ms(ex)}" if ex else ""))
     cl = s.get("cluster") or {}
     if (cl.get("peak_heap_frac") or 0) > 0.9:
         notes.append(f"heap reached {_pct(cl['peak_heap_frac'])} on a node")
     if cl.get("killed_oom"):
         notes.append(f"{cl['killed_oom']:.0f} queries killed for memory")
     if compare and compare.get("wall_ratio", {}).get("p50") and compare["wall_ratio"]["p50"] > 1.2:
-        notes.append(f"median query took {compare['wall_ratio']['p50']:.2f}x its original time")
+        notes.append(f"the median query took {compare['wall_ratio']['p50']:.2f}x its own original time")
     if compare and compare.get("note"):
         notes.append(compare["note"])
     return notes
@@ -195,12 +197,50 @@ def timeline(e: dict) -> dict:
                    "storage_bps": round(b["storage_bytes"] / size), "cpu_cores": round(b["cpu_ms"] / 1000 / size, 3),
                    "cache_hit": telemetry.cache_hit_ratio(b["cache_bytes"], b["storage_bytes"])}
             lat.append({k2: v for k2, v in row.items() if v is not None})
+        orig = _original_series(e, lv, size)
         waits = {g: [{"t": k * size, "queued_p95": _round(stats.percentile(sorted(v), 95)), "n": len(v)}
                      for k, v in sorted(bs.items()) if k >= 0]
                  for g, bs in groups.items()}
         out[lv["name"]] = {"telemetry": tel, "latency": lat, "groups": _group_series(e, t0, t1), "group_waits": waits,
-                           "bucket_s": size}
+                           "bucket_s": size, **({"original": orig} if orig else {})}
     return {"label": e["label"], "levels": out}
+
+
+def _original_series(e: dict, lv: dict, size: int) -> list[dict]:
+    """A replay's window as it originally ran, on the replay's time axis: every query starts at its scheduled time
+    (the original arrival, scaled by the speed) and takes its original wall time from the audit table, bucketed as
+    the replay's own latency series is. Empty for load tests and events without the original's numbers."""
+    t0 = lv["start"]
+    buckets: dict[int, dict] = {}
+    for ev in e["events"]:
+        if ev.get("level") != lv["name"] or not isinstance(ev.get("sched"), (int, float)):
+            continue
+        ow = ev.get("orig_wall_ms")
+        if not isinstance(ow, (int, float)):
+            continue
+        sb = buckets.setdefault(int((ev["sched"] - t0) // size), _bucket())
+        sb["started"] += 1
+        if isinstance(ev.get("orig_queued_ms"), (int, float)):
+            sb["queued"].append(ev["orig_queued_ms"])
+        b = buckets.setdefault(int((ev["sched"] + ow / 1000 - t0) // size), _bucket())
+        b["finished"] += 1
+        if str(ev.get("orig_state") or "").upper() == "FINISHED":
+            b["walls"].append(ow)
+        else:
+            b["failed"] += 1
+        for k in ("input_bytes", "cache_bytes", "storage_bytes", "cpu_ms"):
+            if isinstance(ev.get(f"orig_{k}"), (int, float)):
+                b[k] += ev[f"orig_{k}"]
+    out = []
+    for k, b in sorted(buckets.items()):
+        if k < 0:
+            continue
+        row = {"t": k * size, "done": len(b["walls"]) * 60 / size, "p95": _round(stats.percentile(sorted(b["walls"]), 95)),
+               "qps": round(b["finished"] / size, 3), "started_qps": round(b["started"] / size, 3),
+               "failed": b["failed"], "queued_p95": _round(stats.percentile(sorted(b["queued"]), 95)),
+               "input_bps": round(b["input_bytes"] / size), "cpu_cores": round(b["cpu_ms"] / 1000 / size, 3)}
+        out.append({k2: v for k2, v in row.items() if v is not None})
+    return out
 
 
 def _bucket() -> dict:
@@ -310,7 +350,8 @@ def analysis(results: list[dict]) -> dict:
                         "timeline": {"telemetry": _downsample(tl[lv["name"]]["telemetry"]),
                                      "latency": tl[lv["name"]]["latency"], "bucket_s": tl[lv["name"]]["bucket_s"],
                                      "groups": {g: _downsample(v) for g, v in tl[lv["name"]]["groups"].items()},
-                                     "group_waits": tl[lv["name"]]["group_waits"]},
+                                     "group_waits": tl[lv["name"]]["group_waits"],
+                                     **({"original": tl[lv["name"]]["original"]} if "original" in tl[lv["name"]] else {})},
                         "queries": drilldown(e, lv)}
                        for lv in e["levels"]],
             "resource_group_limits": group_limits(e),
@@ -509,7 +550,7 @@ def export(result_paths: list[Path], out: Path, max_events: int | None = None) -
         base = {"run_id": e["run_id"], "config_id": e["config_id"], "label": e["label"]}
         events += [{**base, **ev} for ev in e["events"]]
         for s in e["telemetry"]:
-            row = {**base, **{k: v for k, v in s.items() if k not in ("groups", "states")}}
+            row = {**base, **{k: v for k, v in s.items() if k not in ("groups", "states", "group_limits")}}
             for g, (running, queued) in (s.get("groups") or {}).items():
                 row[f"group:{g}:running"], row[f"group:{g}:queued"] = running, queued
             for st, n in (s.get("states") or {}).items():
@@ -569,6 +610,11 @@ def group_limits(e: dict) -> dict[str, dict]:
         for k, v in lim.items():
             if k in names:
                 cur.setdefault(names[k], v)
+    for s in e.get("telemetry") or []:   # groups Trino created during the run, read by the sampler
+        for path, lim in (s.get("group_limits") or {}).items():
+            cur = out.setdefault(path, {})
+            for k, v in lim.items():
+                cur.setdefault(k, v)
     return out
 
 

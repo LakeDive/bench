@@ -156,6 +156,8 @@ class FakeSession:
             r.columns, r.rows = ["table_name"], [(b,) for b in self.beans]
         elif "system.runtime.queries" in sql:
             r.columns, r.rows = ["g", "state", "n"], [("global.bi", "RUNNING", 2), ("global.etl", "QUEUED", 5)]
+        elif sql.startswith("SELECT * FROM") and "internalresourcegroup" in sql:
+            r.columns, r.rows = ["hardconcurrencylimit", "maxqueuedqueries", "runningqueries"], [(3, 100, 3)]
         elif "UNION ALL" in sql or "internalresourcegroup" in sql:
             r.columns, r.rows = ["g", "runningqueries", "queuedqueries"], [("global.bi", 3, 7)]
         else:
@@ -171,9 +173,17 @@ def test_sampler_counts_resource_groups_created_after_it_started():
     s._discover()
     assert s.tables["groups"] == [bi]
     # global.etl has no JMX bean yet: its queries still count, from the query list
-    groups = s.sample()["groups"]
+    first = s.sample()
+    groups = first["groups"]
     assert groups["global.bi"] == [3, 7] and groups["global.etl"] == [0, 5]
+    # its limits are read once, the first time the group is seen, and only the configured ones
+    assert first["group_limits"] == {"global.bi": {"hardConcurrencyLimit": 3, "maxQueued": 100}}
+    assert "group_limits" not in s.sample()
     # once Trino exports it, the next look adds it without dropping the known groups
     s._session.beans = [etl, bi]
     s._rediscover_groups()
     assert s.tables["groups"] == [bi, etl]
+    assert list(s.sample()["group_limits"]) == ["global.etl"]
+    # the report takes limits the sampler read when the cluster profile has none
+    lim = loadreport.group_limits({"telemetry": [{"group_limits": {"global.bi": {"hardConcurrencyLimit": 3}}}]})
+    assert lim == {"global.bi": {"hardConcurrencyLimit": 3}}

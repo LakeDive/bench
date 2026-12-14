@@ -43,6 +43,9 @@ TASK_EXECUTORS = ("trino.execution.executor.dedicated:name=threadperdrivertaskex
                   "trino.execution.executor.timesharing:name=timesharingtaskexecutor",
                   "trino.execution.executor:name=taskexecutor")
 MAX_GROUPS = 50
+_GROUP_LIMIT_COLUMNS = {"hardconcurrencylimit": "hardConcurrencyLimit", "softconcurrencylimit": "softConcurrencyLimit",
+                        "maxqueuedqueries": "maxQueued", "softmemorylimitbytes": "softMemoryLimitBytes",
+                        "schedulingpolicy": "schedulingPolicy", "schedulingweight": "schedulingWeight"}
 GROUPS_EVERY_S = 30.0   # how often to look for resource groups that Trino created since the last look
 # file system cache: Trino >= 477 (blob cache manager) and older versions (fs.cache in the catalog)
 FS_CACHE_PREFIXES = ("io.trino.blob.cache.alluxio:", "io.trino.filesystem.alluxio:")
@@ -113,6 +116,7 @@ class Sampler:
         self._thread: threading.Thread | None = None
         self._session = None
         self._overhead: list[float] = []
+        self._limits_seen: set[str] = set()
 
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -190,6 +194,24 @@ class Sampler:
             self._error(f"resource groups: {e}")
             return
         self._add_groups({r[0] for r in rows})
+
+    def _group_limits(self, beans: list[str]) -> dict[str, dict]:
+        """The configured limits of groups seen for the first time. Trino creates a group's bean only once a query
+        uses it, so the cluster profile, read before the run, often misses them; read here, they come with the run."""
+        out: dict[str, dict] = {}
+        for g in beans:
+            self._limits_seen.add(g)
+            try:
+                cols, rows = self._rows(f"SELECT * FROM jmx.current.{_quote(g)}")
+            except Exception as e:  # noqa: BLE001
+                self._error(f"{g}: {e}")
+                continue
+            if rows:
+                row = dict(zip(cols, rows[0]))
+                lim = {k: row[c] for c, k in _GROUP_LIMIT_COLUMNS.items() if row.get(c) is not None}
+                if lim:
+                    out[group_name(g)] = lim
+        return out
 
     def _loop(self) -> None:
         cpu0, t0 = _cpu_seconds(), time.monotonic()
@@ -328,6 +350,9 @@ class Sampler:
                 s["groups"] = groups
             except Exception as e:  # noqa: BLE001
                 self._error(f"resource groups: {e}")
+            limits = self._group_limits([g for g in t["groups"] if g not in self._limits_seen])
+            if limits:
+                s["group_limits"] = limits
 
         try:   # works without the jmx catalog; also gives resource groups that are not exported to JMX
             _, rows = self._rows("SELECT array_join(coalesce(resource_group_id, ARRAY[]), '.'), state, count(*) "
