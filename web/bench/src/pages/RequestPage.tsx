@@ -168,7 +168,7 @@ export function RequestPage() {
   const loadPresets = Object.entries(meta?.load_presets || {});
   const maxUsers = prof?.load ? (prof.load.max_users_by_benchmark?.[benchmark] ?? prof.load.max_users ?? 1) : 0;
   const presetUsers = Math.max(0, ...(meta?.load_presets?.[loadPreset]?.users || [0]));
-  const profileHelp = `Where Trino runs.${profiles.includes('gh-standard') ? ' gh-standard (a free GitHub runner, one node) suits most changes and starts on its own.' : ''}${prof?.description ? ` ${profile}: ${prof.description}` : ''}`;
+  const profileHelp = `Where Trino runs. ${prof?.description || ''}`.trim();
   const accessChoices = ['none', ...(prof?.access_control || [])];
 
   const pr = prRef(prNumber);
@@ -316,13 +316,13 @@ export function RequestPage() {
               ]}
             />
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {!noReplayProfile && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Field label="Cluster profile" htmlFor="req-profile" help={profileHelp}>
               <Select id="req-profile" className="w-full" value={profile} onChange={(e) => setProfile(e.target.value)}>
                 {profiles.map((p) => (
                   <option key={p} value={p}>
                     {p}
-                    {meta?.profiles?.[p]?.cluster_type === 'external' ? ' (existing cluster)' : ''}
+                    {meta?.profiles?.[p]?.cluster_type === 'external' ? ' (existing cluster)' : p === 'gh-standard' ? ' (free, usual)' : ''}
                   </option>
                 ))}
               </Select>
@@ -330,7 +330,7 @@ export function RequestPage() {
             <Field label="What are you testing?" hint="optional" htmlFor="req-desc" help="One line, shown in the issue and the report.">
               {input('req-desc', description, setDescription, kind === 'benchmark' ? 'e.g. Faster avg() on decimals' : kind === 'load' ? 'e.g. 16 users with resource groups v2' : 'e.g. adhoc hardConcurrencyLimit 20 -> 40', false)}
             </Field>
-          </div>
+          </div>}
         </section>
 
         {noReplayProfile ? (
@@ -625,7 +625,7 @@ export function RequestPage() {
               ))
             )}
           </div>
-          <div className="flex gap-2 shrink-0">
+          {!noReplayProfile && <div className="flex gap-2 shrink-0">
             <Button variant="ghost" size="md" onClick={() => copy('body', body)}>
               {copied === 'body' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />} Copy issue text
             </Button>
@@ -633,16 +633,16 @@ export function RequestPage() {
               className={buttonClass('primary', 'md', canSubmit ? '' : '!bg-raised-2 !text-muted !shadow-none pointer-events-none')}>
               <Sparkles className="w-3.5 h-3.5" /> Open the request <ExternalLink className="w-3.5 h-3.5 opacity-80" />
             </a>
-          </div>
+          </div>}
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      {!noReplayProfile && <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <CopyCard title="Run from your machine (CLI)" icon={<Terminal className="w-3.5 h-3.5 text-muted" />} text={cli}
           copied={copied === 'cli'} onCopy={() => copy('cli', cli)} />
         <CopyCard title="Prompt for an AI agent (MCP)" icon={<Bot className="w-3.5 h-3.5 text-muted" />} text={mcpPrompt}
           copied={copied === 'mcp'} onCopy={() => copy('mcp', mcpPrompt)} />
-      </div>
+      </div>}
     </div>
   );
 }
