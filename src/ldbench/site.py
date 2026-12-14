@@ -1,6 +1,6 @@
 """JSON data builder for the LakeDive Bench web app (Cloudflare Pages).
 
-    <results>/runs/<run_id>/result.json      written by `ldbench publish`
+    <results>/runs/<run_id>/result.json.gz   written by `ldbench publish` (result.json for older runs)
 
 `ldbench data build --results <dir> --out <dir>` writes pure JSON (no HTML):
 
@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import benchmarks, profiles, replay, report, tags
 from .plans import query_plan_hash
-from .util import read_json
+from .util import read_json, result_file
 
 _SAFE_SEGMENT = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -54,10 +54,13 @@ def _runs(results_dir: Path, subdir: str = "runs") -> list[tuple[Path, dict]]:
     base = results_dir / subdir
     if not base.is_dir():
         return out
-    for p in sorted(base.glob("*/result.json")):
+    for d in sorted(x for x in base.iterdir() if x.is_dir()):
+        p = result_file(d)   # result.json.gz since publishing compresses it, result.json for older runs
+        if not p:
+            continue
         try:
             r = read_json(p)
-        except (OSError, ValueError):
+        except (OSError, ValueError, EOFError):
             continue
         out.append((p, r))
     out.sort(key=lambda x: x[1].get("started_at") or "", reverse=True)
@@ -440,7 +443,27 @@ def _write_lazy_plans(r: dict, run_dir: Path) -> None:
     plans_dir.mkdir(parents=True, exist_ok=True)
     for qid, cfg_plans in plans_by_q.items():
         safe = _safe_name(qid)
-        (plans_dir / f"{safe}.json").write_text(json.dumps(cfg_plans, separators=(",", ":")))
+        body = json.dumps(cfg_plans, separators=(",", ":"))
+        if len(body.encode()) > MAX_PLAN_FILE_BYTES:
+            per = MAX_PLAN_FILE_BYTES // (2 * len(cfg_plans))   # leave room for JSON escaping
+            body = json.dumps({c: _trim_plan(t, per) for c, t in cfg_plans.items()}, separators=(",", ":"))
+        (plans_dir / f"{safe}.json").write_text(body)
+
+
+# Cloudflare Pages refuses files over 25 MiB (and then the whole deploy fails); a recursive CTE expanded in
+# EXPLAIN can produce plan texts larger than that, which no one reads or diffs in a browser anyway.
+MAX_PLAN_FILE_BYTES = 20 * 2**20
+
+
+def _trim_plan(text: str, max_chars: int) -> str:
+    """The start and end of a plan text too large for the site, with a line saying how much was left out."""
+    if len(text) <= max_chars:
+        return text
+    head = text[: max_chars // 2].rsplit("\n", 1)[0]
+    tail = text[-(max_chars // 2):].split("\n", 1)[-1]
+    left_out = len(text) - len(head) - len(tail)
+    return (f"{head}\n\n... {left_out:,} characters of this plan left out (the site keeps plan files under 20 MiB;"
+            f" the full plan is in result.json.gz on the results branch) ...\n\n{tail}")
 
 
 BENCHMARK_INTROS: dict[str, dict[str, str]] = {

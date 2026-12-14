@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import logging
@@ -68,7 +69,35 @@ def write_json(path: Path, obj: Any) -> None:
 
 
 def read_json(path: Path) -> Any:
+    """A JSON file, gzip-compressed or not (published runs keep `result.json.gz`)."""
+    path = Path(path)
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            return json.load(f)
     return json.loads(path.read_text())
+
+
+def write_json_gz(path: Path, obj: Any) -> None:
+    """Compact JSON, gzip-compressed. Plan texts make up most of a run's result.json and shrink about 20x, so a
+    run stays far below GitHub's 100 MB file limit, and gzip reads back in well under a second."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    data = json.dumps(obj, separators=(",", ":"), default=str).encode()
+    # mtime=0: the same run gives the same bytes, so republishing an unchanged run commits nothing
+    with open(tmp, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=9, mtime=0) as f:
+        f.write(data)
+    tmp.replace(path)
+
+
+RESULT_FILES = ("result.json.gz", "result.json")
+
+
+def result_file(run_dir: Path) -> Path | None:
+    """The result file of a run directory: `result.json.gz` (published runs) or `result.json` (local runs)."""
+    for name in RESULT_FILES:
+        if (Path(run_dir) / name).is_file():
+            return Path(run_dir) / name
+    return None
 
 
 def runtime() -> str:

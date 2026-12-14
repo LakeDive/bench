@@ -370,7 +370,13 @@ jobs:
           git config user.email "ldbench-bot@users.noreply.github.com"
           git add runs unlisted 2>/dev/null || git add -A
           git commit -m "Add $vis run $RUN_ID"
-          for i in 1 2 3 4 5; do git pull --rebase origin results && git push origin HEAD:results && break; sleep $((i * 5)); done
+          pushed=""
+          for i in 1 2 3 4 5; do
+            if git pull --rebase origin results && git push origin HEAD:results; then pushed=1; break; fi
+            sleep $((i * 5))
+          done
+          # a rejected push (e.g. a file over GitHub's 100 MB limit) must fail the job, not look published
+          [ -n "$pushed" ] || { echo "::error::could not push run $RUN_ID to the results branch"; exit 1; }
 
   site:
     needs: publish
