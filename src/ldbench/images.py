@@ -9,7 +9,10 @@ Trino then runs with the same JDK, jars, launcher and default configuration as i
 Pulled images are cached under $LDBENCH_HOME/images/<manifest digest>/ (rootfs/ + config.json).
 Docker Hub images are read through LDBENCH_REGISTRY_MIRROR first when it is set (e.g.
 mirror.gcr.io, which avoids Docker Hub's anonymous pull limit on shared cloud IPs). GHCR images
-use GITHUB_TOKEN when it is set (private packages such as the source build cache).
+use GITHUB_TOKEN when it is set (private packages such as the source build cache). Other registries (a private
+registry on-prem) use the login docker would use: DOCKER_AUTH_CONFIG (GitLab CI) or $DOCKER_CONFIG/config.json
+(`docker login`), `auths` entries only. TLS uses REQUESTS_CA_BUNDLE / LDBENCH_CA_BUNDLE for internal CAs;
+LDBENCH_INSECURE_REGISTRIES (host:port,...) lists registries spoken to over plain HTTP.
 """
 
 from __future__ import annotations
@@ -69,7 +72,7 @@ class Image:
         return f"{_split(self.ref)[1]}@{self.digest}"
 
 
-def _split(ref: str) -> tuple[str, str, str]:
+def split_ref(ref: str) -> tuple[str, str, str]:
     """(registry host, repository, tag or digest) of an image reference."""
     name, digest = (ref.split("@", 1) + [""])[:2]
     first = name.split("/", 1)[0]
@@ -85,24 +88,66 @@ def _split(ref: str) -> tuple[str, str, str]:
     return registry, repo, (digest or tag)
 
 
+_split = split_ref
+
+
+def _docker_auths() -> dict:
+    raw = os.environ.get("DOCKER_AUTH_CONFIG")
+    if not raw:
+        path = Path(os.environ.get("DOCKER_CONFIG") or Path.home() / ".docker") / "config.json"
+        try:
+            raw = path.read_text()
+        except OSError:
+            return {}
+    try:
+        return json.loads(raw).get("auths") or {}
+    except ValueError:
+        return {}
+
+
+def credentials(host: str) -> tuple[str, str] | None:
+    """(user, password) for a registry host: GITHUB_TOKEN for ghcr.io, else the docker login of that host."""
+    import base64
+
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if host == "ghcr.io" and token:
+        return (os.environ.get("GITHUB_ACTOR") or "ldbench", token)
+    for key, entry in _docker_auths().items():
+        name = key.split("://", 1)[-1].split("/", 1)[0]
+        if name == host and entry.get("auth"):
+            user, _, password = base64.b64decode(entry["auth"]).decode().partition(":")
+            return user, password
+        if name == host and entry.get("username"):
+            return entry["username"], entry.get("password", "")
+    return None
+
+
+def _verify() -> bool | str:
+    return os.environ.get("LDBENCH_CA_BUNDLE") or os.environ.get("REQUESTS_CA_BUNDLE") or True
+
+
 class _Registry:
     def __init__(self, host: str, repo: str):
-        self.base = f"https://{host}/v2/{repo}"
+        plain = {h.strip() for h in os.environ.get("LDBENCH_INSECURE_REGISTRIES", "").split(",") if h.strip()}
+        self.base = f"{'http' if host in plain else 'https'}://{host}/v2/{repo}"   # plain HTTP only when listed
         self.host, self.repo = host, repo
         self.http = requests.Session()
+        self.http.verify = _verify()
         self.token: str | None = None
 
     def _auth(self, challenge: str) -> None:
+        auth = credentials(self.host)
+        if challenge.lower().startswith("basic"):   # a registry with plain basic auth (registry:2 with htpasswd)
+            if not auth:
+                raise RuntimeError(f"{self.host} needs a login (docker login {self.host} or DOCKER_AUTH_CONFIG)")
+            self.http.auth = auth
+            return
         params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
         realm = params.pop("realm", None)
         if not realm:
             raise RuntimeError(f"{self.host}: unsupported auth challenge {challenge!r}")
         params.setdefault("scope", f"repository:{self.repo}:pull")
-        auth = None
-        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-        if self.host == "ghcr.io" and token:
-            auth = (os.environ.get("GITHUB_ACTOR") or "ldbench", token)
-        r = requests.get(realm, params=params, auth=auth, timeout=60)
+        r = requests.get(realm, params=params, auth=auth, timeout=60, verify=_verify())
         r.raise_for_status()
         body = r.json()
         self.token = body.get("token") or body.get("access_token")
@@ -121,6 +166,22 @@ class _Registry:
             return r
         r.raise_for_status()
         return r
+
+
+def list_tags(ref: str) -> list[str]:
+    """Tags of an image repository from the registry itself (v2 tags/list, all pages)."""
+    registry, repo, _ = split_ref(ref)
+    reg = _Registry("registry-1.docker.io" if registry == "docker.io" else registry, repo)
+    tags: list[str] = []
+    path = "tags/list?n=1000"
+    for _ in range(50):
+        r = reg.get(path)
+        tags += r.json().get("tags") or []
+        m = re.search(r'<[^>]*/tags/list\?([^>]*)>', r.headers.get("Link", ""))
+        if not m:
+            break
+        path = f"tags/list?{m.group(1)}"
+    return tags
 
 
 def _platform_manifest(reg: _Registry, ref: str) -> tuple[str, dict]:

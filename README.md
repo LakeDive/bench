@@ -378,7 +378,7 @@ src/ldbench/
   request.py              request parsing and validation (issues, forms)
   stats.py report/ site.py  statistics, reports, results site
 scripts/                  query generation from the official tools, overrides, docs
-deploy/kubernetes/        example deployer for multi-node profiles
+deploy/kubernetes/        service account grant for a Kubernetes namespace (cluster type kubernetes)
 docs/                     how-to, benchmarks, funding, research and plan
 .github/                  GitHub Actions workflows and issue forms (the hosted service)
 .gitlab-ci.yml .gitlab/   GitLab CI and issue template for on-prem and air-gapped installs

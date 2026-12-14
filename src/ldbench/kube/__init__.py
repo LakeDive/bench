@@ -1,0 +1,696 @@
+"""Trino on Kubernetes: cluster type `kubernetes`, with nothing but a namespace-scoped service account.
+
+A cluster section (in a cluster profile, reviewed like every other one):
+
+    cluster:
+      type: kubernetes
+      workers: 4
+      namespace: ldbench                 # created by the cluster admin (deploy/kubernetes/access/grant.sh)
+      kubeconfig_env: LDBENCH_KUBECONFIG # variable holding the kubeconfig (its text or a file path); unset: the
+                                         # usual kubectl lookup, or the pod's own service account in the cluster
+      access: port-forward               # how ldbench reaches the pods: port-forward (from anywhere) or service
+                                         # (ldbench runs in the cluster and resolves <svc>.<namespace>.svc)
+      stack: {mode: namespace, storage: 50Gi, storage_class: null}
+                                         # namespace: SeaweedFS + Iceberg REST catalog in the namespace;
+                                         # external: LDBENCH_STACK=external and LDBENCH_S3_* (your own S3)
+      image_pull_secrets: [regcred]      # private registries (the secrets exist in the namespace)
+      pod_security_context: default      # default: uid/gid/fsGroup 1000; none: let the platform choose
+                                         # (OpenShift restricted SCC); or a securityContext mapping
+      chart: null                        # default the vendored trino chart (charts/); or a path,
+                                         # {ref: oci://registry/charts/trino, version: 1.45.0} or {repo: https://..., version: ...}
+      helm_values: {}                    # merged into the chart values (nodeSelector, tolerations, ...)
+      loader: {workers: 0, memory: 10g}  # the cluster that writes datasets, when smaller than the measured one
+      startup_timeout: 900
+      lock_timeout: 14400                # how long a run waits for another one using the namespace
+
+Every configuration gets a fresh Helm release with ldbench's rendered files (config.properties, worker config,
+jvm.config, catalogs, access control, resource groups) as the pods' /etc/trino, as docker clusters mount them.
+Images come from wherever the target says (official, LDBENCH_IMAGE_REGISTRY mirror, `image:` targets, the image
+cache); the chart is vendored, so nothing needs the internet. Not supported here: profile mode (it attaches to
+containers with docker).
+"""
+
+from __future__ import annotations
+
+import atexit
+import copy
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from ..util import log, run, runtime, wait_until
+
+CHART = Path(__file__).resolve().parent / "charts" / "trino-1.45.0.tgz"
+FULLNAME = "ldbench-trino"   # the coordinator service; ldbench's rendered discovery.uri is http://ldbench-trino:8080
+OPA = "ldbench-opa"
+LABELS = {"app.kubernetes.io/part-of": "ldbench"}
+SECRET_KEYS = re.compile(r"(secret|password|access-key)", re.IGNORECASE)
+DEFAULT_SECURITY = {"runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000}
+
+
+# --------------------------------------------------------------------------- small helpers
+def k8s_quantity(docker: str) -> str:
+    """Docker memory sizes (10g, 512m, 4G) as Kubernetes quantities (10Gi, 512Mi); others unchanged."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([kmgt])b?", str(docker).strip().lower())
+    return f"{m.group(1)}{m.group(2).upper()}i" if m else str(docker).strip()
+
+
+def label_value(text: str) -> str:
+    """A label value: at most 63 of [A-Za-z0-9._-], starting and ending alphanumeric."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", text)[:63].strip("._-") or "run"
+
+
+def image_ref(image: str) -> dict:
+    """The chart's `image` values for a reference (registry ports and digests included)."""
+    if "@" in image:
+        repo, digest = image.split("@", 1)
+        return {"repository": repo, "digest": digest}
+    repo, _, tag = image.rpartition(":")
+    if not repo or "/" in tag:   # no tag (a registry port is not one)
+        return {"repository": image, "tag": "latest"}
+    return {"repository": repo, "tag": tag}
+
+
+def mask(text: str) -> str:
+    """Properties text with secret-looking values replaced (as ldbench masks catalogs in result.json)."""
+    return "\n".join(f"{ln.split('=', 1)[0]}=***" if "=" in ln and SECRET_KEYS.search(ln.split("=", 1)[0]) else ln
+                     for ln in text.splitlines()) + "\n"
+
+
+def merge(base: dict, extra: dict | None) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in (extra or {}).items():
+        out[k] = merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else copy.deepcopy(v)
+    return out
+
+
+_UNITS = {"": 1, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "Ki": 2**10, "Mi": 2**20, "Gi": 2**30,
+          "Ti": 2**40}
+
+
+def quantity(q: str) -> float:
+    """A Kubernetes quantity as a number (CPUs or bytes): 500m -> 0.5, 5Gi -> 5368709120."""
+    m = re.fullmatch(r"([0-9.]+)([a-zA-Z]*)", str(q).strip())
+    if not m or m.group(2) not in _UNITS:
+        raise ValueError(f"cannot read the quantity {q!r}")
+    return float(m.group(1)) * _UNITS[m.group(2)]
+
+
+def _no_template(data: dict[str, str]) -> dict[str, str]:
+    for key, text in data.items():
+        if "{{" in text:   # extraManifests go through Helm's tpl
+            raise ValueError(f"{key} contains '{{{{', which Helm would treat as a template")
+    return data
+
+
+def configmap(name: str, data: dict[str, str]) -> dict:
+    return {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "labels": LABELS},
+            "data": _no_template(data)}
+
+
+def secret(name: str, data: dict[str, str]) -> dict:
+    return {"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "metadata": {"name": name, "labels": LABELS},
+            "stringData": _no_template(data)}
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def image_etc(image: str) -> dict[str, str]:
+    """The files of the image's /etc/trino (node.properties, log.properties, cache-manager-*.properties, ...): the
+    chart's ConfigMap would hide them, so the pods get a copy next to ldbench's rendered files."""
+    if runtime() == "process":
+        from .. import images
+
+        root = images.pull(image).path("/etc/trino")
+        return {p.name: p.read_text() for p in sorted(root.iterdir()) if p.is_file()}
+    tmp = Path(tempfile.mkdtemp(prefix="ldbench-etc-"))
+    cid = run(["docker", "create", image], capture=True).stdout.strip()
+    try:
+        run(["docker", "cp", "-q", f"{cid}:/etc/trino", str(tmp / "etc")], capture=True)
+        return {p.name: p.read_text() for p in sorted((tmp / "etc").iterdir()) if p.is_file()}
+    finally:
+        run(["docker", "rm", cid], capture=True, check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def trino_values(*, image: str, workers: int, resources: dict, coordinator_etc: dict[str, str],
+                 worker_etc: dict[str, str], catalogs: dict[str, str], label: str, pull_secrets: list[str],
+                 security: dict | None, extra: dict | None) -> dict:
+    """Values of the official chart that make the pods run ldbench's files: the chart's own /etc/trino (its
+    config.properties with query.max-memory=4GB, its -Xmx8G jvm.config) moves to /etc/trino-chart, which nothing
+    reads, and ldbench's ConfigMaps are mounted on /etc/trino; the catalogs (S3 keys) come from a Secret."""
+    res: dict = {}
+    if resources.get("memory"):
+        res["memory"] = k8s_quantity(resources["memory"])
+    if resources.get("cpus"):
+        res["cpu"] = str(resources["cpus"])
+    pod_res = {"requests": res, "limits": res} if res else {}
+
+    def role(name: str) -> dict:
+        return {"resources": pod_res,
+                "configMounts": [{"name": "ldbench-etc", "configMap": f"{FULLNAME}-{name}-etc", "path": "/etc/trino"}],
+                "secretMounts": [{"name": "ldbench-catalog", "secretName": f"{FULLNAME}-catalog",
+                                  "path": "/etc/trino/catalog"}],
+                "jvm": {"maxHeapSize": ""}}   # the chart's jvm.config is not used
+
+    values: dict[str, Any] = {
+        "fullnameOverride": FULLNAME,
+        "image": image_ref(image),
+        "imagePullSecrets": [{"name": n} for n in pull_secrets],
+        "server": {"workers": workers, "config": {"path": "/etc/trino-chart"}},
+        "catalogs": {},
+        "coordinator": role("coordinator"),
+        "worker": role("worker"),
+        "extraManifests": [configmap(f"{FULLNAME}-coordinator-etc", coordinator_etc),
+                           configmap(f"{FULLNAME}-worker-etc", worker_etc),
+                           secret(f"{FULLNAME}-catalog", catalogs)],
+        "commonLabels": {**LABELS, "ldbench/label": label_value(label)},
+    }
+    if security is not None:
+        values["securityContext"] = security
+    return merge(values, extra)
+
+
+def masked_values(values: dict) -> dict:
+    out = copy.deepcopy(values)
+    for m in out.get("extraManifests") or []:
+        if m.get("kind") == "Secret":
+            m["stringData"] = {k: mask(v) for k, v in (m.get("stringData") or {}).items()}
+    return out
+
+
+# --------------------------------------------------------------------------- the namespace
+class Kube:
+    """kubectl / helm in one namespace with the cluster section's credential, plus the port-forwards of a run."""
+
+    def __init__(self, cluster: dict):
+        self.cluster = cluster
+        self.namespace = str(cluster.get("namespace") or "ldbench")
+        if not re.fullmatch(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?", self.namespace):
+            raise ValueError(f"invalid namespace {self.namespace!r}")
+        self.release = str(cluster.get("release") or "ldbench")
+        self.access = str(cluster.get("access") or "port-forward")
+        if self.access not in ("port-forward", "service"):
+            raise ValueError("cluster.access must be port-forward or service")
+        self.pull_secrets = [str(s) for s in cluster.get("image_pull_secrets") or []]
+        sec = cluster.get("pod_security_context", "default")
+        self.security: dict | None = (DEFAULT_SECURITY if sec in (None, "default") else
+                                      {} if sec == "none" else dict(sec))
+        self.timeout = int(cluster.get("startup_timeout", 900))
+        self.env: dict[str, str] = {}
+        self._tmp: Path | None = None
+        self._kubeconfig()
+        for tool in ("kubectl", "helm"):
+            if not shutil.which(tool):
+                raise RuntimeError(f"cluster type kubernetes needs {tool} on the PATH")
+        self._forwards: dict[str, _Forward] = {}
+        self.stack_ready = False
+        self.lock_timeout = float(cluster.get("lock_timeout", 4 * 3600))
+        self._lock_owner: str | None = None
+        self._heartbeat = threading.Event()
+
+    def _kubeconfig(self) -> None:
+        var = self.cluster.get("kubeconfig_env") or "LDBENCH_KUBECONFIG"
+        value = os.environ.get(var, "")
+        if not value:
+            return   # kubectl's own lookup ($KUBECONFIG, ~/.kube/config, or the pod's service account)
+        if "\n" not in value and Path(value).expanduser().is_file():   # a file variable (GitLab) or a path
+            self.env["KUBECONFIG"] = str(Path(value).expanduser())
+            return
+        self._tmp = Path(tempfile.mkdtemp(prefix="ldbench-kube-"))
+        path = self._tmp / "kubeconfig"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(value)
+        self.env["KUBECONFIG"] = str(path)
+
+    def _env(self) -> dict[str, str]:
+        return {**os.environ, **self.env}
+
+    def kubectl(self, *args: str, input: str | None = None, check: bool = True,
+                timeout: float | None = 600) -> subprocess.CompletedProcess:
+        cmd = ["kubectl", "--namespace", self.namespace, *args]
+        log.debug("$ %s", " ".join(cmd))
+        r = subprocess.run(cmd, check=False, input=input, text=True, capture_output=True, env=self._env(),
+                           timeout=timeout)
+        if check and r.returncode != 0:
+            raise RuntimeError(f"kubectl {' '.join(args[:3])} failed: {(r.stderr or r.stdout).strip()[-2000:]}")
+        return r
+
+    def helm(self, *args: str, check: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess:
+        cmd = ["helm", *args, "--namespace", self.namespace]
+        log.debug("$ %s", " ".join(cmd))
+        r = subprocess.run(cmd, check=False, text=True, capture_output=True, env=self._env(), timeout=timeout)
+        if check and r.returncode != 0:
+            raise RuntimeError(f"helm {args[0]} failed: {(r.stderr or r.stdout).strip()[-3000:]}")
+        return r
+
+    def apply(self, manifests: list[dict]) -> None:
+        self.kubectl("apply", "-f", "-", input=json.dumps({"apiVersion": "v1", "kind": "List", "items": manifests}))
+
+    def url(self, name: str, service: str, port: int) -> str:
+        """How ldbench reaches a service of the namespace: a port-forward on 127.0.0.1, or the service name."""
+        if self.access == "service":
+            return f"http://{service}.{self.namespace}.svc:{port}"
+        self.stop_forward(name)
+        fw = _Forward(self, name, f"svc/{service}", port)
+        self._forwards[name] = fw
+        return fw.start()
+
+    def stop_forward(self, name: str) -> None:
+        fw = self._forwards.pop(name, None)
+        if fw:
+            fw.stop()
+
+    # ----------------------------------------------------------------- one run at a time per namespace
+    LOCK = "ldbench-lock"
+    STALE = 600   # seconds without a heartbeat after which a lock counts as left by a killed run
+
+    def acquire(self) -> None:
+        """Wait until no other run uses the namespace, then hold it (a ConfigMap with a heartbeat): runs share one
+        release name, and every run removes what an earlier one left behind."""
+        import uuid
+
+        owner = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        deadline = time.monotonic() + self.lock_timeout
+        waited = False
+        while True:
+            now = str(int(time.time()))
+            r = self.kubectl("create", "configmap", self.LOCK, f"--from-literal=owner={owner}",
+                             f"--from-literal=heartbeat={now}", check=False)
+            if r.returncode == 0:
+                break
+            cur = self.kubectl("get", "configmap", self.LOCK, "-o", "json", check=False)
+            if cur.returncode == 0:
+                data = json.loads(cur.stdout).get("data") or {}
+                age = time.time() - float(data.get("heartbeat") or 0)
+                if age > self.STALE:
+                    log.warning("namespace %s: removing the lock of %s (no heartbeat for %.0f s)", self.namespace,
+                                data.get("owner"), age)
+                    self.kubectl("delete", "configmap", self.LOCK, check=False)
+                    continue
+                if not waited:
+                    log.info("namespace %s is used by another run (%s); waiting", self.namespace, data.get("owner"))
+                    waited = True
+            elif "NotFound" not in (cur.stderr or ""):
+                raise RuntimeError(f"cannot lock namespace {self.namespace}: {(r.stderr or '').strip()}")
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"namespace {self.namespace} stayed in use for {self.lock_timeout:.0f} s")
+            time.sleep(20)
+        self._lock_owner = owner
+        threading.Thread(target=self._beat, name="ldbench-lock", daemon=True).start()
+
+    def _beat(self) -> None:
+        while not self._heartbeat.wait(60):
+            self.kubectl("patch", "configmap", self.LOCK, "--type=merge", "-p",
+                         json.dumps({"data": {"heartbeat": str(int(time.time()))}}), check=False)
+
+    def release_lock(self) -> None:
+        if not self._lock_owner:
+            return
+        self._heartbeat.set()
+        cur = self.kubectl("get", "configmap", self.LOCK, "-o", "json", check=False, timeout=60)
+        if cur.returncode == 0 and (json.loads(cur.stdout).get("data") or {}).get("owner") == self._lock_owner:
+            self.kubectl("delete", "configmap", self.LOCK, check=False, timeout=60)
+        self._lock_owner = None
+
+    def close(self) -> None:
+        for name in list(self._forwards):
+            self.stop_forward(name)
+        self.release_lock()
+        if self._tmp:
+            shutil.rmtree(self._tmp, ignore_errors=True)
+            self._tmp = None
+
+    # ----------------------------------------------------------------- stack
+    def stack_manifests(self, keys: tuple[str, str], storage_size: str, storage_class: str | None) -> list[dict]:
+        from .. import stack
+
+        access, secret_key = keys
+        s3_json = json.dumps({"identities": [{"name": "ldbench",
+                                              "credentials": [{"accessKey": access, "secretKey": secret_key}],
+                                              "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]})
+        pull = [{"name": n} for n in self.pull_secrets]
+        sec = self.security or {}
+
+        def pvc(name: str, size: str) -> dict:
+            spec: dict = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": size}}}
+            if storage_class:
+                spec["storageClassName"] = storage_class
+            return {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                    "metadata": {"name": name, "labels": LABELS}, "spec": spec}
+
+        def deployment(name: str, container: dict, volumes: list[dict]) -> dict:
+            labels = {**LABELS, "app.kubernetes.io/name": name}
+            return {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name, "labels": labels},
+                    "spec": {"replicas": 1, "strategy": {"type": "Recreate"},
+                             "selector": {"matchLabels": {"app.kubernetes.io/name": name}},
+                             "template": {"metadata": {"labels": labels},
+                                          "spec": {"securityContext": sec, "imagePullSecrets": pull,
+                                                   "automountServiceAccountToken": False,
+                                                   "containers": [container], "volumes": volumes}}}}
+
+        def service(name: str, port: int) -> dict:
+            return {"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "labels": LABELS},
+                    "spec": {"selector": {"app.kubernetes.io/name": name},
+                             "ports": [{"name": "http", "port": port, "targetPort": port}]}}
+
+        storage = {"name": "seaweedfs", "image": stack.SEAWEEDFS_IMAGE,
+                   "args": ["server", "-dir=/data", "-ip=$(POD_IP)", "-ip.bind=0.0.0.0", "-s3", "-s3.port=8333",
+                            "-s3.config=/etc/seaweedfs/s3.json", "-volume.max=200", "-master.volumeSizeLimitMB=1024"],
+                   "env": [{"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}}],
+                   "ports": [{"containerPort": 8333}], "readinessProbe": {"tcpSocket": {"port": 8333}},
+                   "resources": {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
+                   "volumeMounts": [{"name": "data", "mountPath": "/data"},
+                                    {"name": "config", "mountPath": "/etc/seaweedfs", "readOnly": True}]}
+        catalog = {"name": "rest", "image": stack.REST_CATALOG_IMAGE,
+                   "env": [{"name": "CATALOG_URI", "value": "jdbc:sqlite:/state/catalog.db"},
+                           {"name": "CATALOG_WAREHOUSE", "value": "s3://warehouse/"},
+                           {"name": "CATALOG_IO__IMPL", "value": "org.apache.iceberg.aws.s3.S3FileIO"},
+                           {"name": "CATALOG_S3_ENDPOINT", "value": "http://storage:8333"},
+                           {"name": "CATALOG_S3_PATH__STYLE__ACCESS", "value": "true"},
+                           {"name": "AWS_REGION", "value": "us-east-1"}],
+                   "envFrom": [{"secretRef": {"name": "ldbench-stack-keys"}}],
+                   "ports": [{"containerPort": 8181}],
+                   "readinessProbe": {"httpGet": {"path": "/v1/config", "port": 8181}},
+                   "resources": {"requests": {"cpu": "250m", "memory": "512Mi"}, "limits": {"cpu": "1", "memory": "1Gi"}},
+                   "volumeMounts": [{"name": "state", "mountPath": "/state"}]}
+        return [
+            secret("ldbench-stack", {"s3.json": s3_json}),
+            secret("ldbench-stack-keys", {"AWS_ACCESS_KEY_ID": access, "AWS_SECRET_ACCESS_KEY": secret_key}),
+            pvc("ldbench-storage", storage_size), pvc("ldbench-catalog", "1Gi"),
+            deployment("storage", storage, [
+                {"name": "data", "persistentVolumeClaim": {"claimName": "ldbench-storage"}},
+                {"name": "config", "secret": {"secretName": "ldbench-stack", "items": [{"key": "s3.json",
+                                                                                        "path": "s3.json"}]}}]),
+            service("storage", 8333),
+            deployment("catalog", catalog, [{"name": "state", "persistentVolumeClaim": {"claimName": "ldbench-catalog"}}]),
+            service("catalog", 8181),
+        ]
+
+    def _stack_keys(self) -> tuple[str, str]:
+        """The keys of an existing stack (its data stays readable), else new random ones."""
+        import base64
+
+        r = self.kubectl("get", "secret", "ldbench-stack-keys", "-o", "json", check=False)
+        if r.returncode == 0:
+            data = json.loads(r.stdout).get("data") or {}
+            return (base64.b64decode(data["AWS_ACCESS_KEY_ID"]).decode(),
+                    base64.b64decode(data["AWS_SECRET_ACCESS_KEY"]).decode())
+        return "ldbench", secrets.token_urlsafe(24)
+
+    def ensure_stack(self) -> None:
+        """Point ldbench at the run's stack: deploy it into the namespace (mode namespace) or use the external one."""
+        from .. import stack
+
+        spec = self.cluster.get("stack") or {}
+        mode = spec.get("mode", "namespace") if isinstance(spec, dict) else str(spec)
+        if mode == "external":
+            self.remove_leftovers()
+            if not stack.EXTERNAL:
+                raise ValueError("cluster.stack.mode external needs LDBENCH_STACK=external and LDBENCH_S3_* / "
+                                 "LDBENCH_CATALOG_URI (see stack.py)")
+            self.stack_ready = True
+            return
+        if mode != "namespace":
+            raise ValueError("cluster.stack.mode must be namespace or external")
+        self.remove_leftovers()
+        keys = self._stack_keys()
+        self.apply(self.stack_manifests(keys, str(spec.get("storage") or "50Gi"), spec.get("storage_class")))
+        for name in ("storage", "catalog"):
+            self.kubectl("rollout", "status", f"deployment/{name}", f"--timeout={self.timeout}s",
+                         timeout=self.timeout + 30)
+        s3 = self.url("storage", "storage", 8333)
+        catalog = self.url("catalog", "catalog", 8181)
+        stack.configure(stack.StackInfo(s3_endpoint_internal="http://storage:8333", s3_endpoint_host=s3,
+                                        catalog_uri_internal="http://catalog:8181", catalog_uri_host=catalog,
+                                        access_key=keys[0], secret_key=keys[1]))
+        stack.up()   # waits for both and creates the buckets
+        self.stack_ready = True
+
+    # ----------------------------------------------------------------- Trino
+    def _chart_args(self) -> list[str]:
+        """The vendored chart, a path, {repo: https://..., version} or {ref: oci://..., version}."""
+        chart = self.cluster.get("chart")
+        if not chart:
+            return [str(CHART)]
+        if isinstance(chart, dict):
+            version = ["--version", str(chart["version"])] if chart.get("version") else []
+            if chart.get("ref"):
+                return [str(chart["ref"]), *version]
+            return ["trino", "--repo", str(chart["repo"]), *version]
+        return [str(Path(str(chart)).expanduser())]
+
+    def check_quota(self, pods: int, limits: dict, wait: float = 120) -> None:
+        """Fail early when the namespace's ResourceQuota cannot admit the release's pods (Helm would otherwise wait
+        out its whole timeout for pods the quota keeps refusing). Pods of the previous release still terminating
+        count against the quota, so this waits up to `wait` seconds for room first."""
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                self._fits_quota(pods, limits)
+                return
+            except RuntimeError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(5)
+
+    def _limitrange_defaults(self) -> dict:
+        """The default container limits a LimitRange gives pods that set none."""
+        r = self.kubectl("get", "limitrange", "-o", "json", check=False)
+        out: dict = {}
+        for lr in json.loads(r.stdout).get("items") or [] if r.returncode == 0 else []:
+            for lim in (lr.get("spec") or {}).get("limits") or []:
+                if lim.get("type") == "Container":
+                    out.update(lim.get("default") or {})
+        return out
+
+    def _fits_quota(self, pods: int, limits: dict) -> None:
+        r = self.kubectl("get", "resourcequota", "-o", "json", check=False)
+        if r.returncode != 0:
+            return
+        limits = {**self._limitrange_defaults(), **limits}
+        for q in json.loads(r.stdout).get("items") or []:
+            hard, used = (q.get("status") or {}).get("hard") or {}, (q.get("status") or {}).get("used") or {}
+            for key, per_pod in (("limits.cpu", limits.get("cpu")), ("limits.memory", limits.get("memory")),
+                                 ("requests.cpu", limits.get("cpu")), ("requests.memory", limits.get("memory")),
+                                 ("pods", 1)):
+                if key not in hard or per_pod is None:
+                    continue
+                need = pods * quantity(str(per_pod))
+                left = quantity(hard[key]) - quantity(used.get(key, "0"))
+                if need > left:
+                    raise RuntimeError(
+                        f"namespace {self.namespace}: quota {q['metadata']['name']} has {key} {hard[key]} of which "
+                        f"{used.get(key, '0')} is used; {pods} Trino pods need {pods} x {per_pod}. Lower the "
+                        "profile's resources or workers, or ask the cluster admin for a larger quota")
+
+    def remove_leftovers(self) -> None:
+        """What a killed run left in the namespace (its release, its OPA): it would take quota and slots."""
+        self.uninstall()
+        self.kubectl("delete", f"deployment/{OPA}", f"service/{OPA}", f"configmap/{OPA}-policy", "--ignore-not-found",
+                     "--wait=true", check=False)
+
+    def uninstall(self) -> None:
+        self.helm("uninstall", self.release, "--wait", "--timeout", "5m", check=False)
+
+    def deploy_trino(self, values: dict) -> str:
+        """A fresh release with these values; returns the coordinator URL once Helm sees the pods ready."""
+        self.stop_forward("trino")
+        self.uninstall()   # a release left by a run that was killed
+        workers = int((values.get("server") or {}).get("workers") or 0)
+        self.check_quota(workers + 1, ((values.get("coordinator") or {}).get("resources") or {}).get("limits") or {})
+        tmp = Path(tempfile.mkdtemp(prefix="ldbench-values-"))
+        try:
+            f = tmp / "values.json"
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # holds the S3 keys
+            with os.fdopen(fd, "w") as fh:
+                json.dump(values, fh)
+            log.info("helm install %s (%s) into namespace %s", self.release, self._chart_args()[0], self.namespace)
+            self.helm("install", self.release, *self._chart_args(), "-f", str(f), "--wait",
+                      "--timeout", f"{self.timeout}s", timeout=self.timeout + 120)
+        except BaseException:   # also a cancelled job (SIGTERM -> SystemExit) in the middle of --wait
+            self.save_logs(None)
+            raise
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return self.url("trino", FULLNAME, 8080)
+
+    def placement(self) -> dict[str, str]:
+        """Node of every Trino pod (recorded per configuration: different placements are visible in the results)."""
+        r = self.kubectl("get", "pods", "-l", f"app.kubernetes.io/instance={self.release}", "-o", "json", check=False)
+        if r.returncode != 0:
+            return {}
+        return {p["metadata"]["name"]: (p.get("spec") or {}).get("nodeName", "")
+                for p in json.loads(r.stdout).get("items") or []}
+
+    def save_logs(self, workdir: Path | None) -> None:
+        r = self.kubectl("get", "pods", "-l", f"app.kubernetes.io/instance={self.release}", "-o", "name", check=False)
+        for pod in (r.stdout or "").split():
+            out = self.kubectl("logs", pod, "--all-containers", "--tail", "20000", check=False)
+            text = out.stdout or out.stderr or ""
+            if workdir:
+                (workdir / f"{pod.split('/', 1)[-1]}.log").write_text(text)
+            else:
+                log.error("%s last log lines:\n%s", pod, "\n".join(text.splitlines()[-40:]))
+
+    def teardown_trino(self, workdir: Path) -> None:
+        self.save_logs(workdir)
+        self.stop_forward("trino")
+        self.uninstall()
+
+    # ----------------------------------------------------------------- OPA
+    def deploy_opa(self, image: str, policy: str) -> tuple[str, str]:
+        """OPA with the policy next to Trino; returns its URL for Trino and its metrics URL for ldbench."""
+        labels = {**LABELS, "app.kubernetes.io/name": OPA}
+        self.apply([
+            configmap(f"{OPA}-policy", {"policy.rego": policy}),
+            {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": OPA, "labels": labels},
+             "spec": {"replicas": 1, "selector": {"matchLabels": {"app.kubernetes.io/name": OPA}},
+                      "template": {"metadata": {"labels": labels,
+                                                "annotations": {"ldbench/started": str(time.time())}},
+                                   "spec": {"securityContext": self.security or {},
+                                            "imagePullSecrets": [{"name": n} for n in self.pull_secrets],
+                                            "automountServiceAccountToken": False,
+                                            "containers": [{
+                                                "name": "opa", "image": image,
+                                                "args": ["run", "--server", "--addr=0.0.0.0:8181", "--log-level=error",
+                                                         "/policy/policy.rego"],
+                                                "ports": [{"containerPort": 8181}],
+                                                "readinessProbe": {"httpGet": {"path": "/health", "port": 8181}},
+                                                "resources": {"requests": {"cpu": "500m", "memory": "256Mi"},
+                                                              "limits": {"cpu": "2", "memory": "1Gi"}},
+                                                "volumeMounts": [{"name": "policy", "mountPath": "/policy"}]}],
+                                            "volumes": [{"name": "policy",
+                                                         "configMap": {"name": f"{OPA}-policy"}}]}}}},
+            {"apiVersion": "v1", "kind": "Service", "metadata": {"name": OPA, "labels": LABELS},
+             "spec": {"selector": {"app.kubernetes.io/name": OPA},
+                      "ports": [{"name": "http", "port": 8181, "targetPort": 8181}]}},
+        ])
+        self.kubectl("rollout", "status", f"deployment/{OPA}", "--timeout=300s", timeout=330)
+        return f"http://{OPA}:8181", self.url("opa", OPA, 8181) + "/metrics"
+
+    def remove_opa(self, workdir: Path) -> None:
+        r = self.kubectl("logs", f"deployment/{OPA}", "--tail", "20000", check=False)
+        if r.returncode == 0:
+            (workdir / f"{OPA}.log").write_text(r.stdout)
+        self.stop_forward("opa")
+        self.kubectl("delete", f"deployment/{OPA}", f"service/{OPA}", f"configmap/{OPA}-policy",
+                     "--ignore-not-found", "--wait=true", check=False)
+
+
+class _Forward:
+    """kubectl port-forward to a service on a free loopback port, started again when it drops (a pod restart, the
+    kubelet's idle timeout) until stopped."""
+
+    def __init__(self, kube: Kube, name: str, resource: str, port: int):
+        self.kube, self.name, self.resource, self.port = kube, name, resource, port
+        self.local = _free_port()
+        self.proc: subprocess.Popen | None = None
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._loop, name=f"forward-{name}", daemon=True)
+        self.last_error = ""
+        self._lock = threading.Lock()   # stop() and starting the next kubectl never interleave
+
+    def _loop(self) -> None:
+        while True:
+            with self._lock:
+                if self.stopped.is_set():
+                    return
+                self.proc = subprocess.Popen(
+                    ["kubectl", "--namespace", self.kube.namespace, "port-forward", "--address", "127.0.0.1",
+                     self.resource, f"{self.local}:{self.port}"],
+                    env=self.kube._env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            _, err = self.proc.communicate()
+            self.last_error = (err or "").strip()[-500:]
+            if not self.stopped.is_set():
+                log.debug("port-forward %s ended (%s); starting it again", self.name, self.last_error)
+                time.sleep(1)
+
+    def start(self) -> str:
+        self.thread.start()
+
+        def listening() -> bool:
+            with socket.socket() as s:
+                s.settimeout(1)
+                return s.connect_ex(("127.0.0.1", self.local)) == 0
+
+        try:
+            wait_until(listening, 60, interval=0.5, what=f"port-forward {self.name} ({self.resource})")
+        except TimeoutError as e:
+            self.stop()
+            raise RuntimeError(f"{e}: {self.last_error}") from e
+        return f"http://127.0.0.1:{self.local}"
+
+    def stop(self) -> None:
+        with self._lock:
+            self.stopped.set()
+            proc = self.proc
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+# --------------------------------------------------------------------------- one per run
+_sessions: dict[str, Kube] = {}
+_lock = threading.Lock()
+
+
+def get(cluster: dict) -> Kube:
+    """The run's Kube for this cluster section (one per namespace and credential), closed when ldbench exits."""
+    key = json.dumps({k: cluster.get(k) for k in ("namespace", "kubeconfig_env", "access")}, sort_keys=True)
+    with _lock:
+        if key not in _sessions:
+            if not _sessions:
+                atexit.register(close_all)
+                _exit_on_sigterm()
+            _sessions[key] = Kube(cluster)
+        return _sessions[key]
+
+
+def _exit_on_sigterm() -> None:
+    """A cancelled CI job sends SIGTERM: unwind like Ctrl-C, so the release is uninstalled and the port-forwards
+    stop (Python's default for SIGTERM skips both)."""
+    import signal
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+    if signal.getsignal(signal.SIGTERM) in (signal.SIG_DFL, None):
+        def stop(signum, frame):
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, stop)
+
+
+def prepare(cluster: dict) -> Kube:
+    """Before anything of a run touches the stack: the namespace is this run's and its stack (or the external
+    one) is ready."""
+    k = get(cluster)
+    if not k.stack_ready:
+        if not k._lock_owner:
+            k.acquire()
+        k.ensure_stack()
+    return k
+
+
+def close_all() -> None:
+    with _lock:
+        for k in _sessions.values():
+            k.close()
+        _sessions.clear()

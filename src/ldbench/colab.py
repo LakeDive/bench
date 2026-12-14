@@ -163,12 +163,13 @@ def prepare(request_file: Path) -> dict:
     os.environ["LDBENCH_PUSH_LOCAL_BUILDS"] = "1"   # a build that exists only in local docker is pushed too
     for spec in _source_targets(request_file):
         if not os.environ.get("LDBENCH_IMAGE_CACHE"):
-            raise RuntimeError(f"{spec} must be built before the Colab run and LDBENCH_IMAGE_CACHE is not set")
-        log.info("building %s for the Colab run", spec)
+            raise RuntimeError(f"{spec} must be built before the run and LDBENCH_IMAGE_CACHE is not set")
+        log.info("building %s for the remote run", spec)
         t = get_engine("trino").resolve(spec)
         image = t.source.get("cached_image")
         if not image:
-            raise RuntimeError(f"{spec}: the build was not pushed to the image cache, so Colab cannot pull it")
+            raise RuntimeError(f"{spec}: the build was not pushed to the image cache, so the remote cluster cannot "
+                               "pull it")
         resolved[spec] = {**t.__dict__, "image": image}
     return resolved
 
