@@ -739,10 +739,9 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
         push_results(result_path.parent, results_repo, unlisted=False)
 
 
-def gitlab_ci_template(registry: str, version: str) -> str:
+def gitlab_ci_template(image: str) -> str:
     """The on-prem .gitlab-ci.yml (src/ldbench/templates/gitlab-ci.yml; the repository's .gitlab-ci.yml is a copy)."""
-    text = (Path(__file__).parent / "templates" / "gitlab-ci.yml").read_text()
-    return text.replace("__LAKEDIVE_REGISTRY__", registry).replace("__LAKEDIVE_VERSION__", version)
+    return (Path(__file__).parent / "templates" / "gitlab-ci.yml").read_text().replace("__LAKEDIVE_IMAGE__", image)
 
 
 @main.command("init-onprem")
@@ -753,19 +752,16 @@ def gitlab_ci_template(registry: str, version: str) -> str:
 @click.option("--catalog", default="iceberg", show_default=True, help="Target writable Trino catalog.")
 @click.option("--user", default="ldbench", show_default=True, help="Trino Basic Auth username.")
 @click.option("--registry", default="ghcr.io/lakedive", show_default=True,
-              help="Where the runner, bench-site and mcp images are (your registry in an air-gapped network).")
+              help="Where the LakeDive image is (your registry in an air-gapped network).")
 @click.option("--version", "version", default=f"v{__version__}", show_default=True,
               help="LakeDive release (image tag) to run.")
-@click.option("--image", default=None, help="Runner image, e.g. registry.internal/lakedive/runner:v0.2.0 "
-              "(older form of --registry and --version).")
+@click.option("--image", default=None, help="Full image, e.g. registry.internal/lakedive/bench:v0.3.0 "
+              "(instead of --registry and --version).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("."), show_default=True,
               help="Directory to initialize.")
 def init_onprem(provider, profile, host, catalog, user, registry, version, image, out: Path) -> None:
-    """Scaffold a tiny, zero-conflict on-prem benchmark repo for GitLab or GitHub (never fork LakeDive/bench)."""
-    if image:
-        base, _, tag = image.rpartition(":") if ":" in image.rsplit("/", 1)[-1] else (image, "", "latest")
-        registry, version = base.rsplit("/", 1)[0], tag
-    image = f"{registry}/runner:{version}"
+    """Write the on-prem repository files into a directory, for GitHub or by hand (`setup` does it for GitLab)."""
+    image = image or f"{registry}/bench:{version}"
     out.mkdir(parents=True, exist_ok=True)
     prof_dir = out / "profiles" / "clusters"
     prof_dir.mkdir(parents=True, exist_ok=True)
@@ -794,7 +790,7 @@ def init_onprem(provider, profile, host, catalog, user, registry, version, image
             f"### Scale factor\n\n10\n\n### Cluster profile\n\n{profile}\n\n"
             "### Repetitions\n\nstandard\n\n### Queries\n\nall\n\n/label ~benchmark\n"
         )
-        (out / ".gitlab-ci.yml").write_text(gitlab_ci_template(registry, version))
+        (out / ".gitlab-ci.yml").write_text(gitlab_ci_template(image))
     else:
         (out / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
         # the same request flow as the hosted workflows: inputs reach Python only through env and are validated there
@@ -822,6 +818,75 @@ def init_onprem(provider, profile, host, catalog, user, registry, version, image
             "      - uses: actions/upload-artifact@v4\n        with: {name: results, path: results/}\n"
         )
     click.echo(f"Initialized on-prem {provider} repo in {out.resolve()} (profile: {profile}, image: {image})")
+
+
+@main.command("setup")
+@click.option("--gitlab-url", envvar="GITLAB_URL", required=True, help="GitLab base URL, e.g. https://gitlab.internal.")
+@click.option("--project", envvar="GITLAB_PROJECT", required=True,
+              help="Project path, e.g. data/lakedive-bench (created if it does not exist).")
+@click.option("--token", envvar="GITLAB_TOKEN", required=True,
+              help="GitLab token: role Maintainer, scope api (a group access token can also create the project).")
+@click.option("--image", envvar="LAKEDIVE_IMAGE", default=None, help="Image the CI jobs run [default: this release].")
+@click.option("--site-url", envvar="BENCH_SITE_URL", default=None, help="Where people open the site.")
+@click.option("--trino-url", envvar="TRINO_URL", default=None, help="Trino URL for the first cluster profile.")
+@click.option("--trino-catalog", envvar="TRINO_CATALOG", default="iceberg", show_default=True)
+@click.option("--trino-user", envvar="TRINO_USER", default="ldbench", show_default=True)
+@click.option("--trino-password", envvar="TRINO_PASSWORD", default=None,
+              help="Optional: set as the TRINO_PASSWORD CI/CD variable (else add it in GitLab).")
+@click.option("--profile", envvar="LAKEDIVE_PROFILE", default="trino", show_default=True,
+              help="Name of the first cluster profile.")
+@click.option("--pages", is_flag=True, envvar="LAKEDIVE_PAGES",
+              help="No server: publish the site with GitLab Pages (adds the site schedule).")
+def setup_cmd(gitlab_url, project, token, image, site_url, trino_url, trino_catalog, trino_user, trino_password,
+              profile, pages) -> None:
+    """Prepare a GitLab project for the issue bot. Safe to run again: adds only what is missing, never changes
+    your files, and updates the image variable (that is the whole upgrade)."""
+    from . import onprem
+
+    done = onprem.setup_gitlab(
+        gitlab_url, project, token, image=image or onprem.default_image(), site_url=site_url, trino_url=trino_url,
+        trino_catalog=trino_catalog, trino_user=trino_user, profile=profile, trino_password=trino_password or None,
+        progress=not pages, pages=pages)
+    for item in done["created"]:
+        click.echo(f"  + {item}")
+    for item in done["kept"]:
+        click.echo(f"  = {item} (exists, unchanged)")
+    click.echo(f"Ready: {done['project_url']}")
+    for item in done["todo"]:
+        click.echo(f"Next: {item}")
+
+
+@main.command("serve")
+@click.option("--port", envvar="PORT", default=8080, show_default=True)
+@click.option("--refresh", envvar="LAKEDIVE_REFRESH_SECONDS", default=300, show_default=True,
+              help="Seconds between refreshes of the site's data from the results branch.")
+def serve_cmd(port: int, refresh: int) -> None:
+    """Serve the site and the MCP server on one port, with the data of the GitLab project's results branch."""
+    from . import onprem
+
+    url, project, token = (os.environ.get(k) for k in ("GITLAB_URL", "GITLAB_PROJECT", "GITLAB_TOKEN"))
+    repo = os.environ.get("RESULTS_REPO_URL") or (
+        onprem.results_repo_url(url, project, token) if url and project and token else None)
+    if not repo:
+        click.echo("No GITLAB_URL, GITLAB_PROJECT and GITLAB_TOKEN: serving the site without data.", err=True)
+    onprem.serve(port, onprem.APP / "site", Path(os.environ.get("DATA_DIR", "/tmp/lakedive-data")), refresh, repo,
+                 project)
+
+
+@main.command("chart")
+def chart_cmd() -> None:
+    """Print the Helm chart of this release as a .tgz: `docker run --rm <image> chart > lakedive-bench.tgz`."""
+    from . import onprem
+
+    sys.stdout.buffer.write(onprem.chart_tgz())
+
+
+@main.command("compose")
+def compose_cmd() -> None:
+    """Print the Docker Compose file of this release: `docker run --rm <image> compose > compose.yaml`."""
+    from . import onprem
+
+    click.echo(onprem.compose_file(), nl=False)
 
 
 @main.group("gitlab-issue")

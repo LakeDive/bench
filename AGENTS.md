@@ -74,7 +74,9 @@ src/ldbench/
 scripts/                 make_docs.py, make_generated_schemas.py, query generation, ClickBench import
 .github/workflows/       ci, benchmark (+ bench-job), issue-benchmark, issue-jmh, sweep, by-tag, jmh, release-watch,
                          site, source-build
-docs/                    how-to.md, benchmarks.md (generated), funding.md, research-and-plan.md
+docs/                    how-to.md, install.md, upgrade.md, profiles.md, ai-agents.md, benchmarks.md (generated),
+                         funding.md, research-and-plan.md; the site's /docs renders the ones listed in
+                         web/bench/src/docs/pages.ts
 ```
 
 ## Development setup and checks

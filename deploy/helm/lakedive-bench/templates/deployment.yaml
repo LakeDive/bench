@@ -1,40 +1,69 @@
+# The site and the MCP server on one port (lakedive-bench serve), with the data of the project's results branch.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}
   labels:
-    app.kubernetes.io/name: lakedive-bench
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "lakedive.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.replicaCount }}
+  # One replica: the live progress records are in a SQLite file opened by this process.
+  replicas: 1
+  {{- if .Values.progress.existingClaim }}
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: lakedive-bench
-      app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- include "lakedive.labels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: lakedive-bench
-        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- include "lakedive.labels" . | nindent 8 }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
-        - name: web
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+        - name: bench
+          image: {{ include "lakedive.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve"]
           ports:
             - name: http
-              containerPort: {{ .Values.service.targetPort }}
-          livenessProbe:
-            httpGet:
-              path: /
-              port: http
+              containerPort: 8080
+          env:
+            {{- include "lakedive.env" . | nindent 12 }}
+            - name: PROVIDER
+              value: gitlab
+            - name: LAKEDIVE_REFRESH_SECONDS
+              value: {{ mul .Values.refreshMinutes 60 | quote }}
+            {{- with .Values.gitlab.oidcIssuer }}
+            - name: GITLAB_OIDC_ISSUER
+              value: {{ . | quote }}
+            {{- end }}
           readinessProbe:
-            httpGet:
-              path: /
-              port: http
+            httpGet: {path: /, port: http}
+          livenessProbe:
+            httpGet: {path: /, port: http}
+            initialDelaySeconds: 30
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: progress
+              mountPath: /var/lib/lakedive/progress
+            - name: site-data
+              mountPath: /var/lib/lakedive/site-data
+            {{- include "lakedive.caMount" . | nindent 12 }}
+      volumes:
+        - name: progress
+          {{- if .Values.progress.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.progress.existingClaim }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: 64Mi
+          {{- end }}
+        - name: site-data
+          emptyDir: {}
+        {{- include "lakedive.caVolume" . | nindent 8 }}
