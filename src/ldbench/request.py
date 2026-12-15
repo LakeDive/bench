@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import attributes, benchmarks, profiles, runconfig
 from . import manifest as feature_manifest
+from .util import strip_generated_footer
 
 # Targets allowed in shared runs: releases, published images, GitHub forks/branches/commits
 # and pull requests. Local paths and arbitrary URLs are not accepted.
@@ -501,7 +502,7 @@ def parse_issue(body: str, title: str | None = None, number: int | None = None,
         run_labels=v["run_labels"] or "", resource_groups_config=_strip_fence(v["resource_groups_config"]),
         caching=v["caching"],
         title=(title or "")[:150] or None,
-        description=(v["description"] or "")[:2000] or None,
+        description=strip_generated_footer((v["description"] or "")[:2000]) or None,
         kind="request", issue=number, requested_by=author,
     )
     return validate(req)

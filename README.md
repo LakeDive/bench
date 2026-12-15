@@ -6,7 +6,7 @@
 Open-source benchmarks for analytical query engines on **Apache Iceberg** and lakehouse tables: standard TPC-H, TPC-DS and
 ClickBench workloads plus LakeDive's own recursive-query and access-control benchmarks, run against
 any Trino build (releases, custom registry images, forks, branches, pull requests, or existing on-prem clusters),
-with results checked against official answers, full resource telemetry, and an interactive React dashboard.
+with results checked against official answers where they exist (TPC-H and TPC-DS) and otherwise between the builds, full resource telemetry, and an interactive React dashboard.
 JMH micro-benchmarks from Trino's test sources can be compared between two builds the same way.
 
 One of LakeDive's main goals is to make it easy for **AI coding agents to improve query engines**: an agent can
@@ -15,7 +15,7 @@ request a benchmark of its change, read the verified results and plan diffs, and
 
 **Organization:** https://lakedive.org ·
 **Results site:** https://bench.lakedive.org ·
-**Benchmark your change:** [open a benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml)
+**Benchmark your change:** [request a benchmark](https://bench.lakedive.org/request)
 
 ## Documentation
 
@@ -44,7 +44,7 @@ GitHub or GitLab sign-in, so requests are opened under the developer's own accou
 1. **Request a benchmark** of any Trino branch, fork or pull request against its base (`open_benchmark_issue`,
    `open_jmh_issue`). Requests on the shared runners start automatically.
 2. **Read verified results**: per-query wall time, CPU, memory and input bytes with confidence intervals, checked
-   against official answers (`get_run_summary`, `compare_configs`).
+   against official answers for TPC-H and TPC-DS, otherwise between the builds (`get_run_summary`, `compare_configs`).
 3. **Find the cause**: query plan diffs, flame graphs and the largest regressions across all published runs
    (`get_query_plan_diff`, `get_run_profiling`, `explore_query_changes`).
 4. **Learn the workloads**: every benchmark and its 218 queries, with plain-English descriptions and tags
@@ -106,10 +106,10 @@ Requirements: Docker and [uv](https://docs.astral.sh/uv/).
 uv sync
 uv run ldbench stack up                                   # SeaweedFS (S3) + Iceberg REST catalog
 uv run ldbench dataset build -b tpch --sf 1               # generate + load once (~2 min)
-uv run ldbench compare 483 484 -q quick -n 3              # quick subset, 483 is the baseline
-uv run ldbench compare 483 484 -b tpcds --rounds 2        # full TPC-DS
-uv run ldbench compare 484 github:me/trino@my-branch -m 'avg\s*\('   # queries using avg()
-uv run ldbench compare 484 pr:12345 -b tpcds -q tag:window             # only window-function queries
+uv run ldbench compare 483 484 -q quick -n 3              # Trino release 483 (baseline) vs 484, quick subset
+uv run ldbench compare 483 484 -b tpcds --rounds 2        # same two Trino releases, full TPC-DS
+uv run ldbench compare 484 github:me/trino@my-branch -m 'avg\s*\('   # Trino 484 vs your branch, queries using avg()
+uv run ldbench compare 484 pr:12345 -b tpcds -q tag:window             # Trino 484 vs trinodb/trino PR 12345, window queries
 uv run ldbench dataset build -b logistics --sf 1                      # access control benchmark
 uv run ldbench compare 484 -b logistics \
     --variants src/ldbench/profiles/variants/access-control.yaml      # no access control vs OPA vs batched OPA

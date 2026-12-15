@@ -481,5 +481,5 @@ uv sync
 uv run ldbench stack up
 uv run ldbench dataset build -b tpch --sf 1
 uv run ldbench queries -b tpcds -m 'avg\s*\('          # list a selection
-uv run ldbench compare 483 484 -q q01,q06 -n 2         # any targets, any options
+uv run ldbench compare 483 484 -q q01,q06 -n 2         # Trino releases 483 vs 484; any targets, any options
 ```

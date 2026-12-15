@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import benchmarks, profiles, replay, report, tags
 from .plans import query_plan_hash
-from .util import read_json, result_file
+from .util import read_json, result_file, strip_generated_footer
 
 _SAFE_SEGMENT = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -62,9 +62,39 @@ def _runs(results_dir: Path, subdir: str = "runs") -> list[tuple[Path, dict]]:
             r = read_json(p)
         except (OSError, ValueError, EOFError):
             continue
-        out.append((p, r))
+        out.append((p, _normalize(r)))
     out.sort(key=lambda x: x[1].get("started_at") or "", reverse=True)
     return out
+
+
+_TITLES: dict[str, str | None] = {}
+
+
+def _current_title(name: str | None) -> str | None:
+    """A benchmark's title as defined today, so runs published under an older name show the current one."""
+    if not name:
+        return None
+    if name not in _TITLES:
+        try:
+            _TITLES[name] = benchmarks.load(name).title
+        except (ValueError, KeyError, OSError):   # replay and removed benchmarks have no definition: keep the run's own title
+            _TITLES[name] = None
+    return _TITLES[name]
+
+
+def _normalize(r: dict) -> dict:
+    """Display fixes for published runs: today's benchmark title, and no agent signature in the description."""
+    b = r.get("benchmark")
+    if isinstance(b, dict):
+        title = _current_title(b.get("name"))
+        if title and title != b.get("title"):
+            r = {**r, "benchmark": {**b, "title": title}}
+    rc = r.get("run_config")
+    if isinstance(rc, dict) and rc.get("description"):
+        desc = strip_generated_footer(rc["description"])
+        if desc != rc["description"]:
+            r = {**r, "run_config": {**rc, "description": desc}}
+    return r
 
 
 def _peak_mem(summary: dict | None) -> float | None:

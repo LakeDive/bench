@@ -243,11 +243,15 @@ export function ReleasesPage() {
             </h1>
             <p className="text-sm text-muted mt-2 leading-relaxed">
               Reproducible benchmarks on shared Apache Iceberg tables — tracking wall time, CPU seconds, peak memory,
-              storage I/O, query plans, and official answer validation.
+              storage I/O, query plans, and official answer validation. Working on Trino? Benchmark your own branch or
+              pull request against its base on the shared runners.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <Link to="/compare" className={buttonClass('primary', 'md')}>
+            <Link to="/request" className={buttonClass('primary', 'md')}>
+              <GitPullRequest className="w-3.5 h-3.5" aria-hidden /> Benchmark your PR
+            </Link>
+            <Link to="/compare" className={buttonClass('secondary', 'md')}>
               <Columns2 className="w-3.5 h-3.5" aria-hidden /> Compare runs
             </Link>
             <Link to="/explore" className={buttonClass('secondary', 'md')}>
