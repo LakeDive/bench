@@ -372,10 +372,8 @@ properties in a request. Profiles live in `src/ldbench/profiles/clusters/`:
 | `large-vm` | planned | dedicated 32 vCPU / 128 GB VM |
 | `k8s-4-workers` | planned | Kubernetes, coordinator + 4 workers, S3 + REST catalog |
 
-To add a profile, open a pull request with a new file; maintainers review it. Settings
-variants (`src/ldbench/profiles/variants/`) and repetition presets
-(`src/ldbench/profiles/presets.yaml`) work the same way. CI checks that the workflow form
-and the issue form list exactly the available choices (`ldbench profiles check`).
+To add a profile, a settings variant or a preset (hosted or on-prem), follow
+[adding a profile](profiles.md).
 
 The machine class shown in reports includes the profile, so results from different profiles
 are never compared or charted together. See [funding.md](funding.md) for getting the planned

@@ -237,3 +237,28 @@ def test_init_onprem_gitlab_asks_for_an_oidc_token(tmp_path):
     assert res.exit_code == 0, res.output
     ci = yaml.safe_load((tmp_path / ".gitlab-ci.yml").read_text())
     assert ci["issue-bot"]["id_tokens"] == {"LDBENCH_ID_TOKEN": {"aud": "lakedive-bench-progress"}}
+
+
+def test_repository_gitlab_ci_is_the_init_onprem_template():
+    from pathlib import Path
+
+    from ldbench import __version__
+    from ldbench.cli import gitlab_ci_template
+
+    root = Path(__file__).resolve().parents[1]
+    assert (root / ".gitlab-ci.yml").read_text() == gitlab_ci_template("registry.internal/lakedive", f"v{__version__}")
+
+
+def test_init_onprem_image_sets_registry_and_version(tmp_path):
+    import yaml
+    from click.testing import CliRunner
+
+    from ldbench.cli import main
+
+    res = CliRunner().invoke(main, ["init-onprem", "--provider", "gitlab", "--host", "https://trino.internal",
+                                    "--image", "registry.internal:5000/lakedive/runner:v9.9.9", "--out", str(tmp_path)])
+    assert res.exit_code == 0, res.output
+    ci = yaml.safe_load((tmp_path / ".gitlab-ci.yml").read_text())
+    assert ci["variables"]["LAKEDIVE_REGISTRY"] == "registry.internal:5000/lakedive"
+    assert ci["variables"]["LAKEDIVE_VERSION"] == "v9.9.9"
+    assert ci["issue-bot"]["image"]["name"] == "$LAKEDIVE_REGISTRY/runner:$LAKEDIVE_VERSION"

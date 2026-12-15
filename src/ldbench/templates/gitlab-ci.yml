@@ -1,0 +1,89 @@
+# LakeDive Bench on-prem GitLab CI. Guide: https://github.com/LakeDive/bench/blob/main/docs/onprem.md
+#
+# Upgrade: change LAKEDIVE_VERSION below (docs/upgrade.md). Nothing else in this file changes between releases.
+#
+# CI/CD variables (Settings -> CI/CD -> Variables, masked):
+#   GITLAB_TOKEN       project access token (role Developer, scopes api and write_repository): comments, pushes results
+#   TRINO_PASSWORD     password of the Trino user in your cluster profile (password_env: TRINO_PASSWORD)
+#   RESULTS_REPO_URL   https://oauth2:<token>@gitlab.internal/data/lakedive-onprem.git (where the results branch lives)
+#   BENCH_SITE_URL     https://bench.internal.company.com (links in the bot's comments)
+# Optional:
+#   LDBENCH_PROGRESS_SERVER  your LakeDive MCP server, e.g. https://bench.internal.company.com: live progress of
+#                            running benchmarks (the Helm chart routes /api/progress to it; schedules must target a
+#                            protected branch such as main)
+#   LDBENCH_CA_BUNDLE        path of your internal CA bundle, for Trino or GitLab with internal TLS
+#
+# Pipeline schedules (Build -> Pipeline schedules, target branch main):
+#   1. issue bot: every 2 minutes (*/2 * * * *), no variables
+#   2. site:      every 15 minutes (*/15 * * * *), variable LAKEDIVE_JOB = site (the site's data, docs/onprem.md step 5)
+
+variables:
+  LAKEDIVE_REGISTRY: "__LAKEDIVE_REGISTRY__"   # where the runner, bench-site and mcp images are
+  LAKEDIVE_VERSION: "__LAKEDIVE_VERSION__"     # the LakeDive release to run
+  LDBENCH_PROFILES_DIR: "$CI_PROJECT_DIR/profiles"
+
+stages:
+  - issues
+  - site
+
+# Reads open issues labeled `benchmark`, comments what will run, runs the ones a maintainer labeled
+# `benchmark: approved` and pushes the results to the results branch (listed on the site with `benchmark: publish`).
+issue-bot:
+  stage: issues
+  image:
+    name: $LAKEDIVE_REGISTRY/runner:$LAKEDIVE_VERSION
+    entrypoint: [""]
+  rules:
+    - if: $LAKEDIVE_JOB == "site"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "web"
+  # OIDC token for LDBENCH_PROGRESS_SERVER (registers a per-run progress token; unused when that is unset)
+  id_tokens:
+    LDBENCH_ID_TOKEN:
+      aud: lakedive-bench-progress
+  script:
+    - ldbench gitlab-issue poll
+        --gitlab-url "$CI_SERVER_URL"
+        --project-id "$CI_PROJECT_ID"
+        --token "$GITLAB_TOKEN"
+        --results-repo "$RESULTS_REPO_URL"
+        --site-url "$BENCH_SITE_URL"
+        -o results
+  artifacts:
+    when: always
+    paths:
+      - results/
+    expire_in: 30 days
+
+# Optional: the site on GitLab Pages. Builds the site's data from the results branch and serves it with the
+# pre-built UI from the bench-site image. Runs only in the `site` schedule (LAKEDIVE_JOB = site).
+site-data:
+  stage: site
+  image:
+    name: $LAKEDIVE_REGISTRY/runner:$LAKEDIVE_VERSION
+    entrypoint: [""]
+  rules:
+    - if: $LAKEDIVE_JOB == "site"
+  script:
+    - git clone --quiet --depth 1 --branch results "$RESULTS_REPO_URL" results-branch
+    - ldbench data build --results results-branch --out site-data --repo "$CI_PROJECT_PATH"
+  artifacts:
+    paths:
+      - site-data/
+    expire_in: 1 day
+
+pages:
+  stage: site
+  needs: [site-data]
+  image:
+    name: $LAKEDIVE_REGISTRY/bench-site:$LAKEDIVE_VERSION
+    entrypoint: [""]
+  rules:
+    - if: $LAKEDIVE_JOB == "site"
+  script:
+    - cp -r /usr/share/nginx/html public
+    - cp -r site-data/. public/
+    - cp public/index.html public/404.html
+  artifacts:
+    paths:
+      - public

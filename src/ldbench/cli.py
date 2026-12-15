@@ -13,7 +13,7 @@ from pathlib import Path
 import click
 import yaml
 
-from . import benchmarks, dataset, profiles, report, runconfig, site, stack
+from . import __version__, benchmarks, dataset, profiles, report, runconfig, site, stack
 from .engines import get as get_engine
 from .engines.trino import target as trino_target
 
@@ -739,6 +739,12 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
         push_results(result_path.parent, results_repo, unlisted=False)
 
 
+def gitlab_ci_template(registry: str, version: str) -> str:
+    """The on-prem .gitlab-ci.yml (src/ldbench/templates/gitlab-ci.yml; the repository's .gitlab-ci.yml is a copy)."""
+    text = (Path(__file__).parent / "templates" / "gitlab-ci.yml").read_text()
+    return text.replace("__LAKEDIVE_REGISTRY__", registry).replace("__LAKEDIVE_VERSION__", version)
+
+
 @main.command("init-onprem")
 @click.option("--provider", type=click.Choice(["gitlab", "github"]), required=True,
               help="Git platform for your private on-prem repo.")
@@ -746,12 +752,20 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
 @click.option("--host", required=True, help="Internal Trino coordinator URL, e.g. https://trino.internal:8443.")
 @click.option("--catalog", default="iceberg", show_default=True, help="Target writable Trino catalog.")
 @click.option("--user", default="ldbench", show_default=True, help="Trino Basic Auth username.")
-@click.option("--image", default="ghcr.io/lakedive/runner:latest", show_default=True,
-              help="Runner image (use your internal registry mirror for air-gapped networks).")
+@click.option("--registry", default="ghcr.io/lakedive", show_default=True,
+              help="Where the runner, bench-site and mcp images are (your registry in an air-gapped network).")
+@click.option("--version", "version", default=f"v{__version__}", show_default=True,
+              help="LakeDive release (image tag) to run.")
+@click.option("--image", default=None, help="Runner image, e.g. registry.internal/lakedive/runner:v0.2.0 "
+              "(older form of --registry and --version).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("."), show_default=True,
               help="Directory to initialize.")
-def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> None:
+def init_onprem(provider, profile, host, catalog, user, registry, version, image, out: Path) -> None:
     """Scaffold a tiny, zero-conflict on-prem benchmark repo for GitLab or GitHub (never fork LakeDive/bench)."""
+    if image:
+        base, _, tag = image.rpartition(":") if ":" in image.rsplit("/", 1)[-1] else (image, "", "latest")
+        registry, version = base.rsplit("/", 1)[0], tag
+    image = f"{registry}/runner:{version}"
     out.mkdir(parents=True, exist_ok=True)
     prof_dir = out / "profiles" / "clusters"
     prof_dir.mkdir(parents=True, exist_ok=True)
@@ -780,16 +794,7 @@ def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> Non
             f"### Scale factor\n\n10\n\n### Cluster profile\n\n{profile}\n\n"
             "### Repetitions\n\nstandard\n\n### Queries\n\nall\n\n/label ~benchmark\n"
         )
-        (out / ".gitlab-ci.yml").write_text(
-            f"variables:\n  LAKEDIVE_RUNNER_IMAGE: \"{image}\"\n  LDBENCH_PROFILES_DIR: \"$CI_PROJECT_DIR/profiles\"\n\n"
-            "issue-bot:\n  image: $LAKEDIVE_RUNNER_IMAGE\n"
-            "  rules:\n    - if: $CI_PIPELINE_SOURCE == \"schedule\" || $CI_PIPELINE_SOURCE == \"web\"\n"
-            "  # live progress in the MCP server: set the CI/CD variable LDBENCH_PROGRESS_SERVER to its URL\n"
-            "  id_tokens:\n    LDBENCH_ID_TOKEN:\n      aud: lakedive-bench-progress\n"
-            "  script:\n    - ldbench gitlab-issue poll --gitlab-url \"$CI_SERVER_URL\" "
-            "--project-id \"$CI_PROJECT_ID\" --token \"$GITLAB_TOKEN\" "
-            "--results-repo \"$RESULTS_REPO_URL\" --site-url \"$BENCH_SITE_URL\" -o results\n"
-        )
+        (out / ".gitlab-ci.yml").write_text(gitlab_ci_template(registry, version))
     else:
         (out / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
         # the same request flow as the hosted workflows: inputs reach Python only through env and are validated there
