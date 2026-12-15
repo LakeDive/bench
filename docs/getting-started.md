@@ -51,7 +51,7 @@ git clone https://github.com/LakeDive/bench.git && cd bench
 uv sync
 uv run ldbench stack up                              # SeaweedFS (S3) and an Iceberg REST catalog
 uv run ldbench dataset build -b tpch --sf 1          # generate and load the tables once
-uv run ldbench compare 483 484 -b tpch -q quick -n 3 # compare two releases
+uv run ldbench compare 483 484 -b tpch -q quick -n 3 # compare Trino releases 483 and 484
 ```
 
 Results are written to `results/<run_id>/` (`result.json`, `summary.md`, `report.html`).

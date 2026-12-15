@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import stats
 from .engines.trino import target as tgt
-from .util import home, log, run, stable_hash, write_json
+from .util import home, log, run, stable_hash, strip_generated_footer, write_json
 
 MODULE_RX = re.compile(r"^[a-z0-9][a-z0-9-]{1,60}$")
 BENCHMARK_RX = re.compile(r"^[A-Za-z0-9_.*$|()\[\]^+-]{1,200}$")
@@ -133,7 +133,7 @@ def parse_issue(body: str, number: int | None = None, author: str | None = None)
         module=(v["module"] or "").strip(), benchmark=(v["benchmark"] or "").strip(),
         params=(v["params"] or "").split(), **ints, iteration_time=(v["iteration_time"] or "1s").strip(),
         benchmark_source=(v["benchmark_source"] or "change").split()[0],
-        description=(v["description"] or "")[:2000] or None, issue=number, requested_by=author,
+        description=strip_generated_footer((v["description"] or "")[:2000]) or None, issue=number, requested_by=author,
     )
     return req, errs + req.errors()
 
