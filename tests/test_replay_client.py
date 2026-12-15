@@ -1,4 +1,7 @@
+import pytest
+
 from ldbench import replay
+from ldbench import request as rq
 
 ROW = {"query_id": "q1", "create_time": "2026-11-29T10:00:05Z", "user": "u", "source": "superset",
        "client_tags": ["a", "b"]}
@@ -25,11 +28,25 @@ def test_source_and_client_tags_are_chosen_separately():
     assert (ident.source, ident.client_tags) == ("superset", ())
 
 
-def test_unknown_mode_is_rejected():
-    for key in ("source_from", "client_tags_from"):
-        try:
-            _spec(**{key: "none"})
-        except replay.ReplayError as e:
-            assert key in str(e)
-        else:
-            raise AssertionError(key)
+@pytest.mark.parametrize("key", ["source_from", "client_tags_from"])
+def test_unknown_mode_is_rejected(key):
+    with pytest.raises(replay.ReplayError, match=key):
+        _spec(**{key: "none"})
+
+
+def test_request_with_unknown_modes_is_rejected_when_it_comes_in():
+    req = rq.validate(rq.Request(
+        targets=["external"], profile="external-example", replay_table="lake.audit.trino_events",
+        replay_from="2026-11-29T10:00:00Z", replay_to="2026-11-29T10:30:00Z",
+        replay_source_from="bogus", replay_client_tags_from="none"))
+    assert any("Replay source from must be audit or ignore, not `bogus`" in e for e in req.errors)
+    assert any("Replay client tags from must be audit or ignore, not `none`" in e for e in req.errors)
+
+
+def test_issue_form_fields_reach_the_run_config():
+    body = ("### Replay audit table\n\nlake.audit.trino_events\n\n### Replay source from\n\nignore\n\n"
+            "### Replay client tags from\n\naudit\n")
+    req = rq.parse_issue(body)
+    assert (req.replay_source_from, req.replay_client_tags_from) == ("ignore", "audit")
+    section = rq.replay_section(req)
+    assert (section["source_from"], section["client_tags_from"]) == ("ignore", "audit")

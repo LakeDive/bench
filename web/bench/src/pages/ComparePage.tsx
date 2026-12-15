@@ -651,7 +651,9 @@ function BenchmarkCompare() {
           </div>
 
           {availMetrics.length > CORE_METRIC_KEYS.length && (
-            <MetricPicker metrics={availMetrics} value={metric} onChange={(m) => update({ m })} />
+            <div className="flex items-center justify-between gap-3">
+              <MetricPicker metrics={availMetrics} value={metric} onChange={(m) => update({ m })} extraOnly />
+            </div>
           )}
 
           {/* Chart */}

@@ -625,7 +625,7 @@ export interface LoadAnalysis {
   names: string[];
   benchmark?: { name?: string; title?: string; scale_factor?: string; layout?: string } | null;
   load?: { users?: number[]; duration?: number; ramp?: number; think_time?: number; seed?: number; mix?: Record<string, number> } | null;
-  replay?: { table?: string; from?: string; to?: string; selected?: number; window_queries?: number; identity?: string; speeds?: number[]; multipliers?: number[]; removed_by_filters?: Record<string, number> } | null;
+  replay?: { table?: string; from?: string; to?: string; selected?: number; window_queries?: number; identity?: string; source_from?: string; client_tags_from?: string; speeds?: number[]; multipliers?: number[]; removed_by_filters?: Record<string, number> } | null;
   machine?: { display?: string } | null;
   entries: LoadEntry[];
   profile_diff: ConfigDiffRow[];

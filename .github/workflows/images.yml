@@ -6,7 +6,7 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths: ["Dockerfile.runner", "pyproject.toml", "uv.lock", "src/**", "mcp/**", "web/bench/**", ".github/workflows/images.yml"]
+    paths: ["Dockerfile", "Dockerfile.runner", "deploy/helm/**", "pyproject.toml", "uv.lock", "src/**", "mcp/**", "web/bench/**", "docs/**", ".github/workflows/images.yml"]
   workflow_dispatch:
 
 permissions:
@@ -24,15 +24,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # the one image of on-prem installs: runner, site, MCP server, Helm chart and Compose file
+          - name: bench
+            context: .
+            file: Dockerfile
+          # the separate runner and MCP images of v0.2.0 installs (the site is only in the bench image now)
           - name: runner
             context: .
             file: Dockerfile.runner
           - name: mcp
             context: mcp
             file: mcp/Dockerfile
-          - name: bench-site
-            context: web/bench
-            file: web/bench/Dockerfile
     steps:
       - uses: actions/checkout@v4
       # BuildKit in its own container uploads the layers itself. Without this step the runner's Docker engine

@@ -290,8 +290,8 @@ What a replay does:
 - starts every query at its original offset divided by the speed, as its original user with its source, client
   tags, catalog, schema, time zone and client info, so resource group selectors and OPA see the same identity.
   `source_from: ignore` leaves the source to the client's default and `client_tags_from: ignore` sends only the replay
-  tag (`--source-from ignore`, `--client-tags-from ignore`; request fields **Replay source** and **Replay client
-  tags**), to see where the cluster's selectors send queries that do not name themselves;
+  tag (`--source-from ignore`, `--client-tags-from ignore`; request fields **Replay source from** and **Replay client
+  tags from**), to see where the cluster's selectors send queries that do not name themselves;
   Session properties are not in the table; session property managers on the cluster still apply. Each query also
   gets the client tag `ldbench-replay=<run id>`, and rows with that tag are left out of later replays;
 - per level (speed x multiplier) reports throughput, latency, queued time, harness start lag (high lag means
@@ -376,10 +376,8 @@ properties in a request. Profiles live in `src/ldbench/profiles/clusters/`:
 | `large-vm` | planned | dedicated 32 vCPU / 128 GB VM |
 | `k8s-4-workers` | planned | Kubernetes, coordinator + 4 workers, S3 + REST catalog |
 
-To add a profile, open a pull request with a new file; maintainers review it. Settings
-variants (`src/ldbench/profiles/variants/`) and repetition presets
-(`src/ldbench/profiles/presets.yaml`) work the same way. CI checks that the workflow form
-and the issue form list exactly the available choices (`ldbench profiles check`).
+To add a profile, a settings variant or a preset (hosted or on-prem), follow
+[adding a profile](profiles.md).
 
 The machine class shown in reports includes the profile, so results from different profiles
 are never compared or charted together. See [funding.md](funding.md) for getting the planned

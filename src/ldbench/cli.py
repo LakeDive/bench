@@ -13,7 +13,7 @@ from pathlib import Path
 import click
 import yaml
 
-from . import benchmarks, dataset, profiles, report, runconfig, site, stack
+from . import __version__, benchmarks, dataset, profiles, report, runconfig, site, stack
 from .engines import get as get_engine
 from .engines.trino import target as trino_target
 
@@ -215,11 +215,13 @@ def check_sql(benchmark, target, engine, access_control) -> None:
 
 # ---------------------------------------------------------------- running
 def _finish(result_path: Path) -> None:
+    from .util import read_json
+
     run_dir = result_path.parent
     report.write_report([result_path], run_dir / "report.html", run_dir / "summary.md")
     from .report import loadreport
 
-    if loadreport.is_load(json.loads(result_path.read_text())):
+    if loadreport.is_load(read_json(result_path)):
         loadreport.export([result_path], run_dir)   # load.json + CSV files for agents and notebooks
     summary = (run_dir / "summary.md").read_text()
     click.echo(summary)
@@ -538,7 +540,7 @@ def _replay_dict(kw: dict, description: str | None = None, labels=(), resource_g
             targets=["external"], profile=kw["profile"], replay_table=kw.get("table"), replay_from=kw.get("from_"),
             replay_to=kw.get("to"), replay_filters=filters or None, replay_speed=kw.get("speed") or "1",
             replay_multiplier=kw.get("multiplier") or "1", replay_identity=kw.get("identity") or "impersonate",
-            replay_source=kw.get("source_from") or "audit", replay_client_tags=kw.get("client_tags_from") or "audit",
+            replay_source_from=kw.get("source_from") or "audit", replay_client_tags_from=kw.get("client_tags_from") or "audit",
             description=description, title=name, run_labels=list(labels or []),
             resource_groups_config=Path(resource_groups).read_text() if resource_groups else None, caching=caching,
             kind="manual"))
@@ -628,8 +630,9 @@ def runs_export(runs, out, workload, results_dir) -> None:
     """Write load.json (everything the report shows, as JSON) and events / telemetry / resource_groups /
     sql_groups CSV files of load and replay runs, for agents, notebooks and spreadsheets."""
     from .report import loadreport
+    from .util import result_file
 
-    paths = [p if p.is_file() else p / "result.json" for p in runs]
+    paths = [p if p.is_file() else result_file(p) or p / "result.json" for p in runs]
     if workload:
         paths += loadreport.same_workload(results_dir, workload)
     if not paths:
@@ -655,9 +658,9 @@ def runs_annotate(run, notes, add_notes, labels, removed, attrs, removed_attrs, 
     """Edit the notes, labels and key=value attributes of a run (a run directory or its result.json) and render its
     report again."""
     from . import attributes
-    from .util import read_json, write_json
+    from .util import read_json, result_file, write_json, write_json_gz
 
-    path = run if run.is_file() else run / "result.json"
+    path = run if run.is_file() else result_file(run) or run / "result.json"
     r = read_json(path)
     a = r.setdefault("annotations", {})
     if notes is not None:
@@ -674,7 +677,7 @@ def runs_annotate(run, notes, add_notes, labels, removed, attrs, removed_attrs, 
     a.update({k: v for k, v in moved.items() if v or k == "labels"})
     a.setdefault("labels", [])
     a["edited_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    write_json(path, r)
+    (write_json_gz if path.suffix == ".gz" else write_json)(path, r)
     _finish(path)
     click.echo(f"{path}: labels {a['labels']}, attributes {a.get('attributes', {})}, notes {a.get('notes', '')!r}")
 
@@ -743,6 +746,11 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
         push_results(result_path.parent, results_repo, unlisted=False)
 
 
+def gitlab_ci_template(image: str) -> str:
+    """The on-prem .gitlab-ci.yml (src/ldbench/templates/gitlab-ci.yml; the repository's .gitlab-ci.yml is a copy)."""
+    return (Path(__file__).parent / "templates" / "gitlab-ci.yml").read_text().replace("__LAKEDIVE_IMAGE__", image)
+
+
 @main.command("init-onprem")
 @click.option("--provider", type=click.Choice(["gitlab", "github"]), required=True,
               help="Git platform for your private on-prem repo.")
@@ -750,12 +758,17 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
 @click.option("--host", required=True, help="Internal Trino coordinator URL, e.g. https://trino.internal:8443.")
 @click.option("--catalog", default="iceberg", show_default=True, help="Target writable Trino catalog.")
 @click.option("--user", default="ldbench", show_default=True, help="Trino Basic Auth username.")
-@click.option("--image", default="ghcr.io/lakedive/runner:latest", show_default=True,
-              help="Runner image (use your internal registry mirror for air-gapped networks).")
+@click.option("--registry", default="ghcr.io/lakedive", show_default=True,
+              help="Where the LakeDive image is (your registry in an air-gapped network).")
+@click.option("--version", "version", default=f"v{__version__}", show_default=True,
+              help="LakeDive release (image tag) to run.")
+@click.option("--image", default=None, help="Full image, e.g. registry.internal/lakedive/bench:v0.3.0 "
+              "(instead of --registry and --version).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("."), show_default=True,
               help="Directory to initialize.")
-def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> None:
-    """Scaffold a tiny, zero-conflict on-prem benchmark repo for GitLab or GitHub (never fork LakeDive/bench)."""
+def init_onprem(provider, profile, host, catalog, user, registry, version, image, out: Path) -> None:
+    """Write the on-prem repository files into a directory, for GitHub or by hand (`setup` does it for GitLab)."""
+    image = image or f"{registry}/bench:{version}"
     out.mkdir(parents=True, exist_ok=True)
     prof_dir = out / "profiles" / "clusters"
     prof_dir.mkdir(parents=True, exist_ok=True)
@@ -784,16 +797,7 @@ def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> Non
             f"### Scale factor\n\n10\n\n### Cluster profile\n\n{profile}\n\n"
             "### Repetitions\n\nstandard\n\n### Queries\n\nall\n\n/label ~benchmark\n"
         )
-        (out / ".gitlab-ci.yml").write_text(
-            f"variables:\n  LAKEDIVE_RUNNER_IMAGE: \"{image}\"\n  LDBENCH_PROFILES_DIR: \"$CI_PROJECT_DIR/profiles\"\n\n"
-            "issue-bot:\n  image: $LAKEDIVE_RUNNER_IMAGE\n"
-            "  rules:\n    - if: $CI_PIPELINE_SOURCE == \"schedule\" || $CI_PIPELINE_SOURCE == \"web\"\n"
-            "  # live progress in the MCP server: set the CI/CD variable LDBENCH_PROGRESS_SERVER to its URL\n"
-            "  id_tokens:\n    LDBENCH_ID_TOKEN:\n      aud: lakedive-bench-progress\n"
-            "  script:\n    - ldbench gitlab-issue poll --gitlab-url \"$CI_SERVER_URL\" "
-            "--project-id \"$CI_PROJECT_ID\" --token \"$GITLAB_TOKEN\" "
-            "--results-repo \"$RESULTS_REPO_URL\" --site-url \"$BENCH_SITE_URL\" -o results\n"
-        )
+        (out / ".gitlab-ci.yml").write_text(gitlab_ci_template(image))
     else:
         (out / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
         # the same request flow as the hosted workflows: inputs reach Python only through env and are validated there
@@ -821,6 +825,75 @@ def init_onprem(provider, profile, host, catalog, user, image, out: Path) -> Non
             "      - uses: actions/upload-artifact@v4\n        with: {name: results, path: results/}\n"
         )
     click.echo(f"Initialized on-prem {provider} repo in {out.resolve()} (profile: {profile}, image: {image})")
+
+
+@main.command("setup")
+@click.option("--gitlab-url", envvar="GITLAB_URL", required=True, help="GitLab base URL, e.g. https://gitlab.internal.")
+@click.option("--project", envvar="GITLAB_PROJECT", required=True,
+              help="Project path, e.g. data/lakedive-bench (created if it does not exist).")
+@click.option("--token", envvar="GITLAB_TOKEN", required=True,
+              help="GitLab token: role Maintainer, scope api (a group access token can also create the project).")
+@click.option("--image", envvar="LAKEDIVE_IMAGE", default=None, help="Image the CI jobs run [default: this release].")
+@click.option("--site-url", envvar="BENCH_SITE_URL", default=None, help="Where people open the site.")
+@click.option("--trino-url", envvar="TRINO_URL", default=None, help="Trino URL for the first cluster profile.")
+@click.option("--trino-catalog", envvar="TRINO_CATALOG", default="iceberg", show_default=True)
+@click.option("--trino-user", envvar="TRINO_USER", default="ldbench", show_default=True)
+@click.option("--trino-password", envvar="TRINO_PASSWORD", default=None,
+              help="Optional: set as the TRINO_PASSWORD CI/CD variable (else add it in GitLab).")
+@click.option("--profile", envvar="LAKEDIVE_PROFILE", default="trino", show_default=True,
+              help="Name of the first cluster profile.")
+@click.option("--pages", is_flag=True, envvar="LAKEDIVE_PAGES",
+              help="No server: publish the site with GitLab Pages (adds the site schedule).")
+def setup_cmd(gitlab_url, project, token, image, site_url, trino_url, trino_catalog, trino_user, trino_password,
+              profile, pages) -> None:
+    """Prepare a GitLab project for the issue bot. Safe to run again: adds only what is missing, never changes
+    your files, and updates the image variable (that is the whole upgrade)."""
+    from . import onprem
+
+    done = onprem.setup_gitlab(
+        gitlab_url, project, token, image=image or onprem.default_image(), site_url=site_url, trino_url=trino_url,
+        trino_catalog=trino_catalog, trino_user=trino_user, profile=profile, trino_password=trino_password or None,
+        progress=not pages, pages=pages)
+    for item in done["created"]:
+        click.echo(f"  + {item}")
+    for item in done["kept"]:
+        click.echo(f"  = {item} (exists, unchanged)")
+    click.echo(f"Ready: {done['project_url']}")
+    for item in done["todo"]:
+        click.echo(f"Next: {item}")
+
+
+@main.command("serve")
+@click.option("--port", envvar="PORT", default=8080, show_default=True)
+@click.option("--refresh", envvar="LAKEDIVE_REFRESH_SECONDS", default=300, show_default=True,
+              help="Seconds between refreshes of the site's data from the results branch.")
+def serve_cmd(port: int, refresh: int) -> None:
+    """Serve the site and the MCP server on one port, with the data of the GitLab project's results branch."""
+    from . import onprem
+
+    url, project, token = (os.environ.get(k) for k in ("GITLAB_URL", "GITLAB_PROJECT", "GITLAB_TOKEN"))
+    repo = os.environ.get("RESULTS_REPO_URL") or (
+        onprem.results_repo_url(url, project, token) if url and project and token else None)
+    if not repo:
+        click.echo("No GITLAB_URL, GITLAB_PROJECT and GITLAB_TOKEN: serving the site without data.", err=True)
+    onprem.serve(port, onprem.APP / "site", Path(os.environ.get("DATA_DIR", "/tmp/lakedive-data")), refresh, repo,
+                 project)
+
+
+@main.command("chart")
+def chart_cmd() -> None:
+    """Print the Helm chart of this release as a .tgz: `docker run --rm <image> chart > lakedive-bench.tgz`."""
+    from . import onprem
+
+    sys.stdout.buffer.write(onprem.chart_tgz())
+
+
+@main.command("compose")
+def compose_cmd() -> None:
+    """Print the Docker Compose file of this release: `docker run --rm <image> compose > compose.yaml`."""
+    from . import onprem
+
+    click.echo(onprem.compose_file(), nl=False)
 
 
 @main.group("gitlab-issue")
@@ -979,7 +1052,10 @@ def jmh_request_run(request_file: Path, output: Path) -> None:
 @click.option("--label", "labels", multiple=True, help="With --workload / --same-as: only runs with these labels.")
 def report_cmd(results, out_html, out_md, baseline, workload, same_as, results_dir, labels) -> None:
     """Render one result file, or several merged for comparison; or every run of a load / replay workload."""
-    paths = list(results)
+    from .util import result_file
+
+    # a run directory stands for its result.json.gz (published runs) or result.json
+    paths = [result_file(p) or p / "result.json" if p.is_dir() else p for p in results]
     if workload or same_as:
         from .report import loadreport
 
@@ -1018,7 +1094,7 @@ def data_cmd() -> None:
 
 @data_cmd.command("build")
 @click.option("--results", "results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
-              required=True, help="Directory containing runs/<run_id>/result.json.")
+              required=True, help="Directory containing runs/<run_id>/result.json.gz (or result.json).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("web/bench/public"), show_default=True)
 @click.option("--repo", default=None, help="owner/name for links (default: $GITHUB_REPOSITORY).")
 def data_build(results_dir: Path, out: Path, repo: str | None) -> None:
@@ -1033,7 +1109,7 @@ def site_cmd() -> None:
 
 @site_cmd.command("build")
 @click.option("--results", "results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
-              required=True, help="Directory containing runs/<run_id>/result.json.")
+              required=True, help="Directory containing runs/<run_id>/result.json.gz (or result.json).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("web/bench/public"), show_default=True)
 @click.option("--repo", default=None, help="owner/name for links (default: $GITHUB_REPOSITORY).")
 def site_build(results_dir: Path, out: Path, repo: str | None) -> None:
@@ -1369,7 +1445,7 @@ def profiles_check(repo_root: Path) -> None:
     from .replay import CLIENT_MODES
 
     form_only = {"replay_identity": ["impersonate", "single-user"],   # replay.ReplaySpec identity modes
-                 "replay_source": list(CLIENT_MODES), "replay_client_tags": list(CLIENT_MODES)}
+                 "replay_source_from": list(CLIENT_MODES), "replay_client_tags_from": list(CLIENT_MODES)}
     wf = yaml.safe_load((repo_root / ".github/workflows/benchmark.yml").read_text())
     inputs = wf.get("on", wf.get(True))["workflow_dispatch"]["inputs"]
     form = yaml.safe_load((repo_root / ".github/ISSUE_TEMPLATE/benchmark.yml").read_text())

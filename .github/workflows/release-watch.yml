@@ -40,7 +40,18 @@ jobs:
             echo "$b=$(cat req-$b/request.json)" >> "$GITHUB_OUTPUT"
           done
           latest=$(jq -r '.targets[-1]' req-tpch/request.json)
-          seen=$(grep -l '"kind": "release"' results-branch/runs/*/result.json 2>/dev/null | xargs -r grep -l "\"version\": \"$latest\"" | head -1 || true)
+          # Published runs keep result.json gzip-compressed (older ones plain), so match the decoded text.
+          seen=$(python3 - "$latest" <<'PY' || true
+          import gzip, re, sys
+          from pathlib import Path
+          want = re.compile(r'"version":\s*"%s"' % re.escape(sys.argv[1]))
+          for f in sorted(Path("results-branch/runs").glob("*/result.json*")):
+              t = (gzip.open(f, "rt") if f.suffix == ".gz" else open(f)).read()
+              if re.search(r'"kind":\s*"release"', t) and want.search(t):
+                  print(f.parent.name)
+                  break
+          PY
+          )
           echo "latest release $latest, already benchmarked: ${seen:-no}"
           if [ -z "$seen" ] || [ "${{ inputs.force }}" = "true" ]; then echo "new=true" >> "$GITHUB_OUTPUT"; fi
 

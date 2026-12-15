@@ -237,3 +237,26 @@ def test_init_onprem_gitlab_asks_for_an_oidc_token(tmp_path):
     assert res.exit_code == 0, res.output
     ci = yaml.safe_load((tmp_path / ".gitlab-ci.yml").read_text())
     assert ci["issue-bot"]["id_tokens"] == {"LDBENCH_ID_TOKEN": {"aud": "lakedive-bench-progress"}}
+
+
+def test_repository_gitlab_ci_is_the_setup_template():
+    from pathlib import Path
+
+    from ldbench import onprem
+
+    root = Path(__file__).resolve().parents[1]
+    assert (root / ".gitlab-ci.yml").read_text() == onprem.gitlab_ci()
+
+
+def test_init_onprem_image(tmp_path):
+    import yaml
+    from click.testing import CliRunner
+
+    from ldbench.cli import main
+
+    res = CliRunner().invoke(main, ["init-onprem", "--provider", "gitlab", "--host", "https://trino.internal",
+                                    "--image", "registry.internal:5000/lakedive/bench:v9.9.9", "--out", str(tmp_path)])
+    assert res.exit_code == 0, res.output
+    ci = yaml.safe_load((tmp_path / ".gitlab-ci.yml").read_text())
+    assert ci["variables"]["LAKEDIVE_IMAGE"] == "registry.internal:5000/lakedive/bench:v9.9.9"
+    assert ci["issue-bot"]["image"]["name"] == "$LAKEDIVE_IMAGE"

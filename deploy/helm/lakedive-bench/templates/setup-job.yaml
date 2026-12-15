@@ -1,0 +1,49 @@
+{{- if .Values.setup.enabled }}
+# Prepares the GitLab project after each install and upgrade (lakedive-bench setup). It adds only what is
+# missing and never changes your files there; it sets the LAKEDIVE_IMAGE variable to this release.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-setup
+  labels:
+    {{- include "lakedive.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 4
+  template:
+    metadata:
+      labels:
+        {{- include "lakedive.labels" . | nindent 8 }}
+        app.kubernetes.io/component: setup
+    spec:
+      restartPolicy: Never
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: setup
+          image: {{ include "lakedive.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["setup"]
+          env:
+            {{- include "lakedive.env" . | nindent 12 }}
+            - name: TRINO_URL
+              value: {{ .Values.trino.url | quote }}
+            - name: TRINO_CATALOG
+              value: {{ .Values.trino.catalog | quote }}
+            - name: TRINO_USER
+              value: {{ .Values.trino.user | quote }}
+            - name: LAKEDIVE_PROFILE
+              value: {{ .Values.trino.profile | quote }}
+          {{- with include "lakedive.caMount" . }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+      {{- with include "lakedive.caVolume" . }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
+{{- end }}

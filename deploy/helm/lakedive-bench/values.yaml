@@ -1,65 +1,121 @@
-replicaCount: 1
+# LakeDive Bench. Fill in the four blocks marked "required", then:
+#   helm install bench lakedive-bench.tgz -n lakedive --create-namespace -f values.yaml
+# The install prepares the GitLab project (creates it if missing, adds the CI file, a cluster profile, labels,
+# pipeline schedules and CI/CD variables) and serves the site with the MCP server at `url`.
+# Afterwards, add TRINO_PASSWORD to the project's CI/CD variables (or set trino.password below).
+
+# required: the address people open
+url: https://bench.internal.example.com
 
 image:
-  repository: registry.internal/lakedive/bench-site
-  tag: "latest"
+  repository: ghcr.io/lakedive/bench   # air-gapped: your registry, e.g. registry.internal/lakedive/bench
+  tag: ""                              # default: this chart's release
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
 
+# required: the GitLab project the benchmarks run in (created if it does not exist)
+gitlab:
+  url: https://gitlab.internal
+  project: data/lakedive-bench
+  # A token with role Maintainer and scope api: a group access token of the project's group (it can also create
+  # the project), or a project access token of an existing project. The bot comments and pushes results with it.
+  # Leave empty when existingSecret or externalSecret holds GITLAB_TOKEN.
+  token: ""
+  # The `iss` of GitLab's CI OIDC tokens (its external_url), only when it differs from gitlab.url.
+  oidcIssuer: ""
+
+# required: the Trino cluster of the first cluster profile (profiles/clusters/<profile>.yaml in the project)
+trino:
+  url: https://trino.internal:8443
+  catalog: iceberg     # a writable catalog
+  user: ldbench
+  profile: trino       # the profile's name
+  password: ""         # optional: else add TRINO_PASSWORD to the project's CI/CD variables yourself
+
+# Optional: sign-in with GitLab, for AI agents (MCP) and "my runs" on the site. A GitLab OAuth application
+# (Admin -> Applications, or the group's Settings -> Applications) with redirect URI <url>/callback and
+# scopes api and read_user.
+oauth:
+  clientId: ""
+  clientSecret: ""
+
+# Secrets. By default the chart keeps gitlab.token, trino.password and the oauth values above in a Secret it
+# creates (with a random TOKEN_SECRET that signs the sign-in tokens). Or name a Secret you manage instead,
+# with the keys GITLAB_TOKEN and, as needed, TRINO_PASSWORD, OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, TOKEN_SECRET
+# (any random string of 32 or more characters, e.g. `openssl rand -hex 32`).
+existingSecret: ""
+
+# Optional: let the External Secrets Operator (https://external-secrets.io) fill existingSecret from your store.
+# Set existingSecret to the Secret's name. The SecretStore must already exist in this namespace; the chart does
+# not create it.
+#
+# Example, one remote secret per key:
+#   existingSecret: lakedive-bench
+#   externalSecret:
+#     enabled: true
+#     secretStoreRef: {kind: SecretStore, name: vault}
+#     data:
+#       - secretKey: GITLAB_TOKEN
+#         remoteRef: {key: lakedive/bench, property: gitlab_token}
+#       - secretKey: TRINO_PASSWORD
+#         remoteRef: {key: lakedive/bench, property: trino_password}
+#
+# Example, one remote secret whose keys already have these names:
+#   existingSecret: lakedive-bench
+#   externalSecret:
+#     enabled: true
+#     secretStoreRef: {kind: SecretStore, name: vault}
+#     dataFrom:
+#       - extract: {key: lakedive/bench}
+externalSecret:
+  enabled: false
+  # Match the operator installed in your cluster: external-secrets.io/v1 for recent operators,
+  # external-secrets.io/v1beta1 for older ones.
+  apiVersion: external-secrets.io/v1
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore                    # ClusterSecretStore for a store shared by all namespaces
+    name: ""                             # required: the SecretStore's name
+  data: []
+  dataFrom: []
+
+# The setup Job after each install and upgrade. It only adds what is missing and never changes your files in
+# the project; an upgrade updates the LAKEDIVE_IMAGE CI/CD variable, so the CI jobs run the new image.
+setup:
+  enabled: true
+
+# Minutes between refreshes of the site's data from the project's results branch.
+refreshMinutes: 5
+
 service:
   type: ClusterIP
   port: 80
-  targetPort: 8080
 
 ingress:
-  enabled: false
+  enabled: true
   className: ""
   annotations: {}
-  hosts:
-    - host: bench.internal.example.com
-      paths:
-        - path: /
-          pathType: Prefix
+  # e.g. [{secretName: bench-tls, hosts: [bench.internal.example.com]}]
   tls: []
 
-# Custom CA certificate injection for internal/air-gapped TLS (Trino, GitLab, Nexus).
-# Choose ONE of:
-#   1. OpenShift automatic cluster CA injection: set `openshiftInject: true`
-#      (creates a ConfigMap labeled `config.openshift.io/inject-trusted-cabundle: "true"`).
-#   2. Kubernetes (trust-manager Bundle or any pre-created ConfigMap): set `existingConfigMap: "<name>"`
-#      (e.g. `kube-root-ca.crt` with key `ca.crt`, or your trust-manager / custom ConfigMap).
+# Custom CA for internal TLS (GitLab, Trino). Choose one:
+#   openshiftInject: true            OpenShift injects the cluster CA bundle
+#   existingConfigMap: <name>        any ConfigMap with the bundle (e.g. from trust-manager), key below
 caBundle:
   openshiftInject: false
   existingConfigMap: ""
   key: "ca-bundle.crt"
   mountPath: "/etc/ssl/certs/lakedive-ca.crt"
 
-# Optional: deploy the LakeDive MCP Server (GitLab/GitHub SSO) alongside the UI with the same CA bundle.
-mcp:
-  enabled: false
-  image:
-    repository: registry.internal/lakedive/mcp
-    tag: "latest"
-    pullPolicy: IfNotPresent
-  port: 8787
-  provider: "gitlab"
-  gitlabUrl: "https://gitlab.internal"
-  gitlabProject: "data/lakedive-onprem"
-  benchSiteUrl: "https://bench.internal.example.com"
-  existingSecret: "lakedive-mcp-secrets" # keys: OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, TOKEN_SECRET
-  # The `iss` of GitLab's CI OIDC tokens (its external_url), only when it differs from gitlabUrl.
-  gitlabOidcIssuer: ""
-  # Live progress of running benchmarks (/api/progress, set LDBENCH_PROGRESS_SERVER in .gitlab-ci.yml to this host).
-  # The records are in a SQLite file (progress.sqlite) on an emptyDir, kept across container restarts; name a PersistentVolumeClaim to keep them
-  # across pod replacement too (the Deployment then uses the Recreate strategy).
-  progress:
-    existingClaim: ""
+# Live progress of running benchmarks is kept in a SQLite file on an emptyDir (kept across container restarts).
+# Name a PersistentVolumeClaim to keep it across pod replacement too.
+progress:
+  existingClaim: ""
 
 resources:
   requests:
-    cpu: 50m
-    memory: 32Mi
+    cpu: 100m
+    memory: 256Mi
   limits:
-    cpu: 200m
-    memory: 128Mi
+    memory: 1Gi

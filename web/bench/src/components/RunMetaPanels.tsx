@@ -10,10 +10,12 @@ export function MetricPicker({
   metrics,
   value,
   onChange,
+  extraOnly = false,
 }: {
   metrics: MetricDef[];
   value: MetricKey;
   onChange: (key: MetricKey) => void;
+  extraOnly?: boolean;
 }) {
   const core = metrics.filter((m) => CORE_METRIC_KEYS.includes(m.key as (typeof CORE_METRIC_KEYS)[number]));
   const extra = metrics.filter((m) => !CORE_METRIC_KEYS.includes(m.key as (typeof CORE_METRIC_KEYS)[number]));
@@ -25,13 +27,18 @@ export function MetricPicker({
     ...(selectedExtra ? [{ value: selectedExtra.key, label: selectedExtra.label }] : []),
   ];
 
+  if (extraOnly && !extra.length) return null;
+
   return (
     <div className="flex flex-wrap items-center gap-2 min-w-0">
-      <span className="text-xs font-medium text-muted">Metric</span>
-      {segments.length > 0 && (
+      <span className="text-xs font-medium text-muted">{extraOnly ? 'Additional metric' : 'Metric'}</span>
+      {!extraOnly && segments.length > 0 && (
         <div className="ld-scroll-x max-w-full">
           <SegmentedControl ariaLabel="Metric" value={value} onChange={onChange} options={segments} />
         </div>
+      )}
+      {extraOnly && selectedExtra && (
+        <Badge tone="accent">{selectedExtra.label}</Badge>
       )}
       {extra.length > 0 && (
         <Select

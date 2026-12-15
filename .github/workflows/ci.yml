@@ -40,3 +40,48 @@ jobs:
       # the queries with row filters and column masks only plan with access control
       - if: matrix.benchmark == 'logistics'
         run: uv run ldbench check-sql -b logistics -t latest --access-control opa-batched
+
+  # The Helm chart renders with the documented values, with a Secret of its own and with the External Secrets option.
+  chart:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Lint and render
+        run: |
+          set -euo pipefail
+          c=deploy/helm/lakedive-bench
+          base=(--set url=https://bench.example.com --set gitlab.url=https://gitlab.example.com
+                --set gitlab.project=data/lakedive-bench --set trino.url=https://trino.example.com:8443)
+          helm lint "$c" "${base[@]}" --set gitlab.token=x
+          helm template bench "$c" "${base[@]}" --set gitlab.token=x --set oauth.clientId=a --set oauth.clientSecret=b \
+            --set caBundle.openshiftInject=true > /tmp/a.yaml
+          helm template bench "$c" "${base[@]}" --set existingSecret=bench-secrets --set externalSecret.enabled=true \
+            --set externalSecret.secretStoreRef.name=vault --set 'externalSecret.dataFrom[0].extract.key=lakedive/bench' > /tmp/b.yaml
+          grep -q 'kind: ExternalSecret' /tmp/b.yaml
+          grep -q 'image: "ghcr.io/lakedive/bench:v' /tmp/a.yaml
+          if helm template bench "$c" "${base[@]}" > /dev/null 2>&1; then echo "a missing token must fail"; exit 1; fi
+
+  # The one image builds, prints its chart and Compose file, and serves the site.
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          tags: lakedive/bench:test
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          docker run --rm lakedive/bench:test chart | tar tz | grep -q '^lakedive-bench/Chart.yaml$'
+          docker run --rm lakedive/bench:test compose | grep -q 'command: \["serve"\]'
+          docker run --rm --entrypoint ldbench lakedive/bench:test profiles list > /dev/null
+          docker run -d --name bench -p 8080:8080 lakedive/bench:test
+          for i in $(seq 30); do curl -sf http://localhost:8080/ > /dev/null && break; sleep 1; done
+          curl -sf http://localhost:8080/docs/install | grep -qi '<!doctype html>'
+          curl -sf http://localhost:8080/.well-known/oauth-protected-resource | grep -q resource
+          docker logs bench

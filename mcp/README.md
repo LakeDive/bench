@@ -24,7 +24,7 @@ Load tests (`kind: load`) and replays of a cluster's audit table (`kind: replay`
 - `list_published_runs(kind="load" | "replay", workload_id=..., label=...)` lists them; runs with the same `workload_id` did the same work.
 - `get_run_summary` / `get_unlisted_run_summary` return their levels (throughput, latency percentiles, queued time, failures, harness lag, cluster peaks, verdict), resource groups (limits, running/queued, time at limit, queued and wall percentiles, rejections), a replay's comparison with the original executions, the costliest SQL groups, the cluster profile and download URLs of `load.json` and the `events` / `telemetry` / `resource_groups` / `sql_groups` CSV files (`sections`, `level` narrow it).
 - `compare_configs(run_a, run_b)` puts two load or replay runs side by side, with the cluster profile fields that differ.
-- `open_benchmark_issue` requests them (`load_preset`; `replay_table`, `replay_from`, `replay_to`, `replay_filters`, `replay_speed`, `replay_multiplier`, `replay_identity`, `replay_source`, `replay_client_tags` on a profile that can replay).
+- `open_benchmark_issue` requests them (`load_preset`; `replay_table`, `replay_from`, `replay_to`, `replay_filters`, `replay_speed`, `replay_multiplier`, `replay_identity`, `replay_source_from`, `replay_client_tags_from` on a profile that can replay).
 
 ### Authenticated User's Unpublished Runs & Submissions
 - `list_my_benchmark_requests` — Lists **only** the signed-in user's own benchmark requests (including pending and unpublished runs); requests that may be running also carry `workflow_url` and `progress`.

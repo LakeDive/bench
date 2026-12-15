@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import attributes, clusterprofile, stats, telemetry
-from ..util import read_json
+from ..util import read_json, result_file
 from . import config_diff, fmt_bytes, fmt_ms
 
 MAX_GROUPS = 15
@@ -718,7 +718,8 @@ def markdown(results: list[dict]) -> str:
     else:
         rp = r0.get("replay") or {}
         lines.append(f"Replay of `{rp.get('table')}` from {rp.get('from')} to {rp.get('to')} "
-                     f"({rp.get('selected', '?')} queries after filters), identity `{rp.get('identity')}`.")
+                     f"({rp.get('selected', '?')} queries after filters), identity `{rp.get('identity')}`, "
+                     f"source `{rp.get('source_from', 'audit')}`, client tags `{rp.get('client_tags_from', 'audit')}`.")
     lines += ["", f"Workload `{r0.get('workload_id')}`. Machine: {r0['machine'].get('display')}.", ""]
     wids = {r.get("workload_id") for r in results}
     if len(wids) > 1:
@@ -886,9 +887,11 @@ def same_workload(results_dir: Path, workload: str | None = None, same_as: Path 
     """Result files under `results_dir` (any depth) of the workload `workload`, or of the run `same_as`;
     with `labels`, only runs that have all of them. Oldest first."""
     if same_as:
-        workload = read_json(Path(same_as) if Path(same_as).is_file() else Path(same_as) / "result.json")["workload_id"]
+        workload = read_json(Path(same_as) if Path(same_as).is_file() else result_file(Path(same_as))
+                             or Path(same_as) / "result.json")["workload_id"]
     found = []
-    for p in sorted(Path(results_dir).rglob("result.json")):
+    paths = list(Path(results_dir).rglob("result.json")) + list(Path(results_dir).rglob("result.json.gz"))
+    for p in sorted(paths):
         try:
             r = read_json(p)
         except (OSError, ValueError):

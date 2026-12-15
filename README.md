@@ -15,8 +15,22 @@ request a benchmark of its change, read the verified results and plan diffs, and
 
 **Organization:** https://lakedive.org ·
 **Results site:** https://bench.lakedive.org ·
-**Benchmark your change:** [open a benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml) ·
-**Guides:** [getting started](docs/getting-started.md) · [on-prem & air-gapped](docs/onprem-airgapped.md) · [benchmarks, data and queries](docs/benchmarks.md) · [hardware and funding](docs/funding.md) · [governance](GOVERNANCE.md) · [AGENTS.md](AGENTS.md)
+**Benchmark your change:** [open a benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml)
+
+## Documentation
+
+| I want to | guide |
+|---|---|
+| benchmark a Trino change on bench.lakedive.org | [request a benchmark](docs/getting-started.md), then [every option](docs/how-to.md) |
+| connect an AI agent | [AI agents](docs/ai-agents.md), all tools in [mcp/README.md](mcp/README.md) |
+| run LakeDive next to my own Trino, also without internet | [install](docs/install.md): Helm, Docker Compose or GitLab only |
+| upgrade my install | [upgrading](docs/upgrade.md) |
+| add a cluster, Trino user, variant or preset | [adding a profile](docs/profiles.md) |
+| know what the benchmarks, data and queries are | [benchmarks](docs/benchmarks.md) |
+| change this repository | [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) |
+
+The same pages, easier to read: [bench.lakedive.org/docs](https://bench.lakedive.org/docs).
+Also: [hardware and funding](docs/funding.md) · [governance](GOVERNANCE.md)
 
 > Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results.
 
@@ -62,9 +76,11 @@ benchmark to flatter its change. Branch and pull request runs are listed on the
 
 ## How to run a benchmark
 
-### 1. From an issue (recommended, no setup)
+### 1. From the request page (recommended, no setup)
 
-1. Open [a benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml):
+1. Fill in the [request page](https://bench.lakedive.org/request): pick what your change is (a Trino pull request,
+   a branch or commit, a Docker image or two releases) and the page writes the targets and opens a prefilled issue.
+   Or open [the issue form](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml) directly:
    description, baseline and change (release, image, fork branch or pull request), benchmark, scale factor,
    table layouts, cluster profile, repetitions, queries (`all`, `quick`, tags like `tag:window` or a
    list), an optional query filter (regular expression, e.g. `avg\s*\(`), settings variants and
@@ -101,6 +117,47 @@ uv run ldbench jmh pr-base:31502 pr:31502 -m trino-spi -b BenchmarkFloatingPoint
 ```
 
 Results go to `results/<run_id>/{result.json,report.html,summary.md}`; open `report.html`.
+
+## Architecture and flow
+
+LakeDive Bench is one codebase that runs in two places: the **hosted service** (this repository, GitHub Actions,
+bench.lakedive.org) and **on-prem installs** next to a company's own Trino clusters. Both have the same four parts:
+
+| part | what it does | hosted | on-prem |
+|---|---|---|---|
+| **Requests** | an issue form the bot reads (`request.py` validates every field) | issues on [LakeDive/bench](https://github.com/LakeDive/bench/issues) | issues in your own GitLab project, which the install creates and prepares (no fork of this repository) |
+| **Runner** | `ldbench` (on-prem: in the `ghcr.io/lakedive/bench` image): gets the targets, the data and a Trino cluster, measures, reports | GitHub Actions on free runners (`gh-standard`, `gh-distributed`) or a Google Colab runtime (`colab-highmem`) | your CI runner, against your existing cluster (target `external`) or clusters it starts |
+| **Results** | one folder per run (`result.json.gz`, `summary.md`, load and profile files) on a `results` branch | `results` branch of this repository | `results` branch of your project |
+| **Site + MCP** | the React site (`web/bench`) built from the results branch, and the MCP server (`mcp/`) that lets agents open requests and read every run | bench.lakedive.org on Cloudflare Pages, MCP at `https://bench.lakedive.org/mcp` the same image, with Helm (`deploy/helm/lakedive-bench`) or Docker Compose on your own domain, or the site alone on GitLab Pages |
+
+### From request to results
+
+```
+ 1. request    the site's request page, the issue form, an agent (MCP open_benchmark_issue) or the CLI
+                 └─ opens an issue in the deployment's repository
+ 2. check      the bot validates the issue and comments exactly what will run (or what to fix)
+ 3. approve    hosted free runners start on their own (as untrusted code: read-only token, no secrets);
+               Colab and on-prem profiles wait for a maintainer's `benchmark: approved` label
+ 4. run        prepare targets and datasets → one fresh cluster per configuration → measure
+                 └─ live progress (percent, query, time left) to the site's server, shown by the MCP tools
+ 5. report     the bot posts the summary and a share link (an unlisted run) in the issue and closes it
+ 6. publish    a maintainer's `benchmark: publish` copies the run to `runs/<id>/` on the results branch
+ 7. read       the site rebuilds from the results branch; the MCP server reads the same files
+```
+
+### What differs on-prem
+
+- **Your cluster, your traffic.** Profiles of an existing cluster (`cluster.type: external`) measure the Trino version
+  the cluster runs and can **replay** a window of its audit table (the cluster's own queries
+  at their original times and users). The hosted service has no cluster of yours, so replay exists only on-prem.
+- **One image, a few commands.** `ghcr.io/lakedive/bench` holds the runner, the site, the MCP server, the Helm
+  chart and a Compose file. Install is `helm install` (or `docker compose up`), which also creates and prepares the
+  GitLab project. Air-gapped adds only `docker save`, `docker load` and `docker push`. Upgrading is the same
+  commands with the new version.
+- **Everything runs inside.** Requests, runs, results, the site and the MCP server (with GitLab or GitHub SSO) all
+  run in your own project and network.
+
+Setup: [install](docs/install.md) · [upgrading](docs/upgrade.md) · [adding a profile](docs/profiles.md).
 
 ## How it works
 
@@ -288,7 +345,7 @@ page and in Compare, on the hosted site and on an on-prem deployment. Details:
 Requests only choose from reviewed options in `src/ldbench/profiles/`: **cluster profiles**
 (where Trino runs, nodes, memory, allowed scale factors), **presets** (warmup / repetitions /
 rounds), **variants** (sets of settings, including access control) and **access control** profiles. New ones
-are added by pull request. Results are
+are added by pull request ([adding a profile](docs/profiles.md)). Results are
 stored as `runs/<run_id>/result.json` on the `results` branch.
 
 ## Command reference
@@ -338,10 +395,11 @@ src/ldbench/
   stats.py report/ site.py  statistics, reports, results site
 scripts/                  query generation from the official tools, overrides, docs
 deploy/kubernetes/        example deployer for multi-node profiles
-docs/                     how-to, benchmarks, funding, research and plan
+deploy/helm/              the Helm chart of on-prem installs (also inside the image: `lakedive-bench chart`)
+Dockerfile                the one on-prem image: runner, site, MCP server, chart, Compose file
+docs/                     the docs (also rendered at bench.lakedive.org/docs), benchmarks, funding, plans
 .github/                  GitHub Actions workflows and issue forms (the hosted service)
-.gitlab-ci.yml .gitlab/   GitLab CI and issue template for on-prem and air-gapped installs
-                          (docs/onprem-airgapped.md)
+.gitlab-ci.yml .gitlab/   GitLab CI and issue template of on-prem installs (written by `lakedive-bench setup`)
 ```
 
 ## Adding an engine or connector

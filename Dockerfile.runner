@@ -5,7 +5,7 @@
 # Optional custom PyPI / Nexus / Artifactory mirror at build time:
 #   docker build -f Dockerfile.runner \
 #     --build-arg UV_DEFAULT_INDEX=https://nexus.internal/repository/pypi-group/simple \
-#     -t registry.internal/lakedive/runner:v0.1.0 .
+#     -t registry.internal/lakedive/runner:v0.2.0 .
 
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 

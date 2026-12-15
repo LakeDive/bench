@@ -1076,8 +1076,8 @@ const TOOLS = [
         replay_speed: { type: "string", default: "1", description: "Replay speed levels, comma separated, >= 1." },
         replay_multiplier: { type: "string", default: "1", description: "Replay multiplier levels (copies of every query), comma separated." },
         replay_identity: { type: "string", enum: ["impersonate", "single-user"], default: "impersonate" },
-        replay_source: { type: "string", enum: ["audit", "ignore"], default: "audit", description: "Replay: send each query's original source (audit) or the client's default (ignore)." },
-        replay_client_tags: { type: "string", enum: ["audit", "ignore"], default: "audit", description: "Replay: send each query's original client tags (audit) or only the replay tag (ignore)." },
+        replay_source_from: { type: "string", enum: ["audit", "ignore"], default: "audit", description: "Replay: send each query's original source (audit) or the client's default (ignore)." },
+        replay_client_tags_from: { type: "string", enum: ["audit", "ignore"], default: "audit", description: "Replay: send each query's original client tags (audit) or only the replay tag (ignore)." },
       },
     },
   },
@@ -1233,13 +1233,13 @@ function renderIssueBody(args: Record<string, unknown>): string {
     "",
     val("replay_identity", "impersonate"),
     "",
-    "### Replay source",
+    "### Replay source from",
     "",
-    val("replay_source", "audit"),
+    val("replay_source_from", "audit"),
     "",
-    "### Replay client tags",
+    "### Replay client tags from",
     "",
-    val("replay_client_tags", "audit"),
+    val("replay_client_tags_from", "audit"),
     "",
     "### Publish results",
     "",
@@ -3333,7 +3333,7 @@ function protectedResourceMetadata(origin: string): Record<string, unknown> {
     authorization_servers: [origin],
     scopes_supported: [MCP_SCOPE],
     bearer_methods_supported: ["header"],
-    resource_documentation: "https://bench.lakedive.org/docs?tab=mcp",
+    resource_documentation: "https://bench.lakedive.org/docs/ai-agents",
   };
 }
 
@@ -3350,7 +3350,7 @@ function authorizationServerMetadata(origin: string): Record<string, unknown> {
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
     authorization_response_iss_parameter_supported: true,
-    service_documentation: "https://bench.lakedive.org/docs?tab=mcp",
+    service_documentation: "https://bench.lakedive.org/docs/ai-agents",
   };
 }
 
@@ -3735,7 +3735,7 @@ export default {
       mcp_endpoint: `${origin}/mcp`,
       auth: "OAuth 2.1 sign-in with GitHub or GitLab, required for every MCP request",
       oauth_metadata: protectedResourceMetadataUrl(origin),
-      docs: "https://bench.lakedive.org/docs?tab=mcp",
+      docs: "https://bench.lakedive.org/docs/ai-agents",
     });
   },
 };
