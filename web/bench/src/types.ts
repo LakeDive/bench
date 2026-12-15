@@ -528,6 +528,47 @@ export interface LevelQueries {
   by_sql_group?: DrillGroup[];
 }
 
+/** Percentiles of one measure (loadreport.experience); cpu and memory carry p50 and p95 only. */
+export interface Pcts {
+  p50?: number | null;
+  p90?: number | null;
+  p95?: number | null;
+  p99?: number | null;
+  mean?: number | null;
+  max?: number | null;
+}
+
+/** What one user, source, resource group or SQL group went through at a level. */
+export interface ExperienceRow {
+  name: string;
+  queries: number;
+  failed?: number;
+  wall_ms?: Pcts;
+  queued_ms?: Pcts;
+  /** wall minus queued: the time the query ran once it left the queue */
+  run_ms?: Pcts;
+  cpu_ms?: Pcts;
+  peak_mem?: Pcts;
+  cpu_ms_total?: number;
+  input_bytes_total?: number;
+  cpu_share?: number;
+  queued_share?: number;
+  /** replays: each query's wall time over its own original wall time */
+  slowdown_vs_original?: Pcts;
+}
+
+export type ExperienceDim = 'user' | 'source' | 'resource_group' | 'sql_group';
+export type ExperiencePoint = { t: number; n: number; p50?: number; p95?: number; queued_p95?: number };
+
+export interface LevelExperience {
+  by: Partial<Record<ExperienceDim, ExperienceRow[]>>;
+  /** per name, by arrival time (a replay's scheduled time, so runs of one window line up) */
+  over_time: Partial<Record<ExperienceDim, Record<string, ExperiencePoint[]>>>;
+  bucket_s: number;
+  /** [percentile, value] from p1 to p99 */
+  distribution: Partial<Record<'wall_ms' | 'queued_ms' | 'run_ms', Array<[number, number | null]>>>;
+}
+
 /** Every run against the first, level by level (loadreport.compare_entries). */
 export interface MetricChange {
   baseline?: number | null;
@@ -574,6 +615,9 @@ export interface LoadLevel {
     original?: LatencyPoint[];
   };
   queries?: LevelQueries;
+  experience?: LevelExperience | null;
+  /** a replay's window as it originally ran, from the audit table */
+  experience_original?: LevelExperience | null;
 }
 
 export interface SqlGroupRow {

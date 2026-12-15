@@ -754,13 +754,14 @@ const STATUS_HINT =
 
 // --- MCP Tools (16 tools) ---
 
-const LOAD_SECTIONS = ["summary", "resource_groups", "compare", "sql_groups", "tables", "timeline", "queries", "profile"] as const;
+const LOAD_SECTIONS = ["summary", "resource_groups", "compare", "experience", "sql_groups", "tables", "timeline", "queries", "profile"] as const;
 const LOAD_SECTIONS_TEXT =
   "Load tests and replays: what to return (default summary, resource_groups, compare, sql_groups; for several runs summary, resource_groups, compare). " +
   "timeline: series over time per level (running / queued / blocked queries, CPU, heap, memory pool, splits, file system cache hit ratio and bytes, " +
   "finished and started queries per second, p95 latency and queued time, input / cache / storage bytes per second, and queued time per resource group). " +
   "tables: every table read (up to 40; summary carries the top 10) with queries, bytes, rows, read time, share of all bytes, cache and storage bytes, cache hit ratio and p95 wall of the queries that read it, for the run and for the original window of a replay. " +
-  "queries: drill-down (slowest, longest queued, most input, most CPU, failed, slower than originally; breakdowns by user, source, resource group, status and SQL group).";
+  "queries: drill-down (slowest, longest queued, most input, most CPU, failed, slower than originally; breakdowns by user, source, resource group, status and SQL group). " +
+  "experience: what each user, source, resource group and SQL group went through (queries, failed; total, queued and running time p50 / p90 / p95 / p99; CPU and peak memory p50 / p95; share of the CPU; share of the time spent queued; for a replay the slowdown against the original), the p50 / p95 / queued p95 of the top names over time, and the latency distribution (percentile curve) of the level; for a replay also the same for the original window. compare_load_runs returns experience_comparison (every run side by side per user, source, resource group and SQL group) by default.";
 
 const TOOLS = [
   // 1. Discovery & Catalog
@@ -860,7 +861,7 @@ const TOOLS = [
   {
     name: "get_run_summary",
     description:
-      "Get detailed results for a published run: configuration totals (wall, CPU, input bytes, peak memory), geomean deltas, plan changes, config_diff (differing Trino settings), dataset layout, commit manifest, and optionally per-query results and actual executed SQL. For load tests and replays (kind load / replay): per configuration and level the throughput, latency percentiles, queued time, failures, harness lag, cluster peaks and a verdict; how every resource group behaved (limits, running / queued, time at its limit, queued and wall percentiles, rejections); a replay's comparison with the original executions; the replay window (from / to), speed and multiplier of every level; the run's notes and key=value attributes (e.g. cache=on); totals of input, cache and storage bytes with the cache hit ratio; data read per table, catalog and schema (queries, bytes, rows, read time, cache hit ratio: the hot tables); where the time went (queued, resource wait, analysis, planning, execution, reading); for a replay, the window as it originally ran from the audit table and comparison_with_original against it (the default view of a replay); the costliest SQL groups; the cluster profile; time series and a query drill-down on request (sections); and download URLs of load.json and the events / telemetry / resource_groups / sql_groups CSV files. To see what changed between replays or load tests, use compare_load_runs.",
+      "Get detailed results for a published run: configuration totals (wall, CPU, input bytes, peak memory), geomean deltas, plan changes, config_diff (differing Trino settings), dataset layout, commit manifest, and optionally per-query results and actual executed SQL. For load tests and replays (kind load / replay): per configuration and level the throughput, latency percentiles, queued time, failures, harness lag, cluster peaks and a verdict; how every resource group behaved (limits, running / queued, time at its limit, queued and wall percentiles, rejections); a replay's comparison with the original executions; the replay window (from / to), speed and multiplier of every level; the run's notes and key=value attributes (e.g. cache=on); totals of input, cache and storage bytes with the cache hit ratio; data read per table, catalog and schema (queries, bytes, rows, read time, cache hit ratio: the hot tables); where the time went (queued, resource wait, analysis, planning, execution, reading); for a replay, the window as it originally ran from the audit table and comparison_with_original against it (the default view of a replay); the costliest SQL groups; the cluster profile; time series, a query drill-down and what each user, source, resource group and SQL group went through (latency, queued and running time p50 / p90 / p95, CPU, memory; sections experience) on request (sections); and download URLs of load.json and the events / telemetry / resource_groups / sql_groups CSV files. To see what changed between replays or load tests, use compare_load_runs.",
     inputSchema: {
       type: "object",
       required: ["run_id"],
@@ -908,7 +909,7 @@ const TOOLS = [
   {
     name: "compare_load_runs",
     description:
-      "Compare 2 to 6 load tests or replays (published or unlisted) to see what changed between them and what it did. Returns: attributes_diff (the runs' key=value attributes side by side by key, e.g. cache=on / cache=off, differing keys first) and profile_diff (cluster settings that differ); replay windows; comparison against the first run per level with every metric (throughput, success rate, wall and queued percentiles, harness lag, CPU, input / cache / storage bytes, cache hit ratio, peak running and queued, CPU load, heap, memory pool, cluster memory, GC, spill, OOM kills, replay slowdown against the original, phase p95s, read time, network and output bytes) as baseline, value, delta, relative change and whether it is better, per table (bytes, rows, read time, cache hit ratio), the same per resource group (queued and wall p95, peak queued, time at its limit, rejections), and highlights (the largest changes); for replays of one window also comparison_with_original, every run against the window as it originally ran; and each run's levels. Add sections timeline for the series over time of every run to overlay, or queries for each run's drill-down. Levels with the same name ran the same work when the runs have the same workload_id (the same replay window, filters and levels). Typical loop: open_benchmark_issue with a replay and run_labels like cache=off, wait with get_my_benchmark_request, then compare_load_runs with the earlier run.",
+      "Compare 2 to 6 load tests or replays (published or unlisted) to see what changed between them and what it did. Returns: attributes_diff (the runs' key=value attributes side by side by key, e.g. cache=on / cache=off, differing keys first) and profile_diff (cluster settings that differ); replay windows; comparison against the first run per level with every metric (throughput, success rate, wall and queued percentiles, harness lag, CPU, input / cache / storage bytes, cache hit ratio, peak running and queued, CPU load, heap, memory pool, cluster memory, GC, spill, OOM kills, replay slowdown against the original, phase p95s, read time, network and output bytes) as baseline, value, delta, relative change and whether it is better, per table (bytes, rows, read time, cache hit ratio), the same per resource group (queued and wall p95, peak queued, time at its limit, rejections), and highlights (the largest changes); for replays of one window also comparison_with_original, every run against the window as it originally ran; experience_comparison, every run side by side per user, source, resource group and SQL group (total, queued and running time p50 / p90 / p95, CPU and memory p95, share of CPU and of time queued, change against the first run), to see who a setting helped or hurt (e.g. a resource group limit on one heavy user); and each run's levels. Add sections timeline for the series over time of every run to overlay, or queries for each run's drill-down. Levels with the same name ran the same work when the runs have the same workload_id (the same replay window, filters and levels). Typical loop: open_benchmark_issue with a replay and run_labels like cache=off, wait with get_my_benchmark_request, then compare_load_runs with the earlier run.",
     inputSchema: {
       type: "object",
       required: ["runs"],
@@ -1336,9 +1337,60 @@ function originalEntry(e: LoadEntryJson): LoadEntryJson | null {
   const levels = e.levels
     .filter((lv) => (lv.summary as Record<string, unknown> | undefined)?.original)
     .map((lv) => ({ name: lv.name, speed: 1, multiplier: 1, window_from: lv.window_from, window_to: lv.window_to,
-                    summary: (lv.summary as Record<string, unknown>).original, resource_groups: [] }));
+                    summary: (lv.summary as Record<string, unknown>).original, resource_groups: [], experience: lv.experience_original ?? null }));
   if (!levels.length) return null;
   return { label: "original", run_id: e.run_id, attributes: {}, original: true, levels };
+}
+
+type ExpRow = Record<string, unknown> & { name: string; queries: number };
+const EXP_DIMS = ["user", "source", "resource_group", "sql_group"] as const;
+const expPick = (r: ExpRow | undefined) => r ? {
+  queries: r.queries, failed: r.failed,
+  wall_ms: { p50: pathNum(r, "wall_ms.p50"), p90: pathNum(r, "wall_ms.p90"), p95: pathNum(r, "wall_ms.p95") },
+  queued_ms: { p50: pathNum(r, "queued_ms.p50"), p95: pathNum(r, "queued_ms.p95") },
+  run_ms: { p50: pathNum(r, "run_ms.p50"), p95: pathNum(r, "run_ms.p95") },
+  cpu_ms_p95: pathNum(r, "cpu_ms.p95"), peak_mem_p95: pathNum(r, "peak_mem.p95"),
+  queued_share: r.queued_share ?? null, cpu_share: r.cpu_share ?? null,
+} : null;
+
+/** What every user, source, resource group and SQL group went through in each run, side by side per level:
+ *  total, queued and running time percentiles, with the change of p50 / p95 against the first run
+ *  (for replays of one window the original executions come first). Null when no run carries the data. */
+function compareExperience(entries: LoadEntryJson[], levelFilter: string | null, top = 10) {
+  const windows = new Set(entries.map((e) => JSON.stringify(e.replay_window ?? null)));
+  const orig = entries.length && windows.size === 1 ? originalEntry(entries[0]) : null;
+  const all = orig && orig.levels.some((l) => l.experience) ? [orig, ...entries] : entries;
+  const names = [...new Set(all.flatMap((e) => e.levels.map((l) => String(l.name))))].filter((n) => !levelFilter || n === levelFilter);
+  const levels = [];
+  for (const level of names) {
+    const exps = all.map((e) => (e.levels.find((l) => l.name === level)?.experience ?? null) as { by?: Record<string, ExpRow[]> } | null);
+    if (!exps.some((x) => x?.by)) continue;
+    const dims: Record<string, unknown[]> = {};
+    for (const dim of EXP_DIMS) {
+      const maps = exps.map((x) => new Map((x?.by?.[dim] ?? []).map((r) => [r.name, r])));
+      const total = new Map<string, number>();
+      maps.forEach((m) => m.forEach((r, n) => total.set(n, (total.get(n) ?? 0) + (r.queries || 0))));
+      if (total.size < 2) continue;
+      dims[dim] = [...total.entries()].sort((a, b) => b[1] - a[1]).slice(0, top).map(([n]) => {
+        const base = maps[0].get(n);
+        return {
+          name: n,
+          runs: Object.fromEntries(all.map((e, i) => {
+            const r = maps[i].get(n);
+            const v = expPick(r);
+            if (!v || i === 0 || !base) return [e.label, v];
+            return [e.label, { ...v, vs_first: {
+              wall_p50: change(pathNum(base, "wall_ms.p50"), v.wall_ms.p50, "lower").change ?? null,
+              wall_p95: change(pathNum(base, "wall_ms.p95"), v.wall_ms.p95, "lower").change ?? null,
+              queued_p95: change(pathNum(base, "queued_ms.p95"), v.queued_ms.p95, "lower").change ?? null,
+            } }];
+          })),
+        };
+      });
+    }
+    if (Object.keys(dims).length) levels.push({ level, by: dims });
+  }
+  return levels.length ? { first: all[0].label, levels } : null;
 }
 
 /** Replays of one window, each against the window as it originally ran; null for load tests or mixed windows. */
@@ -1485,6 +1537,7 @@ async function loadRunsView(
       ...(want.has("compare") && lv.compare ? { compare: lv.compare } : {}),
       ...(want.has("timeline") ? { timeline: timeline(lv.timeline as Record<string, unknown>) } : {}),
       ...(want.has("queries") ? { queries: queries(lv.queries as Record<string, unknown>) } : {}),
+      ...(want.has("experience") ? { experience: lv.experience ?? null, ...(lv.experience_original ? { experience_original: lv.experience_original } : {}) } : {}),
     })),
     ...(want.has("resource_groups") ? { resource_group_limits: e.resource_group_limits } : {}),
     ...(want.has("sql_groups") ? { sql_groups: (e.sql_groups as unknown[] | undefined)?.slice(0, 20) } : {}),
@@ -1525,11 +1578,12 @@ async function loadRunsView(
     attributes_diff: attributesDiff, profile_diff: profileDiff,
     comparison: compareLoadEntries(entries, levelFilter),
     comparison_with_original: compareWithOriginal(entries, levelFilter),
+    experience_comparison: compareExperience(entries, levelFilter),
     entries: entries.map(shape),
     downloads: Object.fromEntries(loaded.map((l) => [l.ref.label, downloads(l.ref.path)])),
     hint: (workloads.length === 1 ? "" : "The runs replayed different windows or filters (different workload_id): compare them with care. ") +
       "comparison_with_original (replays of one window) is every run against the window as it originally ran, from the audit table: only what the audit has (latency, queueing, phases, CPU, data read, cache, tables; no cluster metrics). " +
-      "comparison.others[].highlights lists the largest changes against the first run (change = relative, better = in the good direction); attributes_diff and profile_diff say what was different. A null value means the run did not report that metric (cache metrics are null when the cluster has no file system cache). Runs right after a cluster restart are slower (cold JVM and caches): compare like with like. Add sections timeline or queries to look deeper.",
+      "comparison.others[].highlights lists the largest changes against the first run (change = relative, better = in the good direction); attributes_diff and profile_diff say what was different. experience_comparison shows per user, source, resource group and SQL group what each run did to them (e.g. a resource group limit on a heavy user lowers the other users' p50 and time queued). A null value means the run did not report that metric (cache metrics are null when the cluster has no file system cache). Runs right after a cluster restart are slower (cold JVM and caches): compare like with like. Add sections timeline or queries to look deeper.",
   });
 }
 

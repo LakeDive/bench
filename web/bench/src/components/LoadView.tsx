@@ -1,7 +1,7 @@
 import { ReactNode, useMemo, useState } from 'react';
 import { Bar, BarChart, CartesianGrid, LabelList, Legend, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { AlertTriangle, ArrowDown, ArrowUp, Download } from 'lucide-react';
-import { ConfigDiffRow, DrillGroup, DrillQuery, LevelQueries, LoadAnalysis, LoadEntry, LoadLevel, Latency, PhaseName, TableRead } from '../types';
+import { ConfigDiffRow, DrillGroup, ExperienceDim, ExperienceRow, Pcts, DrillQuery, LevelQueries, LoadAnalysis, LoadEntry, LoadLevel, Latency, PhaseName, TableRead } from '../types';
 import { attributeRows, change, COMPARE_METRICS, highlights, pathNum, Unit } from '../loadCompare';
 import { fmtBytes, fmtTime } from '../utils';
 import { ChartTheme, useChartTheme } from '../ui/chartTheme';
@@ -158,7 +158,8 @@ function originalOf(first: LoadEntry | undefined, sources: LoadSource[]): Entry 
   const levels = first.levels
     .filter((l) => l.summary?.original)
     .map((l) => ({ name: l.name, start: 0, end: 0, speed: 1, multiplier: 1, window_from: l.window_from, window_to: l.window_to,
-                   summary: { ...l.summary!.original!, level: l.name, status: {}, qps: l.summary!.original!.qps ?? 0 } }));
+                   summary: { ...l.summary!.original!, level: l.name, status: {}, qps: l.summary!.original!.qps ?? 0 },
+                   experience: l.experience_original ?? null }));
   if (!levels.length) return null;
   return {
     label: 'original', run_id: first.run_id, config_id: 'original', key: 'original', basePath: '', color: -1, original: true,
@@ -594,6 +595,8 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
           )}
         </Card>
       )}
+
+      {level && entries.some((e) => at(e)?.experience) && <ExperienceCard entries={entries} level={level} span={span} isReplay={isReplay} />}
 
       {level && entries.some((e) => at(e)?.summary?.phases) && <PhasesCard entries={entries} level={level} />}
 
@@ -1405,6 +1408,218 @@ function ChangesCard({ entries: all0, level }: { entries: Entry[]; level: string
         )
       ) : (
         <Table head={['metric', entries[0].label, ...entries.slice(1).map((e) => e.label)]} rows={rows} />
+      )}
+    </Card>
+  );
+}
+
+type Measure = 'wall_ms' | 'queued_ms' | 'run_ms' | 'cpu_ms' | 'peak_mem';
+type Pick = 'p50' | 'p90' | 'p95' | 'p99';
+const MEASURES: Array<[Measure, string, (v: number) => string]> = [
+  ['wall_ms', 'total time', (v) => fmtTime(v)],
+  ['queued_ms', 'time in the queue', (v) => fmtTime(v)],
+  ['run_ms', 'running time', (v) => fmtTime(v)],
+  ['cpu_ms', 'CPU per query', (v) => fmtTime(v)],
+  ['peak_mem', 'peak memory per query', (v) => fmtBytes(v)],
+];
+/** CPU and memory per query carry p50 and p95 only. */
+const picksOf = (m: Measure): Pick[] => (m === 'cpu_ms' || m === 'peak_mem' ? ['p50', 'p95'] : ['p50', 'p90', 'p95', 'p99']);
+const SHOW_NAMES = 10;
+
+/** What each user (source, resource group, SQL group) went through, run by run: the percentile of the time their
+ * queries took, waited in the queue or ran, the CPU and memory per query; how that moved over the level for one
+ * of them; and the whole latency distribution. Runs of one replay window ran the same queries at the same times,
+ * so a setting change (resource groups, memory, CPU, workers, a new version) shows up as who got faster and who
+ * slower. */
+function ExperienceCard({ entries, level, span, isReplay }: { entries: Entry[]; level: string; span: number; isReplay: boolean }) {
+  const chart = useChartTheme();
+  const exp = (e: Entry) => e.levels.find((l) => l.name === level)?.experience;
+  const shown = entries.filter((e) => exp(e));
+  const DIMS: Array<[ExperienceDim, string]> = [
+    ['user', 'user'],
+    ['source', 'source'],
+    ['resource_group', 'resource group'],
+    ['sql_group', isReplay ? 'SQL group' : 'query'],
+  ];
+  // a dimension with one name in every run (load tests run as one user) tells nothing apart
+  const dims = DIMS.filter(([d]) => shown.some((e) => (exp(e)?.by[d] || []).filter((r) => r.name !== '–').length > 1));
+  const [dimPick, setDim] = useState<ExperienceDim | null>(null);
+  const dim = dims.find(([d]) => d === dimPick)?.[0] ?? dims[0]?.[0] ?? 'sql_group';
+  const dimLabel = DIMS.find(([d]) => d === dim)![1];
+  const [measure, setMeasure] = useState<Measure>('wall_ms');
+  const [pickRaw, setPick] = useState<Pick>('p95');
+  const pick: Pick = picksOf(measure).includes(pickRaw) ? pickRaw : 'p95';
+  const [fmtM, label] = [MEASURES.find(([m]) => m === measure)![2], MEASURES.find(([m]) => m === measure)![1]];
+  const runsOnly = shown.filter((e) => !e.original);
+  const [baseKey, setBase] = useState<string | null>(null);
+  // against the first replay when there are several: they differ by a setting, the original by the whole cluster
+  const base = shown.find((e) => e.key === baseKey) ?? (runsOnly.length > 1 ? runsOnly[0] : shown[0]);
+  const rowsOf = (e: Entry) => new Map((exp(e)?.by[dim] || []).map((r) => [r.name, r]));
+  const tables = new Map(shown.map((e) => [e.key, rowsOf(e)]));
+  const val = (e: Entry, name: string): number | null => {
+    const r = tables.get(e.key)?.get(name);
+    const v = (r?.[measure] as Pcts | undefined)?.[pick];
+    return typeof v === 'number' ? v : null;
+  };
+  const names = [...new Set(shown.flatMap((e) => [...(tables.get(e.key)?.keys() || [])]))].sort(
+    (a, b) => (tables.get(base.key)?.get(b)?.queries ?? 0) - (tables.get(base.key)?.get(a)?.queries ?? 0) || a.localeCompare(b),
+  );
+  const [all, setAll] = useState(false);
+  const listed = all ? names : names.slice(0, SHOW_NAMES);
+  const withSeries = names.filter((n) => shown.some((e) => exp(e)?.over_time[dim]?.[n]?.length));
+  const [focusPick, setFocus] = useState<string | null>(null);
+  const focus = focusPick && withSeries.includes(focusPick) ? focusPick : withSeries[0];
+
+  // who got faster and who got slower against the base, in one line per run
+  const moved = (e: Entry) => {
+    const out: Array<{ name: string; from: number; to: number; c: number }> = [];
+    for (const n of names) {
+      const from = val(base, n);
+      const to = val(e, n);
+      if (from === null || to === null || !from) continue;
+      const c = (to - from) / from;
+      const small = measure === 'peak_mem' ? Math.abs(to - from) < 1 << 20 : Math.abs(to - from) < 50;
+      if (Math.abs(c) >= 0.1 && !small) out.push({ name: n, from, to, c });
+    }
+    return out.sort((a, b) => Math.abs(b.c) - Math.abs(a.c));
+  };
+  const others = shown.filter((e) => e !== base);
+  const phrase = (xs: Array<{ name: string; from: number; to: number }>) =>
+    listText(xs.slice(0, 3).map((x) => `${x.name} (${fmtM(x.from)} → ${fmtM(x.to)})`));
+
+  const data = listed.map((n) => ({ name: n === '–' ? '(none)' : n, ...Object.fromEntries(shown.map((e) => [e.key, val(e, n)])) }));
+  const longest = Math.max(...data.map((d) => d.name.length), 4);
+  const series = (key: 'p50' | 'p95' | 'queued_p95') =>
+    shown
+      .filter((e) => exp(e)?.over_time[dim]?.[focus || ''])
+      .map((e) => ({ name: e.label, color: e.color, dashed: !!e.original, data: exp(e)!.over_time[dim]![focus!].map((p) => ({ x: p.t, y: p[key] })) }));
+  const distKey: 'wall_ms' | 'queued_ms' | 'run_ms' = measure === 'queued_ms' || measure === 'run_ms' ? measure : 'wall_ms';
+  const dist = shown
+    .filter((e) => exp(e)?.distribution[distKey]?.length)
+    .map((e) => ({ name: e.label, color: e.color, dashed: !!e.original, data: exp(e)!.distribution[distKey]!.map(([p, v]) => ({ x: p, y: v })) }));
+  const overPick = pick === 'p50' ? 'p50' : 'p95';
+
+  return (
+    <Card
+      title={`By ${dimLabel}`}
+      hint={isReplay ? 'every run replayed the same queries at the same times: who got faster, who waited longer' : 'the same queries at the same number of users in every run'}
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          {dims.length > 1 && (
+            <Select aria-label="Group by" value={dim} onChange={(ev) => { setDim(ev.target.value as ExperienceDim); setFocus(null); }}>
+              {dims.map(([d, l]) => <option key={d} value={d}>by {l}</option>)}
+            </Select>
+          )}
+          <Select aria-label="Measure" value={measure} onChange={(ev) => setMeasure(ev.target.value as Measure)}>
+            {MEASURES.map(([m, l]) => <option key={m} value={m}>{l}</option>)}
+          </Select>
+          <Select aria-label="Percentile" value={pick} onChange={(ev) => setPick(ev.target.value as Pick)}>
+            {picksOf(measure).map((p) => <option key={p} value={p}>{p}</option>)}
+          </Select>
+          {shown.length > 2 && (
+            <Select aria-label="Compare against" value={base.key} onChange={(ev) => setBase(ev.target.value)}>
+              {shown.map((e) => <option key={e.key} value={e.key}>against {e.label}</option>)}
+            </Select>
+          )}
+        </div>
+      }
+    >
+      {others.length > 0 && (
+        <ul className="space-y-1 text-[12.5px] text-fg-2">
+          {others.map((e) => {
+            const m = moved(e);
+            const better = m.filter((x) => x.c < 0);
+            const worse = m.filter((x) => x.c > 0);
+            return (
+              <li key={e.key}>
+                <span className="font-medium text-fg">{e.label}</span> against {base.label}, {pick} {label}:{' '}
+                {!m.length && 'no ' + dimLabel + ' moved by 10% or more.'}
+                {better.length > 0 && <span className="text-good">lower for {phrase(better)}</span>}
+                {better.length > 0 && worse.length > 0 && '; '}
+                {worse.length > 0 && <span className="text-bad">higher for {phrase(worse)}</span>}
+                {m.length > 0 && '.'}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <KeyRow items={shown.map((e) => ({ name: e.label, color: runColor(chart, e.color) }))} />
+      <div style={{ height: 40 + listed.length * (10 + shown.length * 11) }}>
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart layout="vertical" data={data} margin={{ top: 4, right: 64, bottom: 4, left: 0 }} barCategoryGap={6} barGap={1}>
+            <CartesianGrid stroke={chart.grid} strokeDasharray="3 3" horizontal={false} />
+            <XAxis type="number" tick={chart.tick} stroke={chart.axis} tickFormatter={(v) => (v === 0 ? '0' : compact(fmtM(v)))} />
+            <YAxis type="category" dataKey="name" tick={chart.tick} stroke={chart.axis} width={Math.min(220, 24 + 7 * longest)} />
+            <Tooltip contentStyle={chart.tooltip} labelStyle={chart.tooltipLabel} itemStyle={chart.tooltipItem}
+              formatter={(v: number) => (typeof v === 'number' ? fmtM(v) : '–')} />
+            {shown.map((e) => (
+              <Bar key={e.key} dataKey={e.key} name={e.label} fill={runColor(chart, e.color)} isAnimationActive={false} legendType="none">
+                <LabelList dataKey={e.key} content={(p: { x?: number | string; y?: number | string; width?: number | string; height?: number | string; value?: unknown }) =>
+                  typeof p.value === 'number' ? (
+                    <text x={Number(p.x) + Number(p.width) + 4} y={Number(p.y) + Number(p.height) / 2} dominantBaseline="middle" fontSize={10} fill={chart.muted}>
+                      {compact(fmtM(p.value))}
+                    </text>
+                  ) : null} />
+              </Bar>
+            ))}
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <Table
+        head={[dimLabel, 'queries', ...shown.map((e) => `${e.label}${e === base && others.length ? ' (base)' : ''}`), 'time queued']}
+        rows={listed.map((n) => [
+          <button className={`text-left hover:underline ${n === focus ? 'font-semibold text-fg' : ''}`} disabled={!withSeries.includes(n)}
+            title={withSeries.includes(n) ? 'Show over time' : 'only the busiest names have a series over time'} onClick={() => setFocus(n)}>
+            {n === '–' ? '(none)' : n}
+          </button>,
+          num(tables.get(base.key)?.get(n)?.queries ?? Math.max(...shown.map((e) => tables.get(e.key)?.get(n)?.queries ?? 0))),
+          ...shown.map((e) => {
+            const v = val(e, n);
+            if (e === base || !others.length) return v === null ? '–' : fmtM(v);
+            const c = change(val(base, n), v, 'lower');
+            return (
+              <span className={toneOf(c.better)}>
+                {v === null ? '–' : fmtM(v)} {c.change !== undefined && <span className="text-[11px]">{signed(c.change, 'ms')}</span>}
+              </span>
+            );
+          }),
+          // of the time these queries took, the part they waited in the queue, per run
+          shown.map((e) => pct(tables.get(e.key)?.get(n)?.queued_share)).join(' · '),
+        ])}
+      />
+      <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
+        {names.length > SHOW_NAMES && (
+          <button className="text-accent-text hover:underline" onClick={() => setAll(!all)}>
+            {all ? `The ${SHOW_NAMES} with the most queries` : `All ${names.length} (${SHOW_NAMES} with the most queries shown)`}
+          </button>
+        )}
+        <span>
+          Total time is wall time; running time is wall time minus the time in the queue. Time queued is the share of their
+          time these queries spent in the queue{shown.length > 1 ? ', run by run' : ''}. Click a name to see it over time.
+        </span>
+      </div>
+      {focus && (
+        <ChartGrid
+          title={`${focus === '–' ? '(none)' : focus} over the level, by the time each query arrived`}
+          span={span}
+          cols={2}
+          specs={[
+            { title: `${overPick} total time`, yFormat: (v: number) => fmtTime(v), series: series(overPick) },
+            { title: 'p95 time in the queue', yFormat: (v: number) => fmtTime(v), series: series('queued_p95') },
+          ]}
+        />
+      )}
+      {dist.length > 0 && (
+        <>
+          <h3 className="text-xs font-semibold text-fg-2 pt-1">
+            Every query of the level: {distKey === 'wall_ms' ? 'total time' : distKey === 'queued_ms' ? 'time in the queue' : 'running time'} at each percentile
+          </h3>
+          <SeriesChart title="" xLabel="%" yFormat={(v) => fmtTime(v)} series={dist} legend={false} />
+          <p className="text-xs text-muted">
+            Read across: the line at 50% is the median query, at 95% the slowest 5%. A setting that protects light users moves
+            the left part of the curve down; one that only shifts the waiting moves the right end.
+          </p>
+        </>
       )}
     </Card>
   );

@@ -313,6 +313,131 @@ def drilldown(e: dict, lv: dict) -> dict:
             "by_sql_group": breakdown("group")}
 
 
+# What each user (source, resource group, SQL group) went through, so that runs with other settings can be put side
+# by side: the percentiles of the time a query took, waited in the queue and ran, its CPU and memory, and how that
+# moved over the level. A replay also gets the same for the window as it originally ran (from the audit table).
+EXP_DIMS = (("user", "user"), ("source", "source"), ("resource_group", "resource_group"), ("sql_group", "group"))
+EXP_ROWS = 25          # rows per dimension (the ones with the most queries)
+EXP_SERIES = 8         # names per dimension with a series over time
+EXP_PERCENTILES = (1, 5, 10, 20, 30, 40, 50, 60, 70, 75, 80, 85, 90, 95, 97, 98, 99)
+
+
+def _exp_measures(ev: dict, orig: bool) -> dict:
+    """The numbers of one query: wall, queued, running (wall minus queued), CPU, peak memory, input; from the
+    replay's own execution or, with `orig`, from its original execution in the audit table."""
+    pre = "orig_" if orig else ""
+    if orig:
+        ok = str(ev.get("orig_state") or "").upper() == "FINISHED" and not ev.get("orig_error_name")
+    else:
+        ok = ev.get("status") == "ok"
+    out: dict = {"ok": ok}
+    for k in ("wall_ms", "queued_ms", "cpu_ms", "peak_mem", "input_bytes"):
+        v = ev.get(pre + k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[k] = float(v)
+    if "wall_ms" in out:
+        out["run_ms"] = max(0.0, out["wall_ms"] - out.get("queued_ms", 0.0))
+    return out
+
+
+def _pcts(vals: list[float], ps: tuple = (50, 90, 95, 99)) -> dict | None:
+    if not vals:
+        return None
+    vals = sorted(vals)
+    out = {f"p{p}": _round(stats.percentile(vals, p)) for p in ps}
+    out["mean"] = _round(sum(vals) / len(vals))
+    out["max"] = _round(vals[-1])
+    return out
+
+
+def _exp_rows(items: list[tuple[str, dict, dict]], total_cpu: float, ratios: bool) -> list[dict]:
+    """items: (name, measures, event); `ratios`: also each query's wall time against its original (replays)."""
+    rows: dict[str, dict] = {}
+    for name, m, ev in items:
+        r = rows.setdefault(name, {"name": name, "queries": 0, "failed": 0, "wall": [], "queued": [], "run": [],
+                                   "cpu": [], "mem": [], "input_bytes": 0.0, "cpu_ms": 0.0, "queued_sum": 0.0,
+                                   "wall_sum": 0.0, "ratios": []})
+        r["queries"] += 1
+        if not m["ok"]:
+            r["failed"] += 1
+        if "queued_ms" in m:
+            r["queued"].append(m["queued_ms"])
+            r["queued_sum"] += m["queued_ms"]
+        r["cpu_ms"] += m.get("cpu_ms", 0.0)
+        r["input_bytes"] += m.get("input_bytes", 0.0)
+        if m["ok"] and "wall_ms" in m:
+            r["wall"].append(m["wall_ms"])
+            r["run"].append(m["run_ms"])
+            r["wall_sum"] += m["wall_ms"]
+            if "cpu_ms" in m:
+                r["cpu"].append(m["cpu_ms"])
+            if "peak_mem" in m:
+                r["mem"].append(m["peak_mem"])
+            ow = ev.get("orig_wall_ms")
+            if ratios and isinstance(ow, (int, float)) and ow > 100:
+                r["ratios"].append(m["wall_ms"] / ow)
+    out = []
+    for r in sorted(rows.values(), key=lambda r: (-r["queries"], r["name"]))[:EXP_ROWS]:
+        row = {"name": r["name"], "queries": r["queries"], "failed": r["failed"],
+               "wall_ms": _pcts(r["wall"]), "queued_ms": _pcts(r["queued"]), "run_ms": _pcts(r["run"]),
+               "cpu_ms": _pcts(r["cpu"], (50, 95)), "peak_mem": _pcts(r["mem"], (50, 95)),
+               "cpu_ms_total": _round(r["cpu_ms"]), "input_bytes_total": round(r["input_bytes"]),
+               "cpu_share": round(r["cpu_ms"] / total_cpu, 4) if total_cpu else None,
+               # of the time this user's queries took, the part they spent waiting in the queue
+               "queued_share": round(r["queued_sum"] / r["wall_sum"], 4) if r["wall_sum"] else None,
+               "slowdown_vs_original": _pcts(r["ratios"], (50, 95)) if r["ratios"] else None}
+        out.append({k: v for k, v in row.items() if v is not None})
+    return out
+
+
+def _exp_point(t: float, ms: list[dict]) -> dict:
+    walls = sorted(x["wall_ms"] for x in ms if x["ok"] and "wall_ms" in x)
+    queued = sorted(x["queued_ms"] for x in ms if "queued_ms" in x)
+    row = {"t": t, "n": len(ms), "p50": _round(stats.percentile(walls, 50)), "p95": _round(stats.percentile(walls, 95)),
+           "queued_p95": _round(stats.percentile(queued, 95))}
+    return {k: v for k, v in row.items() if v is not None}
+
+
+def experience(e: dict, lv: dict, orig: bool = False) -> dict | None:
+    """Per user, source, resource group and SQL group of one level: queries, failures, the p50 / p90 / p95 / p99
+    of wall, queued and running time (wall minus queued), CPU and peak memory per query, the share of all CPU and
+    of the time spent queued; the latency distribution (EXP_PERCENTILES); and per bucket of the level, for the
+    names with the most queries, the p50 / p95 wall and p95 queued time of the queries that arrived then (a replay
+    buckets by the scheduled arrival, so the runs of one window line up). `orig`: the window as it originally ran,
+    from the audit table (replays only; None when the events lack the original numbers)."""
+    evs = [ev for ev in e["events"] if ev.get("level") == lv["name"] and ev.get("status") != "not_started"]
+    if orig:
+        evs = [ev for ev in evs if "orig_state" in ev and isinstance(ev.get("orig_wall_ms"), (int, float))]
+    if not evs:
+        return None
+    t0 = lv["start"]
+    size = max(1, min(60, round((lv["end"] - t0) / 30)))
+    measured = [(ev, _exp_measures(ev, orig)) for ev in evs]
+    total_cpu = sum(m.get("cpu_ms", 0.0) for _, m in measured)
+    dims, series = {}, {}
+    for dim, field in EXP_DIMS:
+        key = ("orig_resource_group" if orig and dim == "resource_group" else field)
+        items = [(str(ev.get(key) or "–"), m, ev) for ev, m in measured]
+        rows = _exp_rows(items, total_cpu, ratios=not orig)
+        dims[dim] = rows
+        top = [r["name"] for r in rows[:EXP_SERIES]]
+        per: dict[str, dict[int, list[dict]]] = {n: {} for n in top}
+        for name, m, ev in items:
+            if name not in per:
+                continue
+            at = ev.get("sched") if isinstance(ev.get("sched"), (int, float)) else ev.get("start")
+            if not isinstance(at, (int, float)) or at < t0:
+                continue
+            per[name].setdefault(int((at - t0) // size), []).append(m)
+        series[dim] = {n: [_exp_point(b * size, ms) for b, ms in sorted(bs.items())] for n, bs in per.items()}
+    dist = {}
+    for k in ("wall_ms", "queued_ms", "run_ms"):
+        vals = sorted(m[k] for _, m in measured if m["ok"] and k in m)
+        if vals:
+            dist[k] = [[p, _round(stats.percentile(vals, p))] for p in EXP_PERCENTILES]
+    return {"by": dims, "over_time": series, "bucket_s": size, "distribution": dist}
+
+
 def _group_series(e: dict, t0: float, t1: float) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
     for s in e["telemetry"]:
@@ -352,7 +477,9 @@ def analysis(results: list[dict]) -> dict:
                                      "groups": {g: _downsample(v) for g, v in tl[lv["name"]]["groups"].items()},
                                      "group_waits": tl[lv["name"]]["group_waits"],
                                      **({"original": tl[lv["name"]]["original"]} if "original" in tl[lv["name"]] else {})},
-                        "queries": drilldown(e, lv)}
+                        "queries": drilldown(e, lv),
+                        "experience": experience(e, lv),
+                        **({"experience_original": x} if (x := experience(e, lv, orig=True)) else {})}
                        for lv in e["levels"]],
             "resource_group_limits": group_limits(e),
             "sql_groups": e["groups"][:50],

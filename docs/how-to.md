@@ -333,6 +333,13 @@ It is published where the deployment publishes its runs: an on-prem deployment's
   second, and the file system cache hit ratio with bytes read from cache and from storage (from Trino's
   `alluxiocachestats` JMX beans and each query's `bytesReadFromCache` / `bytesReadExternally`), and per resource
   group the p95 time in queue.
+- **Who felt the change**: per user, source, resource group and SQL group, every run side by side (and the original
+  window of a replay): total, queued and running time at p50 / p90 / p95 / p99, CPU and peak memory, share of the
+  CPU and of the time spent queued, the same over time, and the latency curve of the level. For example, with no
+  limit one heavy user fills the cluster and everyone's p50 and time in queue grow; with a resource group limit on
+  that user the others get faster and the heavy user waits. Change one thing per run (resource groups, memory, CPU,
+  workers, version, a session or catalog setting) and describe it with `--attr`. The MCP returns it as
+  `experience_comparison` in `compare_load_runs` and section `experience`.
 - **Drill down**: per level the slowest queries, the longest in queue, the most data, the most CPU, the failed, and
   for replays the ones much slower than originally; and every query broken down by resource group, source, user,
   SQL group and status.

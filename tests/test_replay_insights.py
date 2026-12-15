@@ -187,3 +187,38 @@ def test_sampler_counts_resource_groups_created_after_it_started():
     # the report takes limits the sampler read when the cluster profile has none
     lim = loadreport.group_limits({"telemetry": [{"group_limits": {"global.bi": {"hardConcurrencyLimit": 3}}}]})
     assert lim == {"global.bi": {"hardConcurrencyLimit": 3}}
+
+
+def test_experience_per_user_percentiles_series_and_original():
+    from ldbench.report import loadreport
+
+    t0 = 1_800_000_000.0
+    evs = []
+    for i in range(20):   # a light user: fast queries that waited behind the heavy one in the second half
+        q = 0.0 if i < 10 else 3000.0
+        evs.append({"level": "s1-m1", "user": "ana", "source": "superset", "group": "g1", "resource_group": "global.bi",
+                    "status": "ok", "sched": t0 + i * 10, "start": t0 + i * 10, "end": t0 + i * 10 + 1,
+                    "wall_ms": 500.0 + q, "queued_ms": q, "cpu_ms": 100.0, "peak_mem": 1e6,
+                    "orig_state": "FINISHED", "orig_wall_ms": 500.0, "orig_queued_ms": 0.0, "orig_resource_group": "global.bi"})
+    for i in range(5):
+        evs.append({"level": "s1-m1", "user": "etl", "source": "airflow", "group": "g2", "resource_group": "global.etl",
+                    "status": "ok" if i else "error", "sched": t0 + 100, "start": t0 + 100, "end": t0 + 130,
+                    "wall_ms": 30000.0, "queued_ms": 10.0, "cpu_ms": 9000.0, "peak_mem": 5e8,
+                    "orig_state": "FINISHED", "orig_wall_ms": 20000.0, "orig_queued_ms": 0.0, "orig_resource_group": "global.etl"})
+    e = {"events": evs}
+    lv = {"name": "s1-m1", "start": t0, "end": t0 + 200}
+    x = loadreport.experience(e, lv)
+    ana = next(r for r in x["by"]["user"] if r["name"] == "ana")
+    assert ana["queries"] == 20 and ana["wall_ms"]["p50"] == 2000.0 and ana["queued_ms"]["p95"] == 3000.0
+    assert ana["run_ms"]["p95"] == 500.0 and 0.4 < ana["queued_share"] < 0.9
+    assert ana["slowdown_vs_original"]["p95"] == 7.0
+    etl = next(r for r in x["by"]["user"] if r["name"] == "etl")
+    assert etl["failed"] == 1 and etl["cpu_share"] > 0.9 and etl["peak_mem"]["p95"] == 5e8
+    assert [r["name"] for r in x["by"]["source"]] == ["superset", "airflow"]
+    pts = x["over_time"]["user"]["ana"]
+    assert pts[0]["p95"] == 500.0 and pts[-1]["queued_p95"] == 3000.0   # the queue grew in the second half
+    assert dict(x["distribution"]["wall_ms"])[50] == 3500.0 or dict(x["distribution"]["wall_ms"])[50] > 500
+    orig = loadreport.experience(e, lv, orig=True)
+    oana = next(r for r in orig["by"]["user"] if r["name"] == "ana")
+    assert oana["wall_ms"]["p95"] == 500.0 and "slowdown_vs_original" not in oana
+    assert {r["name"] for r in orig["by"]["resource_group"]} == {"global.bi", "global.etl"}
