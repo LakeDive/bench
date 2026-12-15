@@ -47,7 +47,24 @@ mcp:
   gitlabUrl: "https://gitlab.internal"
   gitlabProject: "data/lakedive-onprem"
   benchSiteUrl: "https://bench.internal.example.com"
-  existingSecret: "lakedive-mcp-secrets" # keys: OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, TOKEN_SECRET
+  # The Secret with the keys OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET and TOKEN_SECRET. Create it yourself, or let the
+  # External Secrets Operator create it (externalSecret below).
+  existingSecret: "lakedive-mcp-secrets"
+  # Optional: an ExternalSecret (External Secrets Operator) that fills existingSecret from your secret store.
+  externalSecret:
+    enabled: false
+    apiVersion: external-secrets.io/v1     # older operators: external-secrets.io/v1beta1
+    refreshInterval: 1h
+    secretStoreRef:
+      kind: ClusterSecretStore             # or SecretStore
+      name: ""                             # your store, e.g. vault
+    # One entry per key, e.g.
+    #   - secretKey: OAUTH_CLIENT_ID
+    #     remoteRef: {key: lakedive/mcp, property: oauth_client_id}
+    data: []
+    # Or take every key of one remote secret whose keys already have these names:
+    #   - extract: {key: lakedive/mcp}
+    dataFrom: []
   # The `iss` of GitLab's CI OIDC tokens (its external_url), only when it differs from gitlabUrl.
   gitlabOidcIssuer: ""
   # Live progress of running benchmarks (/api/progress, set LDBENCH_PROGRESS_SERVER in .gitlab-ci.yml to this host).

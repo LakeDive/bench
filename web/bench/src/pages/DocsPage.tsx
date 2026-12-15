@@ -18,7 +18,13 @@ import { copyText, usePageTitle } from '../export';
 import { PageHeader, SegmentedControl } from '../ui/controls';
 import { Arrow } from '../ui/Arrow';
 
-type DocsTab = 'hosted' | 'mcp' | 'onprem';
+type DocsTab = 'hosted' | 'mcp' | 'profiles' | 'onprem' | 'airgapped' | 'upgrade';
+const TABS: DocsTab[] = ['hosted', 'mcp', 'profiles', 'onprem', 'airgapped', 'upgrade'];
+
+/** The release the commands use (from package.json, set by vite.config.ts). */
+declare const __LAKEDIVE_VERSION__: string;
+const VERSION = __LAKEDIVE_VERSION__;
+const REPO_DOCS = 'https://github.com/LakeDive/bench/blob/main/docs/';
 
 /* ------------------------------------------------------------------ local building blocks */
 
@@ -138,13 +144,30 @@ function ToolList({ title, icon, tools, note }: {
   );
 }
 
+/** Link to the full guide in the repository, at the end of a tab. */
+function GuideLink({ file }: { file: string }) {
+  return (
+    <p className="text-[13px] text-muted flex flex-wrap items-center gap-1.5">
+      Full guide in the repository:
+      <a
+        href={`${REPO_DOCS}${file}`}
+        target="_blank"
+        rel="noreferrer"
+        className="inline-flex items-center gap-1 text-accent-text hover:underline font-medium break-all"
+      >
+        docs/{file} <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+      </a>
+    </p>
+  );
+}
+
 /* ------------------------------------------------------------------ page */
 
 export function DocsPage() {
   usePageTitle('Docs');
   const [params, setParams] = useSearchParams();
   const rawTab = params.get('tab');
-  const tab: DocsTab = rawTab === 'mcp' || rawTab === 'onprem' ? rawTab : 'hosted';
+  const tab: DocsTab = TABS.includes(rawTab as DocsTab) ? (rawTab as DocsTab) : rawTab === 'airgap' ? 'airgapped' : 'hosted';
   const setTab = (nextTab: DocsTab) => {
     const next = new URLSearchParams(params);
     if (nextTab === 'hosted') next.delete('tab');
@@ -159,8 +182,8 @@ export function DocsPage() {
         title="Documentation"
         description={
           <>
-            Everything you need to benchmark on <C>bench.lakedive.org</C>, connect AI agents via MCP, or deploy
-            LakeDive Bench inside an on-prem or air-gapped network.
+            Benchmark on <C>bench.lakedive.org</C>, connect AI agents via MCP, add profiles, or run LakeDive Bench
+            inside your own network: on-prem, air-gapped, and upgrades.
           </>
         }
       />
@@ -173,7 +196,10 @@ export function DocsPage() {
           options={[
             { value: 'hosted', label: 'Hosted', icon: <Cloud className="w-3.5 h-3.5" /> },
             { value: 'mcp', label: 'AI agents (MCP)', icon: <Bot className="w-3.5 h-3.5" /> },
-            { value: 'onprem', label: 'On-prem and air-gapped', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
+            { value: 'profiles', label: 'Profiles', icon: <Layers className="w-3.5 h-3.5" /> },
+            { value: 'onprem', label: 'On-prem', icon: <GitBranch className="w-3.5 h-3.5" /> },
+            { value: 'airgapped', label: 'Air-gapped', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
+            { value: 'upgrade', label: 'Upgrade', icon: <ArrowRight className="w-3.5 h-3.5" /> },
           ]}
         />
       </div>
@@ -390,44 +416,177 @@ url = "https://bench.lakedive.org/mcp"`}
             icon={<ShieldCheck />}
             description={
               <>
-                The same MCP server runs inside your private network on Node 22 / Docker (<C>mcp/Dockerfile</C>) with{' '}
-                <C>PROVIDER=gitlab</C>, authenticating users against your internal GitLab OAuth Application and opening
-                issues directly in your internal GitLab project.
+                The same server runs in your network from the pre-built <C>mcp</C> image with <C>PROVIDER=gitlab</C>:
+                people sign in with your GitLab and it opens issues in your project. On Kubernetes the Helm chart runs it
+                next to the site (On-prem tab); on a single host:
               </>
             }
           >
             <CodeBlock
-              label="Docker commands"
-              code={`docker build -t registry.internal/lakedive/mcp:latest mcp/
-docker run -p 8787:8787 \\
+              label="Docker command"
+              code={`docker run -p 8787:8787 \\
   -e PROVIDER=gitlab \\
   -e GITLAB_URL=https://gitlab.internal \\
-  -e GITLAB_PROJECT=data/lakedive-bench \\
+  -e GITLAB_PROJECT=data/lakedive-onprem \\
   -e BENCH_SITE_URL=https://bench.internal.company.com \\
   -e OAUTH_CLIENT_ID=... -e OAUTH_CLIENT_SECRET=... -e TOKEN_SECRET=... \\
-  registry.internal/lakedive/mcp:latest`}
+  registry.internal/lakedive/mcp:${VERSION}`}
             />
           </Card>
         </div>
-      ) : (
+      ) : tab === 'profiles' ? (
         <div className="space-y-4">
           <Card
-            title="On-prem and air-gapped architecture"
+            title="What a profile is"
             icon={<Layers />}
             description={
               <>
-                Runs 100% inside your private network against any existing Trino cluster and writable catalog (Iceberg,
-                Delta, Hive, Hudi). Zero internet access and zero S3 required for TPC-H / TPC-DS.
+                A request can only pick names someone reviewed: small YAML files called profiles. Nobody types Trino
+                properties, worker counts or memory into a request.
+              </>
+            }
+          >
+            <ToolList
+              title="Kinds of profile"
+              icon={<Database />}
+              tools={[
+                ['clusters/<name>.yaml', 'Where Trino runs (a cluster ldbench starts, or your existing one), memory, scale factors.'],
+                ['presets.yaml', 'Warmups, measured runs and rounds per query: quick, standard, thorough.'],
+                ['variants/<name>.yaml', 'Sets of Trino settings every target runs with, compared side by side.'],
+                ['access/<name>.yaml', 'How Trino checks access: opa, opa-batched.'],
+                ['load/<name>.yaml', 'Load tests: concurrent users and duration per level.'],
+              ]}
+            />
+            <p className="text-[13px] text-muted leading-relaxed">
+              Hosted: <C>src/ldbench/profiles/</C> in the repository, added by pull request. On-prem: <C>profiles/</C>{' '}
+              in your own repository; the CI sets <C>LDBENCH_PROFILES_DIR</C> and ldbench adds your files to the
+              built-in ones, so upgrades never conflict.
+            </p>
+          </Card>
+
+          <Card title="Add your Trino cluster (on-prem)" icon={<GitBranch />}>
+            <Steps
+              steps={[
+                {
+                  title: (
+                    <>
+                      Create <C>profiles/clusters/&lt;name&gt;.yaml</C>
+                    </>
+                  ),
+                  body: (
+                    <>
+                      <p>The file name and <C>name:</C> must match.</p>
+                      <CodeBlock
+                        label="profiles/clusters/prod-staging.yaml"
+                        code={`name: prod-staging
+title: Staging Trino cluster
+status: available                  # requests can use it
+runner: onprem-runner              # GitHub runner label; GitLab ignores it
+cluster:
+  type: external                   # your existing cluster
+  url: https://trino-staging.internal:8443
+  catalog: iceberg                 # a writable catalog
+  user: ldbench
+  password_env: TRINO_PASSWORD     # the CI variable with the password
+resources: {}
+scale_factors: {tpch: [1, 10, 100], tpcds: [1, 10, 100]}
+max_targets: 1
+load: {max_users: 32}              # optional: load tests up to 32 users`}
+                      />
+                    </>
+                  ),
+                },
+                {
+                  title: 'Add its name to the issue template',
+                  body: (
+                    <p>
+                      Under <em>Cluster profile</em> in <C>.gitlab/issue_templates/benchmark.md</C>, so people can pick it.
+                    </p>
+                  ),
+                },
+                {
+                  title: 'Check, commit and push',
+                  body: (
+                    <CodeBlock
+                      label="Check the profiles"
+                      code={`docker run --rm -v "$PWD":/work -w /work -e LDBENCH_PROFILES_DIR=/work/profiles \\
+  registry.internal/lakedive/runner:${VERSION} profiles list
+git add profiles && git commit -m "Add prod-staging profile" && git push`}
+                    />
+                  ),
+                },
+              ]}
+            />
+          </Card>
+
+          <Card
+            title="Several Trino users"
+            icon={<Lock />}
+            description={
+              <>
+                A profile runs as one user (<C>user</C> and <C>password_env</C>). For several users, add one profile per
+                user, each with its own masked CI variable, for example <C>staging-etl</C> with{' '}
+                <C>TRINO_ETL_PASSWORD</C> and <C>staging-bi</C> with <C>TRINO_BI_PASSWORD</C>. A request picks the user
+                by picking the profile.
+              </>
+            }
+          >
+            <p className="text-[13px] text-muted leading-relaxed">
+              The passwords are read by the CI job, not by Kubernetes. To take them from Vault, use GitLab's{' '}
+              <C>secrets:</C> keyword with <C>file: false</C>. Replaying the cluster's own traffic needs one user that may
+              impersonate others, not a password per user.
+            </p>
+            <CodeBlock
+              label=".gitlab-ci.yml (your additions)"
+              code={`issue-bot:
+  id_tokens:
+    LDBENCH_ID_TOKEN: {aud: lakedive-bench-progress}
+    VAULT_ID_TOKEN: {aud: https://vault.internal}
+  secrets:
+    TRINO_ETL_PASSWORD:
+      vault: trino/etl/password@kv
+      file: false`}
+            />
+          </Card>
+
+          <Card title="Add a settings variant" icon={<Terminal />}>
+            <CodeBlock
+              label="profiles/variants/dynamic-filtering.yaml"
+              code={`title: Dynamic filtering on and off
+description: Runs every target with its defaults and with dynamic filtering disabled.
+variants:
+  - name: default
+  - name: no-dynamic-filtering
+    session: {enable_dynamic_filtering: false}   # on an existing cluster only session: applies`}
+            />
+            <p className="text-[13px] text-muted leading-relaxed">
+              Presets, access control and load tests work the same way: copy a built-in file and change it. For the
+              hosted service, also add the name to the workflow, the issue form and the MCP server, run{' '}
+              <C>ldbench profiles check</C>, and open a pull request.
+            </p>
+          </Card>
+          <GuideLink file="profiles.md" />
+        </div>
+      ) : tab === 'onprem' ? (
+        <div className="space-y-4">
+          <Card
+            title="What runs where"
+            icon={<Layers />}
+            description={
+              <>
+                People open a GitLab issue, a maintainer approves it, your GitLab Runner measures your Trino cluster, and
+                the results appear on your own site and MCP server. You never fork or build anything. No internet? Do
+                the Air-gapped tab first.
               </>
             }
           >
             <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px rounded-lg border border-line bg-line overflow-hidden">
               {(
                 [
-                  ['Internal registry', <><C>lakedive/runner</C> + <C>lakedive/bench-site</C> + your Trino images</>],
-                  ['GitLab / self-hosted runner', <>Auto-discovers Trino topology and runs 1 query at a time (Basic Auth)</>],
-                  ['Internal Git repo', <>Stores pure JSON in the <C>results</C> branch (GitLab or GitHub)</>],
-                  ['On-prem Bench UI', <>Served via GitLab Pages (SSO) or our Helm chart (~20 MB Nginx)</>],
+                  ['Issue bot', <><C>runner</C> image in a scheduled job: reads issues, runs approved ones</>],
+                  ['Results', <>JSON files on the <C>results</C> branch of your project</>],
+                  ['Site', <><C>bench-site</C> image on GitLab Pages or Kubernetes</>],
+                  ['MCP server', <><C>mcp</C> image on Kubernetes, with GitLab sign-in</>],
                 ] as Array<[string, ReactNode]>
               ).map(([title, desc]) => (
                 <div key={title} className="bg-surface-2 p-3.5 min-w-0">
@@ -438,88 +597,263 @@ docker run -p 8787:8787 \\
                 </div>
               ))}
             </dl>
+            <p className="text-[13px] text-muted leading-relaxed">
+              You need a Trino cluster with a user, a writable catalog and the built-in <C>tpch</C> and <C>tpcds</C>{' '}
+              catalogs, a GitLab project and a GitLab Runner that reaches Trino and your registry.{' '}
+              <C>registry.internal/lakedive</C> below is wherever your GitLab pulls the images from.
+            </p>
           </Card>
 
-          <Card title="Set up in three steps" icon={<GitBranch />}>
+          <Card title="Set up in five steps" icon={<GitBranch />}>
             <Steps
               steps={[
                 {
-                  title: 'Pull (or mirror) pre-built images: no build needed',
+                  title: 'Create your internal repository (one command)',
                   body: (
                     <>
-                      <p>
-                        All LakeDive images are pre-built on GHCR (with Python, <C>lakedive-bench</C> / <C>ldbench</C>,
-                        and <C>tpcgen-cli</C> baked in). For air-gapped networks, just mirror them once to your
-                        internal registry:
-                      </p>
+                      <p>Writes your first cluster profile, the CI file and the issue template.</p>
                       <CodeBlock
-                        label="Mirror commands"
-                        code={`for img in runner bench-site mcp; do
-  docker pull ghcr.io/lakedive/$img:latest
-  docker tag  ghcr.io/lakedive/$img:latest registry.internal/lakedive/$img:latest
-  docker push registry.internal/lakedive/$img:latest
-done`}
+                        label="init-onprem"
+                        code={`mkdir lakedive-onprem && cd lakedive-onprem && git init -b main
+docker run --rm -v "$PWD":/work -w /work registry.internal/lakedive/runner:${VERSION} init-onprem \\
+  --provider gitlab --registry registry.internal/lakedive --version ${VERSION} \\
+  --profile my-trino --host https://trino.internal:8443 --catalog iceberg --user ldbench
+git add . && git commit -m "LakeDive Bench on-prem"
+git remote add origin https://gitlab.internal/data/lakedive-onprem.git && git push -u origin main`}
                       />
                     </>
                   ),
                 },
                 {
-                  title: 'Auto-init your private GitLab or GitHub repo (1 command)',
+                  title: 'Add the CI/CD variables (masked)',
                   body: (
-                    <>
-                      <p>
-                        Never fork <C>LakeDive/bench</C>. Run <C>init-onprem</C> to scaffold your cluster profile, CI
-                        workflow, and issue template automatically for GitLab or GitHub:
-                      </p>
-                      <CodeBlock
-                        label="Init command"
-                        code={`docker run --rm -v "$PWD":/work -w /work ghcr.io/lakedive/runner:latest init-onprem \\
-  --provider gitlab \\   # or: --provider github
-  --profile my-trino --host https://trino.internal:8443 --catalog my_iceberg --user bench`}
-                      />
-                      <p className="text-fg-2">
-                        Push to your internal repo and set CI secrets (<C>TRINO_PASSWORD</C>, <C>GITLAB_TOKEN</C>).
-                        Users just open an issue <Arrow /> maintainer adds <C>benchmark: approved</C> <Arrow />{' '}
-                        auto-discovers Trino and runs 1 query at a time. Upgrading later is a 1-line image tag bump.
-                      </p>
-                    </>
+                    <ToolList
+                      title="Settings → CI/CD → Variables"
+                      icon={<Lock />}
+                      tools={[
+                        ['GITLAB_TOKEN', 'Project access token, role Developer, scopes api and write_repository.'],
+                        ['TRINO_PASSWORD', 'Password of the Trino user in your profile (one variable per user).'],
+                        ['RESULTS_REPO_URL', 'https://oauth2:<token>@gitlab.internal/data/lakedive-onprem.git'],
+                        ['BENCH_SITE_URL', 'https://bench.internal.company.com'],
+                        ['LDBENCH_CA_BUNDLE', 'Optional: your internal CA bundle.'],
+                        ['LDBENCH_PROGRESS_SERVER', 'Optional: your MCP server URL, for live progress.'],
+                      ]}
+                    />
                   ),
                 },
                 {
-                  title: 'Deploy UI + MCP together on Kubernetes (1 Helm command)',
+                  title: 'Add two pipeline schedules on main',
+                  body: (
+                    <ToolList
+                      title="Build → Pipeline schedules"
+                      icon={<Terminal />}
+                      tools={[
+                        ['*/2 * * * *', 'Issue bot. No variables.'],
+                        ['*/15 * * * *', 'Site data. Variable LAKEDIVE_JOB = site.'],
+                      ]}
+                    />
+                  ),
+                },
+                {
+                  title: 'Try it',
+                  body: (
+                    <p>
+                      Open an issue with the <C>benchmark</C> template; the bot comments within two minutes. A member
+                      with Developer access adds <C>benchmark: approved</C> <Arrow /> the run starts, one query at a time{' '}
+                      <Arrow /> the bot posts the summary. <C>benchmark: publish</C> also lists it on your site.
+                    </p>
+                  ),
+                },
+                {
+                  title: 'Site and MCP server',
                   body: (
                     <>
                       <p>
-                        One Helm release deploys both the Bench UI (<C>https://bench.internal.company.com</C>) and the
-                        GitLab/GitHub-SSO MCP server (<C>https://bench.internal.company.com/mcp</C>) sharing the same
-                        Ingress and OpenShift/K8s CA bundle:
+                        <strong className="font-medium text-fg">GitLab Pages:</strong> nothing more, the site schedule
+                        publishes it (Pages needs its own domain).{' '}
+                        <strong className="font-medium text-fg">Kubernetes or OpenShift:</strong> keep the chart and your
+                        values in your repository, and install:
                       </p>
                       <CodeBlock
-                        label="Helm command"
-                        code={`helm upgrade --install lakedive-bench deploy/helm/lakedive-bench \\
-  --namespace lakedive --create-namespace \\
-  --set image.repository=registry.internal/lakedive/bench-site \\
-  --set ingress.enabled=true --set ingress.hosts[0].host=bench.internal.company.com \\
-  --set mcp.enabled=true --set mcp.image.repository=registry.internal/lakedive/mcp \\
-  --set caBundle.openshiftInject=true   # OpenShift auto CA (or caBundle.existingConfigMap=<name> on K8s)`}
+                        label="Chart and install"
+                        code={`VERSION=${VERSION}
+mkdir -p charts && rm -rf charts/lakedive-bench
+curl -fsSL https://github.com/LakeDive/bench/archive/refs/tags/$VERSION.tar.gz \\
+  | tar xz --strip-components=3 -C charts "bench-\${VERSION#v}/deploy/helm/lakedive-bench"
+
+helm upgrade --install lakedive-bench charts/lakedive-bench \\
+  -n lakedive --create-namespace -f values-internal.yaml`}
                       />
+                      <CodeBlock
+                        label="values-internal.yaml"
+                        code={`image:
+  repository: registry.internal/lakedive/bench-site-data   # bench-site + your site data
+  tag: latest
+  pullPolicy: Always
+ingress:
+  enabled: true
+  hosts:
+    - host: bench.internal.company.com
+      paths: [{path: /, pathType: Prefix}]
+caBundle:
+  openshiftInject: true            # Kubernetes: existingConfigMap: <your CA ConfigMap>
+mcp:
+  enabled: true
+  image: {repository: registry.internal/lakedive/mcp, tag: ${VERSION}}
+  provider: gitlab
+  gitlabUrl: https://gitlab.internal
+  gitlabProject: data/lakedive-onprem
+  benchSiteUrl: https://bench.internal.company.com
+  existingSecret: lakedive-mcp-secrets   # OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, TOKEN_SECRET
+  externalSecret:                        # optional: External Secrets Operator fills it
+    enabled: true
+    secretStoreRef: {kind: ClusterSecretStore, name: vault}
+    dataFrom:
+      - extract: {key: lakedive/mcp}`}
+                      />
+                      <p>
+                        The MCP sign-in is a GitLab OAuth application with redirect URI{' '}
+                        <C>https://bench.internal.company.com/callback</C> and scopes <C>api read_user</C>. The site image
+                        with your data is two lines on top of <C>bench-site</C>, built in your CI; the full guide shows it.
+                      </p>
                     </>
                   ),
                 },
               ]}
             />
-            <div className="pt-3 border-t border-line text-[13px] text-muted flex flex-wrap items-center gap-1.5">
-              Full guide in the repo:
-              <a
-                href="https://github.com/LakeDive/bench/blob/main/docs/onprem-airgapped.md"
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 text-accent-text hover:underline font-medium break-all"
-              >
-                docs/onprem-airgapped.md <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-              </a>
-            </div>
           </Card>
+          <GuideLink file="onprem.md" />
+        </div>
+      ) : tab === 'airgapped' ? (
+        <div className="space-y-4">
+          <Card
+            title="Move the images into a network without internet"
+            icon={<ShieldCheck />}
+            description={
+              <>
+                Pull and save outside, carry two files in, load and push them to your private registry. Then follow the
+                On-prem tab with <C>--registry registry.internal/lakedive</C>. Nothing is built, and nothing reaches the
+                internet at run time.
+              </>
+            }
+          >
+            <Steps
+              steps={[
+                {
+                  title: 'Outside: pull and save',
+                  body: (
+                    <CodeBlock
+                      label="On a machine with internet"
+                      code={`VERSION=${VERSION}
+for name in runner bench-site mcp; do
+  docker pull ghcr.io/lakedive/$name:$VERSION
+done
+docker save -o lakedive-$VERSION-images.tar \\
+  ghcr.io/lakedive/runner:$VERSION ghcr.io/lakedive/bench-site:$VERSION ghcr.io/lakedive/mcp:$VERSION
+curl -fsSL -o lakedive-$VERSION-source.tar.gz \\
+  https://github.com/LakeDive/bench/archive/refs/tags/$VERSION.tar.gz   # the Helm chart
+sha256sum lakedive-$VERSION-* > lakedive-$VERSION.sha256`}
+                    />
+                  ),
+                },
+                {
+                  title: 'Carry the files in and check them',
+                  body: <CodeBlock label="Inside" code={`sha256sum -c lakedive-${VERSION}.sha256`} />,
+                },
+                {
+                  title: 'Inside: load, tag and push to your registry',
+                  body: (
+                    <CodeBlock
+                      label="Inside"
+                      code={`VERSION=${VERSION}
+REGISTRY=registry.internal/lakedive
+docker load -i lakedive-$VERSION-images.tar
+for name in runner bench-site mcp; do
+  docker tag  ghcr.io/lakedive/$name:$VERSION $REGISTRY/$name:$VERSION
+  docker push $REGISTRY/$name:$VERSION
+done`}
+                    />
+                  ),
+                },
+                {
+                  title: 'Inside: unpack the Helm chart (Kubernetes only)',
+                  body: (
+                    <CodeBlock
+                      label="In your internal repository"
+                      code={`mkdir -p charts && rm -rf charts/lakedive-bench
+tar xzf lakedive-${VERSION}-source.tar.gz --strip-components=3 -C charts \\
+  "bench-${VERSION.slice(1)}/deploy/helm/lakedive-bench"`}
+                    />
+                  ),
+                },
+              ]}
+            />
+            <p className="pt-3 border-t border-line text-[13px] text-muted leading-relaxed">
+              Without internet, use TPC-H, TPC-DS, hierarchy or logistics (ClickBench downloads its data). Profiles that
+              start their own Trino (<C>cluster.type: docker</C>) also need the Trino, SeaweedFS, Iceberg REST and OPA
+              images; the guide lists them.
+            </p>
+          </Card>
+          <GuideLink file="airgapped.md" />
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <Card
+            title="Upgrading an on-prem install"
+            icon={<Cloud />}
+            description={
+              <>
+                Two changes in your internal repository: the version line, and on Kubernetes the chart folder. Your
+                profiles, values and CI variables stay as they are.
+              </>
+            }
+          >
+            <Steps
+              steps={[
+                {
+                  title: 'Images: change the version',
+                  body: (
+                    <>
+                      <CodeBlock label=".gitlab-ci.yml" code={`variables:\n  LAKEDIVE_VERSION: "v0.3.0"`} />
+                      <p>
+                        On Kubernetes also <C>mcp.image.tag</C> in <C>values-internal.yaml</C> and the <C>FROM</C> line
+                        of your site image. Air-gapped: first move the new images in, as in the Air-gapped tab.
+                      </p>
+                    </>
+                  ),
+                },
+                {
+                  title: 'Chart (Kubernetes only): replace the folder',
+                  body: (
+                    <CodeBlock
+                      label="With internet"
+                      code={`VERSION=v0.3.0
+rm -rf charts/lakedive-bench
+curl -fsSL https://github.com/LakeDive/bench/archive/refs/tags/$VERSION.tar.gz \\
+  | tar xz --strip-components=3 -C charts "bench-\${VERSION#v}/deploy/helm/lakedive-bench"
+# air-gapped: tar xzf lakedive-$VERSION-source.tar.gz with the same arguments`}
+                    />
+                  ),
+                },
+                {
+                  title: 'Commit, push and deploy',
+                  body: (
+                    <CodeBlock
+                      label="Deploy"
+                      code={`git add .gitlab-ci.yml values-internal.yaml charts
+git commit -m "LakeDive v0.3.0" && git push
+helm upgrade lakedive-bench charts/lakedive-bench -n lakedive -f values-internal.yaml`}
+                    />
+                  ),
+                },
+              ]}
+            />
+            <p className="pt-3 border-t border-line text-[13px] text-muted leading-relaxed">
+              Going back is the same with the previous version. Results are plain files on the <C>results</C> branch,
+              so an upgrade never touches them.
+            </p>
+          </Card>
+          <GuideLink file="upgrade.md" />
         </div>
       )}
     </div>

@@ -99,7 +99,7 @@ const releaseTarget = (raw: string) => raw.trim().replace(/^(?:trino[-:]?|releas
 /** datetime-local value (read as UTC) -> 2026-11-29T10:00:00Z */
 const utc = (v: string) => (v ? `${v.length === 16 ? `${v}:00` : v}Z` : '');
 
-const ONPREM_DOCS = 'https://github.com/LakeDive/bench/blob/main/docs/onprem-airgapped.md';
+const ONPREM_DOCS = 'https://github.com/LakeDive/bench/blob/main/docs/onprem.md';
 const REPLAY_DOCS = 'https://github.com/LakeDive/bench/blob/main/docs/how-to.md#load-tests-and-workload-replay';
 
 /** The request page of every deployment (hosted or on-prem, GitHub or GitLab): every choice comes from the site's

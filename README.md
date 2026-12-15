@@ -15,8 +15,22 @@ request a benchmark of its change, read the verified results and plan diffs, and
 
 **Organization:** https://lakedive.org ·
 **Results site:** https://bench.lakedive.org ·
-**Benchmark your change:** [open a benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml) ·
-**Guides:** [getting started](docs/getting-started.md) · [on-prem & air-gapped](docs/onprem-airgapped.md) · [benchmarks, data and queries](docs/benchmarks.md) · [hardware and funding](docs/funding.md) · [governance](GOVERNANCE.md) · [AGENTS.md](AGENTS.md)
+**Benchmark your change:** [open a benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml)
+
+## Documentation
+
+| I want to | guide |
+|---|---|
+| benchmark a Trino change on bench.lakedive.org | [getting started](docs/getting-started.md), then [every option](docs/how-to.md) |
+| connect an AI agent | [mcp/README.md](mcp/README.md) |
+| run LakeDive next to my own Trino (GitLab) | [on-prem setup](docs/onprem.md) |
+| install it in a network without internet | [air-gapped: move the images](docs/airgapped.md), then the on-prem setup |
+| upgrade an on-prem install | [upgrading](docs/upgrade.md) |
+| add a cluster, Trino user, variant or preset | [adding a profile](docs/profiles.md) |
+| know what the benchmarks, data and queries are | [benchmarks](docs/benchmarks.md) |
+| change this repository | [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) |
+
+Also: [hardware and funding](docs/funding.md) · [governance](GOVERNANCE.md)
 
 > Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results.
 
@@ -137,11 +151,12 @@ bench.lakedive.org) and **on-prem installs** next to a company's own Trino clust
   the cluster runs and can **replay** a window of its audit table (the cluster's own queries
   at their original times and users). The hosted service has no cluster of yours, so replay exists only on-prem.
 - **Nothing to build or fork.** The three images are pre-built (`ghcr.io/lakedive/runner`, `bench-site`, `mcp`);
-  in an air-gapped network you mirror them once to your registry. Upgrading is a new image tag.
+  in an air-gapped network you `docker save` them outside and `docker load` and push them inside. Upgrading is a new
+  version line and, on Kubernetes, a new chart folder.
 - **Everything runs inside.** Requests, runs, results, the site and the MCP server (with GitLab or GitHub SSO) all
   run in your own project and network.
 
-Setup: [docs/onprem-airgapped.md](docs/onprem-airgapped.md).
+Setup: [on-prem](docs/onprem.md) · [air-gapped](docs/airgapped.md) · [upgrading](docs/upgrade.md) · [adding a profile](docs/profiles.md).
 
 ## How it works
 
@@ -329,7 +344,7 @@ page and in Compare, on the hosted site and on an on-prem deployment. Details:
 Requests only choose from reviewed options in `src/ldbench/profiles/`: **cluster profiles**
 (where Trino runs, nodes, memory, allowed scale factors), **presets** (warmup / repetitions /
 rounds), **variants** (sets of settings, including access control) and **access control** profiles. New ones
-are added by pull request. Results are
+are added by pull request ([adding a profile](docs/profiles.md)). Results are
 stored as `runs/<run_id>/result.json` on the `results` branch.
 
 ## Command reference
@@ -382,7 +397,7 @@ deploy/kubernetes/        example deployer for multi-node profiles
 docs/                     how-to, benchmarks, funding, research and plan
 .github/                  GitHub Actions workflows and issue forms (the hosted service)
 .gitlab-ci.yml .gitlab/   GitLab CI and issue template for on-prem and air-gapped installs
-                          (docs/onprem-airgapped.md)
+                          (docs/onprem.md)
 ```
 
 ## Adding an engine or connector
