@@ -144,22 +144,9 @@ kubectl -n lakedive create secret generic lakedive-mcp-secrets \
   --from-literal=TOKEN_SECRET="$(openssl rand -hex 32)"
 ```
 
-**Or with the [External Secrets Operator](https://external-secrets.io/):** skip `kubectl create secret` and let
-the chart create an `ExternalSecret` that fills the same Secret from your store. Add to `values-internal.yaml`:
-
-```yaml
-mcp:
-  externalSecret:
-    enabled: true
-    secretStoreRef: {kind: ClusterSecretStore, name: vault}    # your store
-    data:
-      - {secretKey: OAUTH_CLIENT_ID,     remoteRef: {key: lakedive/mcp, property: oauth_client_id}}
-      - {secretKey: OAUTH_CLIENT_SECRET, remoteRef: {key: lakedive/mcp, property: oauth_client_secret}}
-      - {secretKey: TOKEN_SECRET,        remoteRef: {key: lakedive/mcp, property: token_secret}}
-```
-
-Older operators serve only `external-secrets.io/v1beta1`: set `mcp.externalSecret.apiVersion` to it. The Trino
-passwords are CI variables, not Kubernetes secrets: [several Trino users and Vault](profiles.md#several-trino-users).
+If you use the [External Secrets Operator](https://external-secrets.io/), turn on `mcp.externalSecret` instead of
+`kubectl create secret`; the chart's [`values.yaml`](../deploy/helm/lakedive-bench/values.yaml) has examples. The
+Trino passwords are CI variables, not Kubernetes secrets: [several Trino users](profiles.md#several-trino-users).
 
 **2. The site image with your results.** The `bench-site` image is the UI without data. Build a small image that
 adds the data from the `site-data` job (step 3's `site` schedule), with the image builder your GitLab already uses

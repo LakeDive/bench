@@ -704,17 +704,12 @@ mcp:
   gitlabUrl: https://gitlab.internal
   gitlabProject: data/lakedive-onprem
   benchSiteUrl: https://bench.internal.company.com
-  existingSecret: lakedive-mcp-secrets   # OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, TOKEN_SECRET
-  externalSecret:                        # optional: External Secrets Operator fills it
-    enabled: true
-    secretStoreRef: {kind: ClusterSecretStore, name: vault}
-    dataFrom:
-      - extract: {key: lakedive/mcp}`}
+  existingSecret: lakedive-mcp-secrets   # OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, TOKEN_SECRET`}
                       />
                       <p>
                         The MCP sign-in is a GitLab OAuth application with redirect URI{' '}
                         <C>https://bench.internal.company.com/callback</C> and scopes <C>api read_user</C>. The site image
-                        with your data is two lines on top of <C>bench-site</C>, built in your CI; the full guide shows it.
+                        with your data is two lines on top of <C>bench-site</C>, built in your CI; the full guide shows it. With the External Secrets Operator, turn on <C>mcp.externalSecret</C>; the chart's values file has examples.
                       </p>
                     </>
                   ),
