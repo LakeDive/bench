@@ -3323,7 +3323,7 @@ function protectedResourceMetadata(origin: string): Record<string, unknown> {
     authorization_servers: [origin],
     scopes_supported: [MCP_SCOPE],
     bearer_methods_supported: ["header"],
-    resource_documentation: "https://bench.lakedive.org/docs?tab=mcp",
+    resource_documentation: "https://bench.lakedive.org/docs/ai-agents",
   };
 }
 
@@ -3340,7 +3340,7 @@ function authorizationServerMetadata(origin: string): Record<string, unknown> {
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
     authorization_response_iss_parameter_supported: true,
-    service_documentation: "https://bench.lakedive.org/docs?tab=mcp",
+    service_documentation: "https://bench.lakedive.org/docs/ai-agents",
   };
 }
 
@@ -3725,7 +3725,7 @@ export default {
       mcp_endpoint: `${origin}/mcp`,
       auth: "OAuth 2.1 sign-in with GitHub or GitLab, required for every MCP request",
       oauth_metadata: protectedResourceMetadataUrl(origin),
-      docs: "https://bench.lakedive.org/docs?tab=mcp",
+      docs: "https://bench.lakedive.org/docs/ai-agents",
     });
   },
 };

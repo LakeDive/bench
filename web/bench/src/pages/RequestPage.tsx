@@ -99,7 +99,7 @@ const releaseTarget = (raw: string) => raw.trim().replace(/^(?:trino[-:]?|releas
 /** datetime-local value (read as UTC) -> 2026-11-29T10:00:00Z */
 const utc = (v: string) => (v ? `${v.length === 16 ? `${v}:00` : v}Z` : '');
 
-const ONPREM_DOCS = 'https://github.com/LakeDive/bench/blob/main/docs/onprem.md';
+const ONPREM_DOCS = '/docs/install';
 const REPLAY_DOCS = 'https://github.com/LakeDive/bench/blob/main/docs/how-to.md#load-tests-and-workload-replay';
 
 /** The request page of every deployment (hosted or on-prem, GitHub or GitLab): every choice comes from the site's
@@ -674,12 +674,12 @@ function ReplayNeedsCluster() {
         Trino it starts itself, so it has no cluster of yours to replay.
       </p>
       <p className="text-sm text-fg-2 leading-relaxed">
-        To replay your traffic, install LakeDive next to your cluster (GitLab or GitHub, Kubernetes or OpenShift, also
+        To replay your traffic, install LakeDive next to your cluster (Kubernetes, Docker Compose or GitLab alone, also
         air-gapped). Your own LakeDive site then shows this form with your cluster's audit tables.
       </p>
       <div className="flex flex-wrap gap-3 text-sm">
         <a href={ONPREM_DOCS} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-accent-text hover:underline">
-          On-prem setup guide <ExternalLink className="w-3 h-3" />
+          Install guide <ExternalLink className="w-3 h-3" />
         </a>
         <a href={REPLAY_DOCS} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-accent-text hover:underline">
           How replay works <ExternalLink className="w-3 h-3" />

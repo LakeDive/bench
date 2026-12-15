@@ -14,8 +14,8 @@ Nobody types Trino properties, worker counts or memory into a request.
 Where the files live:
 
 - **Hosted service** (bench.lakedive.org): `src/ldbench/profiles/` in this repository. New ones come by pull request.
-- **On-prem**: `profiles/` in your own internal repository. The CI sets `LDBENCH_PROFILES_DIR=$CI_PROJECT_DIR/profiles`
-  and ldbench adds your files to the built-in ones. Nothing in this repository changes, so upgrades never conflict.
+- **On-prem**: `profiles/` in your own GitLab project ([install](install.md) adds the first one). ldbench adds your
+  files to the built-in ones, so upgrades never conflict with them.
 
 `ldbench profiles list` shows every profile that is loaded, built-in and yours.
 
@@ -25,7 +25,7 @@ Where the files live:
 
 This is the common case: one profile per Trino cluster you want to benchmark.
 
-1. Create `profiles/clusters/<name>.yaml` in your internal repository. The file name and `name:` must match.
+1. Create `profiles/clusters/<name>.yaml` in your GitLab project. The file name and `name:` must match.
 
    ```yaml
    name: prod-staging
@@ -53,12 +53,12 @@ This is the common case: one profile per Trino cluster you want to benchmark.
 
    ```bash
    docker run --rm -v "$PWD":/work -w /work -e LDBENCH_PROFILES_DIR=/work/profiles \
-     registry.internal/lakedive/runner:v0.2.0 profiles list
+     ghcr.io/lakedive/bench:v0.3.0 profiles list
    git add profiles && git commit -m "Add prod-staging profile" && git push
    ```
 
-The next issue that names `prod-staging` runs on it. `init-onprem` writes the first profile for you
-([on-prem guide](onprem.md#1-create-your-internal-repository)).
+The next issue that names `prod-staging` runs on it. You can also add the file in GitLab's web editor; the check
+is optional.
 
 All fields of an existing-cluster profile, with replay of the cluster's own audit table:
 [`external-example.yaml`](../src/ldbench/profiles/clusters/external-example.yaml).
@@ -113,8 +113,8 @@ issue-bot:
 ```
 
 Set `VAULT_SERVER_URL` (and `VAULT_AUTH_ROLE` if needed) as CI variables; see GitLab's
-[Vault secrets guide](https://docs.gitlab.com/ci/secrets/hashicorp_vault/). Upgrades change only
-`LAKEDIVE_VERSION` in that file, so these lines stay.
+[Vault secrets guide](https://docs.gitlab.com/ci/secrets/hashicorp_vault/). Upgrades never change that file,
+so these lines stay.
 
 ## Add a settings variant (hosted or on-prem)
 

@@ -1,26 +1,25 @@
-# LakeDive Bench on-prem GitLab CI. Guide: https://github.com/LakeDive/bench/blob/main/docs/onprem.md
+# LakeDive Bench issue bot. Guide: https://github.com/LakeDive/bench/blob/main/docs/install.md
 #
-# Upgrade: change LAKEDIVE_VERSION below (docs/upgrade.md). Nothing else in this file changes between releases.
+# `lakedive-bench setup` (run by the Helm chart, the Compose file or by hand) writes this file once and never
+# changes it, so edit it as you like. It also sets the CI/CD variables below and the pipeline schedules.
 #
-# CI/CD variables (Settings -> CI/CD -> Variables, masked):
-#   GITLAB_TOKEN       project access token (role Developer, scopes api and write_repository): comments, pushes results
-#   TRINO_PASSWORD     password of the Trino user in your cluster profile (password_env: TRINO_PASSWORD)
-#   RESULTS_REPO_URL   https://oauth2:<token>@gitlab.internal/data/lakedive-onprem.git (where the results branch lives)
-#   BENCH_SITE_URL     https://bench.internal.company.com (links in the bot's comments)
-# Optional:
-#   LDBENCH_PROGRESS_SERVER  your LakeDive MCP server, e.g. https://bench.internal.company.com: live progress of
-#                            running benchmarks (the Helm chart routes /api/progress to it; schedules must target a
-#                            protected branch such as main)
-#   LDBENCH_CA_BUNDLE        path of your internal CA bundle, for Trino or GitLab with internal TLS
+# CI/CD variables:
+#   LAKEDIVE_IMAGE           the LakeDive image; an upgrade changes only this variable
+#   GITLAB_TOKEN             token the bot comments and pushes results with
+#   TRINO_PASSWORD           password of the Trino user in profiles/clusters/*.yaml (you add it, masked)
+#   BENCH_SITE_URL           your site, for the links in the bot's comments
+#   LDBENCH_PROGRESS_SERVER  optional: live progress of running benchmarks (your site's URL)
+#   LDBENCH_CA_BUNDLE        optional: path of your internal CA bundle
 #
-# Pipeline schedules (Build -> Pipeline schedules, target branch main):
-#   1. issue bot: every 2 minutes (*/2 * * * *), no variables
-#   2. site:      every 15 minutes (*/15 * * * *), variable LAKEDIVE_JOB = site (the site's data, docs/onprem.md step 5)
+# Pipeline schedules (branch main):
+#   LakeDive issue bot              every 2 minutes
+#   LakeDive site (GitLab Pages)    every 15 minutes with LAKEDIVE_JOB = site, only when you have no server
 
 variables:
-  LAKEDIVE_REGISTRY: "registry.internal/lakedive"   # where the runner, bench-site and mcp images are
-  LAKEDIVE_VERSION: "v0.2.0"     # the LakeDive release to run
+  LAKEDIVE_IMAGE: "ghcr.io/lakedive/bench:v0.3.0"   # the CI/CD variable of the same name wins
   LDBENCH_PROFILES_DIR: "$CI_PROJECT_DIR/profiles"
+  # the results branch lives in this project
+  RESULTS_REPO_URL: "${CI_SERVER_PROTOCOL}://oauth2:${GITLAB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${CI_PROJECT_PATH}.git"
 
 stages:
   - issues
@@ -31,7 +30,7 @@ stages:
 issue-bot:
   stage: issues
   image:
-    name: $LAKEDIVE_REGISTRY/runner:$LAKEDIVE_VERSION
+    name: $LAKEDIVE_IMAGE
     entrypoint: [""]
   rules:
     - if: $LAKEDIVE_JOB == "site"
@@ -55,34 +54,18 @@ issue-bot:
       - results/
     expire_in: 30 days
 
-# Optional: the site on GitLab Pages. Builds the site's data from the results branch and serves it with the
-# pre-built UI from the bench-site image. Runs only in the `site` schedule (LAKEDIVE_JOB = site).
-site-data:
-  stage: site
-  image:
-    name: $LAKEDIVE_REGISTRY/runner:$LAKEDIVE_VERSION
-    entrypoint: [""]
-  rules:
-    - if: $LAKEDIVE_JOB == "site"
-  script:
-    - git clone --quiet --depth 1 --branch results "$RESULTS_REPO_URL" results-branch
-    - ldbench data build --results results-branch --out site-data --repo "$CI_PROJECT_PATH"
-  artifacts:
-    paths:
-      - site-data/
-    expire_in: 1 day
-
+# Only when you have no server (no Kubernetes, no Compose): the site on GitLab Pages, from the results branch.
 pages:
   stage: site
-  needs: [site-data]
   image:
-    name: $LAKEDIVE_REGISTRY/bench-site:$LAKEDIVE_VERSION
+    name: $LAKEDIVE_IMAGE
     entrypoint: [""]
   rules:
     - if: $LAKEDIVE_JOB == "site"
   script:
-    - cp -r /usr/share/nginx/html public
-    - cp -r site-data/. public/
+    - cp -r /opt/lakedive/site public
+    - git clone --quiet --depth 1 --branch results "$RESULTS_REPO_URL" results-branch || mkdir -p results-branch
+    - ldbench data build --results results-branch --out public --repo "$CI_PROJECT_PATH"
     - cp public/index.html public/404.html
   artifacts:
     paths:

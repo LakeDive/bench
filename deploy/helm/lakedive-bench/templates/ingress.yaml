@@ -4,44 +4,28 @@ kind: Ingress
 metadata:
   name: {{ .Release.Name }}
   labels:
-    app.kubernetes.io/name: lakedive-bench
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "lakedive.labels" . | nindent 4 }}
   {{- with .Values.ingress.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  {{- if .Values.ingress.className }}
-  ingressClassName: {{ .Values.ingress.className }}
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
   {{- end }}
-  {{- if .Values.ingress.tls }}
+  {{- with .Values.ingress.tls }}
   tls:
-    {{- toYaml .Values.ingress.tls | nindent 4 }}
+    {{- toYaml . | nindent 4 }}
   {{- end }}
   rules:
-    {{- range .Values.ingress.hosts }}
-    - host: {{ .host | quote }}
+    - host: {{ (urlParse .Values.url).hostname | quote }}
       http:
         paths:
-          {{- if $.Values.mcp.enabled }}
-          {{- range list "/mcp" "/.well-known" "/register" "/authorize" "/callback" "/token" "/api/progress" }}
-          - path: {{ . }}
+          - path: /
             pathType: Prefix
             backend:
               service:
-                name: {{ $.Release.Name }}-mcp
+                name: {{ .Release.Name }}
                 port:
-                  number: 80
-          {{- end }}
-          {{- end }}
-          {{- range .paths }}
-          - path: {{ .path }}
-            pathType: {{ .pathType }}
-            backend:
-              service:
-                name: {{ $.Release.Name }}
-                port:
-                  number: {{ $.Values.service.port }}
-          {{- end }}
-    {{- end }}
+                  number: {{ .Values.service.port }}
 {{- end }}

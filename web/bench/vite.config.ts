@@ -1,10 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
-import { readFileSync } from 'node:fs';
-
-// The release the docs page shows in its commands (v0.2.0), from package.json.
-const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version as string;
 
 // Local development only: set BENCH_DATA_PROXY=https://bench.lakedive.org to read the
 // published JSON indexes instead of building them from the `results` branch.
@@ -20,7 +16,7 @@ const proxy = dataProxy
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
-  define: { __LAKEDIVE_VERSION__: JSON.stringify(`v${version}`) },
-  server: { proxy },
+  // the docs pages import ../../docs/*.md
+  server: { proxy, fs: { allow: ['../..'] } },
   preview: { proxy },
 });

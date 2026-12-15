@@ -1,68 +1,47 @@
-# Upgrading an on-prem install
+# Upgrading
 
-An upgrade changes two things in your internal repository, and nothing else:
+An upgrade is the install's first commands again, with the new version. Below, the new release is `v0.3.0`.
+The release notes on [GitHub releases](https://github.com/LakeDive/bench/releases) say when a release needs
+anything more.
 
-1. **The version** in `.gitlab-ci.yml` and `values-internal.yaml` (the images).
-2. **The Helm chart folder** `charts/lakedive-bench`, only if you run the site and MCP server on Kubernetes.
+Your profiles, issue template, values and CI/CD variables stay as they are. Results are plain files on the
+`results` branch, so an upgrade never touches them.
 
-Your profiles, issue template, values and CI variables stay as they are. The release notes on
-[GitHub releases](https://github.com/LakeDive/bench/releases) say when a release needs anything more.
-
-Below, the new release is `v0.3.0`.
-
-## With internet (or a pull-through mirror)
-
-**1. Images: change the version.**
-
-In `.gitlab-ci.yml`:
-
-```yaml
-variables:
-  LAKEDIVE_VERSION: "v0.3.0"
-```
-
-In `values-internal.yaml` (Kubernetes only): `mcp.image.tag: v0.3.0`, and the `FROM` line of your site image.
-
-**2. Chart (Kubernetes only): replace the folder.**
+## 1. Get the new image
 
 ```bash
-VERSION=v0.3.0
-rm -rf charts/lakedive-bench
-curl -fsSL https://github.com/LakeDive/bench/archive/refs/tags/$VERSION.tar.gz \
-  | tar xz --strip-components=3 -C charts "bench-${VERSION#v}/deploy/helm/lakedive-bench"
-git diff --stat charts/                      # what changed in the chart
+docker pull ghcr.io/lakedive/bench:v0.3.0
 ```
 
-**3. Commit, push and deploy.**
+Air-gapped only: `docker save`, carry the file in, `docker load`, `docker tag` and `docker push`, exactly as in
+[install step 1](install.md#1-get-the-image).
+
+## 2. Update
+
+**Kubernetes (Helm):**
 
 ```bash
-git add .gitlab-ci.yml values-internal.yaml charts
-git commit -m "LakeDive $VERSION" && git push
-helm upgrade lakedive-bench charts/lakedive-bench -n lakedive -f values-internal.yaml
+docker run --rm ghcr.io/lakedive/bench:v0.3.0 chart > lakedive-bench.tgz
+helm upgrade bench lakedive-bench.tgz -n lakedive -f values.yaml
 ```
 
-The next scheduled pipeline runs the new version.
+The new chart runs the new image, and its setup step points the GitLab project's `LAKEDIVE_IMAGE` CI/CD variable
+at it, so the benchmarks run the new version too. If `values.yaml` sets `image.tag`, change it or remove it.
 
-## Air-gapped
-
-**1. Outside: build the bundle** of the new version, exactly as in [airgapped.md](airgapped.md#1-on-a-machine-with-internet-pull-and-save)
-(`VERSION=v0.3.0`): the images file and the source file.
-
-**2. Inside: push the images** as in [airgapped.md step 3](airgapped.md#3-inside-load-tag-and-push-to-your-registry).
-
-**3. Inside: replace the chart** from the source file (Kubernetes only):
+**Docker Compose:**
 
 ```bash
-VERSION=v0.3.0
-rm -rf charts/lakedive-bench
-tar xzf lakedive-$VERSION-source.tar.gz --strip-components=3 -C charts \
-  "bench-${VERSION#v}/deploy/helm/lakedive-bench"
+docker run --rm ghcr.io/lakedive/bench:v0.3.0 compose > compose.yaml
+docker compose up -d
 ```
 
-**4. Change the version, commit, deploy:** the same as steps 1 and 3 of the section above.
+Air-gapped: change `LAKEDIVE_IMAGE` in `.env` to the new tag first.
+
+**GitLab only:** run the same `setup --pages` command as at install, with the new image. Or just change the
+`LAKEDIVE_IMAGE` CI/CD variable of the project (Settings → CI/CD → Variables).
 
 ## Going back
 
-Set the previous version again (and restore the previous chart folder with `git checkout <commit> -- charts`), push,
-and run `helm upgrade` again. The old images are still in your registry. Results are plain files on the `results`
-branch, so they are not touched by an upgrade or a rollback.
+Run the same commands with the previous version. The old image is still in your registry, and Helm can also go
+back by itself: `helm rollback bench -n lakedive`. After a rollback, set the project's `LAKEDIVE_IMAGE` variable
+back to the previous image.

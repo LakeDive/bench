@@ -258,6 +258,126 @@
   .ld-fade-x {
     mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 48px), transparent 100%);
   }
+  /* Docs pages: markdown from the repository's docs/ folder (src/docs/markdown.ts). */
+  .ld-doc {
+    color: var(--ld-fg-2);
+    font-size: 15px;
+    line-height: 1.7;
+  }
+  .ld-doc > * + * { margin-top: 1rem; }
+  .ld-doc h2, .ld-doc h3, .ld-doc h4 {
+    position: relative;
+    color: var(--ld-fg);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    scroll-margin-top: 5rem;
+  }
+  .ld-doc h2 {
+    font-size: 21px;
+    line-height: 1.3;
+    margin-top: 2.75rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--ld-line);
+  }
+  .ld-doc h3 { font-size: 17px; line-height: 1.4; margin-top: 2rem; }
+  .ld-doc h4 { font-size: 15px; margin-top: 1.5rem; }
+  .ld-doc h2 + *, .ld-doc h3 + *, .ld-doc h4 + * { margin-top: 0.75rem; }
+  .ld-doc-anchor {
+    position: absolute;
+    left: -1.1em;
+    padding-right: 0.3em;
+    color: var(--ld-faint);
+    text-decoration: none;
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+  .ld-doc h2:hover .ld-doc-anchor, .ld-doc h3:hover .ld-doc-anchor, .ld-doc h4:hover .ld-doc-anchor { opacity: 1; }
+  .ld-doc p { margin-bottom: 0; }
+  .ld-doc strong { color: var(--ld-fg); font-weight: 600; }
+  .ld-doc a { color: var(--ld-accent-text); text-decoration: none; }
+  .ld-doc a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .ld-doc ul, .ld-doc ol { padding-left: 1.4rem; }
+  .ld-doc ul { list-style: disc; }
+  .ld-doc ol { list-style: decimal; }
+  .ld-doc li { margin-top: 0.35rem; padding-left: 0.2rem; }
+  .ld-doc li::marker { color: var(--ld-faint); }
+  .ld-doc li > * + * { margin-top: 0.6rem; }
+  .ld-doc :not(pre) > code {
+    font-family: var(--font-mono);
+    font-size: 0.86em;
+    padding: 0.12em 0.38em;
+    border-radius: 5px;
+    background: var(--ld-raised);
+    border: 1px solid var(--ld-line);
+    color: var(--ld-fg);
+    overflow-wrap: anywhere;
+  }
+  .ld-doc blockquote {
+    border-left: 3px solid var(--ld-accent);
+    background: var(--ld-surface);
+    padding: 0.6rem 1rem;
+    border-radius: 0 8px 8px 0;
+    color: var(--ld-fg-2);
+  }
+  .ld-doc hr { border: 0; border-top: 1px solid var(--ld-line); margin: 2rem 0; }
+  .ld-doc-code {
+    border: 1px solid var(--ld-line);
+    border-radius: 10px;
+    background: var(--ld-surface-2);
+    overflow: hidden;
+  }
+  .ld-doc-code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 2.1rem;
+    padding: 0 0.35rem 0 0.85rem;
+    border-bottom: 1px solid var(--ld-line);
+    font-size: 12px;
+    color: var(--ld-muted);
+  }
+  .ld-doc-code-bar button {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    height: 1.6rem;
+    padding: 0 0.5rem;
+    border-radius: 6px;
+    border: 1px solid var(--ld-line);
+    background: var(--ld-surface);
+    color: var(--ld-muted);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: color 120ms ease, border-color 120ms ease;
+  }
+  .ld-doc-code-bar button:hover { color: var(--ld-fg); border-color: var(--ld-line-strong); }
+  .ld-doc-code-bar button[data-copied] { color: var(--ld-good); }
+  .ld-doc pre {
+    margin: 0;
+    padding: 0.85rem 1rem;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 12.75px;
+    line-height: 1.65;
+    color: var(--ld-fg-2);
+  }
+  .ld-doc-table {
+    overflow-x: auto;
+    border: 1px solid var(--ld-line);
+    border-radius: 10px;
+  }
+  .ld-doc table { width: 100%; border-collapse: collapse; font-size: 13.5px; line-height: 1.55; }
+  .ld-doc th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--ld-fg);
+    background: var(--ld-surface);
+    padding: 0.55rem 0.8rem;
+    border-bottom: 1px solid var(--ld-line);
+    white-space: nowrap;
+  }
+  .ld-doc td { padding: 0.55rem 0.8rem; border-top: 1px solid var(--ld-line); vertical-align: top; }
+  .ld-doc tbody tr:first-child td { border-top: 0; }
   .ld-grid-bg {
     background-image:
       linear-gradient(var(--ld-line) 1px, transparent 1px),

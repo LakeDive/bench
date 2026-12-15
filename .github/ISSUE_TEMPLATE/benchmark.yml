@@ -229,7 +229,7 @@ body:
       value: >
         **Replay** re-runs up to one hour of the read queries your own Trino cluster already ran, from its audit table,
         at their original times and as their original users. It needs LakeDive installed next to your cluster
-        ([on-prem guide](https://github.com/LakeDive/bench/blob/main/docs/onprem.md)), so it only works on a
+        ([install guide](https://bench.lakedive.org/docs/install)), so it only works on a
         cluster profile of an existing cluster with a `replay` section; the shared GitHub runners cannot replay.
         **For a benchmark or a load test, leave every Replay field below empty.** For a replay, the baseline is
         `external`, the change is empty, and the times are UTC.
