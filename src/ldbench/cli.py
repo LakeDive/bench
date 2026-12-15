@@ -514,6 +514,10 @@ _replay_options = [
     click.option("--multiplier", default="1", show_default=True, help="Levels of copies of every query, e.g. 1,2."),
     click.option("--identity", type=click.Choice(["impersonate", "single-user"]), default="impersonate",
                  show_default=True),
+    click.option("--source-from", type=click.Choice(["audit", "ignore"]), default="audit", show_default=True,
+                 help="Send each query's original source (audit) or the client's default (ignore)."),
+    click.option("--client-tags-from", type=click.Choice(["audit", "ignore"]), default="audit", show_default=True,
+                 help="Send each query's original client tags (audit) or only the replay tag (ignore)."),
 ]
 
 
@@ -536,6 +540,7 @@ def _replay_dict(kw: dict, description: str | None = None, labels=(), resource_g
             targets=["external"], profile=kw["profile"], replay_table=kw.get("table"), replay_from=kw.get("from_"),
             replay_to=kw.get("to"), replay_filters=filters or None, replay_speed=kw.get("speed") or "1",
             replay_multiplier=kw.get("multiplier") or "1", replay_identity=kw.get("identity") or "impersonate",
+            replay_source_from=kw.get("source_from") or "audit", replay_client_tags_from=kw.get("client_tags_from") or "audit",
             description=description, title=name, run_labels=list(labels or []),
             resource_groups_config=Path(resource_groups).read_text() if resource_groups else None, caching=caching,
             kind="manual"))
@@ -559,6 +564,8 @@ def _replay_dict(kw: dict, description: str | None = None, labels=(), resource_g
     rp.setdefault("speed", kw.get("speed") or "1")
     rp.setdefault("multiplier", kw.get("multiplier") or "1")
     rp.setdefault("identity", kw.get("identity") or "impersonate")
+    rp.setdefault("source_from", kw.get("source_from") or "audit")
+    rp.setdefault("client_tags_from", kw.get("client_tags_from") or "audit")
     ann = {k: v for k, v in (("notes", description), ("labels", list(labels or [])),
                              ("resource_groups", resource_groups), ("caching", caching)) if v}
     if ann:
@@ -1435,7 +1442,10 @@ def profiles_check(repo_root: Path) -> None:
         "access_control": ["none", *profiles.access_controls()],
         "load_preset": ["no", *profiles.load_presets()],
     }
-    form_only = {"replay_identity": ["impersonate", "single-user"]}   # replay.ReplaySpec identity modes
+    from .replay import CLIENT_MODES
+
+    form_only = {"replay_identity": ["impersonate", "single-user"],   # replay.ReplaySpec identity modes
+                 "replay_source_from": list(CLIENT_MODES), "replay_client_tags_from": list(CLIENT_MODES)}
     wf = yaml.safe_load((repo_root / ".github/workflows/benchmark.yml").read_text())
     inputs = wf.get("on", wf.get(True))["workflow_dispatch"]["inputs"]
     form = yaml.safe_load((repo_root / ".github/ISSUE_TEMPLATE/benchmark.yml").read_text())

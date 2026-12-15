@@ -718,7 +718,8 @@ def markdown(results: list[dict]) -> str:
     else:
         rp = r0.get("replay") or {}
         lines.append(f"Replay of `{rp.get('table')}` from {rp.get('from')} to {rp.get('to')} "
-                     f"({rp.get('selected', '?')} queries after filters), identity `{rp.get('identity')}`.")
+                     f"({rp.get('selected', '?')} queries after filters), identity `{rp.get('identity')}`, "
+                     f"source `{rp.get('source_from', 'audit')}`, client tags `{rp.get('client_tags_from', 'audit')}`.")
     lines += ["", f"Workload `{r0.get('workload_id')}`. Machine: {r0['machine'].get('display')}.", ""]
     wids = {r.get("workload_id") for r in results}
     if len(wids) > 1:

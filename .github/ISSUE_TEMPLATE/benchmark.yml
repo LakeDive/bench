@@ -286,3 +286,24 @@ body:
         - impersonate
         - single-user
       default: 0
+  - type: dropdown
+    id: replay_source_from
+    attributes:
+      label: Replay source from
+      description: >
+        audit: every query is sent with its original source, so resource group selectors on the source see it;
+        ignore: the client's default source.
+      options:
+        - audit
+        - ignore
+      default: 0
+  - type: dropdown
+    id: replay_client_tags_from
+    attributes:
+      label: Replay client tags from
+      description: >
+        audit: every query is sent with its original client tags; ignore: only the replay tag.
+      options:
+        - audit
+        - ignore
+      default: 0

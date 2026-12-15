@@ -100,4 +100,12 @@ _No response_
 
 impersonate
 
+### Replay source from
+
+audit
+
+### Replay client tags from
+
+audit
+
 /label ~benchmark

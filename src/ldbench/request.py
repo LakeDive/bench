@@ -64,6 +64,8 @@ class Request:
     replay_speed: str = "1"               # levels, e.g. "1,1.5,2"
     replay_multiplier: str = "1"          # levels, e.g. "1,2"
     replay_identity: str = "impersonate"  # or single-user
+    replay_source_from: str = "audit"       # the source of the replayed queries: audit (as originally) or ignore
+    replay_client_tags_from: str = "audit"  # their client tags: audit or ignore
     # recorded with the run (`annotations`): labels to find and compare runs by, and what the cluster does not show
     run_labels: list[str] = field(default_factory=list)
     resource_groups_config: str | None = None   # the resource group JSON of the cluster (text)
@@ -246,6 +248,8 @@ def replay_section(req: Request) -> dict:
     return {"source": src, "from": (req.replay_from or "").strip(), "to": (req.replay_to or "").strip(),
             "filters": replay.parse_filters(req.replay_filters), "speed": req.replay_speed or "1",
             "multiplier": req.replay_multiplier or "1", "identity": req.replay_identity or "impersonate",
+            "source_from": req.replay_source_from or "audit",
+            "client_tags_from": req.replay_client_tags_from or "audit",
             "drain_timeout": rp.get("drain_timeout", "10m"), "store_sql": rp.get("store_sql", "hash"),
             "max_in_flight": int(rp.get("max_in_flight", 512)), "strict_identity": bool(rp.get("strict_identity"))}
 
@@ -284,10 +288,16 @@ def _replay_errors(req: Request) -> list[str]:
     identities = rp.get("identity") or ["impersonate", "single-user"]
     if (req.replay_identity or "impersonate") not in identities:
         errs.append(f"profile `{req.profile}` replays with identity {', '.join(identities)}")
+    section = replay_section(req)
+    for key, label, value in (("source_from", "Replay source from", req.replay_source_from),
+                              ("client_tags_from", "Replay client tags from", req.replay_client_tags_from)):
+        if (value or "audit") not in replay.CLIENT_MODES:
+            errs.append(f"{label} must be {' or '.join(replay.CLIENT_MODES)}, not `{value[:20]}`")
+            section[key] = "audit"   # reported once; the other checks of the replay still run
     if len(req.replay_filters or "") > 2000:
         errs.append("replay filters are longer than 2000 characters")
     try:
-        replay.ReplaySpec.from_dict(replay_section(req))
+        replay.ReplaySpec.from_dict(section)
     except (ValueError, TypeError) as e:
         errs.append(f"replay: {e}")
     if req.load_preset:
@@ -416,18 +426,20 @@ ISSUE_FIELDS = {
     "load test": "load_preset",
     "replay audit table": "replay_table", "replay from": "replay_from", "replay to": "replay_to",
     "replay filters": "replay_filters", "replay speed": "replay_speed", "replay multiplier": "replay_multiplier",
-    "replay identity": "replay_identity",
+    "replay identity": "replay_identity", "replay source from": "replay_source_from",
+    "replay client tags from": "replay_client_tags_from",
     "run labels": "run_labels", "resource groups configuration": "resource_groups_config", "caching": "caching",
 }
 
 
 REPLAY_KEYS = {"table": "replay_table", "from": "replay_from", "to": "replay_to", "speed": "replay_speed",
-               "multiplier": "replay_multiplier", "identity": "replay_identity"}
+               "multiplier": "replay_multiplier", "identity": "replay_identity",
+               "source_from": "replay_source_from", "client_tags_from": "replay_client_tags_from"}
 
 
 def replay_fields_from_text(text: str | None) -> dict:
     """The one-line replay of the workflow form: `table=...; from=...; to=...; speed=1,2; multiplier=1;
-    identity=impersonate`, the other entries are filters (replay.parse_filters)."""
+    identity=impersonate; source_from=audit; client_tags_from=ignore`, the other entries are filters (replay.parse_filters)."""
     out: dict = {}
     filters = []
     for item in re.split(r"[\n;]+", text or ""):
@@ -484,6 +496,8 @@ def parse_issue(body: str, title: str | None = None, number: int | None = None,
         replay_filters=v["replay_filters"], replay_speed=v["replay_speed"] or "1",
         replay_multiplier=v["replay_multiplier"] or "1",
         replay_identity=first_word(v["replay_identity"], "impersonate"),
+        replay_source_from=first_word(v["replay_source_from"], "audit"),
+        replay_client_tags_from=first_word(v["replay_client_tags_from"], "audit"),
         run_labels=v["run_labels"] or "", resource_groups_config=_strip_fence(v["resource_groups_config"]),
         caching=v["caching"],
         title=(title or "")[:150] or None,
@@ -541,7 +555,8 @@ def describe(req: Request) -> str:
     if req.replay_table:
         lines.append(f"| replay | `{req.replay_table[:100]}` from {(req.replay_from or '?')[:40]} to "
                      f"{(req.replay_to or '?')[:40]}, speed {req.replay_speed[:40]}, multiplier "
-                     f"{req.replay_multiplier[:40]}, identity `{req.replay_identity[:20]}` |")
+                     f"{req.replay_multiplier[:40]}, identity `{req.replay_identity[:20]}`, "
+                     f"source `{req.replay_source_from[:20]}`, client tags `{req.replay_client_tags_from[:20]}` |")
         if req.replay_filters:
             lines.append(f"| replay filters | `{' '.join(req.replay_filters.split())[:300].replace('|', chr(92) + '|')}` |")
         minutes = replay_minutes(req)
