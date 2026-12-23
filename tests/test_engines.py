@@ -158,12 +158,30 @@ def test_what_a_dialect_cannot_express_is_refused_and_not_dropped():
     ("SELECT regexp_replace(a, 'x(.)', '$1') FROM t", "may refer to a group"),
     ("SELECT regexp_replace(a, 'x(.)', b) FROM t", "may refer to a group"),
     ("SELECT no_such_function(a) FROM t", "does not know the function no_such_function"),
+    ("SELECT date_diff('month', a, b) FROM t", "complete units"),
+    ("SELECT date_diff('day', a, b) FROM t", "complete units"),
+    ("SELECT regexp_extract(a, 'x(.)', 1) FROM t", "without a match is NULL"),
+    ("SELECT split_part(a, ',', 2) FROM t", "split_part"),
+    ("SELECT substr(a, 0, 2) FROM t", "substr that may start at 0"),
+    ("SELECT substr(a, b) FROM t", "substr that may start at 0"),
+    ("SELECT substr(a, -2) FROM t", "substr that may start at 0"),
+    ("SELECT d_date - DATE '2000-01-01' FROM date_dim", "is an interval in Trino"),
+    ("SELECT CAST(CAST(s_tax_precentage AS DOUBLE) AS INTEGER) FROM store", "makes a DOUBLE an integer"),
+    ("SELECT TRY_CAST(s_tax_precentage * 2e0 AS BIGINT) FROM store", "makes a DOUBLE an integer"),
     ("SELECT a / b FROM t", "may divide integers"),                # the types are not known
     ("SELECT s_store_sk / no_such_column FROM store", "may divide integers"),
 ])
 def test_what_would_silently_change_a_query_is_refused(sql, message):
     with pytest.raises(benchmarks.TranslationError, match=message):
         benchmarks.translate(sql, "duckdb", "tpcds")
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT substr(s_store_name, 1, 2) FROM store", "SELECT d_date - INTERVAL '1' DAY FROM date_dim",
+    "SELECT CAST(s_store_sk AS BIGINT), CAST(s_store_id AS INTEGER) FROM store",
+    "SELECT CAST(s_tax_precentage AS DOUBLE), CAST(s_tax_precentage AS INTEGER), s_store_sk - 1 FROM store"])
+def test_what_means_the_same_is_translated(sql):
+    assert benchmarks.translate(sql, "duckdb", "tpcds")
 
 
 @pytest.mark.parametrize(("division", "refused"), [
@@ -444,6 +462,27 @@ def test_the_site_stores_the_sql_of_one_engine_once(two_engines):
     assert "different engines" not in summary
 
 
+def test_the_summary_shows_the_limit_note_of_a_long_row_and_counts_what_it_leaves_out(two_engines, acme, monkeypatch):
+    monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer", lambda self, sql: ([("b" * 900, 0.1)], ["n", "v"]))
+    _, _, summary, _ = two_engines(queries="q03")
+    assert "the query has a LIMIT" in next(ln for ln in summary.splitlines() if ln.startswith("- q03,"))
+    monkeypatch.setattr(validate, "compare_results", lambda *a: {"status": "not-compared", "detail": "why"})
+    res, _, summary, _ = two_engines(queries="all")
+    line = next(ln for ln in summary.splitlines() if "not compared:**" in ln)
+    assert line.count("(acme/default vs base/default: why)") == report.MAX_LISTED and line.endswith("; and 7 more")
+    found = site._compact_result(res, report.analyze(res))["engine_results"]
+    assert list(found) == ["not_compared"] and len(found["not_compared"]) == 22
+
+
+def test_the_site_says_where_engines_disagree(two_engines, acme, monkeypatch):
+    monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer", lambda self, sql: ([("b", 0.125)], ["n", "v"]))
+    res, analysis, *_ = two_engines(queries="q06")
+    found = site._compact_result(res, analysis)["engine_results"]
+    assert list(found) == ["difference"] and "no matching row" in found["difference"]["q06"][0]
+    res, analysis, *_ = two_engines(targets=[{"name": "a", "source": "483"}, {"name": "b", "source": "484"}])
+    assert "engine_results" not in site._compact_result(res, analysis)
+
+
 def test_a_difference_in_a_query_with_a_limit_says_so(two_engines, acme, monkeypatch):
     monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer", lambda self, sql: ([("b", 0.125)], ["n", "v"]))
     _, _, summary, _ = two_engines(queries="q03,q06")
@@ -535,6 +574,20 @@ def test_the_storage_key_is_masked_wherever_an_engine_repeats_it(two_engines, ac
     for f in (tmp_path / "out").rglob("*.*"):
         assert key not in f.read_text(), f
     assert key not in caplog.text
+
+
+@pytest.mark.parametrize(("key", "text", "masked"), [
+    ("ab/cd+ef gh", "k=ab/cd+ef gh&", "k=***&"),
+    ("ab/cd+ef gh", "k=ab%2Fcd%2Bef%20gh&", "k=***&"),
+    ("ab/cd+ef gh", "k=ab%2fcd%2bef%20gh&", "k=***&"),
+    ("ab/cd+ef gh", "k=ab/cd%2Bef%20gh&", "k=***&"),
+    ("ab/cd+ef gh", "k=ab%2Fcd%2Bef+gh&", "k=***&"),
+    ("short", "a short text", "a short text"),
+    ("", "a text", "a text"),
+])
+def test_which_forms_of_the_storage_key_are_masked(monkeypatch, key, text, masked):
+    monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, secret_key=key))
+    assert stack.mask_secrets({"a": [text]}) == {"a": [masked]}
 
 
 def test_a_start_error_does_not_show_the_storage_key(two_engines, acme, monkeypatch, caplog):
@@ -740,6 +793,32 @@ def test_results_of_older_versions_are_not_called_different_for_what_they_did_no
     assert verdict["status"] == "not-compared" and "older ldbench versions" in verdict["detail"]
     assert validate.compare_results(new, {**old, "data": [["leading", "true", 2.0]]})["status"] == "mismatch"
     assert validate.compare_results(new, _result([("leading", True, 1)], exact=True))["status"] == "mismatch"
+
+
+@pytest.mark.parametrize(("ours", "theirs", "status"), [
+    ([(Decimal(8),)], [(8.0,)], "match"),
+    ([(Decimal(8),)], [(8.0000001,)], "not-compared"),
+    ([(8.0000001,)], [(8,)], "not-compared"),
+    ([(8,)], [(8.5,)], "mismatch"),
+    ([(8,)], [(INF,)], "mismatch"),
+    ([(1500000,), (1500001,)], [(1500001.0,), (1500000.0,)], "match"),   # each has its exact partner
+    ([(8, "a"), (9, "b")], [(8.0000001, "a"), (9.0, "c")], "mismatch"),   # the undecided row does not hide it
+])
+def test_an_integer_against_a_rounded_number(ours, theirs, status):
+    assert validate.compare_results(_result(ours), _result(theirs))["status"] == status
+
+
+@pytest.mark.parametrize(("cell", "other"), [
+    ([1, 2], None), (b"\x01", None),
+    (dt.datetime(2020, 1, 1, 22, tzinfo=dt.timezone(dt.timedelta(hours=2))), dt.datetime(2020, 1, 1, 21, tzinfo=UTC)),
+    (Decimal(8), 9), ("2020-99-99T00:00:00+00:00", "x")])
+def test_what_older_results_did_not_keep_is_not_compared(cell, other):
+    old = {**_result([]), "rows": 1, "data": [[validate.norm_cell(cell), 1.0]]}
+    same = validate.compare_results(_result([(cell, 1)], exact=True), old)["status"]
+    assert same == ("match" if isinstance(cell, (Decimal, str)) else "not-compared")
+    assert validate.compare_results(_result([(cell, 2)], exact=True), old)["status"] == "mismatch"
+    if other is not None:
+        assert validate.compare_results(_result([(other, 1)], exact=True), old)["status"] == "mismatch"
 
 
 def test_large_results_that_were_not_kept_are_not_called_equal():
