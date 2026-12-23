@@ -82,10 +82,17 @@ class Acme:
     sql_dialect = "duckdb"
     capabilities = frozenset()
     overrides_dir = Path(__file__).parent / "overrides"
+    resolving = 0
 
     def resolve(self, spec):
         if spec == "no-such-version":
             raise ValueError("no such version")
+        if spec == "image:broken-threads":   # two calls at once give another build than one
+            self.resolving += 1
+            time.sleep(0.2)
+            version = f"1.2.{self.resolving}"
+            self.resolving -= 1
+            return ResolvedTarget(self.name, spec, None, version, None)
         return ResolvedTarget(self.name, spec, None, "1.2.3", None, {"kind": "package"})
 
     def start(self, target, overrides, resources, *, cluster=None, catalogs=("iceberg",), label="run",

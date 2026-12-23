@@ -17,6 +17,7 @@ import yaml
 from . import __version__, benchmarks, dataset, profiles, report, runconfig, site, stack
 from .engines import get as get_engine
 from .engines import trino_only
+from .engines.base import PULLED_SPEC
 from .engines.trino import target as trino_target
 
 
@@ -311,7 +312,6 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     # finishes before the first measurement, so it cannot affect the results.
     # Source builds need most of the CPU and memory, so they run alone and one at a time;
     # image pulls overlap with the dataset build.
-    import re as _re
     from concurrent.futures import ThreadPoolExecutor
 
     from . import progress
@@ -319,7 +319,7 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     progress.get().phase("preparing", "targets and datasets")
 
     def is_pull(t) -> bool:
-        return bool(_re.fullmatch(r"(?:latest|(?:release:|trino:)?\d+|image:.+)", t.source.strip()))
+        return bool(PULLED_SPEC.fullmatch(t.source.strip()))
 
     for t in cfg.targets:
         if not is_pull(t):

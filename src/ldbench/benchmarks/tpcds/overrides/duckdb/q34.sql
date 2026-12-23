@@ -1,5 +1,5 @@
 -- DuckDB override of q34 (canonical: queries/any/q34.sql)
--- reason: the TPC-DS answers assume exact division of integers, which is what / does in DuckDB, while a translation from Trino's dialect has to truncate; so DuckDB runs the canonical text as it is.
+-- reason: the TPC-DS answers assume exact division of integers, which is what / does in DuckDB (in Trino's dialect it truncates, so the translation is refused); DuckDB runs the canonical text as it is.
 -- TPC-DS Q34: kit template query34.tpl with the specification's (v2.10.0, Appendix B) qualification substitution parameters
 -- tpcds-kit commit 5a3a81796992b725c2a8b216767e142609966752
 select c_last_name

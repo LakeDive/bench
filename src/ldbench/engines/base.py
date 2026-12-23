@@ -13,6 +13,7 @@ neither a failure nor a zero. `ldbench engines check <name>` tests an implementa
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -26,6 +27,9 @@ CAPABILITIES: dict[str, tuple[str, str]] = {
     "external": ("engine", "prepare_external"),         # existing clusters that hold their own tables
 }
 
+# Targets that only need a download: resolved in parallel. Others may be built, one at a time.
+PULLED_SPEC = re.compile(r"(?:latest|(?:release:|trino:)?\d+|image:.+)")
+
 
 @dataclass
 class ResolvedTarget:
@@ -35,7 +39,7 @@ class ResolvedTarget:
     spec: str                      # what the user asked for, e.g. "github:me/trino@my-branch"
     image: str | None              # runnable docker image; None for an engine that is not started from one
     version: str                   # engine version string, e.g. "484" or "485-SNAPSHOT"
-    version_number: int | None     # numeric version used to pick version-specific config profiles
+    version_number: int | None     # Trino's release number, for its config profiles and history; others: None
     source: dict[str, Any] = field(default_factory=dict)   # kind, repo, ref, commit, image digest...
 
 
@@ -43,7 +47,11 @@ class ResolvedTarget:
 class StatementResult:
     """One executed statement.
 
-    `rows` hold Python values: int, float or Decimal, str, bool, date / datetime, None for NULL.
+    `rows` hold Python values, so that results of different engines can be compared (validate.exact_cell):
+    None for NULL; bool; int for every integer type, exact; float; Decimal; str; bytes; date; time; datetime, with
+    tzinfo for a timestamp with time zone (the instant is compared, not the zone) and without for one that has none;
+    timedelta for a day-time interval and the str "<years>-<months>" for a year-month one; list for an array, tuple
+    for a row (field names are not compared), dict for a map. Anything else is compared as its str().
     `wall_ms` runs from sending the statement until the last row was read.
     `engine_stats` are the engine's own numbers. Those with the meaning of a Trino statistic use its name, so
     reports show them side by side: total_cpu_ms, planning_ms, queued_ms, physical_input_bytes,
@@ -66,7 +74,9 @@ class EngineSession(Protocol):
         statement raises, and the session stays usable."""
 
     def cancel(self) -> None:
-        """Stop the running statement, called from another thread; does nothing when none runs."""
+        """Stop the running statement, called from another thread; does nothing when none runs, also not to the next
+        statement. For a query over the time limit it is called again and again until execute() is back, so it may
+        come several times, or before the engine knows the statement. It must not wait for the statement to end."""
 
     def close(self) -> None: ...
 
@@ -76,7 +86,8 @@ class EngineSession(Protocol):
 
 class RunningEngine(Protocol):
     target: ResolvedTarget
-    # Stored in result.json and published: no secrets. The report compares `settings` ({name: value}) between
+    # Stored in result.json and published, like the text of every exception and plan: no secrets. The core masks only
+    # the key of the storage (stack.mask_secrets). The report compares `settings` ({name: value}) between
     # configurations; `client` says how the harness reaches the engine when that is not HTTP ("in-process"),
     # because wall time includes fetching the result.
     # On an existing cluster: `cluster` {version, environment, workers, nodes, url}, for the version and the machine
@@ -96,8 +107,16 @@ class RunningEngine(Protocol):
     #   cluster_profile(annotations) -> dict             ("cluster_profile") JSON; `annotations` of the run config
     #   cpu_profile(queries, sessions, dest) -> dict     ("cpu_profile") `queries`: benchmarks.Query to run;
     #                                                    sessions(user) -> session; files go to `dest`. Returns the
-    #                                                    configuration's part of `profile`: {"errors": [...],
-    #                                                    "queries": {id: {"wall_ms", "operators", ...}}, ...}
+    #                                                    configuration's part of `profile` (all but errors optional,
+    #                                                    a missing number is shown as "n/a"):
+    #                                                      errors: [str]; files: [name in dest]
+    #                                                      queries: {query id: {wall_ms (required), total_cpu_ms,
+    #                                                        operators: [{operator, cpu_share 0..1}] by CPU, error,
+    #                                                        counters: {name: change during the query}}}
+    #                                                      cpu_event, cpu_pass_seconds; jmx_tables (JVM engines: which
+    #                                                        of the gc_, jit_ and allocated_bytes counters exist)
+    #                                                    and {cpu,alloc}.collapsed in `dest` (nanoseconds / bytes per
+    #                                                    stack) for the hottest frames
     #   opa_request_count() -> int | None                (access_control) requests the policy server answered so
     #                                                    far; the core reads it before and after every query
 
@@ -109,7 +128,8 @@ class Engine(Protocol):
 
     def resolve(self, spec: str) -> ResolvedTarget:
         """The build a target string means, built or pulled if needed. Called more than once per run, so a
-        repeated call must be cheap and give the same build."""
+        repeated call must be cheap and give the same build. Specs like PULLED_SPEC are resolved in several threads
+        at once, also the same one twice."""
 
     def start(self, target: ResolvedTarget, overrides: dict[str, Any], resources: dict[str, Any], *,
               cluster: dict[str, Any] | None = None, catalogs: tuple[str, ...] = ("iceberg",), label: str = "run",

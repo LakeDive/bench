@@ -183,9 +183,10 @@ Setup: [install](docs/install.md) · [upgrading](docs/upgrade.md) · [adding a p
 - **Canonical queries** are the official generator output (TPC-H `qgen -d`, TPC-DS kit templates
   with the specification's qualification parameters, ClickBench's own Trino queries). An engine
   that cannot run one uses an override file with a stated reason, shown in the report. Engines with another SQL
-  dialect get the canonical query translated by SQLGlot; results keep the translated text.
-- **Engines must agree:** results of different engines are compared cell by cell, with the tolerance of the
-  answer check.
+  dialect get the canonical query translated by SQLGlot, and results show the text each engine ran. A query that
+  would mean something else there (integer division, a group in a regular expression) needs an override.
+- **Engines must agree:** results of different engines are compared cell by cell: integers, text and dates exactly,
+  other numbers with the tolerance of the answer check (0.01). The order of rows is not checked.
 - **Write once, read by everyone:** all targets read the same Iceberg snapshot.
 - **Version-aware configuration:** Trino renames catalog properties between releases; profiles in
   `src/ldbench/engines/trino/profiles.yaml` pick the right ones per version, and the report lists

@@ -72,6 +72,20 @@ def _from_env() -> StackInfo:
 
 
 STACK = _from_env()
+
+
+def mask_secrets(value):
+    """`value` (a text, or JSON-like data) without the secret key of the storage, which an engine may repeat in an
+    error, a plan or its settings. Mask before cutting a text, or a part of the key stays."""
+    if isinstance(value, str):
+        return value.replace(STACK.secret_key, "***") if STACK.secret_key else value
+    if isinstance(value, dict):
+        return {mask_secrets(k): mask_secrets(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [mask_secrets(v) for v in value]
+    return value
+
+
 EXTERNAL = os.environ.get("LDBENCH_STACK") == "external"
 
 
