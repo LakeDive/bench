@@ -8,12 +8,14 @@ digits, so they are compared cell by cell instead (compare_results).
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import decimal
 import hashlib
 import json
 import math
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -239,26 +241,37 @@ def _text(v: str) -> str:
     return re.sub(r"^(\d{4}-\d{2}-\d{2})T00:00:00$", r"\1", v)
 
 
-def _cells_agree(a: Any, b: Any) -> bool:
-    """Two exact_cells of different engines (ENGINE_RULES)."""
+def _all_agree(ours: list[Any], theirs: list[Any]) -> bool | None:
+    agree: bool | None = True
+    for a, b in zip(ours, theirs):
+        one = _cells_agree(a, b)
+        if one is False:
+            return False
+        agree = agree and one
+    return agree
+
+
+def _cells_agree(a: Any, b: Any) -> bool | None:
+    """Two exact_cells of different engines (ENGINE_RULES); None: cannot be said."""
     if isinstance(a, dict) and isinstance(b, dict):
         a, b = a["map"], b["map"]
     if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(map(_cells_agree, a, b))
+        return len(a) == len(b) and _all_agree(a, b)
     numbers = [isinstance(x, (int, float)) and not isinstance(x, bool) for x in (a, b)]
     if not all(numbers):
         return _text(a) == _text(b) if isinstance(a, str) and isinstance(b, str) else type(a) is type(b) and a == b
     if isinstance(a, int) and isinstance(b, int):
         return a == b
-    if isinstance(a, int) or isinstance(b, int):   # an integer of one engine is a DOUBLE or DECIMAL of the other
-        if float(a) == float(b) and abs(a) >= _EXACT_FLOAT:
-            raise _Undecided("an integer above 2^53 cannot be compared with a rounded number")
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return a == b or (math.isnan(a) and math.isnan(b))
+    near = abs(a - b) <= max(ABS_TOL, REL_TOL * max(abs(a), abs(b)))
+    if isinstance(a, float) and isinstance(b, float):
+        return near
+    # An integer (or DECIMAL without decimals) of one engine is a floating number of the other. Two whole numbers are
+    # compared exactly, because results of older versions kept integers as floats; otherwise it may be a rounding error.
+    if float(a).is_integer() and float(b).is_integer() and abs(a) < _EXACT_FLOAT:
         return a == b
-    if math.isnan(a) or math.isnan(b):
-        return math.isnan(a) and math.isnan(b)
-    if math.isinf(a) or math.isinf(b):
-        return a == b
-    return abs(a - b) <= max(ABS_TOL, REL_TOL * max(abs(a), abs(b)))
+    return None if near else False
 
 
 def _match_rows(rows: list[list[Any]], others: list[list[Any]]) -> dict:
@@ -274,12 +287,12 @@ def _match_rows(rows: list[list[Any]], others: list[list[Any]]) -> dict:
         return [(1, c) if isinstance(c, (int, float)) and not math.isnan(c) else (0, 0.0)
                 for c, t in zip(row, tolerant) if t]
 
-    def agree(r: list[Any], o: list[Any]) -> bool:
+    def agree(r: list[Any], o: list[Any]) -> bool | None:
         nonlocal work
         work += 1
         if work > MAX_ROW_COMPARISONS:
             raise _Undecided("too many rows that only differ in numbers to pair them")
-        return all(map(_cells_agree, r, o))
+        return _all_agree(r, o)
 
     def missing(r: list[Any], candidates: list[list[Any]], who: str) -> dict:
         near = f"; the closest one is {candidates[0]!r}" if candidates else ""
@@ -289,6 +302,7 @@ def _match_rows(rows: list[list[Any]], others: list[list[Any]]) -> dict:
     for side, all_rows in enumerate((rows, others)):
         for r in sorted(all_rows, key=by_number):
             groups.setdefault(key(r), ([], []))[side].append(r)
+    undecided = False
     for ours, theirs in groups.values():
         left, unpaired = list(theirs), []
         for r in ours:
@@ -298,15 +312,16 @@ def _match_rows(rows: list[list[Any]], others: list[list[Any]]) -> dict:
             else:
                 left.pop(k)
         for r in unpaired:
-            if not any(agree(r, o) for o in theirs):
+            if all(agree(r, o) is False for o in theirs):
                 return missing(r, left or theirs, "no matching row of the other engine")
         for o in left:
-            if not any(agree(r, o) for r in ours):
+            if all(agree(r, o) is False for r in ours):
                 return missing(o, unpaired or ours, "no matching row, only the other engine has one")
         if len(ours) != len(theirs):
             return missing((unpaired or left)[0], [], "the engines do not return the same number of rows")
-        if unpaired:
-            raise _Undecided("rows within the tolerance of several others cannot be paired")
+        undecided = undecided or bool(unpaired)
+    if undecided:
+        raise _Undecided("rows are within the tolerance of several others, or an integer is close to a rounded number")
     return {"status": "match", "detail": "the same rows in another order, which is not checked"}
 
 
@@ -317,16 +332,45 @@ def compare_results(result: dict, reference: dict, sql: str = "") -> dict:
     match that `detail` mentions, because ties in ORDER BY may permute rows. `sql`: the query, to say that a
     difference may come from its LIMIT."""
     verdict = _compare_results(result, reference)
-    if verdict["status"] == "mismatch" and not (result.get("exact") and reference.get("exact")):
-        # Results from before exact_cell keep stripped text and booleans as text (norm_cell).
-        as_before = [{**r, "data": [[str(c).lower() if isinstance(c, bool) else c.strip() if isinstance(c, str)
-                                     else c for c in row] for row in r.get("data") or []]} for r in (result, reference)]
-        if _compare_results(*as_before)["status"] == "match":
-            return {"status": "not-compared", "detail": "equal except for spaces around text or the type of a boolean, "
-                    "which results of older ldbench versions did not keep"}
+    if verdict["status"] == "mismatch" and not (result.get("exact") and reference.get("exact")) \
+            and _compare_results(*_as_older_results(result, reference))["status"] != "mismatch":
+        return {"status": "not-compared", "detail": "equal except for what results of older ldbench versions did not "
+                "keep: spaces around text, the types of booleans, arrays and binary values, the zone of a time"}
     if verdict["status"] == "mismatch" and _LIMIT.search(re.sub(r"--[^\n]*", "", sql)):
-        verdict["detail"] += " (the query has a LIMIT: rows that tie at its cut may differ between correct results)"
+        verdict["detail"] = ("the query has a LIMIT, and rows that tie at its cut may differ between correct results: "
+                             + verdict["detail"])
     return verdict
+
+
+def _as_older_results(result: dict, reference: dict) -> list[dict]:
+    """The records with no more than results from before exact_cell hold (norm_cell): text without the spaces around
+    it, booleans, arrays and binary values as Python writes them, timestamps in their own zone."""
+    def columns(r: dict, test: Callable[[Any], bool]) -> set[int]:
+        return {k for row in r.get("data") or [] for k, c in enumerate(row) if test(c)}
+
+    def text(c: Any) -> bool:
+        return isinstance(c, str)
+
+    unreadable: set[int] = set()   # columns whose older texts cannot be turned into values again
+    for new, old in ((result, reference), (reference, result)):
+        unreadable |= columns(new, lambda c: isinstance(c, (list, dict))) & columns(old, text)
+        unreadable |= columns(new, lambda c: text(c) and c.startswith("0x")) & columns(
+            old, lambda c: text(c) and c.startswith(("b'", 'b"')))
+
+    def older(k: int, c: Any) -> Any:
+        if k in unreadable and c is not None:
+            return "?"
+        if isinstance(c, bool):
+            return str(c).lower()
+        if isinstance(c, str) and _ZONED.fullmatch(c):
+            with contextlib.suppress(ValueError, OverflowError):   # a text that only looks like a time
+                return dt.datetime.fromisoformat(c).astimezone(dt.UTC).isoformat()
+        return c.strip() if isinstance(c, str) else c
+
+    return [{**r, "data": [[older(k, c) for k, c in enumerate(row)] for row in r.get("data") or []]} for r in (result, reference)]
+
+
+_ZONED = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?[+-]\d\d:\d\d")
 
 
 _LIMIT = re.compile(r"\blimit\s+\d|\bfetch\s+(?:first|next)\b", re.IGNORECASE)
@@ -344,7 +388,7 @@ def _compare_results(result: dict, reference: dict) -> dict:
     if len(widths) > 1:
         return {"status": "mismatch", "detail": f"rows of {' and '.join(map(str, sorted(widths)))} columns"}
     try:
-        if all(all(map(_cells_agree, r, o)) for r, o in zip(rows, others)):
+        if all(map(_all_agree, rows, others)):
             return {"status": "match"}
         return _match_rows(rows, others)
     except _Undecided as e:

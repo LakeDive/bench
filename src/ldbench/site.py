@@ -452,6 +452,9 @@ def _compact_result(r: dict, a: dict | None = None) -> dict:
         "visibility": r.get("visibility") or "public",
         "run_config": r.get("run_config"),
         "queries": compact_queries,
+        **({"engine_results": found} if (found := {
+            k: rows for k in ("difference", "not_compared")
+            if (rows := {q["query"]: q[k] for q in (a or {}).get("queries") or [] if q.get(k)})}) else {}),
     }
 
 
