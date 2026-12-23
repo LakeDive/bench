@@ -1,0 +1,96 @@
+# LakeDive Bench in a private GitHub repository: run a benchmark on your Trino cluster, keep the results on this
+# repository's `results` branch and update the private site.
+# Guide: https://github.com/LakeDive/bench/blob/main/docs/install.md#github-and-cloudflare
+#
+# `lakedive-bench init-onprem --provider github` wrote this file; edit it as you like. Settings are described in
+# site.yml (the site) and below:
+#   TRINO_PASSWORD   secret: password of the Trino user in profiles/clusters/*.yaml
+name: benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      benchmark: {type: choice, options: [tpch, tpcds, clickbench, hierarchy, logistics], default: tpch}
+      scale_factor: {type: choice, options: ['1', '10', '100'], default: '10'}
+      preset: {type: choice, options: [quick, standard, thorough], default: standard}
+      load_preset: {type: choice, options: ['no', quick, standard, capacity], default: 'no'}
+      replay: {type: string, default: '', description: 'table=...; from=...; to=...; speed=1; filters'}
+      run_labels: {type: string, default: ''}
+      description: {type: string, required: true}
+
+# each job asks for what it needs
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Measures. Has the Trino password and a read-only token; no other secret reaches this job.
+  run:
+    runs-on: onprem-runner
+    container: __LAKEDIVE_IMAGE__
+    permissions:
+      contents: read
+    outputs:
+      run_id: ${{ steps.bench.outputs.run_id }}
+    env:
+      LDBENCH_PROFILES_DIR: profiles
+    steps:
+      - name: The repository must be private
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          [ "$PRIVATE" = "true" ] || { echo "::error::this repository is public, so its results would be too"; exit 1; }
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      # inputs reach the code only through the environment and are validated there
+      - name: Check the request
+        env:
+          REQ_BASELINE: external
+          REQ_PROFILE: __PROFILE__
+          REQ_BENCHMARK: ${{ inputs.benchmark }}
+          REQ_SCALE_FACTOR: ${{ inputs.scale_factor }}
+          REQ_PRESET: ${{ inputs.preset }}
+          REQ_LOAD_PRESET: ${{ inputs.load_preset }}
+          REQ_REPLAY: ${{ inputs.replay }}
+          REQ_RUN_LABELS: ${{ inputs.run_labels }}
+          REQ_DESCRIPTION: ${{ inputs.description }}
+          REQ_PUBLISH: "true"   # listed on the site, which only signed-in people can read
+        run: ldbench request from-inputs --out request
+      - name: Run
+        id: bench
+        env:
+          TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}
+        run: ldbench request run request/request.json -o results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: results, path: results/, retention-days: 30}
+
+  # Adds the run to the results branch. The artifact is data: the run id and the files are checked before use.
+  publish:
+    needs: run
+    runs-on: ubuntu-24.04
+    container: __LAKEDIVE_IMAGE__
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: results, path: artifact}
+      - name: Push the run to the results branch
+        env:
+          RUN_ID: ${{ needs.run.outputs.run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ldbench publish-github artifact --run-id "$RUN_ID"
+      - name: Say when there is no site
+        if: vars.LAKEDIVE_SITE_DOMAIN == ''
+        run: echo "No site - LAKEDIVE_SITE_DOMAIN is not set. The run is on the results branch." >> "$GITHUB_STEP_SUMMARY"
+
+  site:
+    needs: publish
+    if: vars.LAKEDIVE_SITE_DOMAIN != ''
+    uses: ./.github/workflows/site.yml
+    permissions:
+      contents: read
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

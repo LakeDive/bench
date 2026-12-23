@@ -1,0 +1,230 @@
+"""On-prem install in a private GitHub repository with its site on the install's own Cloudflare account.
+
+`lakedive-bench init-onprem --provider github` writes two workflows (templates/github-*.yml) that use the commands
+here, from the same image that runs the benchmark:
+
+  publish-github   adds a finished run to the repository's `results` branch
+  private-site     builds the site from that branch into a folder `wrangler deploy` takes as it is
+
+The site is a Cloudflare Worker with static files (templates/private-site/worker.mjs). The Worker runs before every
+file and checks the Cloudflare Access token itself, so no address of the site is open by accident: not the custom
+domain without an Access application, not workers.dev, not a preview. The workers.dev and preview addresses are
+switched off as well. A missing setting stops the build here, and the Worker refuses everything without one.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Mapping
+from pathlib import Path
+
+from .onprem import APP, TEMPLATES
+from .util import log, read_json, result_file
+
+WRANGLER_VERSION = "4.177.0"
+COMPATIBILITY_DATE = "2026-12-01"
+RUN_WORKFLOW = "benchmark.yml"
+
+# https://developers.cloudflare.com/workers/platform/limits/#static-assets
+MAX_ASSET_BYTES = 25 * 2**20
+MAX_ASSETS_FREE = 20_000
+MAX_ASSETS = 100_000
+
+RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{5,79}")
+PROFILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9./:_-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]*|@sha256:[0-9a-f]{64})")
+HOSTNAME = re.compile(r"(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]")
+
+
+class InstallError(RuntimeError):
+    """A setting, a run or a file the install cannot use; the message says what to do."""
+
+
+# ---------------------------------------------------------------- init-onprem --provider github
+
+
+def workflows(image: str, profile: str) -> dict[str, str]:
+    """The workflow files of a GitHub install: path in the repository -> content."""
+    if not IMAGE.fullmatch(image) or image.endswith(":latest"):
+        raise InstallError(f"image {image!r}: name a release, e.g. ghcr.io/lakedive/bench:v1.2.3 (not latest)")
+    if not PROFILE.fullmatch(profile):
+        raise InstallError(f"profile {profile!r}: use letters, digits, '.', '_' and '-'")
+    out = {}
+    for name, template in ((RUN_WORKFLOW, "github-benchmark.yml"), ("site.yml", "github-site.yml")):
+        text = (TEMPLATES / template).read_text()
+        for key, value in (("__LAKEDIVE_IMAGE__", image), ("__PROFILE__", profile),
+                           ("__WRANGLER_VERSION__", WRANGLER_VERSION)):
+            text = text.replace(key, value)
+        out[f".github/workflows/{name}"] = text
+    return out
+
+
+# ---------------------------------------------------------------- the results branch
+
+
+def git_env(server: str, token: str | None) -> dict[str, str]:
+    """Environment for git to sign in to GitHub. The token is in no command line, no URL and no file."""
+    env = {"GIT_TERMINAL_PROMPT": "0"}
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{server}/.extraheader",
+                "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"}
+    return env
+
+
+def this_repository(env: Mapping[str, str]) -> tuple[str, str]:
+    """(server URL, owner/name) of the repository whose workflow is running."""
+    server = (env.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+    repo = env.get("GITHUB_REPOSITORY") or ""
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", repo):
+        raise InstallError("GITHUB_REPOSITORY is not set to owner/name (GitHub Actions sets it)")
+    return server, repo
+
+
+def _no_links(root: Path) -> None:
+    """A link in files another job wrote could point at this job's own files (its token, for one)."""
+    links = [p for p in [root, *root.rglob("*")] if p.is_symlink()]
+    if links:
+        raise InstallError(f"links are not allowed in a run: {', '.join(str(p) for p in links[:5])}")
+
+
+def publish(artifact: Path, run_id: str) -> Path:
+    """Push the run `run_id` from a downloaded results artifact to this repository's results branch. Every run is
+    listed: the repository and its site are private."""
+    from .publishing import push_results
+
+    if not RUN_ID.fullmatch(run_id):
+        raise InstallError(f"unexpected run id {run_id[:100]!r}")
+    run_dir = artifact / run_id
+    if not run_dir.is_dir():
+        raise InstallError(f"the results artifact has no run {run_id}")
+    _no_links(run_dir)
+    src = result_file(run_dir)
+    if not src:
+        raise InstallError(f"run {run_id} has no result.json")
+    if read_json(src).get("run_id") != run_id:
+        raise InstallError(f"result.json of {run_id} belongs to another run")
+    server, repo = this_repository(os.environ)
+    os.environ.update(git_env(server, os.environ.pop("GITHUB_TOKEN", None)))
+    push_results(run_dir, f"{server}/{repo}.git", unlisted=False)
+    return run_dir
+
+
+def fetch_results(dest: Path) -> bool:
+    """Clone this repository's results branch; False when there is none yet (no benchmark has finished)."""
+    server, repo = this_repository(os.environ)
+    r = subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch", "results", f"{server}/{repo}.git",
+                        str(dest)], check=False, capture_output=True, text=True,
+                       env={**os.environ, "LC_ALL": "C", **git_env(server, os.environ.get("GITHUB_TOKEN"))})
+    if r.returncode == 0:
+        return True
+    # only this answer means "no results yet"; anything else must not replace the site with an empty one
+    if "Remote branch results not found" not in r.stderr:
+        raise InstallError(f"cannot read the results branch: {r.stderr.strip()[-300:]}")
+    dest.mkdir(parents=True, exist_ok=True)
+    return False
+
+
+# ---------------------------------------------------------------- the site
+
+
+def settings(env: Mapping[str, str]) -> dict[str, str]:
+    """The install's Cloudflare settings from the environment, checked. Raises with every problem at once."""
+    problems = []
+
+    def get(key: str, rx: str, example: str) -> str:
+        value = (env.get(key) or "").strip()
+        if not value:
+            problems.append(f"{key} is not set (example: {example})")
+        elif not re.fullmatch(rx, value):
+            problems.append(f"{key} is not valid (example: {example})")
+        return value
+
+    out = {
+        "account": get("CLOUDFLARE_ACCOUNT_ID", r"[0-9a-f]{32}", "the 32 characters shown in the dashboard"),
+        "name": get("LAKEDIVE_SITE_NAME", r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", "bench-private"),
+        "domain": get("LAKEDIVE_SITE_DOMAIN", HOSTNAME.pattern, "bench.example.com"),
+        "team": get("LAKEDIVE_ACCESS_TEAM", r"(?:https://)?[a-z0-9][a-z0-9-]*\.cloudflareaccess\.com/?",
+                    "example.cloudflareaccess.com"),
+        "aud": get("LAKEDIVE_ACCESS_AUD", r"[0-9a-f]{64}", "the 64 characters of the application's AUD tag"),
+    }
+    if re.search(r"(^|\.)(workers|pages)\.dev$", out["domain"]):
+        problems.append("LAKEDIVE_SITE_DOMAIN must be a name in a domain of your Cloudflare account, "
+                        "not a workers.dev or pages.dev address")
+    if problems:
+        raise InstallError("the site is not deployed, because its settings are not complete:\n  - "
+                           + "\n  - ".join(problems))
+    out["team"] = "https://" + out["team"].removeprefix("https://").rstrip("/")
+    return out
+
+
+def wrangler_config(s: Mapping[str, str]) -> dict:
+    return {
+        "name": s["name"],
+        "account_id": s["account"],
+        "main": "worker.mjs",
+        "compatibility_date": COMPATIBILITY_DATE,
+        # one address: the custom domain. The Worker refuses on the others too, should someone switch them on.
+        "workers_dev": False,
+        "preview_urls": False,
+        "routes": [{"pattern": s["domain"], "custom_domain": True}],
+        "assets": {
+            "directory": "public",
+            "binding": "ASSETS",
+            "run_worker_first": True,   # the login check; without it Cloudflare serves the files directly
+            "not_found_handling": "single-page-application",
+        },
+        "vars": {"ACCESS_TEAM_DOMAIN": s["team"], "ACCESS_AUD": s["aud"]},
+        # the automatic request log would store the visitors' login tokens
+        "observability": {"enabled": True, "logs": {"enabled": True, "invocation_logs": False}},
+    }
+
+
+def check_assets(public: Path) -> int:
+    """Stop before a deploy Cloudflare would refuse, with a message that names the files. Returns the file count."""
+    _no_links(public)
+    files = [(p, p.stat().st_size) for p in sorted(public.rglob("*")) if p.is_file()]
+    big = [f"{p.relative_to(public)} ({n / 2**20:.1f} MiB)" for p, n in files if n > MAX_ASSET_BYTES]
+    if big:
+        raise InstallError(
+            "Cloudflare takes files up to 25 MiB; these are larger:\n  - " + "\n  - ".join(big) +
+            "\nThe site was not changed and the results are safe on the results branch. Remove the file (or its run) "
+            "from that branch and start the site workflow again. Larger files are not supported yet.")
+    if len(files) > MAX_ASSETS:
+        raise InstallError(f"the site has {len(files)} files; Cloudflare takes up to {MAX_ASSETS} per Worker. "
+                           "Remove old runs from the results branch.")
+    if len(files) > MAX_ASSETS_FREE:
+        log.warning("the site has %d files; the free Workers plan takes %d", len(files), MAX_ASSETS_FREE)
+    return len(files)
+
+
+def build(out: Path, env: Mapping[str, str], results: Path | None = None, app: Path | None = None) -> int:
+    """Write the deployable folder: worker.mjs, wrangler.json and public/ (the UI and the data). Returns the number
+    of files in public/."""
+    from . import site
+
+    s = settings(env)
+    app = app or APP / "site"
+    if not (app / "index.html").is_file():
+        raise InstallError(f"no built site in {app}: run this from the LakeDive image")
+    if out.exists() and any(out.iterdir()):
+        raise InstallError(f"{out} is not empty")
+    public = out / "public"
+    # _headers and _redirects are rules for the public site (open CORS, public caching)
+    shutil.copytree(app, public, ignore=shutil.ignore_patterns("_headers", "_redirects"))
+    with tempfile.TemporaryDirectory(prefix="lakedive-results-") as tmp:
+        if results is None:
+            results = Path(tmp) / "results"
+            if not fetch_results(results):
+                log.info("no results branch yet: the site shows no runs until the first benchmark finishes")
+        site.build_data(results, public, env.get("GITHUB_REPOSITORY"), run_workflow=RUN_WORKFLOW)
+    count = check_assets(public)
+    shutil.copy(TEMPLATES / "private-site" / "worker.mjs", out / "worker.mjs")
+    (out / "wrangler.json").write_text(json.dumps(wrangler_config(s), indent=2) + "\n")
+    return count

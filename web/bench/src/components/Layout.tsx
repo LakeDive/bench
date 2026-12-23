@@ -4,11 +4,10 @@ import { BarChart3, GitPullRequest, Columns2, List, Search, BookOpen, Database, 
 import { SealLogo } from './SealLogo';
 import { CommandPalette } from './CommandPalette';
 import { useAuth } from '../auth';
+import { siteForge } from '../forge';
 import { SiteIndex } from '../types';
 import { useJson } from '../utils';
 import { ThemeToggle } from '../ui/theme';
-
-const REPO = 'LakeDive/bench';
 
 const NAV = [
   { to: '/', label: 'Releases', icon: BarChart3, end: true, hint: 'Trends across Trino releases' },
@@ -26,6 +25,7 @@ export function Layout({ children }: { children: ReactNode }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
   const { user, available, provider, loginUrl, logout } = useAuth();
+  const forge = siteForge(index);
   const providerName = provider === 'gitlab' ? 'GitLab' : 'GitHub';
   const { pathname, hash } = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -311,7 +311,7 @@ export function Layout({ children }: { children: ReactNode }) {
           <div className="flex flex-col md:items-end gap-3">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
               <a href="/data/index.json" target="_blank" rel="noreferrer" className="hover:text-fg transition-colors">JSON API</a>
-              <a href={`https://github.com/${REPO}`} target="_blank" rel="noreferrer" className="hover:text-fg transition-colors">GitHub</a>
+              <a href={forge.repo_url} target="_blank" rel="noreferrer" className="hover:text-fg transition-colors">{forge.provider === 'gitlab' ? 'GitLab' : 'GitHub'}</a>
               <a href="https://lakedive.org" className="hover:text-fg transition-colors">lakedive.org</a>
               <div className="sm:hidden">
                 <ThemeToggle />

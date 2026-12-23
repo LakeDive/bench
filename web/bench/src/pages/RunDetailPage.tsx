@@ -16,7 +16,8 @@ import {
   History,
   Link2,
 } from 'lucide-react';
-import { isLoadKind, RawResult, SiteMeta } from '../types';
+import { issueUrl, siteForge } from '../forge';
+import { isLoadKind, RawResult, SiteIndex, SiteMeta } from '../types';
 import { LoadRunPage } from './LoadRunPage';
 import { useJson } from '../utils';
 import {
@@ -89,6 +90,7 @@ function BenchmarkRunDetail() {
     null,
   );
   const { data: meta } = useJson<SiteMeta | null>('/data/meta.json', null);
+  const { data: siteIndex } = useJson<SiteIndex | null>('/data/index.json', null);
   const [qFilter, setQFilter] = useState(() => params.get('filter') || '');
   const [selectedTag, setSelectedTag] = useState('all');
   const [chartView, setChartView] = useState<'bar' | 'scatter'>('bar');
@@ -454,7 +456,7 @@ function BenchmarkRunDetail() {
             )}
             {reqInfo?.issue && (
               <a
-                href={`https://github.com/${reqInfo.repo || 'LakeDive/bench'}/issues/${reqInfo.issue}`}
+                href={reqInfo.repo ? `https://github.com/${reqInfo.repo}/issues/${reqInfo.issue}` : issueUrl(siteForge(siteIndex), reqInfo.issue)}
                 target="_blank"
                 rel="noreferrer"
                 className="rounded-md hover:opacity-80 transition-opacity"

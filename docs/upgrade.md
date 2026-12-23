@@ -40,6 +40,16 @@ Air-gapped: change `LAKEDIVE_IMAGE` in `.env` to the new tag first.
 **GitLab only:** run the same `setup --pages` command as at install, with the new image. Or just change the
 `LAKEDIVE_IMAGE` CI/CD variable of the project (Settings → CI/CD → Variables).
 
+**GitHub and Cloudflare:** the workflows name the image. Write them again with the new version into an empty folder,
+and copy its `.github/workflows` over yours (or change the version in both files). The version must be newer than v0.3.0:
+
+```bash
+docker run --rm -v "$PWD/new:/repo" ghcr.io/lakedive/bench:v0.3.0 \
+  init-onprem --provider github --profile trino --host https://trino.internal:8443 --out /repo
+```
+
+Then start the **site** workflow once, so the site is the new version too.
+
 ## Going back
 
 Run the same commands with the previous version. The old image is still in your registry, and Helm can also go

@@ -14,6 +14,10 @@ Pick one way to run it:
 | [**Kubernetes (Helm)**](#kubernetes-helm) (recommended) | a cluster and Helm 3 | site and AI agents (MCP) on your domain |
 | [**Docker Compose**](#docker-compose) | one machine with Docker | site and AI agents (MCP) on that machine |
 | [**GitLab only**](#gitlab-only) | nothing else | site on GitLab Pages, no AI agents |
+| [**GitHub and Cloudflare**](#github-and-cloudflare) | a private GitHub repository and a domain on Cloudflare | site behind your Cloudflare login, no issue bot, no AI agents |
+
+The first three use GitLab, and so do the steps from here to [Good to know](#good-to-know). With GitHub, go to
+[its own section](#github-and-cloudflare).
 
 ## Before you start
 
@@ -126,9 +130,82 @@ Air-gapped: add `-e LAKEDIVE_IMAGE=registry.internal/lakedive/bench:v0.3.0`. The
 project's CI/CD variables. The site appears at the project's Pages address (Deploy → Pages) after the first site
 job, within 15 minutes. GitLab Pages must be turned on in your GitLab.
 
+## GitHub and Cloudflare
+
+A private GitHub repository runs the benchmarks and keeps the results on its own `results` branch. After every run
+it updates your site, a Cloudflare Worker in your own account that only people you allow can open. You need no fork
+of this repository, and later changes of the settings need no change of a file.
+
+**Use a release newer than v0.3.0 in the command below.** v0.3.0 accepts the same command, but writes an older
+workflow that has no site.
+
+**1. Write the files** into a clone of your private repository, and commit them:
+
+```bash
+docker run --rm -v "$PWD:/repo" ghcr.io/lakedive/bench:v0.3.0 \
+  init-onprem --provider github --profile trino --host https://trino.internal:8443 --out /repo
+```
+
+That is a cluster profile and two workflows, **benchmark** and **site**. The image in them stays on that release
+until you [upgrade](upgrade.md).
+
+**2. Add a runner**: a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners) with Docker
+and the label `onprem-runner` that reaches your Trino. The other jobs use GitHub's own runners, which must be able
+to pull the image.
+
+**3. Set up the login** in the Cloudflare dashboard: Zero Trust → Access controls → Applications, a new self-hosted
+application. Its public hostname is the address of the site, for example `bench.example.com`, with no path. Its policy
+says who may sign in. Then copy the application's **Application Audience (AUD) tag**. Do this before the first
+deploy: without it, there is nothing to deploy.
+
+**4. Create a Cloudflare API token** with two permissions: *Account → Workers Scripts → Edit* on your account, and
+*Zone → Workers Routes → Edit* on the site's domain only.
+
+**5. Fill in the repository's settings** (Settings → Secrets and variables → Actions):
+
+| name | kind | value |
+|---|---|---|
+| `TRINO_PASSWORD` | secret | password of the Trino user |
+| `CLOUDFLARE_API_TOKEN` | secret | the token of step 4 |
+| `CLOUDFLARE_ACCOUNT_ID` | variable | your account ID |
+| `LAKEDIVE_SITE_NAME` | variable | name of the Worker, for example `bench-private`. A deploy replaces a Worker of that name, so pick a new one |
+| `LAKEDIVE_SITE_DOMAIN` | variable | address of the site, for example `bench.example.com`: a name in a domain of that account which nothing uses yet. The deploy can replace a DNS record that has this name |
+| `LAKEDIVE_ACCESS_TEAM` | variable | your team domain, for example `example.cloudflareaccess.com` |
+| `LAKEDIVE_ACCESS_AUD` | variable | the AUD tag of step 3 |
+
+Without `LAKEDIVE_SITE_DOMAIN` the benchmarks still run and publish to the `results` branch, just without a site.
+
+**6. Start the site workflow** (Actions → **site** → Run workflow) and open the address: Cloudflare asks for the
+login, then the site shows no runs yet. **Actions → benchmark → Run workflow** adds the first one.
+
+### How the site stays private
+
+- The Worker checks every request before it reads any file: pages, scripts, data and profiles alike. It checks the
+  signature, issuer, audience and expiry of the token that Cloudflare Access adds.
+- That holds on every address. The `workers.dev` and preview addresses are switched off, and would refuse too.
+- Flame graphs are web pages that a run produced. They open in a sandbox and cannot read the rest of the site.
+- When the login is missing or set up wrongly, the site refuses everybody. A missing setting stops the deploy.
+- After each deploy the workflow asks for the site's data without a login and fails if it gets any.
+- Both workflows stop when the repository is public. Its results would be public with it.
+- The job that measures gets neither the token that writes to the repository nor the Cloudflare token.
+
+The name of the site is not secret: like that of every HTTPS site, it appears in public certificate logs.
+
+Everyone who can read the repository can read the results. Someone you remove from the Access policy keeps access
+until their session ends, or until you revoke it in Zero Trust.
+
+### Not there yet
+
+- **AI agents**: no MCP server on this site.
+- **The request form and the issue bot**: runs start from the Actions tab. The site's request page links there.
+- **Machines in the cloud**: the benchmark runs on a cluster you already have.
+- **Files over 25 MiB**: Cloudflare takes no larger file. The site workflow then stops and names the file. The
+  site stays as it was, and the results are safe on the `results` branch. The free Workers plan also takes at most
+  20,000 files per site.
+
 ## What the install did
 
-Every way runs the same `setup` step. It only adds what is missing and never changes files you edited:
+Every way with GitLab runs the same `setup` step. It only adds what is missing and never changes files you edited:
 
 - creates the GitLab project if it does not exist
 - adds `.gitlab-ci.yml`, the issue template and your first cluster profile, `profiles/clusters/trino.yaml`
