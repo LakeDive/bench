@@ -49,6 +49,7 @@ LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")   # no apps: their names e
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{5,79}")
 PROFILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9./:_-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]*|@sha256:[0-9a-f]{64})")
+REGISTRY = re.compile(r"[A-Za-z0-9][A-Za-z0-9./:_-]*")
 HOSTNAME = re.compile(r"(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]")
 
 
@@ -59,18 +60,61 @@ class InstallError(RuntimeError):
 # ---------------------------------------------------------------- init-onprem --provider github
 
 
-def workflows(image: str, profile: str) -> dict[str, str]:
+# What a kubernetes profile changes in templates/github-benchmark.yml: ldbench deploys the targets, so the form names
+# them, and the measuring step gets the kubeconfig and the registry login instead of a Trino login.
+KUBERNETES = (
+    (("#   TRINO_PASSWORD   secret: password of the Trino user in profiles/clusters/*.yaml\n"
+      "#   TRINO_TOKEN      secret: or its bearer token, for a profile with token_env\n"),
+     ("#   LDBENCH_KUBECONFIG   secret: the kubeconfig that deploy/kubernetes/access/grant.sh wrote\n"
+      "#   DOCKER_AUTH_CONFIG   secret: login of your private registry (the JSON of a docker config.json)\n")),
+    ("      description: {type: string, required: true}\n",
+     ("      description: {type: string, required: true}\n"
+      "      baseline: {type: string, default: latest, description: 'release, image:<ref> or latest'}\n"
+      "      change: {type: string, default: '', description: 'second target (optional)'}\n")),
+    ("  # Measures. Has the Trino login and a read-only token;",
+     "  # Measures. Has the kubeconfig, the registry login and a read-only token;"),
+    ("          REQ_BASELINE: external\n",
+     "          REQ_BASELINE: ${{ inputs.baseline }}\n          REQ_CHANGE: ${{ inputs.change }}\n"),
+    (("          TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n"
+      "          TRINO_TOKEN: ${{ secrets.TRINO_TOKEN }}\n"),
+     ("          LDBENCH_KUBECONFIG: ${{ secrets.LDBENCH_KUBECONFIG }}\n"
+      "          DOCKER_AUTH_CONFIG: ${{ secrets.DOCKER_AUTH_CONFIG }}\n"
+      "          LDBENCH_NO_BUILDS: '1'   # code under test never builds next to the kubeconfig: image: targets\n")),
+    ("        run: ldbench request run request/request.json -o results\n",
+     ("        # exec: a cancelled job signals only the step's shell, and that would not pass it on\n"
+      "        run: exec ldbench request run request/request.json -o results\n"
+      "      # a cancelled job has 10 seconds, too few to remove Trino: this ends the run if it is still going and\n"
+      "      # removes its Trino. It does nothing after a run that ended by itself\n"
+      "      - name: Remove what a cancelled run left in the namespace\n"
+      "        if: always()\n"
+      "        env:\n"
+      "          LDBENCH_KUBECONFIG: ${{ secrets.LDBENCH_KUBECONFIG }}\n"
+      "        run: ldbench request cleanup --stop\n")),
+)
+
+
+def workflows(image: str, profile: str, kubernetes: bool = False, image_registry: str | None = None) -> dict[str, str]:
     """The files of a GitHub install under .github: path in the repository -> content."""
     if not IMAGE.fullmatch(image) or image.endswith(":latest"):
         raise InstallError(f"image {image!r}: name a release, e.g. ghcr.io/lakedive/bench:v1.2.3 (not latest)")
     if not PROFILE.fullmatch(profile):
         raise InstallError(f"profile {profile!r}: use letters, digits, '.', '_' and '-'")
+    if image_registry and not REGISTRY.fullmatch(image_registry):
+        raise InstallError(f"image registry {image_registry!r}: give a prefix, e.g. registry.internal/mirror")
+    changes = list(KUBERNETES) if kubernetes else []
+    if image_registry:
+        env = "      LDBENCH_PROFILES_DIR: profiles\n"
+        changes.append((env, f"{env}      LDBENCH_IMAGE_REGISTRY: {image_registry}\n"))
     out = {}
     for name, template in FILES.items():
         text = (TEMPLATES / template).read_text()
         for key, value in (("__LAKEDIVE_IMAGE__", image), ("__PROFILE__", profile),
                            ("__WRANGLER_VERSION__", WRANGLER_VERSION)):
             text = text.replace(key, value)
+        for old, new in changes if name.endswith(f"workflows/{RUN_WORKFLOW}") else ():
+            if text.count(old) != 1:
+                raise RuntimeError(f"{template} no longer has exactly one {old.strip()!r}")
+            text = text.replace(old, new)
         out[name] = text
     return out
 

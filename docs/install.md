@@ -19,6 +19,9 @@ Pick one way to run it:
 The first three use GitLab, and so do the steps from here to [Good to know](#good-to-know). With GitHub, go to
 [its own section](#github-and-cloudflare).
 
+All four measure a Trino cluster you already run. To have ldbench deploy Trino itself, see
+[Trino in a Kubernetes namespace](#trino-in-a-kubernetes-namespace).
+
 ## Before you start
 
 - **A GitLab token**: a group access token with role *Maintainer* and scope `api` (group → Settings → Access tokens).
@@ -81,6 +84,8 @@ helm install bench lakedive-bench.tgz -n lakedive --create-namespace -f values.y
 ```
 
 **5. Add the Trino password** to the GitLab project: Settings → CI/CD → Variables, `TRINO_PASSWORD`, masked.
+For a [token](profiles.md#token-login) instead, set `trino.login: token` in the values file and add `TRINO_TOKEN`
+(`TRINO_LOGIN=token` for Docker Compose and `setup`, `--login token` for `init-onprem`).
 
 That's it. Open the site at your `url`, and open an issue with the **benchmark** template to try it
 ([how a request works](#how-a-request-works)).
@@ -165,7 +170,7 @@ deploy: without it, there is nothing to deploy.
 
 | name | kind | value |
 |---|---|---|
-| `TRINO_PASSWORD` | secret | password of the Trino user |
+| `TRINO_PASSWORD` | secret | password of the Trino user, or `TRINO_TOKEN` with its token |
 | `CLOUDFLARE_API_TOKEN` | secret | the token of step 4 |
 | `CLOUDFLARE_ACCOUNT_ID` | variable | your account ID |
 | `LAKEDIVE_SITE_NAME` | variable | name of the Worker, for example `bench-private`. A deploy replaces a Worker of that name, so pick a new one |
@@ -225,6 +230,74 @@ until their session ends, or until you revoke it in Zero Trust.
   ends with `N files ready`, and warns when there are more than 20,000. Remove old runs from the `results` branch, or
   use a paid plan, before that.
 
+## Trino in a Kubernetes namespace
+
+The ways above measure a Trino you already run. ldbench can also deploy one itself, a fresh Trino for every
+configuration, into one namespace of a Kubernetes or OpenShift cluster. That compares builds (a release against your
+patched image), settings, access control and load, like the hosted profiles. What a run does is in
+[how-to: Running on Kubernetes](how-to.md#running-on-kubernetes).
+
+**Use a release newer than v0.3.0 in the commands below.** v0.3.0 does not have them yet.
+
+**1. Mirror the images** (air-gapped only), on a machine with Docker that reaches both the internet and your registry,
+after `docker login registry.internal`. This prints the `docker` commands for the storage, the catalog, OPA,
+the storage proxy and the Trino releases you name (the release that loads the data is always included); check them, then
+pipe them to `sh`:
+
+```bash
+docker run --rm ghcr.io/lakedive/bench:v0.3.0 \
+  images mirror --to registry.internal/mirror --trino 483,484 --dry-run
+```
+
+`LDBENCH_IMAGE_REGISTRY=registry.internal/mirror` then makes every default image come from there, for example
+`registry.internal/mirror/trinodb/trino:484`; `ldbench images list` shows them. `latest` and release numbers are
+looked up in your mirror's tags, not on Docker Hub. Your own builds need no mirroring: a request names them, for
+example `image:registry.internal/acme/trino:484-acme1`.
+
+**2. Grant a namespace.** A cluster admin runs this once, from a checkout of
+[`deploy/kubernetes/access`](../deploy/kubernetes/access/):
+
+```bash
+deploy/kubernetes/access/grant.sh -n ldbench -d 720h --cpu 80 --memory 320Gi \
+  --registry-auth registry-login.json -o ldbench.kubeconfig
+```
+
+`registry-login.json` is a docker `config.json` with the login of that one registry, not your own
+`~/.docker/config.json` ([how to make one](how-to.md#granting-access-cluster-admin-once)); it becomes the namespace's pull secret
+`regcred`. The kubeconfig holds only a token of the namespace's service account. What the script locks down and how to
+revoke the access: [how-to: Granting access](how-to.md#granting-access-cluster-admin-once). With a CI runner inside the
+cluster, add `--allow-from-namespace <runner namespace>` and set `access: service` in the profile. On OpenShift, set
+`pod_security_context: none` in the profile.
+
+**3. Write the files** into a clone of your GitLab or GitHub project, and commit them:
+
+```bash
+docker run --rm -v "$PWD:/repo" ghcr.io/lakedive/bench:v0.3.0 \
+  init-onprem --provider gitlab --profile onprem-k8s --kubernetes-namespace ldbench \
+  --image-registry registry.internal/mirror --image registry.internal/lakedive/bench:v0.3.0 --out /repo
+```
+
+Leave out `--image-registry` and `--image` with internet access. Adjust the workers, the resources per pod, the scale
+factors and the load limits in `profiles/clusters/onprem-k8s.yaml`. On GitLab, then install as above without the Trino
+address: the install keeps your files and adds the labels, variables and schedule. On GitHub (`--provider github`),
+follow [GitHub and Cloudflare](#github-and-cloudflare) from step 2.
+
+**4. Add the secrets**, as CI/CD variables (GitLab) or repository secrets (GitHub). In GitLab, make both *Protected*, so
+only jobs of protected branches get them (the bot's schedule runs on `main`). GitLab cannot mask a kubeconfig, because it
+has several lines; as a variable of type *File*, jobs see its path instead of its text:
+
+| name | value |
+|---|---|
+| `LDBENCH_KUBECONFIG` | the file of step 2 (GitLab: type *File*, protected) |
+| `DOCKER_AUTH_CONFIG` | the private registry's login, the text of `registry-login.json` (GitLab: protected, and masked if GitLab accepts it) |
+
+These profiles need no `TRINO_PASSWORD`. The jobs need no Docker: ldbench reads images from the registry itself, with
+that login and the CA in `LDBENCH_CA_BUNDLE`. `LDBENCH_INSECURE_REGISTRIES=host:port` allows a registry without TLS.
+
+Not possible without internet: pull-request and branch targets (they are cloned from GitHub and built with Maven; use
+`image:` targets), and the list of commits between two targets, which a request runs without. Profile mode does not work
+on Kubernetes.
+
 ## What the install did
 
 Every way with GitLab runs the same `setup` step. It only adds what is missing and never changes files you edited:
@@ -256,5 +329,7 @@ set in the profile ([profiles.md](profiles.md), [how-to](how-to.md#load-tests-an
 - **Profiles that start their own Trino** (`cluster.type: docker`) also need these images in your registry, named
   in CI/CD variables: `LDBENCH_TRINO_IMAGE_REPO` (for example `registry.internal/trinodb/trino`; name releases by
   number, such as `484`), `LDBENCH_SEAWEEDFS_IMAGE`, `LDBENCH_REST_CATALOG_IMAGE` and, for access control,
-  `LDBENCH_OPA_IMAGE`. Profiles of an existing cluster, which the install writes, need only this image.
+  `LDBENCH_OPA_IMAGE`. Or copy them all with `ldbench images mirror` and set only `LDBENCH_IMAGE_REGISTRY`
+  ([how](#trino-in-a-kubernetes-namespace)). Profiles of an existing cluster, which the install writes, need only this
+  image.
 - **Upgrading**: [upgrade.md](upgrade.md). It is the same few commands with the new version.

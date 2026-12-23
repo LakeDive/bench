@@ -1,0 +1,21 @@
+# Delay profile of the storage proxy (storageproxy.py): how long a cloud object store takes to answer.
+#
+# These numbers are NOT measured by ldbench. They come from:
+#   D. Durner, V. Leis, T. Neumann: Exploiting Cloud Object Storage for High-Performance Analytics.
+#   PVLDB 16(11), 2023. https://vldb.org/pvldb/vol16/p2769-durner.pdf   (AWS S3, eu-central-1, 2022)
+# - first_byte_ms: figure 2, first byte latency of 1 KiB objects, cold. The 5/25/50/75/95 percentiles are the box
+#   plot's marks and 0/100 its outermost points, read off the figure, so they are approximate.
+# - bandwidth_mib_s: section 2.8, median data latency of about 20 ms/MiB for one request.
+# This is the paper's own cost model (base latency about 30 ms + size x 20 ms/MiB). It is too fast for requests of 1 to
+# 4 MiB. Medians in figure 2 (cold, read off the figure) and in this model:
+#   1 MiB: first byte about 85 ms, model 32 ms; total about 95 ms, model 52 ms
+#   4 MiB: first byte about 120 ms, model 32 ms; total about 220 ms, model 112 ms
+# AWS says "roughly 100-200 milliseconds" for small objects:
+# https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html
+# The paper measures GET only; using the same delay for HEAD, LIST and writes is an assumption.
+name: s3-standard
+title: S3 Standard in the same region (values from literature)
+source: https://vldb.org/pvldb/vol16/p2769-durner.pdf
+first_byte_ms: {0: 12, 5: 15, 25: 25, 50: 32, 75: 41, 95: 55, 100: 88}   # percentile: milliseconds
+bandwidth_mib_s: 50        # per request, in each direction
+seed: 1

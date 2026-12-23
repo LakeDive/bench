@@ -123,6 +123,109 @@ Maintainers can also start runs directly: **Actions → benchmark → Run workfl
 On shared GitHub runners, trust CPU time, input bytes and plan changes more than small wall-time
 differences.
 
+## A regression gate
+
+`ldbench gate` turns a finished benchmark run into an exit code, for CI:
+
+```bash
+uv run ldbench compare 484 github:me/trino@my-branch -b tpch --rounds 2 -n 5
+uv run ldbench gate results/<run_id> --confirm --markdown comment.md --json gate.json
+```
+
+**In CI on shared runners** use `--rounds 2 -n 5`, and `gate --confirm` in the same job, because the re-run needs the
+same machine. Without `--confirm`, 7% of the runs of an unchanged build fail this way. `--confirm` can only lower that
+(it cut 16% to 1% for runs of one round), but takes extra time when something looks slower, and misses more small
+slowdowns (numbers below). The defaults of `compare`, 1 round of 3 runs, are too noisy for a gate: 23% of unchanged
+runs fail, and 44% of those with 90 or more queries. Without `--confirm` nothing is run.
+
+| exit code | meaning |
+|---|---|
+| 0 | pass: no check failed |
+| 1 | regression; it wins when other queries cannot be judged |
+| 2 | can't tell: something could not be compared, or the command could not do its job |
+
+Every other target is compared with the baseline (`--baseline NAME`, default: the first target) in the same variant
+and layout. To compare the variants of one target, give a configuration id such as `t0-484/default`. The baseline and
+the change must come from the same run; `ldbench report` shows runs of different days side by side. Load and replay
+runs are refused.
+
+A query fails a check when its median grew by more than the limit **and** by at least the minimum change **and** the
+95% interval excludes "no change":
+
+| check | limit | minimum change | metric in `result.json` |
+|---|---|---|---|
+| wall time | `--max-slowdown 20%` | `--min-slowdown 100ms` | `wall_ms` |
+| CPU time | `--max-cpu-increase 20%` | `--min-cpu-increase 100ms` | `total_cpu_ms` |
+| storage requests | `--max-requests-increase 10%` | `--min-requests-increase 10` | `storage_requests`: not reported yet, so not checked (profile mode and `--storage-requests` count requests, but only once per query, which cannot tell a change from chance) |
+| bytes read | `--max-bytes-increase 5%` | `--min-bytes-increase 1MB` | `physical_input_bytes`, from storage or a file system cache |
+
+- **Always a regression:** a wrong result, a query that fails only on the change, a changed engine that does not start
+  and, without an official answer, another number of rows or other values than the baseline. A wrong result fails also
+  when the baseline's is wrong, so a build that gets one query wrong always fails.
+- Values are compared in any order when both results were stored (up to 1,000 rows), unless the query has a `LIMIT`
+  that may have cut the result; a single one at the end that was not reached did not. Whole numbers must be equal,
+  columns with fractions may differ by 0.01 or 1e-6 of their value. From 2^53 on, numbers that the result keeps as
+  floats are not exact and may differ by 1e-9 of their value.
+- **Can't tell:** fewer than 3 measured runs on a side, missing runs (an interrupted run), a query or a metric that
+  only one side or some of the runs have, values that are not numbers, a baseline that did not start, and a run where
+  more than half of the planned queries could not be judged.
+- **Listed, without changing the exit code:** queries that fail on both sides or only on the baseline (the first line
+  of the output counts what was not compared), increases over the limit that are within the noise or below the minimum
+  change, and queries that return as many rows as the baseline but other ones, when a `LIMIT` may have cut them (ties
+  can do that on the same build) or the rows were not stored. Check these yourself. With a minimum of 100 ms, a query
+  of 50 ms can get twice as slow and still pass.
+- A metric that the run does not report is named as not checked. If you set a limit for it, the gate can't tell.
+
+**How often does it fail an unchanged build?** The defaults come from published runs on the free GitHub runners. No run
+measures the same build twice, so the rounds of one configuration, each on a fresh cluster, were compared with each
+other in both directions (53 configurations with 4 rounds, from 21 runs; median 22 queries). Share of comparisons that
+would have failed:
+
+| limit for wall and CPU time (minimum 100 ms) | 1 round of 3 runs | 1 round of 5 | 2 rounds of 5 | 1 round of 5, and the same check again in a re-run |
+|---|---|---|---|---|
+| 10% | 45% | 41% | 27% | 7% |
+| **20% (default)** | 23% | 16% | 7% | 1% |
+| 25% | 15% | 8% | 2% | 0% |
+
+The last column compares two of the four rounds and takes the other two as the re-run; another 1% ended as "can't tell"
+at the default limits. For 2 rounds of 5 no rounds were left, so that was not measured with `--confirm`.
+
+The more queries, the more false alarms. The same 53 configurations at the default limits, by number of queries:
+
+| queries (configurations) | 1 round of 3 runs | 1 round of 5 | 2 rounds of 5 |
+|---|---|---|---|
+| fewer than 40 (38) | 20% | 14% | 7% |
+| 40 to 89 (7) | 18% | 11% | 7% |
+| 90 or more (8) | 44% | 28% | 6% |
+
+With 2 rounds of 5, a 30% slowdown of a query of 0.5 s or longer was found in 98% of the cases, a 20% one in 60%. On a
+quiet machine of your own you can lower the limits. Use at least two rounds: they alternate the targets. Bytes read
+almost never vary by 5%: 1 false alarm in 7,556 query comparisons of 3 runs, none with 5.
+
+`--confirm` runs the queries that got slower (or read more) again, with the run config recorded in `result.json` and
+all its targets, and fails only on what is over the same limit again. If the increase is there again but within the
+noise, the result is "can't tell". Other findings of the re-run are listed; a wrong result or a new error in it fails
+too. The re-run is kept in `<run>/confirm/`. Wrong results and errors of the first run are not re-run: they fail at
+once.
+
+Fewer false alarms cost detection, because a slowdown has to show twice. The same configurations, queries of 0.5 s or
+longer, 1 round of 5:
+
+| slowdown | found without `--confirm` | found with it | can't tell |
+|---|---|---|---|
+| 20% (at the limit) | 58% | 33% | 4% |
+| 30% | 95% | 91% | 1% |
+| 50% | over 99% | over 99% | under 1% |
+
+A re-run needs the same kind of machine, the datasets already built there, a cluster that ldbench starts itself, and
+targets that still are the builds that were measured (a branch may have moved). Otherwise the result is "can't tell".
+The run config in the file is not trusted: targets must have the forms that requests accept (a release, `image:`,
+`github:owner/repo@ref`, a pull request; no `git:` or `tarball:`), a branch is looked up before anything is built, and
+settings that `--confirm` does not know refuse the re-run. In the process runtime, where Trino runs without a
+container, so do `jvm`, `config` and `catalog` settings, unless they are one of the variants in `profiles/variants/`.
+The re-run still starts the images and builds named in the file, as `ldbench compare` would, so use it where you ran
+the benchmark, not on a file from someone else.
+
 ## Profiling a change (profile mode)
 
 Set **profile_mode** (workflow form, **Profile mode** in the issue form, `profile_mode: true` in a
@@ -145,6 +248,89 @@ flame graphs (`cpu.html`, `alloc.html`, one per node); and a `profile` section i
 `result.json`. Download them from the workflow's `results` artifact. For a published or unlisted
 run, the MCP tool `get_run_profiling` (`run_id` or `share_token`) returns the top operators, JMX
 deltas and flame graph links. A profiling failure is listed in `profile.md` and never fails the run.
+
+## Storage requests and simulated latency
+
+The local storage answers in about a millisecond, a cloud object store in tens of milliseconds. So a change that
+doubles the number of small reads looks free locally. An optional proxy between Trino and the local storage shows it,
+in two independent ways. Both are off by default, and then no request passes through a proxy.
+
+They are options of `ldbench compare`, `ldbench sweep` and run configs, not of hosted requests, and need the local
+storage and a cluster that ldbench starts on this machine. Load tests and replays refuse them, and so does DuckDB,
+which would read past the proxy. In the Docker runtime ldbench reads the proxy's counters through a socket in a mounted
+folder; Docker Desktop for macOS may not support that (not tested).
+
+### Count the requests of every query
+
+```bash
+ldbench compare 483 484 -b tpch --storage-requests       # run config: storage_requests: true
+```
+
+The timed runs do not change. After them every configuration gets one more, untimed pass on a fresh cluster behind the
+proxy, one query at a time. `summary.md` lists the requests per query and `result.json` has them in
+`storage_requests.configurations.<configuration>.queries.<query>`:
+
+- `storage`: an execution after the run's warmups, like the measured ones. Trino keeps small files in memory by default,
+  so this can be an empty list: it was measured and nothing was read from storage. To see every read, compare with a
+  variant that sets `iceberg.metadata-cache.enabled: "false"` for the `iceberg` catalog (checked with Trino 484).
+- `first_execution`: the first execution of the query on that cluster. Its caches hold what the queries before it left.
+  It is missing without warmups, and when Trino was still starting and the execution had to be repeated.
+
+Both have one entry per operation and purpose: `{"op": "GET", "purpose": "footer", "count": 40, "bytes": 2621440,
+"ms": {"p50": 1.8, "p95": 4.1}, "retries": null, "throttled": 0}`. `ms` runs from the arrival of the request to the
+last byte of the response, so it includes the time the engine took to read it. `bytes` are body bytes. `retries` is
+always `null`: a proxy sees that a request comes again, not why.
+
+| purpose | how it is recognized |
+|---|---|
+| `table_metadata`, `manifest` | `*.metadata.json` and `*.avro` in a table's `metadata` folder; manifest lists count as manifests. With the REST catalog Trino gets the table metadata from the catalog, which reads it past the proxy |
+| `footer` | a Parquet or ORC read that includes the end of the file or lies in the footer. Engines read a fixed size there, which can include indexes or data |
+| `index` | a Parquet read between the column data and the footer, or between row groups: page indexes and bloom filters |
+| `data` | every other read of a data file, also a small file read in one request with its footer, and `HEAD` on a data file |
+| `delete_file` | position deletes (by their columns), files that name their delete type, `*-deletes.*`, deletion vectors (`.puffin`). An equality delete file without such a mark counts as `data`, and so does every ORC delete file not named like that, because only Parquet files are looked into |
+| `write` | `PUT`, `POST` and `DELETE` |
+| `other` | `LIST`, statistics files and everything else |
+
+The byte ranges are compared with the real layout of each Parquet file, which ldbench reads directly from the storage
+after the pass. If that fails (`unreadable_footers`), only reads of the end of the file are told apart and the rest is
+`data`.
+
+### Simulate a slower object store
+
+```bash
+ldbench compare 483 484 -b tpch --storage-delay s3-standard    # run config: storage_delay: s3-standard
+```
+
+The whole run, timed executions included, goes through the proxy, which delays the first byte of every response and
+limits the bandwidth of every request. The numbers come from a reviewed file in `src/ldbench/profiles/storage/`.
+`s3-standard` has a median of 32 ms and 50 MiB/s per request, from
+[published measurements of S3](https://vldb.org/pvldb/vol16/p2769-durner.pdf). ldbench did not measure them; the file
+says how they were read. The model is too fast for medium reads: for 1 to 4 MiB it gives about half of the total time
+that the paper measured, and a third to a quarter of the time to the first byte. Equal requests get equal delays in every configuration of a
+round (fixed seed, plus the round number).
+
+Such a run is marked as simulated in `result.json` (`settings.storage`), the report (also a merged one), the output of
+`ldbench gate` and the site,
+and it counts as a different machine, so its timings never join a history of undelayed runs. The site's list of single
+query changes (Explore) leaves it out. Data that Trino has
+in its cache is not delayed, as in production. The delay does not include throttling, connection setup or TLS.
+
+### What the proxy costs
+
+The proxy is HAProxy. It only forwards to the local storage, changes no signed header and keeps no file. Measured twice
+on a busy, shared 4-core machine where client, proxy and storage used the same cores, so read these as orders of
+magnitude:
+
+| ranged GET | storage directly | counting | delay profile with zero delay | proxy limit: counting / delay |
+|---|---|---|---|---|
+| 16 KiB, 1 connection, median | 0.95-0.99 ms | 1.08-1.12 ms | 1.2-1.6 ms | |
+| 16 KiB, 64 connections, requests/s | 1,800-3,600 | 2,000-3,700 | 1,600-2,500 | 11,600-18,700 / 9,200-16,300 |
+| 8 MiB, 16 connections, GB/s | 2.0-3.4 | 1.6-2.3 | 1.1-1.3 | 1.9-3.0 / 1.4-2.1 |
+
+The last column is the proxy in front of a test server that answers at once. For small requests the storage is the limit,
+not the proxy. For large parallel reads the proxy can be: on such a machine a simulated run stops being faithful at about
+1.1 GB/s, which is about 20 requests at 50 MiB/s at the same time. The proxy also uses CPU of the machine that runs the
+engine. Counting is not affected, because its pass is untimed.
 
 ## Benchmarking access control (OPA)
 
@@ -222,8 +408,9 @@ On a profile of an existing cluster (`cluster.type: external`, e.g. on-prem) the
 the cluster runs) and the benchmark tables live in `cluster.catalog`.`cluster.schema` there (loaded once if
 missing). An existing cluster keeps its own settings: only session properties apply, and settings the benchmark
 needs (e.g. hierarchy's `query.max-stage-count`) are listed in the report as not applied. Profiles and run configs
-never hold a password, only `password_env`; the workflow gives the trusted job the repository secret
-`TRINO_PASSWORD` (never an auto-approved one).
+never hold a password or token, only `password_env`, `token_env` or `token_file` ([token login](profiles.md#token-login));
+the workflow gives the trusted job the repository secrets `TRINO_PASSWORD` and `TRINO_TOKEN` (never an auto-approved
+one).
 
 ### Replay of a window of a cluster's queries
 
@@ -394,10 +581,273 @@ hardware.
 
 - `large-vm` / `oci-a1-arm`: a VM registered as a self-hosted runner with the profile's label.
   Same code path as GitHub runners.
-- `k8s-4-workers`: a runner inside the cluster deploys each build with the official Trino Helm
-  chart (`deploy/kubernetes/deploy.sh`), using the catalog files rendered for that version,
-  and tears it down afterwards. Data lives in S3 with an Iceberg REST catalog
-  (`LDBENCH_STACK=external`). Not exercised yet.
+- `k8s-4-workers`: cluster type `kubernetes` in a namespace of a sponsored cluster, with the namespace's
+  service account as the repository secret `LDBENCH_KUBECONFIG` (see "Running on Kubernetes"). Tested on
+  local kind clusters; the profile itself waits for hardware.
+
+## Running on Kubernetes
+
+Cluster type `kubernetes` deploys Trino into one namespace of a Kubernetes cluster with nothing but a
+service account that may act in that namespace. The same profile works for hosted requests (GitHub, a
+GitHub-hosted or self-hosted runner) and on-prem (GitLab or GitHub, air-gapped, see
+[install.md](install.md#trino-in-a-kubernetes-namespace)). The cluster owner keeps control: no cluster-wide rights, a quota,
+a token with an expiry, and revocation by deleting one role binding.
+
+### Granting access (cluster admin, once)
+
+```bash
+deploy/kubernetes/access/grant.sh -n ldbench -d 720h --cpu 80 --memory 320Gi \
+  --registry-auth registry-login.json -o ldbench.kubeconfig
+```
+
+`registry-login.json` holds the login of one registry, read-only if it has such logins. Do not pass your own
+`~/.docker/config.json`: whoever holds the kubeconfig can read the pull secret, with every login in it. This makes one:
+
+```bash
+DOCKER_CONFIG=$(mktemp -d) sh -c 'docker login registry.internal && cp "$DOCKER_CONFIG/config.json" registry-login.json'
+```
+
+Check that the file has an `auth` value; Docker Desktop can keep the login in a store of its own instead.
+
+This creates the namespace, the service account `ldbench-deployer` with the role in
+`deploy/kubernetes/access/rbac.yaml`, a ResourceQuota and LimitRange (`--cpu` / `--memory`), the pull secret
+`regcred` of a private registry (`--registry-auth`, optional), and writes a kubeconfig that holds only a token
+of that service account (`kubectl create token`, valid for `-d`; run it again to rotate). The role covers what
+Helm and the stack need in the namespace (Deployments, Services, ConfigMaps, Secrets, PVCs), reading pods,
+logs and events, and port-forwards. It does not cover `pods/exec`, RBAC, Jobs or anything outside the
+namespace. The script also locks the namespace down, because a role that may create Deployments and Secrets
+could otherwise reach further:
+
+- Pod Security `baseline`: no privileged, hostPath or hostNetwork pods, so nothing reaches the nodes;
+- `access/policy.yaml` (ValidatingAdmissionPolicy, Kubernetes 1.30+): no service-account-token Secrets (they
+  would never expire), no pods running as the service account, and only ClusterIP Services without external
+  addresses. On an older cluster the script stops; add the same rules with Kyverno or Gatekeeper, then pass
+  `--without-admission-policy`;
+- `access/network.yaml`: the services (Trino, storage, catalog and OPA, none with authentication) accept
+  connections only from the namespace's own pods; port-forwards still work, and `--allow-from-namespace`
+  admits a CI runner in the cluster;
+- `access/network-egress.yaml`, only with `--restrict-egress`: pods reach each other and the cluster's DNS and
+  nothing else. Without it, pull-request code in a Trino pod can open connections to your internal network and, on
+  many clouds, to the node's metadata address. Use it for runs of code you do not trust, except with your own S3
+  storage (`stack: {mode: external}`) or a node-local DNS cache, which it blocks: there, write a policy that names
+  their addresses. Like every NetworkPolicy it needs a network plugin that enforces them;
+- pods get no API token unless they ask (the namespace's default service account mounts none).
+
+Whoever holds the kubeconfig can read the namespace's Secrets, including the registry pull secret. Revoke
+with `kubectl delete rolebinding ldbench-deployer -n ldbench`; the next API call fails. Running the script
+again issues a new token, but the old one stays valid until it expires.
+
+Hosted: store the file as the repository secret `LDBENCH_KUBECONFIG`
+(`gh secret set LDBENCH_KUBECONFIG < ldbench.kubeconfig`). On-prem GitLab: a CI/CD variable of type File with
+that name.
+
+### The cluster profile
+
+```yaml
+cluster:
+  type: kubernetes
+  workers: 4
+  namespace: ldbench
+  kubeconfig_env: LDBENCH_KUBECONFIG   # the variable holding the kubeconfig (its text or a file path)
+  access: port-forward                 # service: ldbench runs inside the cluster
+  stack: {mode: namespace, storage: 500Gi}   # or mode: external with LDBENCH_STACK=external (your S3)
+  image_pull_secrets: [regcred]        # private registry
+  pod_security_context: none           # OpenShift (restricted SCC picks the uid); default uid/fsGroup 1000
+  helm_values: {coordinator: {nodeSelector: {pool: bench}}}   # anything else the chart takes
+  loader: {workers: 0}                 # the cluster that writes datasets, when smaller than the measured one
+resources: {memory: 64Gi, cpus: 16}   # per pod, as request and limit
+```
+
+All keys are described in `src/ldbench/kube/__init__.py`; `deploy/kubernetes/cluster.yaml` is a starting
+point for `--cluster` on the command line. What a run does:
+
+1. **Lock.** A run holds the namespace (ConfigMap `ldbench-lock` with a heartbeat); a second run waits for it
+   (`lock_timeout`, default 4 h). A lock that did not change for 10 minutes while a run waits was left by a killed
+   run and is taken over, by one waiting run only; what the killed run left (its release, its OPA) is removed. A run that
+   finds its lock taken, or cannot renew it for 7 minutes, stops and leaves the namespace alone.
+2. **Stack.** With `mode: namespace`, SeaweedFS and the Iceberg REST catalog run in the namespace on two
+   PersistentVolumeClaims, with random S3 keys kept in a Secret; datasets stay there between runs. Dataset
+   manifests are stored with the data, so a fresh runner reuses what an earlier one built.
+3. **Datasets.** A loader release in the namespace writes missing datasets (`loader:` sizes it; the loader
+   needs pods of about 10 GB).
+4. **Measurements.** Each configuration gets a fresh Helm release of the official Trino chart, vendored in
+   `src/ldbench/kube/charts/` (no chart repository needed). The pods run ldbench's rendered
+   `config.properties`, worker config, `jvm.config`, catalogs, access control and resource groups as
+   `/etc/trino`, the same files docker clusters mount, so benchmark and variant `config` / `jvm` /
+   `catalog` / `resource_groups` overrides apply. All of these are Secrets, together with the other files of the
+   image's `/etc/trino`. `result.json` records the Helm values (`deployment`) with secret settings masked and the
+   image's files by name only. Before installing, ldbench checks
+   the namespace's quota and fails at once when the pods would not fit. The node of every pod is recorded
+   (`effective_config.cluster.placement`); pin pods with `helm_values` (affinity) when placement matters.
+5. **Access control.** OPA runs as a Deployment in the namespace with the benchmark's policy, so access
+   control profiles and variants work as on docker.
+6. **Teardown.** Pod logs are saved next to the rendered files (`.ldbench/engines/<config>/`) and the release
+   is uninstalled, also when the run fails or gets SIGTERM or Ctrl-C. A CI system ends a cancelled job after
+   some seconds (GitHub: 10), often before Helm is done. The workflows therefore end with
+   `ldbench request cleanup --stop`: it ends the job's run if it is still going, removes the release and OPA it left
+   and gives the lock back, if the lock is still that run's. Without `--stop`, for use by hand, it leaves runs that are
+   still going alone. When something could not be removed, the lock stays and the command fails; run it again. In GitLab this needs GitLab 17 and Runner 16.11 or newer: older ones skip `after_script` in a cancelled
+   job. Without it (a lost runner, `kill -9` on your machine), the next run removes them after the 10 minutes of the
+   lock. The storage and the datasets always stay.
+
+With `access: port-forward` queries pass through the API server: wall times include that hop; CPU time, input
+bytes and plans do not. For large scale factors prefer a runner inside the cluster (`access: service`), as
+the raw data of a dataset is uploaded through the forward too.
+
+**Images.** Release targets use `trinodb/trino:<n>`, or `<LDBENCH_IMAGE_REGISTRY>/trinodb/trino:<n>` on a
+private registry; `image:<ref>` targets run any pre-built image; pull-request and branch targets are built
+on the runner and pushed to the image cache (`LDBENCH_IMAGE_CACHE`), which the cluster must be able to pull
+(make the GHCR package public, or give the namespace a pull secret for it).
+
+**Hosted workflow.** For kubernetes profiles `bench-job.yml` builds source targets in a step without the
+kubeconfig (`ldbench request prepare`), then runs the request with `LDBENCH_KUBECONFIG`, `LDBENCH_RESOLVED`
+and `LDBENCH_NO_BUILDS=1`, so code under test never runs next to the credential. Untrusted (auto-approved)
+runs never get it, and kubernetes profiles cannot be auto-approved. The GitHub dataset cache is not used: the
+datasets live in the namespace.
+
+Not covered: profile mode (it attaches with `docker exec`, which the service account cannot do).
+
+### Trying it on kind
+
+```bash
+kind create cluster --name ldbench --kubeconfig ~/.kube/kind-ldbench
+KUBECONFIG=~/.kube/kind-ldbench deploy/kubernetes/access/grant.sh -n ldbench --cpu 20 --memory 32Gi \
+  -o /tmp/ldbench.kubeconfig
+export LDBENCH_KUBECONFIG=/tmp/ldbench.kubeconfig   # from here on only the service account
+uv run ldbench compare 482 484 -b tpch -q quick --memory 5g --cpus 4 --cluster deploy/kubernetes/cluster.yaml
+uv run ldbench load 484 -b tpch -q quick --users 1,4 --duration 1m --memory 5g --cpus 4 \
+  --cluster deploy/kubernetes/cluster.yaml
+```
+
+Keep kind's kubeconfig separate (`--kubeconfig`) so your default context is not changed. Release images
+are pulled by the kind node from Docker Hub.
+
+### Trying it without internet
+
+This is how the Kubernetes path was tested without internet: a registry with a password, a kind cluster whose
+Docker Hub access is cut off, and a harness with no docker daemon and no route out.
+
+```bash
+# registry with htpasswd on 127.0.0.1:5001, and its login
+docker run --rm --entrypoint htpasswd httpd:2-alpine -Bbn bench s3cretpw > /tmp/airgap/auth/htpasswd
+docker run -d --name airgap-registry -p 127.0.0.1:5001:5000 -v /tmp/airgap/auth:/auth -e REGISTRY_AUTH=htpasswd \
+  -e REGISTRY_AUTH_HTPASSWD_REALM=airgap -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2
+export DOCKER_CONFIG=/tmp/airgap/docker && docker login localhost:5001 -u bench
+uv run ldbench images mirror --to localhost:5001/mirror --trino 482,484
+
+# kind with containerd's per-registry config: localhost:5001 -> the registry, docker.io -> nowhere
+kind create cluster --name airgap --kubeconfig ~/.kube/kind-airgap --config kind.yaml   # config_path patch
+docker network connect kind airgap-registry
+#   /etc/containerd/certs.d/localhost:5001/hosts.toml: [host."http://airgap-registry:5000"]
+#   /etc/containerd/certs.d/docker.io/hosts.toml:      server = "http://127.0.0.1:9"
+KUBECONFIG=~/.kube/kind-airgap deploy/kubernetes/access/grant.sh -n bench --cpu 20 --memory 32Gi \
+  --registry-auth /tmp/airgap/docker/config.json -o /tmp/airgap/bench.kubeconfig
+
+# the CI job's view: private registry only, no docker daemon, no internet
+export LDBENCH_PROFILES_DIR=/tmp/airgap/repo/profiles LDBENCH_IMAGE_REGISTRY=localhost:5001/mirror
+export LDBENCH_INSECURE_REGISTRIES=localhost:5001 LDBENCH_RUNTIME=process UV_OFFLINE=1
+export LDBENCH_KUBECONFIG="$(cat /tmp/airgap/bench.kubeconfig)" HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=localhost,127.0.0.1
+REQ_BASELINE=484 REQ_CHANGE=image:localhost:5001/acme/trino:482-acme1 REQ_PROFILE=onprem-k8s REQ_BENCHMARK=tpch \
+  REQ_SCALE_FACTOR=1 REQ_PRESET=quick REQ_DESCRIPTION=test uv run ldbench request from-inputs --out req
+uv run ldbench request run req/request.json -o results
+```
+
+## Your own S3 storage and catalog
+
+`LDBENCH_STACK=external` runs on existing S3 storage and an existing Iceberg REST catalog instead of the local
+SeaweedFS. Any cluster type that ldbench starts can use it (Kubernetes: `stack: {mode: external}`).
+
+```bash
+export LDBENCH_STACK=external LDBENCH_CATALOG_URI=https://catalog.example.com
+export LDBENCH_WAREHOUSE_BUCKET=acme-bench-warehouse LDBENCH_RAW_BUCKET=acme-bench-raw LDBENCH_S3_REGION=eu-west-1
+uv run ldbench compare 482 484 -b tpch --build-dataset
+```
+
+- **Endpoint.** Without `LDBENCH_S3_ENDPOINT` this is AWS S3 in that region, over TLS. For other storage set the
+  endpoint (`https://...`); `LDBENCH_S3_PATH_STYLE` is `true` with an endpoint and `false` without one unless you
+  set it.
+- **The harness's credentials.** `LDBENCH_S3_ACCESS_KEY` and `LDBENCH_S3_SECRET_KEY`, with
+  `LDBENCH_S3_SESSION_TOKEN` for temporary keys. Without them the standard AWS credential chain applies: `AWS_*`
+  variables, a profile, web identity, a container or instance role. Prefer the chain for runs longer than a
+  temporary key lives.
+- **Trino's credentials.** No Trino version has a setting for a session token, so ldbench never writes a temporary
+  key into a catalog file. Trino gets `LDBENCH_S3_ENGINE_ACCESS_KEY` / `LDBENCH_S3_ENGINE_SECRET_KEY` if set, else
+  the harness's key when it is a long-lived one. In every other case, and with
+  `LDBENCH_S3_ENGINE_CREDENTIALS=chain`, it uses the AWS credential chain of the machine it runs on (instance role,
+  or web identity on EKS), so that machine needs a role of its own; the harness's variables are not passed on. On
+  EC2, Trino in a container reaches the instance role only when the instance allows two metadata hops
+  (`HttpPutResponseHopLimit=2`) or the container uses the host's network.
+- **The catalog** is called without a login. It needs its own access to the warehouse bucket.
+- **Datasets stay.** Each has a manifest next to the data (`ldbench-datasets/` in the raw bucket), so a run on a new
+  machine finds it. ldbench does not own these tables: a run stops, without changing anything, when the manifest
+  cannot be read, when it does not match the tables or this version's layout, or when there are tables without a
+  manifest. Only `ldbench dataset build --force` replaces them. A build puts the generated files in a folder of its own
+  in the raw bucket (`<benchmark>/sf<n>-<id>/`) and deletes it at the end; a killed build leaves it there.
+- **Results** say `AWS S3` with the region, or `S3-compatible (external)`, instead of SeaweedFS, and count as another
+  machine class than runs on local storage. Endpoints, bucket names, AWS identities and keys are taken out of
+  `result.json`; the log of the run can still show endpoints and bucket names.
+
+The summary of every run lists each query's first execution on the freshly started engine next to the measured ones
+after it. This matters most here: the first read of a table's metadata and files goes to the storage. Existing numbers
+do not change; with `--warmup 0` the first execution is still one of the measured ones.
+
+Tested with an external SeaweedFS and Iceberg REST catalog, not on AWS itself.
+
+## Servers that your own scripts start
+
+With `cluster.type: command`, a cluster profile names scripts that start Trino on your infrastructure (cloud servers,
+Terraform, Ansible) and remove it again. A request can only pick the profile, never a script, and such a profile always
+needs a maintainer's approval.
+
+```yaml
+cluster:
+  type: command
+  workers: 2
+  url: http://trino.example.com:8080   # or the deploy script writes it to $LDBENCH_CONFIG_DIR/coordinator-url
+  deploy: ./deploy.sh
+  teardown: ./teardown.sh              # must also succeed when nothing is there (any more)
+  verify_teardown: ./verify.sh         # optional: exit code 0 only when nothing is left
+  restart: ./restart.sh                # optional: one deployment for several configurations
+  teardown_attempts: 3                 # the default, like the two below
+  teardown_timeout: 15m                # for each script of one attempt
+  max_lifetime: 6h                     # from the deploy to LDBENCH_EXPIRES_AT
+```
+
+| variable | what the scripts get |
+|---|---|
+| `LDBENCH_RUN_ID` | the id of the run, to find its servers. Set it yourself to know it in advance, else ldbench makes one per run |
+| `LDBENCH_DEPLOYMENT_ID` | a random id of this one deployment, always made by ldbench. Tag everything with it, and remove and check only what carries it |
+| `LDBENCH_EXPIRES_AT` | UTC time (`2026-01-31T18:00:00Z`) after which the servers may be removed by anybody |
+| `LDBENCH_CONFIG_DIR` | folder with the rendered `config.properties`, `worker-config.properties`, `jvm.config` and `catalog/` |
+| `LDBENCH_IMAGE`, `LDBENCH_VERSION`, `LDBENCH_LABEL` | the Trino image, its version, the configuration |
+| `LDBENCH_WORKERS`, `LDBENCH_MEMORY`, `LDBENCH_CPUS` | size of the cluster and of each server |
+
+- **Two ids.** Two runs can have the same `LDBENCH_RUN_ID` by mistake, for example from one `tmux` session. A teardown
+  that filters by it alone would then remove the servers of the other run, so filter by `LDBENCH_DEPLOYMENT_ID`.
+- **Teardown.** It runs when a configuration is done, when a deploy fails or Trino does not get ready, and on SIGTERM,
+  SIGINT and SIGHUP (Ctrl-C, a closed terminal), where a running deploy script is stopped first. More
+  signals do not cut it short, and neither does a terminal that closes: after the first signal, the output of the
+  scripts goes to `teardown-<run id>.log` in `LDBENCH_HOME`. When it or `verify_teardown` fails, it is tried again after 15 seconds, one minute and
+  then every two minutes, `teardown_attempts` times, and as often once more at the end of the run.
+- **When it still fails**, the log says so with both ids, no further cluster is deployed, and `deployments` in
+  `result.json` and the summary record it. The results are written and published, but ldbench exits with code 80, so
+  that a CI job is not green while servers cost money.
+- **A killed ldbench** runs no teardown, and a cancelled CI job kills it: GitHub signals only the shell of the step and
+  ends the rest within 10 seconds. `ldbench request cleanup` on the same machine then runs the profile's teardown and
+  verify scripts with the same ids, from a note in `LDBENCH_HOME`. The workflows of this repository do that
+  in a step with `if: always()`, with `--stop`, which first ends the job's run if it is still going. It also tries a
+  teardown again that failed, and leaves runs alone that are still going or belong to another machine. The note stays
+  until the teardown worked. It holds no commands, so this works for reviewed profiles, not for a cluster file given
+  with `--cluster`.
+- **A dead machine** cannot clean up, so let the servers stop themselves at `LDBENCH_EXPIRES_AT`.
+- **One deployment for several configurations.** With `restart`, the servers stay for the next configuration with the
+  same cluster and resources. The script gets the new variables, must replace the image and the configuration, and
+  return after the old Trino has stopped. ldbench checks that the coordinator is younger than the restart, but not the
+  workers: a script that leaves an old worker running would mix two configurations. Results are then not from a fresh
+  cluster each, and the summary says so. The dataset loader uses the same servers when they have at least 10 GB
+  (`resources.memory`) and the profile has no `loader` section, else servers of its own.
+
+[`deploy/aws-ec2-k3s/`](../deploy/aws-ec2-k3s/README.md) is an example for AWS. It has not been run on AWS yet.
 
 ## Running on Google Colab
 
@@ -483,3 +933,60 @@ uv run ldbench dataset build -b tpch --sf 1
 uv run ldbench queries -b tpcds -m 'avg\s*\('          # list a selection
 uv run ldbench compare 483 484 -q q01,q06 -n 2         # Trino releases 483 vs 484; any targets, any options
 ```
+
+### Trino and DuckDB in one run
+
+```yaml
+# uv run ldbench run compare.yaml
+benchmark: tpch
+scale_factor: 1
+resources: {memory: 10g, cpus: 4}
+targets:
+  - {name: trino, source: "484"}
+  - {name: duckdb, engine: duckdb, source: "2.0.1"}    # an exact release, or latest
+```
+
+DuckDB reads the same Iceberg tables through the same REST catalog and storage. ldbench installs each version once
+below `$LDBENCH_HOME/duckdb` (the package from PyPI, the extensions `iceberg`, `httpfs` and `avro` from DuckDB's
+repository) and records versions, commits and hashes in the results. Releases before 1.5.4 return wrong rows for some
+of these tables and are refused. `config` takes the settings listed in `engines/duckdb/__init__.py` (`SETTINGS`).
+
+What to know before reading the numbers:
+
+- **One node.** DuckDB has no workers; a run with workers refuses it. Compare it with a single-node Trino
+  (`workers: 0`), and do not read the result as a statement about clusters.
+- **Wall time.** DuckDB runs in a process of its own, and its time goes from the call until all rows are Python values
+  in that process. Trino's time also has HTTP and JSON between the server and the client. For short queries and large
+  results that is a visible part of the difference.
+- **CPU and memory.** Both get `resources`. Trino in Docker gets a share of all CPUs and the kernel's memory limit.
+  In the process runtime (no Docker) nothing enforces Trino's limits: it sees `cpus` processors but can use more CPU
+  time, and `memory` only sizes its heap. DuckDB always runs as a process, bound to that many CPUs with as many
+  threads, and is ended when it uses more than `memory` (checked every 10 ms). Its own `memory_limit` is 80% of that.
+  It spills to disk, up to 10 times `memory` or 90% of the free disk, whichever is less
+  (`max_temp_directory_size`).
+- **Restarts.** A query that ends the DuckDB process fails; the next one starts a new process with cold caches. The
+  summary and the report say how often that happened and why.
+- **Warm-up.** The same for all: `warmup` runs of each query that do not count. Trino needs them more (JIT compiler).
+- **Caches.** Both keep file data in memory by default (Trino's image up to 2 GB), so after a warm-up they may read
+  nothing from storage. To compare them reading from storage, turn off both:
+
+  ```yaml
+  targets:
+    - {name: trino, source: "484", catalog: {iceberg: {iceberg.metadata-cache.enabled: "false"}}}
+    - {name: duckdb, engine: duckdb, source: "2.0.1", config: {enable_external_file_cache: false}}
+  ```
+
+  Taking the cache manager out of Trino's `config` is not enough: 484 then keeps a cache with default settings. To
+  check a run, look at the executions in `result.json`. Trino with the cache has `scan_bytes_read_cache`; without it,
+  that and `scan_bytes_read_storage` are missing and `physical_input_bytes` is what it read from storage. DuckDB 1.5
+  has the same `scan_bytes_read_storage` in every execution, not 0 after the first. DuckDB 2 does not say; its
+  `settings` show the option, and it still keeps a few KB of metadata.
+- **Statistics.** Planning and analysis time come from DuckDB's profile, spilled bytes only from 2.0, bytes read from
+  storage only from 1.5: 2.0 also counts the catalog's answers and its spill files. The number of 1.5 has the data
+  files but not the Iceberg manifests.
+  DuckDB does not report CPU time or input rows as Trino defines them, so the report shows none. `process_cpu_ms` in
+  `result.json` is the CPU time of its process as the operating system measures it.
+- **Different answers.** The summary lists queries whose rows differ between the engines. On ClickBench expect about
+  15 of the 43 (15 to 17 in a test with generated data) without either engine being wrong: their `LIMIT` cuts
+  through rows with equal sort values, or they have no `ORDER BY`, and each engine picks other rows. The summary
+  says so for queries with a `LIMIT`.

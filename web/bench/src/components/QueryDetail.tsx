@@ -106,7 +106,6 @@ const GROUPS: MetricGroup[] = ['Core', 'Timing', 'Iceberg & Scan', 'Memory & I/O
 /** Every metric of one query for two or more configurations, the first one is the reference. */
 export function QueryDetail({
   sides,
-  sql,
   query,
   benchmarkId,
   about,
@@ -114,8 +113,7 @@ export function QueryDetail({
   tagDescriptions,
   planSides,
 }: {
-  sides: Array<{ label: string; entry?: RawQueryEntry }>;
-  sql?: string | null;
+  sides: Array<{ label: string; entry?: RawQueryEntry; sql?: string | null }>;
   query?: string;
   benchmarkId?: string;
   about?: string;
@@ -123,6 +121,8 @@ export function QueryDetail({
   tagDescriptions?: Record<string, string>;
   planSides?: PlanSideRef[];
 }) {
+  // configurations that ran the same text share a block
+  const sqls = [...sides.reduce((m, s) => (s.sql ? m.set(s.sql, [...(m.get(s.sql) || []), s]) : m), new Map<string, typeof sides>())];
   const [showAllMetrics, setShowAllMetrics] = useState(false);
   const base = sides[0]?.entry;
 
@@ -296,12 +296,20 @@ export function QueryDetail({
         </div>
       ))}
 
-      {sql && (
+      {sqls.length > 0 && (
         <details>
           <summary className="cursor-pointer text-[13px] font-medium text-fg-2 hover:text-fg select-none transition-colors">SQL</summary>
-          <div className="mt-2">
-            <SqlBlock sql={sql} maxHeight="max-h-72" />
-          </div>
+          {sqls.map(([sql, ran]) => (
+            <div key={sql} className="mt-2">
+              {(sqls.length > 1 || ran[0].entry?.translated) && (
+                <div className="mb-1 text-muted break-words">
+                  <MonoId value={ran.map((s) => s.label).join(', ')} className="font-medium text-fg-2" />
+                  {ran[0].entry?.translated && `: translated from the ${ran[0].entry.translated.from} SQL by ${ran[0].entry.translated.by}`}
+                </div>
+              )}
+              <SqlBlock sql={sql} maxHeight="max-h-72" />
+            </div>
+          ))}
         </details>
       )}
     </div>

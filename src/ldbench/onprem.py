@@ -16,6 +16,7 @@ Every setting comes from environment variables (the chart and the Compose file s
   BENCH_SITE_URL      where people open the site; also the MCP server and the live-progress server
   TRINO_URL, TRINO_CATALOG, TRINO_USER, LAKEDIVE_PROFILE   the first cluster profile
   TRINO_PASSWORD      optional: set as the CI/CD variable, else you set it in GitLab
+  TRINO_LOGIN         password (default), or token: the first profile reads the CI/CD variable TRINO_TOKEN
   OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, TOKEN_SECRET       optional: MCP sign-in with GitLab
 """
 
@@ -81,7 +82,7 @@ def gitlab_ci() -> str:
     return (TEMPLATES / "gitlab-ci.yml").read_text().replace("__LAKEDIVE_IMAGE__", default_image())
 
 
-def profile_yaml(name: str, url: str, catalog: str, user: str) -> str:
+def profile_yaml(name: str, url: str, catalog: str, user: str, login: str = "password") -> str:
     return (
         f"name: {name}\n"
         f"title: Trino ({name})\n"
@@ -92,7 +93,7 @@ def profile_yaml(name: str, url: str, catalog: str, user: str) -> str:
         f"  url: {url}\n"
         f"  catalog: {catalog}\n"
         f"  user: {user}\n"
-        "  password_env: TRINO_PASSWORD   # the CI/CD variable with the password\n"
+        f"  {login}_env: TRINO_{login.upper()}   # the CI/CD variable with the {login}\n"
         "resources: {}\n"
         "scale_factors: {tpch: [1, 10, 100], tpcds: [1, 10, 100]}\n"
         "max_targets: 1\n"
@@ -134,7 +135,7 @@ def _enc(s: str) -> str:
 def setup_gitlab(gitlab_url: str, project: str, token: str, *, image: str, site_url: str | None = None,
                  trino_url: str | None = None, trino_catalog: str = "iceberg", trino_user: str = "ldbench",
                  profile: str = "trino", trino_password: str | None = None, progress: bool = False,
-                 pages: bool = False) -> dict:
+                 pages: bool = False, trino_login: str = "password") -> dict:
     """Make the GitLab project ready for the issue bot. Returns what it did, for the log."""
     gl = GitLab(gitlab_url, token)
     done: dict[str, list[str]] = {"created": [], "kept": []}
@@ -156,7 +157,8 @@ def setup_gitlab(gitlab_url: str, project: str, token: str, *, image: str, site_
 
     files = {".gitlab-ci.yml": gitlab_ci(), ".gitlab/issue_templates/benchmark.md": issue_template(profile)}
     if trino_url:
-        files[f"profiles/clusters/{profile}.yaml"] = profile_yaml(profile, trino_url, trino_catalog, trino_user)
+        files[f"profiles/clusters/{profile}.yaml"] = profile_yaml(profile, trino_url, trino_catalog, trino_user,
+                                                                 trino_login)
     actions = []
     for path, content in files.items():
         if not _file_exists(gl, pid, path, branch):
@@ -203,9 +205,10 @@ def setup_gitlab(gitlab_url: str, project: str, token: str, *, image: str, site_
                    json={"key": var[0], "value": var[1]})
         done["created"].append(f"schedule {desc}")
 
-    has_password = trino_password or gl.req("GET", f"/projects/{pid}/variables/TRINO_PASSWORD", ok404=True)
-    done["todo"] = [] if has_password else [
-        f"Add the CI/CD variable TRINO_PASSWORD (masked) in {proj.get('web_url', project)}/-/settings/ci_cd"]
+    secret = f"TRINO_{trino_login.upper()}"
+    has_secret = secret in variables or gl.req("GET", f"/projects/{pid}/variables/{secret}", ok404=True)
+    done["todo"] = [] if has_secret else [
+        f"Add the CI/CD variable {secret} (masked) in {proj.get('web_url', project)}/-/settings/ci_cd"]
     done["project_url"] = proj.get("web_url", "")
     return done
 

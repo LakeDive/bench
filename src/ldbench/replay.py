@@ -43,8 +43,10 @@ from typing import Any
 import sqlglot
 from sqlglot import exp
 
-from . import benchmarks, live, load, progress, runconfig, sqlgroups, stats
+from . import benchmarks, live, load, login, progress, runconfig, sqlgroups, stats
 from .engines.trino import Identity
+from .masking import mask_tree
+from .stack import mask_secrets
 from .util import log, sha256_text, stable_hash
 
 MAX_WINDOW = timedelta(hours=1)
@@ -250,8 +252,8 @@ class ReplaySpec:
         src = d.get("source") or {}
         if isinstance(src, str):
             src = {"table": src}
-        if isinstance(src.get("cluster"), dict) and "password" in src["cluster"]:
-            raise ReplayError("replay.source.cluster: give `password_env`, never `password` (copied into results)")
+        if isinstance(src.get("cluster"), dict):
+            login.check({"type": "external", **src["cluster"]}, "replay.source.cluster")
         fmt = FORMATS.get(src.get("format", "lakedive-events"))
         if fmt is None:
             raise ReplayError(f"unknown source format {src.get('format')!r}; known: {', '.join(FORMATS)}")
@@ -633,7 +635,7 @@ def preflight(conf, users: set[str]) -> dict[str, str]:
                                  query_info=False)
             s.execute("SELECT 1")
         except Exception as e:  # noqa: BLE001
-            failed[u] = str(getattr(e, "message", None) or e)[:200]
+            failed[u] = mask_secrets(str(getattr(e, "message", None) or e))[:200]
 
     with ThreadPoolExecutor(max_workers=16) as pool:
         list(pool.map(check, sorted(users)))
@@ -714,12 +716,13 @@ def _config_dict(d: dict) -> dict:
 def run_replay(cfg_dict: dict, output: Path) -> Path:
     from . import runner
     from .engines import get as get_engine
-    from .util import write_json
 
     d = _config_dict(cfg_dict)
     spec = ReplaySpec.from_dict(d.get("replay") or {})
     if not spec.table:
         raise ReplayError("replay.source.table is required")
+    if (spec.source_cluster or {}).get("type", "external") != "external":
+        raise ReplayError("replay.source.cluster must be an external cluster")
     cfg = runconfig.from_dict(d)
     started = time.time()
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started)) + "-" + stable_hash([cfg.raw, started], 6)
@@ -809,8 +812,8 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
         "machine": runner.describe_machine(cfg, next(iter(configurations.values()), None)),
         "benchmark": {"name": "replay", "title": "Replay", "scale_factor": "-", "layout": "-", "layouts": []},
         "settings": {"warmup": 0, "repetitions": 0, "rounds": cfg.rounds, "timeout": cfg.timeout,
-                     "cluster": {k: v for k, v in cfg.cluster.items() if k not in ("password",)}},
-        "run_config": {**{k: v for k, v in cfg.raw.items() if k not in ("cluster",)}, "kind": "replay"},
+                     "cluster": mask_tree({k: v for k, v in cfg.cluster.items() if k not in ("password",)})},
+        "run_config": {**mask_tree({k: v for k, v in cfg.raw.items() if k != "cluster"}), "kind": "replay"},
         "workload_id": load.workload_id("replay", spec.workload()),
         "selection_sha256": sha256_text(",".join(sorted(j.key for j in (window.jobs if window else []))))[:16],
         "replay": {**spec.workload(), "selected": len(window.jobs) if window else 0,
@@ -819,7 +822,7 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
                    "multipliers": spec.multipliers, "identity": spec.identity,
                    "source_from": spec.source_from, "client_tags_from": spec.client_tags_from,
                    "store_sql": spec.store_sql, "replay_tag": tag},
-        "annotations": cfg.raw.get("annotations") or {},
+        "annotations": mask_tree(cfg.raw.get("annotations") or {}),
         "configurations": list(configurations.values()),
         "load_results": per_config,
         "queries": [],
@@ -828,10 +831,7 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
         results["sql_templates"] = window.templates
     if window and spec.store_sql == "text":
         results["sql_text"] = window.texts
-    out_path = output / run_id / "result.json"
-    write_json(out_path, results)
-    log.info("results written to %s", out_path)
-    return out_path
+    return runner.write_result(output, results)[0]
 
 
 def plan(cfg_dict: dict) -> dict:
