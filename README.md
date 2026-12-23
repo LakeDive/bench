@@ -63,7 +63,7 @@ benchmark to flatter its change. Branch and pull request runs are listed on the
 - **Engines: Trino, and DuckDB for local runs** ([how they compare](docs/how-to.md#trino-and-duckdb-in-one-run)).
   The rest (data, queries, validation, reports) is shared. Other engines can be installed next to ldbench as
   [plugins](#adding-an-engine-or-connector) for local runs; requests on bench.lakedive.org run Trino only, and so do
-  load tests, replays, JMH and `check-sql`.
+  replays, JMH and `check-sql`. Load tests run Trino and plugins with the capability `concurrent_sessions`, not DuckDB.
 - **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two ldbench benchmarks:
   **hierarchy** (20 queries: `WITH RECURSIVE` over 30-level trees, 15 to 22 joins of every kind, CTEs
   read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (34 queries: Trino
@@ -299,7 +299,9 @@ GC pauses or spill under real traffic. Three additions cover that:
   query order, optionally weighted (`--mix 'tag:point-lookup=80,tag:aggregation=20'`), so every configuration and
   every run gets the same work. Per level: queries per second, p50/p90/p95/p99 with intervals, queued time,
   failures, harness lag and cluster peaks. Hosted requests pick a reviewed preset (`profiles/load/`); cluster
-  profiles limit the users. `variants/resource-groups.yaml` compares no resource groups with a limit of 2.
+  profiles limit the users. `variants/resource-groups.yaml` compares no resource groups with a limit of 2. Other
+  engines can take part when they run several sessions at once
+  ([how](docs/how-to.md#load-tests-of-other-engines)).
 - **Replay** (the same request form, on a cluster profile whose `replay:` section lists its audit tables, e.g.
   on-prem; or `ldbench replay plan` / `replay run --profile ...`): a window of at most one hour from the cluster's
   audit table, each query started at its original time as its original user (impersonation, so OPA and resource
@@ -376,10 +378,11 @@ ldbench targets resolve SPEC... | targets releases --every 10
 ldbench run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
 ldbench compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m REGEX]
                   [--variants FILE] [--access-control opa|opa-batched] [--workers N | --cluster FILE]
-                  [--storage-requests] [--storage-delay s3-standard]
+                  [--storage-requests] [--storage-delay s3-standard] [--engine NAME]
 ldbench sweep --every 10 [--from 405] [--to latest]
 ldbench jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
 ldbench load TARGET... [-b tpcds] [--users 1,4,16] [--duration 3m] [--mix 'tag:x=80,tag:y=20'] [--variants FILE]
+                  [--engine NAME]
 ldbench replay plan|run --profile P --table T --from F --to T [--filter 'users=x; !sources=y'] [--speed 1,2]
 ldbench runs annotate RUN [--label L] [--notes TEXT] | runs export RUN... [--workload ID --out DIR]
 ldbench report RESULT.json [OTHER.json ...] [--markdown summary.md] | report --workload ID [--label L]
@@ -429,7 +432,7 @@ docs/                     the docs (also rendered at bench.lakedive.org/docs), b
 
 1. Implement `Engine`, `RunningEngine` and `EngineSession` of [`engines/base.py`](src/ldbench/engines/base.py) and
    expose the engine as `ENGINE`. What an engine cannot do (plans, telemetry, profiles, ...) it leaves out of
-   `capabilities`; results then say "not supported".
+   `capabilities`; results then say "not supported". Load tests need `concurrent_sessions`.
 2. Announce it in your own package, which can stay private, and install that next to ldbench:
 
    ```toml
@@ -441,8 +444,8 @@ docs/                     the docs (also rendered at bench.lakedive.org/docs), b
    A built-in engine is a package in `src/ldbench/engines/` registered in `engines/__init__.py`.
 3. Read the tables from the shared Iceberg REST catalog (`stack.STACK`). Trino writes them. Another table format
    needs a loader for it in `dataset.py`.
-4. Run `ldbench engines list` and `ldbench engines check <name>` (starts the engine, checks types, errors, cancel
-   and stop), then a run config with `engine: <name>` on one of its `targets`.
+4. Run `ldbench engines list` and `ldbench engines check <name>` (starts the engine, checks types, errors, cancel,
+   several sessions at once and stop), then a run config with `engine: <name>` on one of its `targets`.
 5. Add overrides only for queries that cannot be translated or need another form, each with a `-- reason:` line: in
    the directory the plugin names in `overrides_dir`, or `benchmarks/<b>/overrides/<name>/` for a built-in engine.
    If the engine cannot answer a query correctly in any form, write a file with only comments and the line

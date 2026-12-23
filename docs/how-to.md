@@ -409,7 +409,8 @@ Every configuration (target x variant) gets a fresh cluster, one warmup pass of 
 in increasing order. Each user runs its own seeded sequence of queries; without `--mix` a shuffled order of every
 selected query. A mix selector is a tag, a named subset or query ids joined with `+`; one that matches none of the
 selected queries is an error. Queries made of several statements with DDL (a `CREATE VIEW` first) are left out,
-because concurrent users would create the same view. Requests are rejected when the load test would not fit in a
+because concurrent users would create the same view. The report lists every query left out with the reason
+(`load.left_out` in `result.json`). Requests are rejected when the load test would not fit in a
 job (about 300 minutes for targets x variants x layouts x rounds); the request comment shows the estimate.
 
 On a profile of an existing cluster (`cluster.type: external`, e.g. on-prem) the target is `external` (the version
@@ -419,6 +420,43 @@ needs (e.g. hierarchy's `query.max-stage-count`) are listed in the report as not
 never hold a password or token, only `password_env`, `token_env` or `token_file` ([token login](profiles.md#token-login));
 the workflow gives the trusted job the repository secrets `TRINO_PASSWORD` and `TRINO_TOKEN` (never an auto-approved
 one).
+
+### Load tests of other engines
+
+A load test needs an engine that runs several sessions at the same time (the capability `concurrent_sessions`;
+`ldbench engines list` shows it). Trino has it and a [plugin](../README.md#adding-an-engine-or-connector) can have it.
+DuckDB does not have it, so ldbench refuses the load test before anything starts.
+
+```bash
+uv run ldbench load latest -b tpch --users 1,4 --engine myengine
+```
+
+For several engines in one load test write a run config with `engine:` on the targets and a `load:` section:
+
+```yaml
+# uv run ldbench run load.yaml
+benchmark: tpch
+targets:
+  - {name: trino, source: "484"}
+  - {name: other, engine: myengine, source: latest}
+load: {users: [1, 4], duration: 1m, ramp: 10s}
+```
+
+- **The same work.** All configurations run the queries that every one of them can run. The others are left out for
+  all, and the report says which configuration could not run them and why. A `--mix` selector that has no query left is
+  an error. A run of Trino alone is not changed by this. Runs have the same `workload_id` when they did the same work,
+  also on different engines.
+- **Wall time** is measured by the client until the last row is read, including any wait inside the harness. For an
+  engine that runs in the harness's process there is no network in it; the report says so.
+- **Between queries** is what a user waits from the end of one query to the start of the next, without the think time
+  (median). A Trino user fetches the statistics of the query in that time, about 30 to 100 ms. Another engine may need
+  almost nothing, and then has more queries per second at the same wall times. So compare wall times too.
+- **Restarts.** When a query ends the engine's process, the other queries that ran at that moment count as
+  `engine_restarted`. The level is marked as disturbed and is not compared with other runs. Before the next level the
+  warmup runs again.
+- **Numbers an engine does not report** (CPU time, data read, time in queue) are left out, not 0. Without CPU time the
+  SQL groups are sorted by wall time. Without telemetry only the harness's own CPU and its queries in flight are
+  sampled.
 
 ### Replay of a window of a cluster's queries
 
@@ -513,9 +551,10 @@ It is published where the deployment publishes its runs: an on-prem deployment's
 
 ### Reading the results and resource groups
 
-- **Per level**: queries per second, p50 / p95 [95% interval] / p99, queued p95, harness lag p95, peak running /
-  queued, CPU, heap, GC, spill, data read and the file system cache hit ratio, and a list of what went wrong (failures, rejections, timeouts, queue time over a
-  quarter of the wall time, heap over 90%).
+- **Per level**: queries per second, the time between two queries of a user (without think time), p50 / p95
+  [95% interval] / p99, queued p95, harness lag p95, peak running / queued, CPU, heap, GC, spill, data read and the
+  file system cache hit ratio, and a list of what went wrong (failures, rejections, timeouts, a restart of the engine,
+  queue time over a quarter of the wall time, heap over 90%).
 - **Resource groups**: per group and level, the configured limits (from the variant, the request's resource group
   configuration, or the cluster's JMX for groups with `jmxExport: true`), peak and mean running and queued
   queries, the share of time the group was at its concurrency limit and had a queue, and its queries' count,
@@ -538,8 +577,8 @@ It is published where the deployment publishes its runs: an on-prem deployment's
 - **Drill down**: per level the slowest queries, the longest in queue, the most data, the most CPU, the failed, and
   for replays the ones much slower than originally; and every query broken down by resource group, source, user,
   SQL group and status.
-- **SQL groups**: statements that differ only in literals are one group; the report ranks them by CPU, with
-  their share in the original run for replays.
+- **SQL groups**: statements that differ only in literals are one group; the report ranks them by CPU (by wall time
+  when an engine does not report CPU), with their share in the original run for replays.
 - **Side by side**: runs with the same `workload_id` did the same work. On the site: **Runs of this workload** on
   the run page (or Compare with a load run), choose runs or a label, or "every replay" to compare replays of
   different windows. The page lines up the runs' attributes by key, overlays every chart (one line per run), and

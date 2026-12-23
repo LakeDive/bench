@@ -214,8 +214,9 @@ engines through the entry-point group `ldbench.engines` (example: `tests/plugins
 stay out of the results, never 0.
 A query profile ([docs/query-profile.md](docs/query-profile.md)) is published: names of tables and columns are fine; SQL,
 constants, values of the data, users, hosts and storage locations are not, also not in its error texts.
-Datasets are always written by Trino. Load, replay, JMH and `check-sql` are Trino-only and refuse other engines
-(`engines.trino_only`). Changing the interface: update `conformance.py` and the fake engine with it.
+Datasets are always written by Trino. Replay, JMH and `check-sql` are Trino-only and refuse other engines
+(`engines.trino_only`). Load tests need the capability `concurrent_sessions` (`engines.need`): Trino has it, DuckDB
+does not. Changing the interface: update `conformance.py` and the fake engine with it.
 
 ## Using the benchmark system
 
@@ -234,7 +235,7 @@ Datasets are always written by Trino. Load, replay, JMH and `check-sql` are Trin
 | many releases | `ldbench sweep --every 10` |
 | S3 requests per query | `ldbench compare ... --storage-requests`: `storage_requests` in result.json, table in summary.md |
 | effect of slow object storage | `ldbench compare ... --storage-delay s3-standard`; the result is marked as simulated |
-| behavior under concurrent users | `ldbench load 484 -b tpcds --users 1,4,16`; issue form **Load test**; MCP `open_benchmark_issue(load_preset=...)` |
+| behavior under concurrent users | `ldbench load 484 -b tpcds --users 1,4,16` (`--engine NAME` for another engine); issue form **Load test**; MCP `open_benchmark_issue(load_preset=...)` |
 | resource group tuning | `ldbench load ... --variants profiles/variants/resource-groups.yaml`; replay with `--resource-groups-file` |
 | a window of a cluster's queries | a request with **Replay audit table** on a profile with `replay:`; `ldbench replay plan` / `run --profile` |
 | runs of the same work side by side | site: Runs of this workload; `ldbench report --workload <id> [--label L]`; MCP `compare_configs` |
@@ -326,6 +327,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   `not_started` (Driver stop flag), running ones are cancelled; every scheduled job has an event.
 - **Concurrent DDL.** Benchmark queries that start with a `CREATE VIEW` (several statements) are left out of load
   tests: concurrent users would create the same view.
+- **The work of a load test.** With Trino alone every configuration has its own list of queries. With another engine
+  all configurations share the queries that every one of them can run (`load.job_lists`). That list is part of the
+  `workload_id` only when it differs from Trino's, so runs of the same work share an id across engines. Do not change
+  how ids and query orders are made: published runs would no longer match new ones.
+- **Outcome of a query under load.** `load._outcome` decides, never the engine's name: the time limit, then a cancel
+  by the driver, then a restart caused by another query, then the `error_kind` that the engine set, else `error`.
 - **Trino Helm chart and ldbench's files.** The chart mounts a ConfigMap on `/etc/trino`; subPath mounts of single
   files over it fail in runc ("not a directory"). `kube.trino_values` moves the chart's files to `/etc/trino-chart`
   and mounts a full `/etc/trino` (the image's files + ldbench's rendered ones) from a Secret. Each `secretMounts` entry
