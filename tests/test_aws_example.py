@@ -39,9 +39,9 @@ for a in args[6:]:
 if command in state["fail"]:
     sys.exit("An error occurred (UnauthorizedOperation)")
 
-def matching():
+def matching(what="instances"):
     out = []
-    for i in state["instances"]:
+    for i in state[what]:
         ok = True
         for f in opts.get("--filters", []):
             name, values = re.fullmatch(r"Name=([^,]+),Values=(.*)", f).groups()
@@ -77,7 +77,7 @@ elif command == "describe-instances":
         else:
             print(i["id"])
 elif command == "describe-volumes":
-    print("\\n".join(state["volumes"]))
+    print("\\n".join(v["id"] for v in matching("volumes")))
 elif command == "terminate-instances":
     if set(opts["--instance-ids"]) & set(state["protected"]):
         sys.exit("An error occurred (OperationNotPermitted)")   # and then none is terminated
@@ -259,8 +259,11 @@ def test_verify_does_not_believe_a_failed_question(aws):
         assert aws.run("verify.sh").returncode != 0
     aws.set(fail=["describe-instances"])
     assert aws.run("teardown.sh").returncode != 0 and aws.run("sweep.sh").returncode != 0
-    aws.set(fail=[], volumes=["vol-1"])
+    tags = {"ldbench:run-id": RUN, "ldbench:role": "cluster", "ldbench:deployment": "a1"}
+    aws.set(fail=[], volumes=[{"id": "vol-1", "tags": tags}])
     assert "vol-1" in aws.run("verify.sh").stderr
+    assert "vol-1" in aws.run("verify.sh", LDBENCH_DEPLOYMENT_ID="a1").stderr
+    assert aws.run("verify.sh", LDBENCH_DEPLOYMENT_ID="b2").returncode == 0
 
 
 def test_sweep_takes_only_what_has_expired(aws):
@@ -294,6 +297,63 @@ def test_a_run_id_is_used_once(aws):
     assert r.returncode != 0 and "several coordinator" in r.stderr and len(aws.state["sent"]) == 1
 
 
+@pytest.fixture
+def cluster(aws, monkeypatch):
+    """The cluster of profile.yaml, as the reviewed profile `aws`, with the settings of the load generator."""
+    cluster = yaml.safe_load((SCRIPTS / "profile.yaml").read_text())["cluster"]
+    folder = aws.where / "profiles" / "clusters"
+    folder.mkdir(parents=True)
+    (folder / "aws.yaml").write_text(yaml.safe_dump({"name": "aws", "cluster": cluster}))
+    monkeypatch.chdir(SCRIPTS.parents[1])
+    monkeypatch.setattr(command_cluster, "RETRY_PAUSE", 0)
+    monkeypatch.setenv("LDBENCH_HOME", str(aws.where / "home"))
+    monkeypatch.setenv("LDBENCH_PROFILES_DIR", str(aws.where / "profiles"))
+    monkeypatch.setenv("LDBENCH_DEPLOYMENT_ID", "from0outside")
+    for k, v in aws.env.items():
+        monkeypatch.setenv(k, v)
+    command_cluster.profiles.clusters.cache_clear()
+    yield cluster
+    command_cluster.profiles.clusters.cache_clear()
+    command_cluster._deployments.clear()
+
+
+def test_a_refused_deploy_leaves_the_servers_of_the_other_run(aws, cluster):
+    assert aws.run("deploy.sh", LDBENCH_DEPLOYMENT_ID="a1").returncode == 0   # somebody else, with the same run id
+    with command_cluster.guard([cluster]):
+        with pytest.raises(RuntimeError, match="deploy command failed"):
+            command_cluster.start(cluster, aws.env, "a")
+        [d] = command_cluster.finish()
+    assert d["teardown"]["status"] == "ok" and len(aws.running()) == 3
+    assert aws.run("teardown.sh").returncode == 0 and aws.running() == []   # by hand: the whole run
+
+
+def test_two_deployments_with_one_run_id_do_not_meet(aws, cluster):
+    """Launched at the same moment, so neither deploy saw the other's servers."""
+    with command_cluster.guard([cluster]):
+        d = command_cluster.start(cluster, aws.env, "a")
+        assert d.id != "from0outside"
+        assert {i["tags"]["ldbench:deployment"] for i in aws.state["instances"]} == {d.id}
+        aws.add(run_id=RUN, role="cluster", node="coordinator", deployment="a1", expires_at=_utc(600))
+        d.release()
+        assert command_cluster.start(cluster, aws.env, "b") is d   # restarts its own Trino
+        assert d.url() == "http://10.0.0.1:8080"
+    assert d.status == "ok" and aws.running() == ["i-4"]
+
+
+def test_cleanup_of_a_killed_run_leaves_a_live_one_with_the_same_run_id(aws, cluster, monkeypatch):
+    dead = command_cluster.start(cluster, aws.env, "a")
+    note = json.loads(dead._record.read_text())
+    aws.add(run_id=RUN, role="cluster", node="coordinator", deployment="a1" * 8, expires_at=_utc(600))
+    live = dead._record.with_name("live.json")
+    live.write_text(json.dumps({**note, "env": {**note["env"], "LDBENCH_DEPLOYMENT_ID": "a1" * 8}}))
+    dead._record.write_text(json.dumps({**note, "started": "gone"}))
+    # what the shell of the cleanup has set does not matter
+    for name, value in (("RUN_ID", "Not valid"), ("DEPLOYMENT_ID", "a1" * 8), ("EXPIRES_AT", "never")):
+        monkeypatch.setenv(f"LDBENCH_{name}", value)
+    assert command_cluster.cleanup()
+    assert aws.running() == ["i-4"] and live.exists() and not dead._record.exists()
+
+
 @pytest.mark.parametrize("break_it", [{"setup": "Failed"}, {"fail": ["send-command"]}, {"fail": ["run-instances"]}, {}])
 def test_the_token_does_not_stay_on_the_load_generator(aws, tmp_path, break_it):
     temp = tmp_path / "tmp"
@@ -303,15 +363,10 @@ def test_the_token_does_not_stay_on_the_load_generator(aws, tmp_path, break_it):
     assert (r.returncode != 0) == bool(break_it) and list(temp.iterdir()) == []
 
 
-def test_profile_runs_the_scripts(aws, monkeypatch):
+def test_profile_runs_the_scripts(aws, cluster):
     """The whole path: ldbench runs the commands of profile.yaml, and nothing is left when a teardown got stuck once."""
-    cluster = yaml.safe_load((SCRIPTS / "profile.yaml").read_text())["cluster"]
     command_cluster.check(cluster)
-    monkeypatch.chdir(SCRIPTS.parents[1])
-    monkeypatch.setattr(command_cluster, "RETRY_PAUSE", 0)
     env = {k: v for k, v in aws.env.items() if k != "LDBENCH_EXPIRES_AT"}
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
     aws.set(stuck=["i-2"])
     with command_cluster.guard([cluster]):
         d = command_cluster.start(cluster, env, "a")

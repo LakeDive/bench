@@ -12,8 +12,9 @@
       teardown_timeout: 15m                  # of each script of one attempt
       max_lifetime: 6h                       # from the start of a deployment to LDBENCH_EXPIRES_AT
 
-Every script gets LDBENCH_RUN_ID (the caller's, else one per process), which it puts on everything it creates, and
-LDBENCH_EXPIRES_AT (UTC), after which others may remove it. A teardown runs once per deployment, whatever ends it: the
+Every script gets LDBENCH_RUN_ID (the caller's, else one per run) and LDBENCH_DEPLOYMENT_ID (always new), which it puts
+on everything it creates, and LDBENCH_EXPIRES_AT (UTC), after which others may remove it. Two runs can have the same run
+id, so what a teardown removes is chosen by the deployment id. A teardown runs once per deployment, whatever ends it: the
 end of the measurement, a failed deploy, SIGTERM, SIGINT, or SIGHUP (a closed terminal). For a killed ldbench, which
 is also how a cancelled CI job ends, there is a note in LDBENCH_HOME and `ldbench request cleanup`; for a dead machine
 there is only LDBENCH_EXPIRES_AT.
@@ -51,6 +52,8 @@ STOP_GRACE = 30.0    # seconds a deploy script gets to end after SIGTERM
 RECORDS = "command-runs"    # in LDBENCH_HOME: the deployments that are not known to be gone
 SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
 _RUN_ID = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")   # also a valid tag value and Kubernetes name
+_IDS = {"LDBENCH_RUN_ID": _RUN_ID, "LDBENCH_DEPLOYMENT_ID": re.compile(r"[0-9a-f]{16}"),
+        "LDBENCH_EXPIRES_AT": re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")}
 
 _deployments: list[Deployment] = []
 _guarded = False                    # a guard() is active: it closes what is kept for reuse
@@ -96,11 +99,17 @@ def run_id() -> str:
 
 
 class Deployment:
-    def __init__(self, cluster: dict, key: str):
-        self.cluster, self.key, self.run_id = cluster, key, run_id()
+    def __init__(self, cluster: dict, key: str, env: dict[str, str] | None = None):
+        """`env`: what the scripts of a deployment that exists already got (from its note)."""
+        self.cluster, self.key = cluster, key
         self.expires = time.time() + seconds(cluster.get("max_lifetime"), 6 * 3600)
-        self.expires_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.expires))
-        self.env: dict[str, str] = {}
+        self.env = env or {
+            "LDBENCH_RUN_ID": run_id(), "LDBENCH_DEPLOYMENT_ID": secrets.token_hex(8),
+            "LDBENCH_EXPIRES_AT": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.expires))}
+        for name, pattern in _IDS.items():
+            if not pattern.fullmatch(str(self.env.get(name))):
+                raise ValueError(f"no valid {name}")
+        self.run_id, self.id, self.expires_at = (self.env[name] for name in _IDS)
         self.configurations: list[str] = []
         self.restarted_at: float | None = None   # when the restart for the current configuration began
         self.restarts = 0
@@ -111,14 +120,14 @@ class Deployment:
         self._closing = False
         self._second_round = False
         self._proc: subprocess.Popen | None = None
-        self._record = home() / RECORDS / f"{self.run_id}-{os.getpid()}.json"
+        self._record = home() / RECORDS / f"{self.run_id}-{self.id}.json"
         self._deployed = False                   # a deploy script was started: there may be something to remove
 
     # ------------------------------------------------------------ deploy and restart
     def start(self, env: dict[str, str], label: str) -> None:
         """Deploy, or restart for the next configuration."""
         restart = self._deployed
-        self.env = {**env, "LDBENCH_RUN_ID": self.run_id, "LDBENCH_EXPIRES_AT": self.expires_at}
+        self.env = {**env, **{name: self.env[name] for name in _IDS}}   # never from outside
         self.configurations.append(label)
         self.restarted_at = time.monotonic() if restart else None
         self.restarts += restart
@@ -146,14 +155,10 @@ class Deployment:
                     raise RuntimeError("the run is stopping")
                 self._deployed = True
                 self._remember()
-            out = None
-            if _stopping == signal.SIGHUP:   # the terminal is gone: a script's first `echo` to it would fail
-                out = (home() / f"teardown-{self.run_id}.log").open("a")
-            proc = subprocess.Popen(["bash", "-c", command], env={**os.environ, **self.env}, stdout=out, stderr=out,
-                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            with _output() as out:
+                proc = subprocess.Popen(["bash", "-c", command], env={**os.environ, **self.env}, stdout=out,
+                                        stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
             self._proc = proc
-            if out:
-                out.close()
             try:
                 self._remember(proc.pid)
             except OSError as e:   # a full disk must not stop a teardown
@@ -172,7 +177,7 @@ class Deployment:
         profile = next((name for name, p in profiles.clusters().items()
                         if _scripts(p.get("cluster") or {}) == _scripts(self.cluster)), None)
         write_json(self._record, {
-            "run_id": self.run_id, "expires_at": self.expires_at, "profile": profile, "env": self.env,
+            "profile": profile, "env": self.env,
             "host": socket.gethostname(), "pid": os.getpid(), "started": kube._process_start(os.getpid()),
             "job": kube.ci_job(), "script": script and {"pid": script, "started": kube._process_start(script)}})
 
@@ -232,11 +237,11 @@ class Deployment:
         except Exception as e:  # noqa: BLE001 - whatever happened, it is not known to be gone
             log.error("cluster teardown: %s", e)
             self.status = "failed"
-        if self.status != "failed":
+        if self.status == "ok":
             self._record.unlink(missing_ok=True)
-        else:
+        elif self.status == "failed":
             log.error("CLUSTER TEARDOWN FAILED: servers of run %s may still be running and cost money. Remove what "
-                      "carries this run id; it was meant to end by %s", self.run_id, self.expires_at)
+                      "carries its deployment id %s; it was meant to end by %s", self.run_id, self.id, self.expires_at)
 
     def _tear_down(self, command: str) -> None:
         verify = self.cluster.get("verify_teardown")
@@ -274,6 +279,26 @@ def _in_thread(fn) -> None:
     t.start()
     while t.is_alive():   # not one long join(): a signal just before it would only be handled when the script is done
         t.join(0.5)
+
+
+def _output_file() -> Path:
+    return home() / f"teardown-{run_id()}.log"
+
+
+@contextmanager
+def _output():
+    """Where the output of a script goes: ldbench's own, but a file once the run is stopping. The terminal may close
+    before the teardown is done, and then a script ends at its first `echo`."""
+    if not _stopping:
+        yield None
+        return
+    try:
+        out = _output_file().open("a")
+    except OSError:   # e.g. a full disk
+        yield subprocess.DEVNULL
+        return
+    with out:
+        yield out
 
 
 def _outcome(code: int | None) -> str:
@@ -343,13 +368,16 @@ def cleanup(stop: bool = False) -> bool:
 
 def _cleanup_run(f: Path, stop: bool) -> bool:
     note = read_json(f)
-    if note["host"] != socket.gethostname():   # LDBENCH_HOME on a shared disk: another machine's run
+    env = note["env"]
+    run = env["LDBENCH_RUN_ID"]
+    if note["host"] != socket.gethostname():   # LDBENCH_HOME on a shared disk
+        log.warning("run %s belongs to another machine, %s; if it was killed, clean up there", run, note["host"])
         return True
     if note["started"] and kube._process_start(note["pid"]) == note["started"]:
         if not stop or note["job"] != kube.ci_job():
-            log.info("run %s is still running", note["run_id"])
+            log.info("run %s is still running", run)
             return True
-        log.info("stopping run %s", note["run_id"])
+        log.info("stopping run %s", run)
         kube._stop(note["pid"], note["started"])
         if not f.exists():   # it removed everything itself
             return True
@@ -360,14 +388,18 @@ def _cleanup_run(f: Path, stop: bool) -> bool:
             return kube._process_start(script["pid"]) != script["started"]
 
         if not ended():
-            log.warning("stopping the script that run %s left behind", note["run_id"])
+            log.warning("stopping the script that run %s left behind", run)
             _stop_group(script["pid"], ended)
     if not note["profile"]:
-        raise RuntimeError(f"run {note['run_id']} did not use a cluster profile, so its scripts are not known here: run "
-                           f"its teardown yourself, with LDBENCH_RUN_ID={note['run_id']} and "
-                           f"LDBENCH_EXPIRES_AT={note['expires_at']}, then delete this file")
-    d = Deployment(profiles.cluster(note["profile"])["cluster"], "")
-    d.run_id, d.expires_at, d.env, d._record, d._deployed = note["run_id"], note["expires_at"], note["env"], f, True
+        raise RuntimeError(f"run {run} did not use a cluster profile, so its scripts are not known here: run its "
+                           f"teardown yourself, with {' '.join(f'{name}={env[name]}' for name in _IDS)}, then delete "
+                           "this file")
+    # the ids come from the note alone: those of this shell can be another run's
+    d = Deployment(profiles.cluster(note["profile"])["cluster"], "", env)
+    if not d.cluster.get("teardown"):
+        raise RuntimeError(f"cluster profile {note['profile']} has no teardown command any more, so the servers of run "
+                           f"{run} (deployment id {d.id}) may still be there")
+    d._record, d._deployed = f, True
     log.info("tearing down what run %s left", d.run_id)
     d.close()
     return d.status == "ok"
@@ -395,7 +427,9 @@ def notes(result: dict) -> list[str]:
 def guard(sections: list[dict]):
     """While a run may deploy command clusters: SIGNALS start the teardown at once and end the run; more
     signals do not cut it short. Leaving the block waits until every teardown is done."""
-    global _guarded, _stopping
+    global _guarded, _stopping, _run_id
+    _deployments.clear()   # one process can do several runs (the GitLab bot): of an earlier one
+    _run_id = None
     if not any((cl or {}).get("type") == "command" for cl in sections):
         yield
         return
@@ -409,7 +443,7 @@ def guard(sections: list[dict]):
             log.warning("%s: already stopping, waiting for the cluster teardown", name)
             return
         _stopping = signum
-        log.warning("%s: tearing the cluster down, then exiting", name)
+        log.warning("%s: tearing the cluster down, then exiting; the scripts write to %s", name, _output_file())
         wake.set()
         if signum == signal.SIGINT:
             raise KeyboardInterrupt
@@ -424,7 +458,6 @@ def guard(sections: list[dict]):
     wake = threading.Event()
     watcher = threading.Thread(target=tear_down_on_signal, name="cluster-signals")
     main = threading.current_thread() is threading.main_thread()
-    _deployments.clear()
     _guarded, _stopping = True, None
     watcher.start()
     before = {s: signal.signal(s, stop) for s in SIGNALS     # nohup ignores SIGHUP on purpose

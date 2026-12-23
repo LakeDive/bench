@@ -628,24 +628,30 @@ cluster:
 
 | variable | what the scripts get |
 |---|---|
-| `LDBENCH_RUN_ID` | the id to tag everything with. Set it yourself to know it in advance, else ldbench makes one per process |
+| `LDBENCH_RUN_ID` | the id of the run, to find its servers. Set it yourself to know it in advance, else ldbench makes one per run |
+| `LDBENCH_DEPLOYMENT_ID` | a random id of this one deployment, always made by ldbench. Tag everything with it, and remove and check only what carries it |
 | `LDBENCH_EXPIRES_AT` | UTC time (`2026-01-31T18:00:00Z`) after which the servers may be removed by anybody |
 | `LDBENCH_CONFIG_DIR` | folder with the rendered `config.properties`, `worker-config.properties`, `jvm.config` and `catalog/` |
 | `LDBENCH_IMAGE`, `LDBENCH_VERSION`, `LDBENCH_LABEL` | the Trino image, its version, the configuration |
 | `LDBENCH_WORKERS`, `LDBENCH_MEMORY`, `LDBENCH_CPUS` | size of the cluster and of each server |
 
+- **Two ids.** Two runs can have the same `LDBENCH_RUN_ID` by mistake, for example from one `tmux` session. A teardown
+  that filters by it alone would then remove the servers of the other run, so filter by `LDBENCH_DEPLOYMENT_ID`.
 - **Teardown.** It runs when a configuration is done, when a deploy fails or Trino does not get ready, and on SIGTERM,
   SIGINT and SIGHUP (Ctrl-C, a closed terminal), where a running deploy script is stopped first. More
-  signals do not cut it short. When it or `verify_teardown` fails, it is tried again after 15 seconds, one minute and
+  signals do not cut it short, and neither does a terminal that closes: after the first signal, the output of the
+  scripts goes to `teardown-<run id>.log` in `LDBENCH_HOME`. When it or `verify_teardown` fails, it is tried again after 15 seconds, one minute and
   then every two minutes, `teardown_attempts` times, and as often once more at the end of the run.
-- **When it still fails**, the log says so with the run id, no further cluster is deployed, and `deployments` in
+- **When it still fails**, the log says so with both ids, no further cluster is deployed, and `deployments` in
   `result.json` and the summary record it. The results are written and published, but ldbench exits with code 80, so
   that a CI job is not green while servers cost money.
 - **A killed ldbench** runs no teardown, and a cancelled CI job kills it: GitHub signals only the shell of the step and
   ends the rest within 10 seconds. `ldbench request cleanup` on the same machine then runs the profile's teardown and
-  verify scripts with the same run id, from a note in `LDBENCH_HOME`. The workflows of this repository do that in a step
-  with `if: always()`, with `--stop`, which first ends the job's run if it is still going. It also tries a teardown again that failed, and leaves runs alone that are still going. The note
-  holds no commands, so this works for reviewed profiles, not for a cluster file given with `--cluster`.
+  verify scripts with the same ids, from a note in `LDBENCH_HOME`. The workflows of this repository do that
+  in a step with `if: always()`, with `--stop`, which first ends the job's run if it is still going. It also tries a
+  teardown again that failed, and leaves runs alone that are still going or belong to another machine. The note stays
+  until the teardown worked. It holds no commands, so this works for reviewed profiles, not for a cluster file given
+  with `--cluster`.
 - **A dead machine** cannot clean up, so let the servers stop themselves at `LDBENCH_EXPIRES_AT`.
 - **One deployment for several configurations.** With `restart`, the servers stay for the next configuration with the
   same cluster and resources. The script gets the new variables, must replace the image and the configuration, and

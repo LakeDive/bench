@@ -21,10 +21,18 @@ need() {
 }
 
 need LDBENCH_AWS_REGION
-# the scripts must act on the servers of one run only, so its id is checked before it gets into any filter
+# the scripts must act on the servers of one run only, so its ids are checked before they get into any filter
 check_run_id() {
   need LDBENCH_RUN_ID
   [[ "$LDBENCH_RUN_ID" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "bad LDBENCH_RUN_ID"
+  [[ "${LDBENCH_DEPLOYMENT_ID:-}" =~ ^[a-z0-9]*$ ]] || die "bad LDBENCH_DEPLOYMENT_ID"
+}
+
+# Sets `mine`, the filters for what belongs to this deployment. Two runs can have the same run id by mistake, so
+# ldbench gives every deployment an id of its own. Without it (a script started by hand): everything of the run.
+filter_mine() {
+  mine=("Name=tag:ldbench:run-id,Values=$LDBENCH_RUN_ID")
+  [ -z "${LDBENCH_DEPLOYMENT_ID:-}" ] || mine+=("Name=tag:ldbench:deployment,Values=$LDBENCH_DEPLOYMENT_ID")
 }
 
 ec2() { aws --region "$LDBENCH_AWS_REGION" --output text ec2 "$@"; }
@@ -44,11 +52,13 @@ minutes_left() {
   echo "$left"
 }
 
-# servers ROLE [QUERY]: what this run has of a role (cluster, loadgen) and is not gone yet. Callers must use
+# servers ROLE [QUERY]: what this deployment has of a role (cluster, loadgen) and is not gone yet. Callers must use
 # x=$(servers ...) so that a failed AWS call ends the script: no answer does not mean no servers.
 servers() {
+  local mine
+  filter_mine
   ec2 describe-instances \
-    --filters "Name=tag:ldbench:run-id,Values=$LDBENCH_RUN_ID" "Name=tag:ldbench:role,Values=$1" \
+    --filters "${mine[@]}" "Name=tag:ldbench:role,Values=$1" \
     "Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped" \
     --query "${2:-Reservations[].Instances[].[InstanceId]}"
 }
@@ -57,7 +67,9 @@ servers() {
 # shutdown timer (first thing in the user data) terminates it, with its disk, when nobody else does.
 launch() {
   local tags="Tags=[{Key=ldbench:run-id,Value=$LDBENCH_RUN_ID},{Key=ldbench:expires-at,Value=$LDBENCH_EXPIRES_AT}"
-  tags="$tags,{Key=ldbench:role,Value=$1},{Key=ldbench:node,Value=$2},{Key=Name,Value=$LDBENCH_RUN_ID-$2}]"
+  tags="$tags,{Key=ldbench:role,Value=$1},{Key=ldbench:node,Value=$2},{Key=Name,Value=$LDBENCH_RUN_ID-$2}"
+  [ -z "${LDBENCH_DEPLOYMENT_ID:-}" ] || tags="$tags,{Key=ldbench:deployment,Value=$LDBENCH_DEPLOYMENT_ID}"
+  tags="$tags]"
   ec2 run-instances --image-id "$AMI" --count "$3" --instance-type "$4" \
     --iam-instance-profile "Name=$5" --user-data "file://$6" \
     --instance-initiated-shutdown-behavior terminate \

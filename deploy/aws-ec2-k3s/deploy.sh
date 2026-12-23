@@ -7,7 +7,7 @@ need LDBENCH_EXPIRES_AT LDBENCH_WORKERS LDBENCH_AWS_SUBNET LDBENCH_AWS_SECURITY_
 k3s_version="v1.34.3+k3s1"
 k3s_sha256="f95350e3997165974d1d1406f01aabaf869aed7ca790cc2d83a92a82f26a06c5" # of the x86-64 binary
 minutes=$(minutes_left)
-existing=$(servers cluster)
+existing=$(LDBENCH_DEPLOYMENT_ID='' servers cluster) # of any deployment
 [ -z "$existing" ] || die "run $LDBENCH_RUN_ID already has servers: every run needs an LDBENCH_RUN_ID of its own"
 token=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
 

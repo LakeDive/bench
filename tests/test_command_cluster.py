@@ -20,13 +20,13 @@ from ldbench import command_cluster as cc
 from ldbench.engines import trino
 from ldbench.engines.base import ResolvedTarget
 
-# "servers" are sleep processes; each script notes that it ran, with the id and the expiry it got
+# "servers" are sleep processes; each script notes that it ran, with the ids and the expiry it got
 SCRIPTS = {
-    "deploy": 'echo "deploy $LDBENCH_RUN_ID $LDBENCH_EXPIRES_AT" >> calls; sleep 300 & echo $! >> servers',
+    "deploy": 'echo "deploy $LDBENCH_RUN_ID $LDBENCH_DEPLOYMENT_ID $LDBENCH_EXPIRES_AT" >> calls; sleep 300 & echo $! >> servers',
     "restart": 'echo "restart $LDBENCH_RUN_ID $LDBENCH_LABEL" >> calls',
-    "teardown": ('echo "teardown $LDBENCH_RUN_ID $LDBENCH_EXPIRES_AT" >> calls; touch servers; '
+    "teardown": ('echo "teardown $LDBENCH_RUN_ID $LDBENCH_DEPLOYMENT_ID $LDBENCH_EXPIRES_AT" >> calls; touch servers; '
                  'for p in $(cat servers); do kill $p 2>/dev/null; done; sleep 0.2'),
-    "verify_teardown": ('echo "verify $LDBENCH_RUN_ID $LDBENCH_EXPIRES_AT" >> calls; touch servers; '
+    "verify_teardown": ('echo "verify $LDBENCH_RUN_ID $LDBENCH_DEPLOYMENT_ID $LDBENCH_EXPIRES_AT" >> calls; touch servers; '
                         'for p in $(cat servers); do if grep -qsE "^State:.[^Z]" /proc/$p/status; then exit 1; fi; done'),
 }
 
@@ -87,14 +87,16 @@ def _wait(condition, timeout=15):
 
 
 # ---------------------------------------------------------------- teardown
-def test_id_and_expiry_reach_every_script(place, monkeypatch):
+def test_ids_and_expiry_reach_every_script(place, monkeypatch):
     monkeypatch.setenv("LDBENCH_RUN_ID", "job-17-1")
+    monkeypatch.setenv("LDBENCH_DEPLOYMENT_ID", "0" * 16)   # two runs with it would remove each other's servers
     before = time.time()
     d = cc.start(_cluster(restart=None, max_lifetime="2h"), _env(), "a/default")
     assert _alive(place)
     d.release()
     assert not _alive(place) and _calls(place) == ["deploy", "teardown", "verify"]
-    assert {line.split(" ", 1)[1] for line in _lines(place / "calls")} == {f"job-17-1 {d.expires_at}"}
+    assert {line.split(" ", 1)[1] for line in _lines(place / "calls")} == {f"job-17-1 {d.id} {d.expires_at}"}
+    assert d.id != "0" * 16 and cc.Deployment(_cluster(), "").id != d.id
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", d.expires_at)
     assert before + 7200 <= d.expires <= time.time() + 7200
     d.close()
@@ -294,18 +296,34 @@ def test_a_signal_that_does_not_wake_the_main_thread(place):
     assert p.returncode == 143 and _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
 
 
-def test_a_closed_terminal(place, monkeypatch):
-    """The scripts cannot write to a terminal that is gone, and must do their work all the same."""
-    monkeypatch.setenv("LDBENCH_HOME", str(place / "home"))
+def _in_terminal(where: Path, monkeypatch, teardown: str) -> tuple[subprocess.Popen, int]:
+    """A run in a terminal of its own, while it measures; closing the returned file closes the terminal."""
+    monkeypatch.setenv("LDBENCH_HOME", str(where / "home"))
     code = DRIVER.format(tests=str(Path(__file__).parent), body=MEASURE,
-                         change=f"teardown='set -e; echo removing servers; ' + {SCRIPTS['teardown']!r}, "
-                                "teardown_attempts=1")
+                         change=f"teardown={teardown + SCRIPTS['teardown']!r}, teardown_attempts=1")
     ours, theirs = os.openpty()
     p = subprocess.Popen(["setsid", "--ctty", sys.executable, "-c", code], stdin=theirs, stdout=theirs, stderr=theirs)
     os.close(theirs)
-    _wait((place / "measuring").exists)
-    os.close(ours)   # the kernel sends SIGHUP
+    _wait((where / "measuring").exists)
+    return p, ours
+
+
+def test_a_closed_terminal(place, monkeypatch):
+    """The scripts cannot write to a terminal that is gone, and must do their work all the same."""
+    p, terminal = _in_terminal(place, monkeypatch, "set -e; echo removing servers; ")
+    os.close(terminal)   # the kernel sends SIGHUP
     assert p.wait(timeout=20) == 129
+    assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
+    assert "removing servers" in next((place / "home").glob("teardown-*.log")).read_text()
+
+
+def test_a_terminal_closed_after_ctrl_c(place, monkeypatch):
+    """The teardown started while the terminal was there, and must not need it later."""
+    p, terminal = _in_terminal(place, monkeypatch, "set -e; touch began; sleep 1; echo removing servers; ")
+    os.write(terminal, b"\x03")
+    _wait((place / "began").exists)
+    os.close(terminal)
+    assert p.wait(timeout=20) != 0
     assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
     assert "removing servers" in next((place / "home").glob("teardown-*.log")).read_text()
 
@@ -358,6 +376,18 @@ def test_no_deploy_after_a_signal(place):
     p.send_signal(signal.SIGTERM)
     err = p.communicate(timeout=20)[1]
     assert "the run is stopping" in err and _calls(place) == ["deploy", "teardown", "verify"]
+
+
+@pytest.mark.parametrize("second", [None, {"type": "docker"}, _cluster()])
+def test_a_later_run_in_the_same_process_starts_clean(place, second):
+    """As the GitLab bot does with several issues: a failed teardown is reported for its own run only."""
+    with cc.guard([_cluster()]):
+        first = cc.start(_cluster(teardown="exit 3", teardown_attempts=1), _env(), "a")
+        first.release()
+        assert len(cc.finish()) == 1
+    assert cc.failed()
+    with cc.guard([second]):
+        assert cc.finish() == [] and not cc.failed() and cc.run_id() != first.run_id
 
 
 def test_other_clusters_keep_their_signal_handling(place):
@@ -485,6 +515,46 @@ def test_cleanup_tries_a_failed_teardown_again(place, profile):
     assert code != 0 and "TEARDOWN FAILED" in out and _notes(place) and _alive(place)
     (place / "over").touch()
     assert _cleanup(place)[0] == 0 and not _notes(place) and not _alive(place)
+
+
+def _killed(where: Path) -> Path:
+    p = _run(where)
+    _wait((where / "measuring").exists)
+    _kill(p)
+    [note] = _notes(where)
+    return note
+
+
+def test_cleanup_keeps_the_note_until_the_servers_are_gone(place, profile):
+    note = _killed(place)
+    profile(teardown=None)   # the profile was changed since
+    for _ in range(2):
+        code, out = _cleanup(place)
+        assert code != 0 and "no teardown command any more" in out and note.exists() and _alive(place)
+    profile()
+    assert _cleanup(place)[0] == 0 and not note.exists() and not _alive(place)
+
+
+def test_cleanup_takes_the_ids_from_the_note_alone(place, profile, monkeypatch):
+    note = _killed(place)
+    for name, value in (("RUN_ID", "Not valid"), ("DEPLOYMENT_ID", "0" * 16), ("EXPIRES_AT", "never")):
+        monkeypatch.setenv(f"LDBENCH_{name}", value)
+    good = json.loads(note.read_text())
+    for name, bad in (("RUN_ID", "a b"), ("DEPLOYMENT_ID", ""), ("DEPLOYMENT_ID", None), ("EXPIRES_AT", "soon")):
+        note.write_text(json.dumps({**good, "env": {**good["env"], f"LDBENCH_{name}": bad}}))
+        code, out = _cleanup(place)
+        assert code != 0 and f"no valid LDBENCH_{name}" in out and _calls(place) == ["deploy"] and note.exists()
+    note.write_text(json.dumps(good))
+    assert _cleanup(place)[0] == 0 and not _alive(place)
+    assert len({line.split(" ", 1)[1] for line in _lines(place / "calls")}) == 1
+
+
+def test_cleanup_names_a_run_of_another_machine(place, profile):
+    note = _killed(place)
+    note.write_text(json.dumps({**json.loads(note.read_text()), "host": "bench-2"}))
+    code, out = _cleanup(place)
+    assert code == 0 and "belongs to another machine, bench-2" in out
+    assert note.exists() and _calls(place) == ["deploy"]
 
 
 def test_cleanup_does_not_know_the_scripts_of_a_file(place, profile):

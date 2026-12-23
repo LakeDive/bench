@@ -2,6 +2,7 @@
 # loadgen.sh start|stop: the small server that runs ldbench, next to the Trino servers but never on one of them.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 check_run_id
+LDBENCH_DEPLOYMENT_ID='' # it belongs to the run, not to one deployment
 case "${1:-}" in
 start)
   need LDBENCH_EXPIRES_AT LDBENCH_AWS_SUBNET LDBENCH_AWS_SECURITY_GROUP LDBENCH_AWS_LOADGEN_PROFILE
