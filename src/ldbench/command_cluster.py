@@ -14,7 +14,8 @@
 
 Every script gets LDBENCH_RUN_ID (the caller's, else one per run) and LDBENCH_DEPLOYMENT_ID (always new), which it puts
 on everything it creates, and LDBENCH_EXPIRES_AT (UTC), after which others may remove it. Two runs can have the same run
-id, so what a teardown removes is chosen by the deployment id. A teardown runs once per deployment, whatever ends it: the
+id, so what a teardown removes is chosen by the deployment id. A caller whose run must be over at some time sets
+LDBENCH_EXPIRES_AT itself: no deployment gets a later one. A teardown runs once per deployment, whatever ends it: the
 end of the measurement, a failed deploy, SIGTERM, SIGINT, or SIGHUP (a closed terminal). For a killed ldbench, which
 is also how a cancelled CI job ends, there is a note in LDBENCH_HOME and `ldbench request cleanup`; for a dead machine
 there is only LDBENCH_EXPIRES_AT.
@@ -25,6 +26,7 @@ a signal raises in the main thread cannot interrupt their bookkeeping.
 
 from __future__ import annotations
 
+import calendar
 import os
 import re
 import secrets
@@ -76,6 +78,7 @@ def check(cluster: dict) -> None:
         if seconds(cluster.get(key), 1) <= 0:
             raise ValueError(f"cluster.{key} must be positive")
     run_id()
+    run_end()
 
 
 def can_load(cluster: dict | None, resources: dict | None) -> bool:
@@ -98,11 +101,22 @@ def run_id() -> str:
     return _run_id
 
 
+def run_end() -> float:
+    """When the whole run must be over: the caller's LDBENCH_EXPIRES_AT, or never."""
+    given = os.environ.get("LDBENCH_EXPIRES_AT", "").strip()
+    try:
+        return calendar.timegm(time.strptime(given, "%Y-%m-%dT%H:%M:%SZ")) if given else float("inf")
+    except ValueError:
+        raise ValueError(f"LDBENCH_EXPIRES_AT must look like 2026-01-31T18:00:00Z: {given[:80]!r}") from None
+
+
 class Deployment:
     def __init__(self, cluster: dict, key: str, env: dict[str, str] | None = None):
         """`env`: what the scripts of a deployment that exists already got (from its note)."""
         self.cluster, self.key = cluster, key
         self.expires = time.time() + seconds(cluster.get("max_lifetime"), 6 * 3600)
+        if not env:
+            self.expires = min(self.expires, run_end())
         self.env = env or {
             "LDBENCH_RUN_ID": run_id(), "LDBENCH_DEPLOYMENT_ID": secrets.token_hex(8),
             "LDBENCH_EXPIRES_AT": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.expires))}
@@ -347,6 +361,8 @@ def start(cluster: dict, env: dict[str, str], label: str) -> Deployment:
         raise RuntimeError(f"not deploying another cluster: the teardown of run {failed.run_id} failed before")
     d = next((d for d in live if d.status is None), None)
     if d is None:
+        if run_end() <= time.time():
+            raise RuntimeError("not deploying a cluster: the run was to be over by LDBENCH_EXPIRES_AT")
         d = Deployment(cluster, key)
         _deployments.append(d)
     try:

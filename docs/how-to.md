@@ -630,7 +630,7 @@ cluster:
 |---|---|
 | `LDBENCH_RUN_ID` | the id of the run, to find its servers. Set it yourself to know it in advance, else ldbench makes one per run |
 | `LDBENCH_DEPLOYMENT_ID` | a random id of this one deployment, always made by ldbench. Tag everything with it, and remove and check only what carries it |
-| `LDBENCH_EXPIRES_AT` | UTC time (`2026-01-31T18:00:00Z`) after which the servers may be removed by anybody |
+| `LDBENCH_EXPIRES_AT` | UTC time (`2026-01-31T18:00:00Z`) after which the servers may be removed by anybody. Set it yourself when the whole run must be over by then: no deployment of the run gets a later time |
 | `LDBENCH_CONFIG_DIR` | folder with the rendered `config.properties`, `worker-config.properties`, `jvm.config` and `catalog/` |
 | `LDBENCH_IMAGE`, `LDBENCH_VERSION`, `LDBENCH_LABEL` | the Trino image, its version, the configuration |
 | `LDBENCH_WORKERS`, `LDBENCH_MEMORY`, `LDBENCH_CPUS` | size of the cluster and of each server |
