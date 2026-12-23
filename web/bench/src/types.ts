@@ -247,6 +247,7 @@ export interface RawQueryEntry {
   has_plan?: boolean;
   plan?: string | null;
   sql?: string | null;
+  translated?: { from: string; to: string; by: string } | null;
   error?: string | null;
   summary?: Record<string, RawQueryMetric>;
 }

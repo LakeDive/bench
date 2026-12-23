@@ -1,16 +1,33 @@
 """The engine interface, with a fake engine (tests/plugins/acme-engine) that is built and installed like any
 package from outside this repository."""
 
+import dataclasses
+import datetime as dt
+import gzip
 import json
 import os
+import re
 import subprocess
 import sys
+import threading
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
-from ldbench import benchmarks, engines, queryprofile, report, runconfig, runner, stack, validate
+from ldbench import (
+    benchmarks,
+    engines,
+    profiling,
+    queryprofile,
+    report,
+    runconfig,
+    runner,
+    site,
+    stack,
+    validate,
+)
 from ldbench import request as rq
 from ldbench.cli import main
 from ldbench.engines import conformance
@@ -91,6 +108,13 @@ def test_the_engines_of_requests_are_reviewed_built_ins(acme):
             rq._reviewed_engines(cfg)
 
 
+def test_every_request_is_checked_against_the_reviewed_engines(monkeypatch):
+    req = rq.validate(rq.Request(targets=["484"]))
+    monkeypatch.setattr(rq, "ENGINES", ())
+    with pytest.raises(rq.RequestError, match="not trino"):
+        rq.to_run_config(req)
+
+
 # ---------------------------------------------------------------- SQL
 def _file(bench, sub: str, qid: str, sf: str) -> Path | None:
     files = [bench.dir / sub / d / f"{qid}.sql" for d in (f"sf{sf}", "any", ".")]
@@ -118,15 +142,21 @@ def test_other_dialects_get_translated_sql_and_the_canonical_text_stays(acme):
 
 
 @pytest.mark.parametrize("name", benchmarks.available())
-def test_every_query_translates_or_says_that_it_needs_an_override(acme, name):
+def test_every_query_translates_or_says_that_it_needs_an_override(name):
     bench, refused = benchmarks.load(name), []
     for qid in bench.queries:
         try:
-            assert bench.query(qid, bench.scale_factors()[0], "acme").statements
+            assert benchmarks.translate(bench.query(qid, bench.scale_factors()[0]).canonical_sql, "duckdb", name)
         except benchmarks.TranslationError as e:
             assert "write an override" in str(e)
             refused.append(qid)
-    assert refused == (["i05", "i06"] if name == "logistics" else [])   # SHOW TABLES, SHOW COLUMNS
+    # SHOW TABLES, SHOW COLUMNS; regexp_replace(..., '$1'); integer division (Trino has an override for these too)
+    assert refused == {"logistics": ["i05", "i06"], "clickbench": ["q28"],
+                       "tpcds": ["q21", "q34", "q73", "q78", "q83"]}.get(name, [])
+
+
+def test_the_types_for_a_translation_come_from_the_benchmark(acme):
+    assert benchmarks.load("tpch").query("q08", "1", "acme").translated   # divides sums of DECIMAL
 
 
 def test_what_a_dialect_cannot_express_is_refused_and_not_dropped():
@@ -134,6 +164,35 @@ def test_what_a_dialect_cannot_express_is_refused_and_not_dropped():
         benchmarks.translate("SELECT c FROM (SELECT 1) AS t (c)", "sqlite")
     with pytest.raises(benchmarks.TranslationError, match="Unknown dialect"):
         benchmarks.translate("SELECT 1", "no-such-dialect")
+
+
+@pytest.mark.parametrize(("sql", "message"), [
+    ("SELECT regexp_replace(a, 'x(.)', '$1') FROM t", "may refer to a group"),
+    ("SELECT regexp_replace(a, 'x(.)', b) FROM t", "may refer to a group"),
+    ("SELECT no_such_function(a) FROM t", "does not know the function no_such_function"),
+    ("SELECT a / b FROM t", "may divide integers"),                # the types are not known
+    ("SELECT s_store_sk / no_such_column FROM store", "may divide integers"),
+])
+def test_what_would_silently_change_a_query_is_refused(sql, message):
+    with pytest.raises(benchmarks.TranslationError, match=message):
+        benchmarks.translate(sql, "duckdb", "tpcds")
+
+
+@pytest.mark.parametrize(("division", "refused"), [
+    ("s_store_sk / 2", True),
+    ("count(*) / 2", True),
+    ("s_store_sk / 2 / 3.0", True),                  # the inner one
+    ("s_tax_precentage / 2", False),                 # DECIMAL
+    ("CAST(s_store_sk AS DOUBLE) / 2", False),
+])
+def test_a_division_of_integers_needs_an_override(division, refused):
+    sql = f"SELECT {division} FROM store"
+    assert " / " in benchmarks.translate(sql, "postgres", "tpcds")   # `/` truncates there too
+    if refused:
+        with pytest.raises(benchmarks.TranslationError, match=" divides integers"):
+            benchmarks.translate(sql, "duckdb", "tpcds")
+    else:
+        assert " / 2" in benchmarks.translate(sql, "duckdb", "tpcds")
 
 
 def test_overrides_come_from_the_plugin_then_the_engine_then_the_dialect(acme, monkeypatch):
@@ -225,6 +284,7 @@ def test_the_check_passes_for_an_engine_that_keeps_its_promises(acme, monkeypatc
 
 @pytest.mark.parametrize(("spec", "failing", "message"), [
     ("no-such-version", "resolve", "no such version"),
+    ("image:broken-threads", "resolve", "calls from two threads gave"),
     ("broken-types", "typed rows", "expected one row like"),
     ("broken-error", "a failed query raises", "does not exist returned"),
     ("broken-session", "a failed query raises", "not usable after a failed query"),
@@ -255,6 +315,8 @@ def test_the_check_finds_a_capability_without_its_hook(acme, monkeypatch, capabi
 class _Trino:
     """Stands in for a started Trino cluster (RunningTrino)."""
 
+    rows = (("a", 0.125),)
+
     def __init__(self, target, log):
         self.target, self.log = target, log
         self.effective_config = {"config.properties": {"a": "1"}}
@@ -265,7 +327,7 @@ class _Trino:
 
     def execute(self, sql, fetch=True):
         self.log.setdefault("sql", []).append(sql)
-        return StatementResult([("a", 0.125)], ["name", "value"], "q", 2.0,
+        return StatementResult(list(self.rows), ["name", "value"], "q", 2.0,
                                {"total_cpu_ms": 5.0, "physical_input_bytes": 10.0})
 
     def query_profile(self, sql):
@@ -326,6 +388,16 @@ def two_engines(acme, monkeypatch, tmp_path):
     return run
 
 
+def _refuse(part: str, real):
+    """benchmarks.translate that cannot translate the query with `part`."""
+    def translate(sql, dialect, benchmark):
+        if part in sql:
+            raise benchmarks.TranslationError("cannot translate to duckdb, write an override: x")
+        return real(sql, dialect, benchmark)
+
+    return translate
+
+
 def test_a_plugin_runs_next_to_trino(two_engines):
     res, analysis, summary, seen = two_engines(telemetry=True, profile_mode=True)
     trino, acme = res["configurations"]
@@ -360,7 +432,7 @@ def test_the_profile_pass_keeps_one_document_per_query(two_engines, acme, tmp_pa
     real = type(acme).start
     monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: started.append(real(self, *a, **kw)) or started[-1])
     # q01 is a view, two queries (the second one is slower) and the end of the view
-    monkeypatch.setattr(benchmarks, "translate", lambda sql, dialect: sql if "l_quantity < 24" in sql else
+    monkeypatch.setattr(benchmarks, "translate", lambda sql, *a: sql if "l_quantity < 24" in sql else
                         "CREATE VIEW v AS SELECT 1;\nSELECT 1;\nWITH slow AS (SELECT 1) SELECT 2;\nDROP VIEW v;")
     module = sys.modules["acme_engine"]
     profile = module.Session.query_profile
@@ -394,7 +466,7 @@ def test_a_failed_cpu_profile_does_not_cost_the_query_profiles(two_engines, monk
 
 
 def test_the_core_limits_a_profiled_query_of_an_engine_without_a_timeout_setting(two_engines, monkeypatch):
-    monkeypatch.setattr(benchmarks, "translate", lambda sql, dialect: "sleep" if "l_quantity < 24" in sql else sql)
+    monkeypatch.setattr(benchmarks, "translate", lambda sql, *a: "sleep" if "l_quantity < 24" in sql else sql)
     res, *_ = two_engines(timeout="200ms", profile_mode=True)
     got = res["profile"]["acme/default"]["query_profiles"]["queries"]
     assert got["q06"] == {"error": "TimeoutError"} and "file" in got["q01"]
@@ -408,18 +480,44 @@ def test_a_different_answer_of_another_engine_is_reported(two_engines, acme, mon
     _, analysis, summary, _ = two_engines()
     assert {r["query"]: r["results_differ"] for r in analysis["queries"]} == {"q01": False, "q06": True}
     assert "**Result sets differ between configurations:** q06" in summary
-    assert "- q06, acme/default vs base/default: no matching row for ['a', 0.4]" in summary
+    assert "- q06, acme/default vs base/default: no matching row of the other engine for ['a', 0.4]" in summary
+
+
+def test_reports_and_site_show_the_sql_every_engine_ran(two_engines, monkeypatch, tmp_path):
+    monkeypatch.setattr(benchmarks, "translate", _refuse("l_shipdate > date", benchmarks.translate))
+    res, _, summary, _ = two_engines(queries="q01,q03,q06,q15")
+    assert "**acme/default** ran 2 queries translated from the trino SQL to duckdb by sqlglot" in summary
+    assert ": q01, q06\n" in summary   # q03 failed, q15 has an override
+    page = json.loads(re.search(r'<script id="data" type="application/json">(.*?)</script>',
+                                next((tmp_path / "out").glob("*/report.html")).read_text(), re.DOTALL).group(1))
+    ran = {(q["query"], q["config_id"]): q["sql"] for q in res["queries"]}
+    assert "integers, text" in page["engine_rules"]
+    for q in page["queries"]:
+        ours, theirs = q["cells"]["base/default"], q["cells"]["acme/default"]
+        assert q["sql"] == ran[q["q"], "base/default"] and "sql" not in ours and "translated" not in ours
+        assert theirs["sql"] == ran[q["q"], "acme/default"] != q["sql"]
+        assert ("translated" in theirs) == (q["q"] in ("q01", "q06"))
+    compact = {(e["query"], e["config_id"]): e for e in site._compact_result(res)["queries"]}
+    assert {k: e["sql"] for k, e in compact.items()} == ran
+    assert compact["q01", "acme/default"]["translated"]["to"] == "duckdb"
+
+
+def test_the_site_stores_the_sql_of_one_engine_once(two_engines):
+    targets = [{"name": "a", "source": "483"}, {"name": "b", "source": "484"}]
+    res, _, summary, _ = two_engines(targets=targets)
+    assert ["sql" in e for e in site._compact_result(res)["queries"]] == [True, True, False, False]
+    assert "different engines" not in summary
+
+
+def test_a_difference_in_a_query_with_a_limit_says_so(two_engines, acme, monkeypatch):
+    monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer", lambda self, sql: ([("b", 0.125)], ["n", "v"]))
+    _, _, summary, _ = two_engines(queries="q03,q06")
+    q03, q06 = (next(ln for ln in summary.splitlines() if ln.startswith(f"- {q},")) for q in ("q03", "q06"))
+    assert "the query has a LIMIT" in q03 and "LIMIT" not in q06
 
 
 def test_a_query_that_cannot_be_translated_fails_alone(two_engines, monkeypatch):
-    real = benchmarks.translate
-
-    def translate(sql, dialect):
-        if "l_quantity < 24" in sql:
-            raise benchmarks.TranslationError("cannot translate to duckdb, write an override: x")
-        return real(sql, dialect)
-
-    monkeypatch.setattr(benchmarks, "translate", translate)
+    monkeypatch.setattr(benchmarks, "translate", _refuse("l_quantity < 24", benchmarks.translate))
     res, *_ = two_engines(profile_mode=True, rounds=2)
     status = {(r["config_id"], r["query"]): (r["status"], r["error"]) for r in res["queries"]}
     assert status["acme/default", "q06"][0] == "error" and "write an override" in status["acme/default", "q06"][1]
@@ -432,46 +530,306 @@ def test_a_setting_the_engine_does_not_have_is_a_start_error(two_engines):
 
 
 def test_the_core_cancels_a_query_of_an_engine_without_a_timeout_setting(two_engines, monkeypatch):
-    monkeypatch.setattr(benchmarks, "translate", lambda sql, dialect: "sleep" if "l_quantity < 24" in sql else sql)
+    monkeypatch.setattr(benchmarks, "translate", lambda sql, *_: "sleep" if "l_quantity < 24" in sql else sql)
     res, *_ = two_engines(timeout="200ms")
     q = {(r["config_id"], r["query"]): r for r in res["queries"]}
     assert q["acme/default", "q06"]["error"] == "cancelled: the query ran longer than 0.2 s"
     assert q["acme/default", "q01"]["status"] == "ok"
 
 
+def test_a_bad_timeout_starts_nothing(two_engines, acme, monkeypatch):
+    started = []
+    monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: started.append(1))
+    res, *_ = two_engines(timeout="soon")
+    assert "soon" in res["configurations"][1]["start_error"] and not started
+
+
+def test_days_are_a_timeout_too(two_engines):   # Trino's durations have them
+    res, *_ = two_engines(timeout="1d")
+    assert [c.get("start_error") for c in res["configurations"]] == [None, None]
+
+
+def test_an_engine_whose_settings_cannot_be_read_is_stopped(two_engines, acme, monkeypatch):
+    module, stopped = sys.modules["acme_engine"], []
+
+    class Unreadable(module.Running):
+        effective_config = property(lambda self: 1 / 0, lambda self, value: None)
+
+        def stop(self):
+            stopped.append(1)
+
+    monkeypatch.setattr(module, "Running", Unreadable)
+    res, *_ = two_engines()
+    assert "division by zero" in res["configurations"][1]["start_error"] and stopped == [1]
+
+
+def test_only_trino_gets_a_version_number_from_the_version(two_engines, acme, monkeypatch):
+    monkeypatch.setattr(type(acme), "resolve", lambda self, spec: ResolvedTarget("acme", spec, None, "2026.1", None))
+    monkeypatch.setattr(TrinoEngine, "resolve", lambda self, spec: ResolvedTarget("trino", spec, "img", "484-x", None))
+    res, *_ = two_engines()
+    assert [(c["version"], c["version_number"]) for c in res["configurations"]] == [("484-x", 484), ("2026.1", None)]
+
+
+def test_benchmark_settings_another_engine_does_not_get_are_recorded(two_engines, monkeypatch):
+    overrides = {"session": {"task_concurrency": "4"}}
+    real = benchmarks.load
+    monkeypatch.setattr(benchmarks, "load", lambda name: dataclasses.replace(real(name), overrides=overrides))
+    res, _, summary, _ = two_engines()
+    trino, acme = res["configurations"]
+    assert trino["session"]["task_concurrency"] == "4" and "benchmark_settings_not_applied" not in trino
+    assert acme["session"] == {} and acme["benchmark_settings_not_applied"] == overrides
+    assert "**acme/default** runs without the benchmark's Trino settings: `{\"session\"" in summary
+
+
+def test_the_storage_key_is_masked_wherever_an_engine_repeats_it(two_engines, acme, monkeypatch, tmp_path, caplog):
+    key, module = stack.STACK.secret_key, sys.modules["acme_engine"]
+
+    def answer(self, sql):
+        self.effective_config["settings"]["s3.key"] = key
+        if "l_quantity < 24" in sql:   # the key crosses the length an error is cut to
+            raise RuntimeError("x" * (2000 - 5) + key)
+        return [("a", 0.125)], ["name", "value"]
+
+    monkeypatch.setattr(module.Running, "answer", answer)
+    monkeypatch.setattr(_Trino, "explain", lambda self, sql: f"Trino version: 484\nkey {key}")
+    monkeypatch.setattr(_Trino, "cpu_profile", lambda self, *a: _raise(key))
+    profile = module.Session.query_profile
+    monkeypatch.setattr(module.Session, "query_profile", lambda self, sql: {**profile(self, sql), "query_id": key})
+    res, *_ = two_engines(profile_mode=True)
+    assert res["configurations"][1]["effective_config"]["settings"]["s3.key"] == "***"
+    q06 = next(q for q in res["queries"] if (q["config_id"], q["query"]) == ("acme/default", "q06"))
+    assert q06["error"].endswith("x***")
+    file = next((tmp_path / "out").rglob("q01.json.gz"))
+    assert queryprofile.read(file)["query_id"] == "***"
+    for f in (tmp_path / "out").rglob("*.*"):
+        assert key not in (gzip.decompress(f.read_bytes()).decode() if f.suffix == ".gz" else f.read_text()), f
+    assert key not in caplog.text
+
+
+def test_a_start_error_does_not_show_the_storage_key(two_engines, acme, monkeypatch, caplog):
+    monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: _raise(stack.STACK.secret_key))
+    res, *_ = two_engines()
+    assert res["configurations"][1]["start_error"] == "login with *** failed"
+    assert stack.STACK.secret_key not in caplog.text
+
+
+def _raise(key: str):
+    raise RuntimeError(f"login with {key} failed")
+
+
+def test_a_profile_shows_a_missing_number_as_missing(tmp_path):
+    queries = {"q01": {"wall_ms": 1.0}, "q02": {"wall_ms": 1.0, "total_cpu_ms": 0.0}}
+    text = profiling.write_markdown({"profile": {"acme/default": {"errors": [], "queries": queries}}}, tmp_path).read_text()
+    rows = [ln for ln in text.splitlines() if ln.startswith("| acme/default | 1 ms")]
+    assert [r.split(" | ")[2] for r in rows] == ["n/a", "0 ms"]
+
+
+@pytest.mark.parametrize("engine", ["acme", None])   # results from before engines had plugins have no engine
+def test_the_release_history_is_trinos(tmp_path, engine):
+    def run(run_id, engine, wall):
+        conf = {"id": "c", "variant": "default", "engine": engine, "version_number": 484, "source": {"kind": "release"}}
+        return Path(run_id), {
+            "run_id": run_id, "started_at": run_id, "machine": {"display": "m", "fingerprint": "f"},
+            "benchmark": {"name": "tpch", "title": "TPC-H", "scale_factor": "1", "layout": "none"},
+            "configurations": [{k: v for k, v in conf.items() if v is not None}],
+            "queries": [{"config_id": "c", "query": "q01", "status": "ok", "summary": {"wall_ms": {"median": wall}}}]}
+
+    runs = [run("2026-01-01", "trino", 10.0), run("2026-01-02", engine, 1.0)]
+    newest = 10.0 if engine else 1.0
+    assert [p["total_ms"] for s in site._series(runs) for p in s["points"]] == [newest]
+    site._write_query_histories(runs, tmp_path)
+    history = (tmp_path / "data" / "query-history" / "tpch.json").read_text()
+    assert f'"wall_ms": {newest}' in history.replace('":', '": ').replace('":  ', '": ')
+
+
+class _Slow:
+    """A session whose statement ends when cancel() worked, or by itself after `seconds`."""
+
+    def __init__(self, cancel=lambda n: True, seconds=5.0):
+        self.works, self.seconds, self.calls, self.event = cancel, seconds, 0, threading.Event()
+
+    def execute(self, sql, fetch=True):
+        if self.event.wait(self.seconds):
+            raise RuntimeError("interrupted")
+        return "rows"
+
+    def cancel(self):
+        self.calls += 1
+        if self.works(self.calls):
+            self.event.set()
+
+
+def _refuse_twice(n: int) -> bool:
+    if n < 3:
+        raise ConnectionError("cancel request failed")
+    return True
+
+
+@pytest.mark.parametrize("cancel", [_refuse_twice, lambda n: n == 3])   # it fails; it comes too early
+def test_cancel_is_repeated_until_the_query_is_back(monkeypatch, cancel):
+    monkeypatch.setattr(runner, "CANCEL_AGAIN_S", 0.01)
+    session = _Slow(cancel)
+    with pytest.raises(TimeoutError, match="longer than 0.05 s"):
+        runner._TimeLimit(session, 0.05).execute("x")
+    assert session.calls == 3
+
+
+def test_a_query_over_the_limit_is_a_timeout_even_with_rows(monkeypatch):
+    monkeypatch.setattr(runner, "CANCEL_AGAIN_S", 0.01)
+    with pytest.raises(TimeoutError):
+        runner._TimeLimit(_Slow(lambda n: False, seconds=0.2), 0.05).execute("x")
+    assert runner._TimeLimit(_Slow(seconds=0.01), 5).execute("x") == "rows"
+
+
+def test_an_error_before_the_limit_stays_what_it_is():
+    session = _Slow()
+    session.event.set()
+    with pytest.raises(RuntimeError, match="interrupted"):
+        runner._TimeLimit(session, 5).execute("x")
+
+
+def test_a_late_watcher_does_not_cancel_the_next_statement(monkeypatch):
+    class Late(threading.Event):
+        def wait(self, timeout=None):   # the limit passes at the moment the statement ends
+            super().wait(5)
+            return False
+
+    session, threads = _Slow(seconds=0.01), []
+    real = threading.Thread
+    monkeypatch.setattr(runner.threading, "Event", Late)
+    monkeypatch.setattr(runner.threading, "Thread", lambda **kw: threads.append(real(**kw)) or threads[-1])
+    assert runner._TimeLimit(session, 5).execute("x") == "rows"
+    threads[0].join(2)
+    assert session.calls == 0 and not threads[0].is_alive()
+
+
 # ---------------------------------------------------------------- comparing results
-def _result(rows, keep=True) -> dict:
-    rows = [[validate.norm_cell(c) for c in r] for r in rows]
-    return {"rows": len(rows), "fingerprint": validate.fingerprint(rows), **({"data": rows} if keep else {})}
+def _result(rows, keep=True, exact=False) -> dict:
+    return {"rows": len(rows), "fingerprint": validate.fingerprint(rows),
+            **({"exact": validate.exact_hash(rows)} if exact else {}),
+            **({"data": json.loads(json.dumps([[validate.exact_cell(c) for c in r] for r in rows]))} if keep else {})}
+
+
+INF, NAN, UTC = float("inf"), float("nan"), dt.UTC
 
 
 @pytest.mark.parametrize(("ours", "theirs", "status"), [
     ([("a", 0.125)], [("a", 0.12500001)], "match"),                              # another rounding, another hash
     ([("a", 1e12)], [("a", 1e12 + 1e5)], "match"),                               # relative tolerance
     ([("a", 100.0)], [("a", 100.02)], "mismatch"),
-    ([("a", None)], [("a", 0)], "mismatch"),
-    ([("a", None)], [("a", "-")], "mismatch"),
-    ([("a", float("nan"))], [("a", float("nan"))], "match"),
+    ([("a", 100.0)], [("a", 1000100.0)], "mismatch"),
     ([("a", 1.0)], [("b", 1.0)], "mismatch"),
     ([("a", 1.0)], [("a", 1.0), ("a", 1.0)], "mismatch"),
     ([("a",)], [("a", 1.0)], "mismatch"),
-    ([("a  b",)], [("a b ",)], "match"),                                         # CHAR padding
-    ([("1995-01-01", 0.125)], [("1995-01-01T00:00:00", 0.12500001)], "match"),
-    # ties in another order, with numbers on both sides of a rounding boundary
+    # integers are exact, also those that a float cannot hold and the fingerprint rounds
+    ([(1500001,)], [(1500000,)], "mismatch"),
+    ([(5000001, 10.0)], [(5000004, 10.0)], "mismatch"),
+    ([(435090932899640449, 5)], [(435090932899640000, 5)], "mismatch"),
+    ([(9007199254740993,)], [(9007199254740992,)], "mismatch"),
+    ([(9007199254740993,)], [(9007199254740993,)], "match"),
+    ([(5,)], [(Decimal(5),)], "match"),
+    ([(1500001,)], [(1500000.0,)], "mismatch"),
+    ([(3,)], [(3.5,)], "mismatch"),                                              # integer division
+    ([(9007199254740993,)], [(9007199254740992.0,)], "not-compared"),
+    ([(True,)], [(1,)], "mismatch"),
+    # NULL, NaN and infinities are only equal to themselves
+    ([("a", None)], [("a", 0)], "mismatch"),
+    ([("a", None)], [("a", "-")], "mismatch"),
+    ([("a", None)], [("a", "NULL")], "mismatch"),
+    ([("a", NAN)], [("a", NAN)], "match"),
+    ([("a", NAN)], [("a", 1.0)], "mismatch"),
+    ([("a", NAN)], [("a", None)], "mismatch"),
+    ([(INF,)], [(INF,)], "match"),
+    ([(INF,)], [(1.0,)], "mismatch"),
+    ([(INF,)], [(-INF,)], "mismatch"),
+    # text is compared as it is, except for CHAR padding
+    ([("New York",)], [("NewYork",)], "mismatch"),
+    ([("a  b",)], [("a b",)], "mismatch"),
+    ([("ab  ",)], [("ab",)], "match"),
+    ([("1",)], [(1,)], "mismatch"),
+    # the other types of base.StatementResult
+    ([(dt.date(1995, 1, 1), 0.125)], [(dt.datetime(1995, 1, 1), 0.12500001)], "match"),
+    ([(dt.datetime(2020, 1, 1, 10, tzinfo=UTC),)],
+     [(dt.datetime(2020, 1, 1, 12, tzinfo=dt.timezone(dt.timedelta(hours=2))),)], "match"),
+    ([(dt.datetime(2020, 1, 1, 10, tzinfo=UTC),)], [(dt.datetime(2020, 1, 1, 10),)], "mismatch"),
+    ([(dt.time(10, 0),)], [(dt.time(10, 0, 1),)], "mismatch"),
+    ([(dt.timedelta(days=1),)], [(dt.timedelta(hours=24),)], "match"),
+    ([(dt.timedelta(days=1),)], [(dt.timedelta(hours=23),)], "mismatch"),
+    ([(b"\x01",)], [(bytearray(b"\x01"),)], "match"),
+    ([([Decimal("1.5"), None],)], [([1.5000001, None],)], "match"),
+    ([([1, 2],)], [([2, 1],)], "mismatch"),
+    ([((1, "a"),)], [([1, "a"],)], "match"),                                     # a row
+    ([({"a": 1, "b": 2.5},)], [({"b": 2.5000001, "a": 1},)], "match"),
+    ([({"a": 1},)], [({"a": 2},)], "mismatch"),
+    # another order, with numbers on both sides of a rounding boundary
     ([("a", 0.0499999), ("a", 0.05000001), ("b", 3.0)], [("b", 3.0), ("a", 0.0500001), ("a", 0.04999)], "match"),
     ([(0.05, 1.0), (0.0499999, 9.0)], [(0.0499999, 1.0), (0.05, 9.0)], "match"),
     ([(0.05, 1.0), (0.0499999, 9.0)], [(0.0499999, 1.0), (0.05, 8.0)], "mismatch"),
     ([("a", 1.0), ("a", 1.0)], [("a", 1.0), ("a", 5.0)], "mismatch"),
+    ([("a", 1.0), ("a", 1.0)], [("a", 1.0), ("b", 1.0)], "mismatch"),
+    # each row has a counterpart, but the first pairs taken leave two rows over
+    ([(1.0, 5.0), (1.001, 5.015)], [(1.0, 5.008), (1.0005, 4.995)], "not-compared"),
 ])
 def test_results_of_two_engines_are_compared_cell_by_cell(ours, theirs, status):
     assert validate.compare_results(_result(ours), _result(theirs))["status"] == status
     assert validate.compare_results(_result(theirs), _result(ours))["status"] == status
 
 
+def test_the_tolerance_is_the_same_in_both_directions():
+    small, large = 1e9, 1e9 * (1 + 1.0000005e-6)   # within 1e-6 of the larger one only
+    assert abs(large - small) > validate.REL_TOL * small
+    assert validate.compare_results(_result([(small,)]), _result([(large,)]))["status"] == "match"
+    assert validate.compare_results(_result([(large,)]), _result([(small,)]))["status"] == "match"
+
+
+def test_another_order_and_a_limit_are_mentioned():
+    ours, theirs, other = _result([(1, "a"), (2, "b")]), _result([(2, "b"), (1, "a")]), _result([(1, "a"), (3, "c")])
+    assert validate.compare_results(ours, ours) == {"status": "match"}
+    assert "another order, which is not checked" in validate.compare_results(ours, theirs)["detail"]
+    limited, plain = "SELECT * FROM t ORDER BY x\nLIMIT 2", "SELECT * FROM t -- limit 2"
+    assert "has a LIMIT" in validate.compare_results(ours, other, limited)["detail"]
+    assert "has a LIMIT" not in validate.compare_results(ours, other, plain)["detail"]
+
+
+def test_pairing_similar_rows_gives_up_instead_of_taking_minutes(monkeypatch):
+    rows = [(1.0, float(i)) for i in range(300)]
+    ours, theirs = _result(rows), _result([(1.0 + 1e-3 * (i % 7), y) for i, (_, y) in enumerate(rows)])
+    assert validate.compare_results(ours, theirs)["status"] == "match"
+    theirs["data"].reverse()
+    assert validate.compare_results(ours, theirs)["status"] == "match"
+    monkeypatch.setattr(validate, "MAX_ROW_COMPARISONS", 1000)
+    verdict = validate.compare_results(ours, theirs)
+    assert verdict["status"] == "not-compared" and "too many rows" in verdict["detail"]
+
+
+def test_results_of_older_versions_are_not_called_different_for_what_they_did_not_keep():
+    new = _result([(" leading", True, 1)], exact=True)
+    old = {**_result([]), "rows": 1, "data": [[validate.norm_cell(c) for c in (" leading", True, 1)]]}
+    verdict = validate.compare_results(new, old)
+    assert verdict["status"] == "not-compared" and "older ldbench versions" in verdict["detail"]
+    assert validate.compare_results(new, {**old, "data": [["leading", "true", 2.0]]})["status"] == "mismatch"
+    assert validate.compare_results(new, _result([("leading", True, 1)], exact=True))["status"] == "mismatch"
+
+
 def test_large_results_that_were_not_kept_are_not_called_equal():
-    ours, theirs = _result([(0.125,)], keep=False), _result([(0.12500001,)])
-    assert validate.compare_results(ours, theirs)["status"] == "not-compared"
-    assert validate.compare_results(ours, _result([(0.125,)], keep=False))["status"] == "match"
+    big, rounded = [(9007199254740993,)], [(9007199254740992,)]
+    assert validate.fingerprint(big) == validate.fingerprint(rounded)   # published fingerprints stay as they are
+    assert validate.compare_results(_result(big, False), _result(big))["status"] == "not-compared"
+    assert validate.compare_results(_result(big, False, True), _result(rounded, False, True))["status"] == "not-compared"
+    assert validate.compare_results(_result(big, False, True), _result(big, False, True))["status"] == "match"
+
+
+@pytest.mark.parametrize(("last", "status"), [(1499, "match"), (1500, "mismatch")])
+def test_a_run_compares_more_rows_than_the_result_file_keeps(two_engines, acme, monkeypatch, last, status):
+    rows = [(i, 0.125) for i in range(1500)]
+    monkeypatch.setattr(_Trino, "rows", rows)
+    monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer",
+                        lambda self, sql: ([*((i, 0.12500001) for i in range(1499)), (last, 0.125)], ["n", "v"]))
+    res, _, summary, _ = two_engines()
+    results = {r["config_id"]: r["result"] for r in res["queries"] if r["query"] == "q06"}
+    assert len(rows) > runner.RESULT_ROWS_KEPT and "data" not in results["base/default"]
+    assert results["acme/default"]["agreement"]["status"] == status
+    assert "other numbers may differ by 0.01 or by 1e-06 of their value" in summary
 
 
 def _record(run_id: str, engine: str, value: float, keep=True) -> dict:

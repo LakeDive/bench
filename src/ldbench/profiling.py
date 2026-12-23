@@ -22,6 +22,7 @@ from typing import Any
 from . import benchmarks, queryprofile
 from .engines import get as get_engine
 from .runconfig import RunConfig, access_family
+from .stack import mask_secrets
 from .util import log
 
 TOP_FRAMES = 30
@@ -51,7 +52,7 @@ def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label:
             try:
                 out = conf.running.cpu_profile(queries, conf.session, dest)
             except Exception as e:  # noqa: BLE001 - the query profiles do not need it
-                log.error("CPU profile of %s failed:\n%s", label, traceback.format_exc())
+                log.error("CPU profile of %s failed:\n%s", label, mask_secrets(traceback.format_exc()))
                 out = {"errors": [f"the CPU profile failed: {type(e).__name__}"]}
         else:
             out = {"errors": [], "not_supported": f"engine {t.engine} has no profiler"}
@@ -70,8 +71,8 @@ def _query_profiles(conf, queries: list[benchmarks.Query], warmup: int, dest: Pa
             size = queryprofile.write(file, _query_profile(conf, q, warmup))
             out[q.id] = {"file": f"queries/{file.name}", "bytes": size}
         except queryprofile.InvalidProfile as e:
-            out[q.id] = {"error": str(e)}
-            log.warning("query profile of %s on %s: %s", q.id, conf.id, e)
+            out[q.id] = {"error": mask_secrets(str(e))}
+            log.warning("query profile of %s on %s: %s", q.id, conf.id, out[q.id]["error"])
         except Exception as e:  # noqa: BLE001 - a query without a profile is not a failed run
             # published: an engine's own message can contain values of the data or storage locations
             reason = getattr(e, "error_name", None)
@@ -92,7 +93,7 @@ def _query_profile(conf, q: benchmarks.Query, warmup: int) -> dict:
     parts = []
     for i, statement in enumerate(q.statements):
         if i in wanted:
-            part = session.query_profile(statement)
+            part = mask_secrets(session.query_profile(statement))
             parts.append(queryprofile.finish(part, conf.engine.name, i + 1, len(q.statements)))
         else:
             session.execute(statement, fetch=False)
@@ -116,8 +117,9 @@ def run_profile_pass(cfg: RunConfig, bench: benchmarks.Benchmark, resolved: dict
                                                     f"profile-{config_id}", dest)
             out[config_id]["dir"] = str(dest.relative_to(run_dir))
         except Exception:  # noqa: BLE001 - profiling never fails the run
-            log.error("profile pass of %s failed:\n%s", config_id, traceback.format_exc())
-            out[config_id] = {"errors": [traceback.format_exc()[-1500:]]}
+            error = mask_secrets(traceback.format_exc())
+            log.error("profile pass of %s failed:\n%s", config_id, error)
+            out[config_id] = {"errors": [error[-1500:]]}
     return out
 
 
@@ -233,7 +235,8 @@ def write_markdown(results: dict, run_dir: Path) -> Path:
                             for o in r.get("operators", [])[:4])
             gc = f"{int(k.get('gc_count', 0))} / {k.get('gc_time_ms', 0):.0f}" if counted["gc"] else "n/a"
             jit = f"{k.get('jit_time_ms', 0):.0f} ms" if counted["jit"] else "n/a"
-            lines.append(f"| {_md(c)} | {r['wall_ms']:.0f} ms | {r.get('total_cpu_ms', 0):.0f} ms | {gc} | {jit} | "
+            cpu = f"{r['total_cpu_ms']:.0f} ms" if r.get("total_cpu_ms") is not None else "n/a"
+            lines.append(f"| {_md(c)} | {r['wall_ms']:.0f} ms | {cpu} | {gc} | {jit} | "
                          f"{_fmt_bytes(k.get('allocated_bytes')) if counted['alloc'] else 'n/a'} | {_s3_calls(k)} | "
                          f"{_md(ops)}{' **error**' if r.get('error') else ''} |")
         lines.append("")

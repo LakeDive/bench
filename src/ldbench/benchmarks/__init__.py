@@ -16,6 +16,8 @@ from pathlib import Path
 import sqlglot
 import yaml
 from sqlglot import exp
+from sqlglot.optimizer.annotate_types import annotate_types
+from sqlglot.optimizer.qualify import qualify
 
 BENCH_DIR = Path(__file__).resolve().parent
 CANONICAL_DIALECT = "trino"
@@ -86,15 +88,52 @@ class TranslationError(ValueError):
 
 
 @cache
-def translate(sql: str, dialect: str) -> str:
-    """Canonical SQL (read as Trino SQL) in another SQLGlot dialect. Raises instead of passing on what SQLGlot does
-    not understand or cannot express, which could silently change the query."""
+def column_types(benchmark: str) -> dict[str, dict[str, str]]:
+    """Table -> column -> Trino type, from the benchmark's schema.yaml."""
+    tables = yaml.safe_load((BENCH_DIR / benchmark / "schema.yaml").read_text())["tables"]
+    return {t: dict(cols) for t, cols in tables.items()}
+
+
+def _refuse_integer_division(tree: exp.Expression, dialect: str, benchmark: str | None) -> None:
+    """In Trino `/` of two integers truncates; in many other dialects it does not. SQLGlot would add a cast that rounds.
+    Where Trino itself has an override for that (TPC-DS answers assume exact division), truncating is wrong too, so
+    only a person can say what the engine should run."""
+    if sqlglot.Dialect.get_or_raise(dialect).TYPED_DIVISION or not tree.find(exp.Div):
+        return
+    schema = column_types(benchmark) if benchmark else {}
+    typed = annotate_types(qualify(tree.copy(), schema=schema, dialect=CANONICAL_DIALECT,
+                                   validate_qualify_columns=False), schema=schema, dialect=CANONICAL_DIALECT)
+    for d in typed.find_all(exp.Div):
+        sides = [side.type.this if side.type else None for side in (d.this, d.expression)]
+        if any(t in exp.DataType.NUMERIC_TYPES and t not in exp.DataType.INTEGER_TYPES for t in sides):
+            continue
+        known = all(t in exp.DataType.INTEGER_TYPES for t in sides)
+        raise TranslationError(f"`{d.sql(CANONICAL_DIALECT)[:100]}` {'divides' if known else 'may divide'} integers, "
+                               "which truncates in Trino")
+
+
+@cache
+def translate(sql: str, dialect: str, benchmark: str | None = None) -> str:
+    """Canonical SQL (read as Trino SQL) in another SQLGlot dialect; `benchmark` gives the types of its columns.
+
+    Refuses (TranslationError, "write an override") what is known to change a query: statements and functions
+    SQLGlot does not know, what it cannot express in the dialect, integer division (_refuse_integer_division) and
+    `$1` or `\\` in a regexp_replace replacement. Other differences between engines are not seen here, e.g. the scale
+    of a DECIMAL division or the syntax of regular expressions; comparing the results is what finds them."""
     out = []
     for stmt in _split_statements(sql):
         try:
             tree = sqlglot.parse_one(stmt, read=CANONICAL_DIALECT)
             if isinstance(tree, exp.Command):
                 raise TranslationError(f"SQLGlot does not parse `{stmt.split()[0]}` statements")
+            if unknown := sorted({f.name.lower() for f in tree.find_all(exp.Anonymous)}):
+                raise TranslationError(f"SQLGlot does not know the function {', '.join(unknown)}")
+            for r in tree.find_all(exp.RegexpReplace):
+                new = r.args.get("replacement")
+                if new is not None and (not isinstance(new, exp.Literal) or re.search(r"[$\\]", new.name)):
+                    raise TranslationError("the replacement of regexp_replace may refer to a group (`$1`), which "
+                                           "dialects write differently")
+            _refuse_integer_division(tree, dialect, benchmark)
             out.append(tree.sql(dialect=dialect, pretty=True, unsupported_level=sqlglot.ErrorLevel.RAISE))
         except (sqlglot.errors.SqlglotError, ValueError) as e:
             raise TranslationError(f"cannot translate to {dialect}, write an override: {str(e)[:500]}") from e
@@ -190,7 +229,7 @@ class Benchmark:
                     break
             else:
                 if plugin.sql_dialect != CANONICAL_DIALECT:
-                    sql = translate(canonical, plugin.sql_dialect)
+                    sql = translate(canonical, plugin.sql_dialect, self.name)
                     translated = {"from": CANONICAL_DIALECT, "to": plugin.sql_dialect,
                                   "by": f"sqlglot {sqlglot.__version__}"}
         return Query(qid, self.name, sf, canonical, sql, override, translated, _split_statements(sql),
