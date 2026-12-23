@@ -482,8 +482,12 @@ def test_the_measurements_are_written_before_anything_is_profiled(two_engines, t
 
     monkeypatch.setattr(profiling, "run_profile_pass", run_profile_pass)
     res, *_ = two_engines(profile_mode=True)
-    assert "profile" not in seen[0] and res["queries"] and seen[0]["queries"] == res["queries"]
+    assert "profile" not in seen[0] and seen[0]["profile_pending"] is True and "profile_pending" not in res
+    assert res["queries"] and seen[0]["queries"] == res["queries"]
     assert res["profile"] == {"acme/default": {"errors": ["***"]}}
+    seen.clear()
+    res, *_ = two_engines()
+    assert not seen and "profile_pending" not in res
 
 
 def test_a_failed_cpu_profile_does_not_cost_the_query_profiles(two_engines, monkeypatch):

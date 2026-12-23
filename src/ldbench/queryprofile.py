@@ -74,8 +74,8 @@ def _is(node: dict, kind: str) -> bool:
 
 
 def _fill(node: dict, value: Any) -> Any:
-    """`value` with every missing field as null, every number rounded, long texts shortened and `x-drop` texts left
-    out. Fields the schema does not know stay, for the check to complain about."""
+    """`value` with every missing field as null, every number rounded, long texts shortened and unusual ones left out
+    (`x-drop`) or cut (`x-keep`). Fields the schema does not know stay, for the check to complain about."""
     node, nullable = _options(node)
     if _is(node, "object") and "properties" in node:
         if value is None and nullable:
@@ -96,7 +96,11 @@ def _fill(node: dict, value: Any) -> Any:
         return items
     if isinstance(value, str) and _is(node, "string"):
         value = value[:node.get("maxLength")]
-        return None if "x-drop" in node and not re.fullmatch(node["pattern"], value) else value
+        if ("x-drop" in node or "x-keep" in node) and not re.fullmatch(node["pattern"], value):
+            start = re.match(node["x-keep"], value) if "x-keep" in node else None
+            # a name that must be there and has no usable start stays, for the check to refuse
+            return start[0] if start else None if nullable or "x-drop" in node else value
+        return value
     if isinstance(value, float) and math.isfinite(value):
         return round(value) if _is(node, "integer") else round(value, 3)
     return {} if value is None and _is(node, "object") else value
@@ -312,9 +316,11 @@ def add_storage(doc: dict, section: dict) -> dict:
 
 
 # ---------------------------------------------------------------- checking
-def _least(whole: float) -> float:
-    """How far below zero an unaccounted rest may be: engines round to three digits and have clocks of their own."""
-    return -50 - 0.05 * whole
+def _least(whole: float, part_of_it: bool = False) -> float:
+    """How far below zero an unaccounted rest may be: engines round to three digits and have clocks of their own. In a
+    part of the statement (stage, worker, task) single measurements weigh more: a task that Trino could retry had 16%
+    more time in its parts than it lasted. There the limit only finds wrong units."""
+    return -1000 - whole if part_of_it else -50 - 0.05 * whole
 
 
 def _check_schema(doc: Any, limits: bool = True) -> None:
@@ -357,7 +363,7 @@ def _check_content(doc: dict) -> None:
         if t["total_ms"] is not None:
             parts = sum(p or 0 for p in _time_parts(t)) + t["unaccounted_ms"]
             expect(abs(parts - t["total_ms"]) <= _SUM_TOLERANCE_MS, f"{path} does not add up to total_ms")
-            expect(t["unaccounted_ms"] >= _least(t["total_ms"]), f"{path} has parts that are longer than total_ms")
+            expect(t["unaccounted_ms"] >= _least(t["total_ms"], path != "time"), f"{path} has parts that are longer than total_ms")
 
     def adds_up(whole: dict, parts: list[dict], what: str) -> None:
         for k, v in sum_times([p["time"] for p in parts]).items():
