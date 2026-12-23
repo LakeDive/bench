@@ -18,6 +18,13 @@ on:
       replay: {type: string, default: '', description: 'table=...; from=...; to=...; speed=1; filters'}
       run_labels: {type: string, default: ''}
       description: {type: string, required: true}
+  # request.yml, for a request made with the form of the site
+  workflow_call:
+    inputs:
+      request: {type: string, required: true}
+      runner: {type: string, required: true}
+    outputs:
+      run_id: {value: "${{ jobs.run.outputs.run_id }}"}
 
 # each job asks for what it needs
 permissions: {}
@@ -29,13 +36,14 @@ defaults:
 jobs:
   # Measures. Has the Trino login and a read-only token; no other secret reaches this job.
   run:
-    runs-on: onprem-runner
+    runs-on: ${{ inputs.runner || 'onprem-runner' }}
     container: __LAKEDIVE_IMAGE__
     permissions:
       contents: read
     outputs:
       run_id: ${{ steps.bench.outputs.run_id }}
     env:
+      LDBENCH_OWN_PROFILES: '1'   # only the cluster profiles of this repository
       LDBENCH_PROFILES_DIR: profiles
     steps:
       - name: The repository must be private
@@ -48,6 +56,7 @@ jobs:
       # inputs reach the code only through the environment and are validated there
       - name: Check the request
         env:
+          REQ_JSON: ${{ inputs.request }}
           REQ_BASELINE: external
           REQ_PROFILE: __PROFILE__
           REQ_BENCHMARK: ${{ inputs.benchmark }}
@@ -58,7 +67,9 @@ jobs:
           REQ_RUN_LABELS: ${{ inputs.run_labels }}
           REQ_DESCRIPTION: ${{ inputs.description }}
           REQ_PUBLISH: "true"   # listed on the site, which only signed-in people can read
-        run: ldbench request from-inputs --out request
+        run: |
+          if [ -n "$REQ_JSON" ]; then ldbench request from-json --out request
+          else ldbench request from-inputs --out request; fi
       - name: Run
         id: bench
         env:

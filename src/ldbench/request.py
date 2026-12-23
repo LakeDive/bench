@@ -523,8 +523,9 @@ def parse_issue(body: str, title: str | None = None, number: int | None = None,
     return validate(req)
 
 
-def describe(req: Request) -> str:
-    """Markdown description of a parsed request (for the issue comment)."""
+def describe(req: Request, starts: str | None = None) -> str:
+    """Markdown description of a parsed request (for the issue comment). `starts` says when a request starts that a
+    private install has already allowed."""
     lines = ["| | |", "|---|---|"]
     if req.description:
         lines.append(f"| testing | {' '.join(req.description.split())[:300].replace('|', chr(92) + '|')} |")
@@ -557,7 +558,7 @@ def describe(req: Request) -> str:
     if req.loaders:
         lines.append(f"| dataset loaders | {', '.join(f'`{x}`' for x in req.loaders)}: every layout is written by "
                      "each of them and every configuration reads every copy |")
-    if req.access_control:
+    if req.access_control in profiles.access_controls():   # unchecked text when the cluster profile is unknown
         lines.append(f"| access control | `{req.access_control}`: "
                      f"{profiles.access_controls()[req.access_control]['title']} |")
     if req.profile_mode:
@@ -586,8 +587,9 @@ def describe(req: Request) -> str:
     lines.append(f"| publish | {'yes' if req.publish else 'no (results only in the workflow artifact)'} |")
     if not req.errors and req.kind == "request" and req.issue:
         blocker = auto_approve_blocker(req)
-        lines.append("| start | " + ("automatic (free GitHub runner; runs as untrusted code with a read-only token)"
-                                     if blocker is None else f"after a maintainer's approval: {blocker}") + " |")
+        lines.append("| start | " + (starts or (
+            "automatic (free GitHub runner; runs as untrusted code with a read-only token)" if blocker is None
+            else f"after a maintainer's approval: {blocker}")) + " |")
     features = feature_manifest.markdown(req.manifest)
     if features:
         lines += ["", features.rstrip()]
