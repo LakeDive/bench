@@ -550,10 +550,10 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         results["annotations"] = cfg.raw["annotations"]
     out = output_dir / run_id / "result.json"
     results = mask_secrets(results)
-    write_json(out, results)
+    write_json(out, {**results, "profile_pending": True} if cfg.profile_mode else results)
     if cfg.profile_mode:
         # after every measurement, on fresh clusters, so the timings above are unaffected; they are written already,
-        # because an engine can hang while it is profiled
+        # because an engine can hang while it is profiled. The second write takes `profile_pending` away.
         from .profiling import run_profile_pass, write_markdown
 
         prog.phase("profiling")

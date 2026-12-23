@@ -20,7 +20,8 @@ timed runs have. The timed numbers do not change. Files:
   free Workers plan takes 20,000 files.
 - `profile.<configuration>.query_profiles` in `result.json` (`profile.json` on the site) lists them:
   `{"format": ..., "queries": {"q01": {"file": "queries/q01.json.gz", "bytes": 5120}}}`, or `{"error": ...}` for a query
-  without one. `file` is relative to the configuration's `dir`.
+  without one. `file` is relative to the configuration's `dir`. Until profiling is done, `result.json` has
+  `"profile_pending": true` instead. `ldbench publish` then warns and publishes the measurements without profiles.
 
 ## Reading it
 
@@ -34,7 +35,7 @@ timed runs have. The timed numbers do not change. Files:
   overlap. Operators of one unit can be blocked at the same moment, so their blocked times must not be added up.
 - `check()` tests these sums where both sides are reported and nothing was cut: phases, the parts of every `time`, tasks
   per stage, stages and workers per statement (to 1% and 1 ms, because engines round). It also refuses more CPU than
-  scheduled time (beyond 10% and 5 ms), an `unaccounted` far below zero, more bytes from the cache than were read, and an
+  scheduled time (beyond 10% and 5 ms), an `unaccounted` far below zero (strictly for the statement, only gross errors for stages, workers and tasks), more bytes from the cache than were read, and an
   `io.storage_bytes` that is not the sum of the `GET` requests the engine counted. It does **not** test the numbers of
   operators and exchanges against their stage, nor `storage` of the proxy against `io`.
 - Large plans are cut: at most 300 stages, 3,000 operators (the most expensive ones, with all above them), 2,000 exchanges,
@@ -48,8 +49,8 @@ data (such as dynamic filters or column statistics), no users, session propertie
 locations, and no catalog or schema name. Workers are called `w1`, `w2`, ... A query that cannot be profiled is recorded with
 the kind of the error, not with the engine's message.
 
-The check refuses text that does not look like a name (ids, operator names), leaves out names of tables and columns with
-unusual characters, and lets only numbers into `extra`. It cannot know what a name means: an engine must not put
+Text that does not look like a name does not get in: ids are refused, names of tables and columns and query ids are left
+out, operator names are cut to the first word and versions to the number. `extra` takes only numbers. It cannot know what a name means: an engine must not put
 anything else there.
 
 ## Trino
@@ -66,7 +67,7 @@ and 484. A unit of work is a driver.
 | `operators[].time.blocked_on` | Follows from the kind of operator. Trino does not record the reason. |
 | `exchanges[].from_worker` | Only when the sending stages ran on one worker; the final query info no longer says who sent what. |
 | `operators[].estimated_rows_out` | Not for partial and intermediate steps, and not for a join with a `LookupOuter`, which shares its rows with the `LookupJoin`. |
-| `scan.io` cache fields | Since 484. Its two caches count differently, and the metrics do not say which one it was. In-memory cache (by default on the coordinator, only for files up to 8 MB): `cache_read_bytes` includes what was just loaded, and `read_ms` does not include the loading. `storage_bytes` is null when the two would give different numbers, and `cache_read_bytes` when Trino counted more than the input, e.g. after a `LIMIT`. |
+| `scan.io` cache fields | Since 484. Its two caches count differently, and the metrics do not say which one it was. In-memory cache (by default on the coordinator, only for files up to 8 MB): `cache_read_bytes` includes what was just loaded, and `read_ms` does not include the loading. `storage_bytes` is null when the two would give different numbers, and `cache_read_bytes` when Trino counted more than the input, e.g. after a `LIMIT`. A scan that reads through a cold Alluxio cache therefore often has no `storage_bytes`; use `cache_loaded_bytes`. In a table that mixes Avro with Parquet or ORC files, `storage_bytes` can be a few percent off, and wrong with a warm Alluxio cache, because Trino reports no cache numbers for Avro. Bytes of Iceberg delete files are not counted. |
 | `scan.files`, `manifests`, `delete_files`, `planning_ms` | Iceberg's scan report, since 476. |
 | `timeline` | Since 481, in steps of at least a second. Not useful for shorter queries. |
 | `storage`, `scan.row_groups` | Not reported. |
@@ -93,8 +94,8 @@ section into a profile.
 | `format` | `ldbench.query_profile/v1` | Name and version of this format. Fields that can be null and new kinds may be added to a version; any other change gets a new one. |
 | `engine` | object | What ran the statement. |
 | `engine.name` | text | Engine name of the run config, e.g. `trino`. |
-| `engine.version` | text | Version the engine reports. |
-| `query_id` | text | The engine's own id of this execution. |
+| `engine.version` | text | Version the engine reports. Only its number when it has other characters than letters, digits, space and `._+-()`, null without one. |
+| `query_id` | text | The engine's own id of this execution. Null when it has other characters than letters, digits, space and `._+-()`. |
 | `statement` | object | Which statement of the query this is. A benchmark query can have several (`CREATE VIEW`, `SELECT`, `DROP VIEW`); the profile is of the `SELECT` that took the longest. |
 | `statement.index` | number | Position in the query file, from 1. |
 | `statement.count` | number | Statements in the query file. |
@@ -171,7 +172,7 @@ section into a profile.
 | `operators[].stage` | text | Stage it runs in. |
 | `operators[].parent` | text | Operator that takes its output, in the same stage. Null: its output leaves the stage, or the engine does not say. |
 | `operators[].from_stages` | list | Stages it receives data from. Null: it does not read an exchange between stages. |
-| `operators[].name` | text | The engine's name of the operator, without its arguments. |
+| `operators[].name` | text | The engine's name of the operator, without its arguments. Only the first word when it has other characters than letters, digits, space and `_$()-`. |
 | `operators[].kind` | `scan`, `filter_project`, `join`, `join_build`, `aggregation`, `sort`, `top_n`, `window`, `limit`, `exchange_receive`, `exchange_send`, `local_exchange`, `write`, `output`, `other` | What it does, in words all engines share. `join` is the probe side when `join_build` is an operator of its own; `local_exchange` moves data between threads of one task; `output` hands the result to the client. |
 | `operators[].plan_node` | text | Id of the plan node in the engine's plan text. Several operators can belong to one node. |
 | `operators[].units` | number | Units that ran it. |

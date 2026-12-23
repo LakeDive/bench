@@ -84,12 +84,14 @@ def test_every_field_has_a_description_and_every_object_is_closed():
     ({"wall_ms": 1, "stages": [{"id": "10.0.0.1"}]}, "stages[0].id must match"),
     ({"wall_ms": 1, "stages": [{"id": "node:8080"}]}, "stages[0].id must match"),
     ({"wall_ms": 1, "stages": [{"id": "a"}], "operators": [
-        {"id": "1", "stage": "a", "name": "Filter name='x'", "kind": "scan"}]}, "operators[0].name must match"),
+        {"id": "1", "stage": "a", "name": "'x' = name", "kind": "scan"}]}, "operators[0].name must match"),
     ({"wall_ms": 1, "stages": [{"id": "a"}], "operators": [
         {"id": "1", "stage": "a", "name": "x", "kind": "scan", "plan_node": "s3://b"}]}, "plan_node must match"),
     # numbers that cannot be right
     ({"wall_ms": 10, "phases_ms": {"running": 10000}}, "phases_ms are longer than wall_ms"),
-    ({"wall_ms": 1, "stages": [{"id": "a", "time": {"total_ms": 10, "blocked_ms": 100}}]}, "longer than total_ms"),
+    ({"wall_ms": 1, "stages": [{"id": "a", "time": {"total_ms": 10, "blocked_ms": 100}}]}, "time has parts that are longer"),
+    ({"wall_ms": 1, "time": {"units": 1}, "stages": [{"id": "a", "time": {"total_ms": 10, "blocked_ms": 10**6}}]},
+     "stages[0].time has parts that are longer than total_ms"),
     ({"wall_ms": 1, "stages": [{"id": "a", "time": {"cpu_ms": 100, "scheduled_ms": 1}}]}, "more cpu_ms than scheduled_ms"),
     ({"wall_ms": 1, "time": {"cpu_ms": 5}, "stages": [{"id": "a", "time": {"cpu_ms": 100}}]},
      "time and stages[].time do not add up: cpu_ms"),
@@ -146,6 +148,37 @@ def test_long_and_unusual_names_do_not_cost_the_profile():
         assert named(odd, [odd])[1] is None
     keys, cut = named("t", [f"k{i}" for i in range(25)])[1::2]
     assert len(keys) == 20 and cut == [{"what": "operators[].keys", "kept": 20, "total": 25}]
+
+
+def test_unusual_versions_and_operator_names_do_not_cost_the_profile_or_leak():
+    def named(version="1", name="x", query_id="1"):
+        doc = queryprofile.finish({
+            "wall_ms": 1, "engine": {"version": version}, "query_id": query_id, "planning": {"steps": [{"name": name}]},
+            "stages": [{"id": "a"}], "operators": [{"id": "1", "stage": "a", "name": name, "kind": "other"}]}, "acme")
+        assert doc["planning"]["steps"][0]["name"] == doc["operators"][0]["name"]
+        return doc["engine"]["version"], doc["operators"][0]["name"], doc["query_id"]
+
+    for version, expected in {"484": "484", "485-SNAPSHOT": "485-SNAPSHOT", "1.2.3 (Debian)": "1.2.3 (Debian)",
+                              "484 (abc/def)": "484", "484-company@host": "484", "3.5.1/x": "3.5.1", "company@host": None,
+                              "10.0.0.1:8080": None, "s3://bucket/484": None, "": None}.items():
+        assert named(version=version)[0] == expected
+    for name, expected in {"Scan (1)": "Scan (1)", "Foo/Bar": "Foo", "HashAggregation[1]": "HashAggregation",
+                           "Filter name = 'John'": "Filter", "Scan s3://bucket/x": "Scan"}.items():
+        assert named(name=name)[1] == expected
+    assert named(query_id="user@host")[2] is None and named(query_id="20261223_1-a")[2] == "20261223_1-a"
+
+
+def test_a_task_may_be_blocked_for_longer_than_it_lasted():
+    """Trino counts like this when tasks are retried. The statement is checked strictly."""
+    odd = {"units": 8, "total_ms": 900, "queued_ms": 70, "scheduled_ms": 640, "cpu_ms": 80, "blocked_ms": 340}
+    usual = {"units": 40, "total_ms": 8000, "queued_ms": 100, "scheduled_ms": 7000, "cpu_ms": 2000, "blocked_ms": 900}
+    part = {"wall_ms": 1000, "workers": [{"id": "w1", "time": odd}, {"id": "w2", "time": usual}], "stages": [
+        {"id": "1", "time": odd, "task_list": [{"worker": "w1", "time": odd}]}, {"id": "2", "time": usual}]}
+    doc = queryprofile.finish(part, "acme")
+    assert [t["unaccounted_ms"] for t in (doc["time"], doc["workers"][0]["time"], doc["stages"][0]["time"],
+                                          doc["stages"][0]["task_list"][0]["time"])] == [-150, -150, -150, -150]
+    with pytest.raises(queryprofile.InvalidProfile, match=re.escape("/v1: time has parts that are longer than total_ms")):
+        queryprofile.finish({"wall_ms": 1000, "stages": part["stages"][:1], "workers": part["workers"][:1]}, "acme")
 
 
 def test_a_document_from_before_a_new_field_stays_valid(tmp_path, monkeypatch):
@@ -361,6 +394,15 @@ def test_the_numbers_are_those_of_trino(version):
         for field, key in (("raw_bytes", "inputDataSize"), ("wire_bytes", "internalNetworkInputDataSize")):
             assert sum(e[field] for e in got) == sum(_size_bytes(o[key]) for o in received)
     assert doc["spilled_bytes"] == spilled > 0
+
+
+def test_spilled_bytes_of_a_statement_without_stages():
+    info = copy.deepcopy(INFO["484"])
+    for k in ("outputStage", "stages"):
+        info.pop(k, None)
+    info["queryStats"]["spilledDataSize"] = "4321B"
+    doc = _trino("484", info)
+    assert doc["stages"] == [] and doc["spilled_bytes"] == 4321
 
 
 def _pipelines(*chains) -> list[dict]:
