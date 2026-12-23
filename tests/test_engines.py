@@ -130,16 +130,21 @@ def test_other_dialects_get_translated_sql_and_the_canonical_text_stays(acme):
 
 
 @pytest.mark.parametrize("name", benchmarks.available())
-def test_every_query_translates_or_says_that_it_needs_an_override(acme, name):
+def test_every_query_translates_or_says_that_it_needs_an_override(name):
     bench, refused = benchmarks.load(name), []
     for qid in bench.queries:
         try:
-            assert bench.query(qid, bench.scale_factors()[0], "acme").statements
+            assert benchmarks.translate(bench.query(qid, bench.scale_factors()[0]).canonical_sql, "duckdb", name)
         except benchmarks.TranslationError as e:
             assert "write an override" in str(e)
             refused.append(qid)
-    # SHOW TABLES, SHOW COLUMNS; regexp_replace(..., '$1')
-    assert refused == {"logistics": ["i05", "i06"], "clickbench": ["q28"]}.get(name, [])
+    # SHOW TABLES, SHOW COLUMNS; regexp_replace(..., '$1'); integer division (Trino has an override for these too)
+    assert refused == {"logistics": ["i05", "i06"], "clickbench": ["q28"],
+                       "tpcds": ["q21", "q34", "q73", "q78", "q83"]}.get(name, [])
+
+
+def test_the_types_for_a_translation_come_from_the_benchmark(acme):
+    assert benchmarks.load("tpch").query("q08", "1", "acme").translated   # divides sums of DECIMAL
 
 
 def test_what_a_dialect_cannot_express_is_refused_and_not_dropped():
@@ -161,28 +166,21 @@ def test_what_would_silently_change_a_query_is_refused(sql, message):
         benchmarks.translate(sql, "duckdb", "tpcds")
 
 
-@pytest.mark.parametrize(("division", "translated"), [
-    ("s_store_sk / 2", "(s_store_sk // 2)"),
-    ("s_store_sk / 2 / 3", "((s_store_sk // 2) // 3)"),
-    ("s_store_sk / 2 / 3.0", "(s_store_sk // 2) / 3.0"),
-    ("count(*) / 2", "(COUNT(*) // 2)"),
-    ("s_tax_precentage / 2", "s_tax_precentage / 2"),              # DECIMAL
-    ("CAST(s_store_sk AS DOUBLE) / 2", "CAST(s_store_sk AS DOUBLE) / 2"),
+@pytest.mark.parametrize(("division", "refused"), [
+    ("s_store_sk / 2", True),
+    ("count(*) / 2", True),
+    ("s_store_sk / 2 / 3.0", True),                  # the inner one
+    ("s_tax_precentage / 2", False),                 # DECIMAL
+    ("CAST(s_store_sk AS DOUBLE) / 2", False),
 ])
-def test_integers_are_divided_as_in_trino(division, translated):
+def test_a_division_of_integers_needs_an_override(division, refused):
     sql = f"SELECT {division} FROM store"
-    assert translated in re.sub(r"(?<=\() | (?=\))", "", " ".join(benchmarks.translate(sql, "duckdb", "tpcds").split()))
-    assert "//" not in benchmarks.translate(sql, "postgres", "tpcds")   # `/` truncates there too
-    if "//" in translated:
-        with pytest.raises(benchmarks.TranslationError, match="divides integers"):
-            benchmarks.translate(sql, "spark", "tpcds")   # not known to truncate
-
-
-def test_the_integer_division_of_tpcds_stays_one(acme):
-    tpcds = benchmarks.load("tpcds")
-    assert "hd_dep_count // household_demographics.hd_vehicle_count" in tpcds.query("q34", "1", "acme").sql
-    divided = {q for q in tpcds.queries if "//" in tpcds.query(q, "1", "acme").sql}
-    assert divided == {"q21", "q34", "q73", "q78", "q83"}
+    assert " / " in benchmarks.translate(sql, "postgres", "tpcds")   # `/` truncates there too
+    if refused:
+        with pytest.raises(benchmarks.TranslationError, match=" divides integers"):
+            benchmarks.translate(sql, "duckdb", "tpcds")
+    else:
+        assert " / 2" in benchmarks.translate(sql, "duckdb", "tpcds")
 
 
 def test_overrides_come_from_the_plugin_then_the_engine_then_the_dialect(acme, monkeypatch):
