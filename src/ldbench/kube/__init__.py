@@ -282,7 +282,8 @@ class Kube:
             self._check_owner()
         cmd = ["kubectl", "--namespace", self.namespace, *args]
         log.debug("$ %s", " ".join(cmd))
-        r = subprocess.run(cmd, check=False, input=input, text=True, capture_output=True, env=self._env(),
+        r = subprocess.run(cmd, check=False, input=input, capture_output=True, encoding="utf-8",
+                           errors="replace", env=self._env(),
                            timeout=timeout)
         if check and r.returncode != 0:
             raise RuntimeError(f"kubectl {' '.join(args[:3])} failed: {(r.stderr or r.stdout).strip()[-2000:]}")
@@ -292,7 +293,8 @@ class Kube:
         self._check_owner()
         cmd = ["helm", *args, "--namespace", self.namespace]
         log.debug("$ %s", " ".join(cmd))
-        r = subprocess.run(cmd, check=False, text=True, capture_output=True, env=self._env(), timeout=timeout)
+        r = subprocess.run(cmd, check=False, capture_output=True, encoding="utf-8",
+                           errors="replace", env=self._env(), timeout=timeout)
         if check and r.returncode != 0:
             raise RuntimeError(f"helm {args[0]} failed: {(r.stderr or r.stdout).strip()[-3000:]}")
         return r
@@ -536,12 +538,16 @@ class Kube:
         ]
 
     def _stack_keys(self) -> tuple[str, str]:
-        """The keys of an existing stack (its data stays readable), else new random ones."""
+        """The keys of an existing stack (its data stays readable), else new random ones. Only "not found" means there
+        is none: new keys over existing ones would lock everyone out of the data."""
         r = self.kubectl("get", "secret", "ldbench-stack-keys", "-o", "json", check=False)
         if r.returncode == 0:
             data = json.loads(r.stdout).get("data") or {}
             return (base64.b64decode(data["AWS_ACCESS_KEY_ID"]).decode(),
                     base64.b64decode(data["AWS_SECRET_ACCESS_KEY"]).decode())
+        if "NotFound" not in (r.stderr or ""):
+            raise RuntimeError(f"cannot read the storage keys of namespace {self.namespace}: "
+                               f"{(r.stderr or '').strip()[-500:]}")
         return "ldbench", secrets.token_urlsafe(24)
 
     def ensure_stack(self) -> None:
@@ -633,11 +639,23 @@ class Kube:
     def remove_leftovers(self) -> None:
         """What a killed run left in the namespace (its release, its OPA): it would take quota and slots."""
         self.uninstall()
-        self.kubectl("delete", f"deployment/{OPA}", f"service/{OPA}", f"configmap/{OPA}-policy", "--ignore-not-found",
-                     "--wait=true", check=False)
+        self._delete_opa()
 
-    def uninstall(self) -> None:
-        self.helm("uninstall", self.release, "--wait", "--timeout", "5m", check=False)
+    def _delete_opa(self) -> bool:
+        r = self.kubectl("delete", f"deployment/{OPA}", f"service/{OPA}", f"configmap/{OPA}-policy", "--ignore-not-found",
+                         "--wait=true", check=False)
+        if r.returncode != 0:
+            log.warning("namespace %s: OPA could not be removed: %s", self.namespace, (r.stderr or "").strip()[-1000:])
+        return r.returncode == 0
+
+    def uninstall(self, timeout: str = "5m") -> bool:
+        """Remove the release if there is one; False (and a warning) when that failed."""
+        r = self.helm("uninstall", self.release, "--wait", "--timeout", timeout, check=False)
+        text = (r.stderr or r.stdout or "").strip()
+        if r.returncode == 0 or "not found" in text:
+            return True
+        log.warning("namespace %s: release %s could not be removed: %s", self.namespace, self.release, text[-1000:])
+        return False
 
     def deploy_trino(self, values: dict) -> str:
         """A fresh release with these values; returns the coordinator URL once Helm sees the pods ready."""
@@ -671,15 +689,19 @@ class Kube:
             out = self.kubectl("logs", pod, "--all-containers", "--tail", "20000", check=False)
             text = out.stdout or out.stderr or ""
             if workdir:
-                (workdir / f"{pod.split('/', 1)[-1]}.log").write_text(text)
+                (workdir / f"{pod.split('/', 1)[-1]}.log").write_text(text, encoding="utf-8")
             else:
                 log.error("%s last log lines:\n%s", pod, "\n".join(text.splitlines()[-40:]))
 
     def teardown_trino(self, workdir: Path) -> None:
         self._check_owner()
-        self.save_logs(workdir)
-        self.stop_forward("trino")
-        self.uninstall()
+        try:
+            self.save_logs(workdir)
+        except Exception as e:  # noqa: BLE001 - e.g. a full disk; the release must go anyway
+            log.warning("could not save the logs of the pods: %s", e)
+        finally:
+            self.stop_forward("trino")
+            self.uninstall()
 
     # ----------------------------------------------------------------- OPA
     def deploy_opa(self, image: str, policy: str) -> tuple[str, str]:
@@ -714,12 +736,15 @@ class Kube:
 
     def remove_opa(self, workdir: Path) -> None:
         self._check_owner()
-        r = self.kubectl("logs", f"deployment/{OPA}", "--tail", "20000", check=False)
-        if r.returncode == 0:
-            (workdir / f"{OPA}.log").write_text(r.stdout)
-        self.stop_forward("opa")
-        self.kubectl("delete", f"deployment/{OPA}", f"service/{OPA}", f"configmap/{OPA}-policy",
-                     "--ignore-not-found", "--wait=true", check=False)
+        try:
+            r = self.kubectl("logs", f"deployment/{OPA}", "--tail", "20000", check=False)
+            if r.returncode == 0:
+                (workdir / f"{OPA}.log").write_text(r.stdout, encoding="utf-8")
+        except Exception as e:  # noqa: BLE001 - as in teardown_trino
+            log.warning("could not save the log of OPA: %s", e)
+        finally:
+            self.stop_forward("opa")
+            self._delete_opa()
 
 
 class _Forward:

@@ -2,7 +2,9 @@
 are small programs that keep one ConfigMap (the lock) and note what they are asked to do."""
 
 import json
+import logging
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -89,6 +91,50 @@ def tools(monkeypatch, tmp_path):
     monkeypatch.setenv("LDBENCH_KUBECONFIG", KUBECONFIG)
     monkeypatch.setattr(kube, "_sessions", {})
     return Tools(tmp_path)
+
+
+# ---------------------------------------------------------------- commands that fail
+
+
+@pytest.fixture
+def k(tools):
+    session = kube.Kube({"namespace": "bench", "access": "service"})
+    session.acquire()
+    yield session
+    session.close()
+
+
+def test_a_log_that_is_no_text_does_not_keep_the_release(tools, k, tmp_path):
+    k.teardown_trino(tmp_path)
+    assert "log" in (tmp_path / "coordinator.log").read_text() and "helm uninstall" in tools.calls
+
+
+def test_the_release_goes_when_its_logs_cannot_be_saved(tools, k, tmp_path):
+    k.teardown_trino(tmp_path / "missing")
+    assert "helm uninstall" in tools.calls
+    k.remove_opa(tmp_path / "missing")
+    assert "delete deployment/ldbench-opa" in tools.calls
+
+
+def test_a_release_that_stays_is_reported(tools, k, monkeypatch, caplog):
+    assert k.uninstall() is True and not caplog.records
+    monkeypatch.setenv("UNINSTALL_FAILS", "1")
+    with caplog.at_level(logging.WARNING):
+        assert k.uninstall() is False
+    assert "the server is gone" in caplog.text
+
+
+@pytest.mark.parametrize(("error", "new"), [("Error from server (NotFound): secrets not found", True),
+                                            ("Unable to connect to the server", False),
+                                            ("Error from server (Forbidden)", False)])
+def test_only_a_missing_secret_means_new_storage_keys(k, monkeypatch, error, new):
+    with monkeypatch.context() as m:
+        m.setattr(k, "kubectl", lambda *a, **kw: subprocess.CompletedProcess(a, 1, "", error))
+        if new:
+            assert k._stack_keys()[0] == "ldbench"
+        else:
+            with pytest.raises(RuntimeError, match="storage keys"):
+                k._stack_keys()
 
 
 # ---------------------------------------------------------------- the kubeconfig
