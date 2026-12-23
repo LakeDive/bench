@@ -38,6 +38,7 @@ This is the common case: one profile per Trino cluster you want to benchmark.
      catalog: iceberg                 # a writable catalog for the benchmark tables
      user: ldbench
      password_env: TRINO_PASSWORD     # name of the CI variable with the password, never the password itself
+                                      # (or a token: see "Token login" below)
      insecure: false                  # true only for self-signed TLS (better: set LDBENCH_CA_BUNDLE)
    resources: {}
    scale_factors: {tpch: [1, 10, 100], tpcds: [1, 10, 100]}
@@ -115,6 +116,47 @@ issue-bot:
 Set `VAULT_SERVER_URL` (and `VAULT_AUTH_ROLE` if needed) as CI variables; see GitLab's
 [Vault secrets guide](https://docs.gitlab.com/ci/secrets/hashicorp_vault/). Upgrades never change that file,
 so these lines stay.
+
+## Token login
+
+A cluster that accepts bearer tokens ([JWT authentication](https://trino.io/docs/current/security/jwt.html) in
+Trino) takes one of these instead of `password_env`:
+
+| key | what it names |
+|---|---|
+| `token_env` | the environment variable (CI variable) with the token |
+| `token_file` | the absolute path of a file with the token. It is read again for every request, so a token that something else renews, such as a Kubernetes service account token or a Vault agent, works in runs that are longer than the token's lifetime |
+
+```yaml
+cluster:
+  type: external
+  url: https://trino-staging.internal:8443
+  catalog: iceberg
+  user: ldbench                      # the user of the token, or one it may impersonate
+  token_env: TRINO_TOKEN
+```
+
+- A cluster has exactly one login method. The same keys work in `replay.cluster`, in a run config's `cluster`
+  sections and as `--token-env` / `--token-file` of `ldbench discover` and `ldbench external`.
+- A `token:` or `password:` with the secret itself is rejected: run configs are copied into the results.
+- The token goes only to the address in `url`, only over https (plain http only to localhost), and not to another
+  address the cluster redirects or links to. If Trino is behind a proxy and its links point elsewhere, fix that
+  first (`http-server.process-forwarded` in Trino).
+- `ldbench` does not renew a token itself. A token in `token_env` must outlive the run.
+
+On GitLab the job can sign in with its own ID token, so there is no secret to store. In `.gitlab-ci.yml`:
+
+```yaml
+issue-bot:
+  timeout: 2h                        # GitLab's ID tokens expire with the job's timeout, or after 5 minutes without one
+  id_tokens:
+    LDBENCH_ID_TOKEN: {aud: lakedive-bench-progress}
+    TRINO_TOKEN: {aud: trino}
+```
+
+Trino must trust GitLab's signing keys and map the token's `sub` claim to a user. The GitHub workflows pass the
+repository secrets `TRINO_PASSWORD` and `TRINO_TOKEN`; for another name, add it to the *Run* step of your
+`benchmark.yml`.
 
 ## Add a settings variant (hosted or on-prem)
 

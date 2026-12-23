@@ -36,6 +36,8 @@ spec:
               value: {{ .Values.trino.catalog | quote }}
             - name: TRINO_USER
               value: {{ .Values.trino.user | quote }}
+            - name: TRINO_LOGIN
+              value: {{ .Values.trino.login | quote }}
             - name: LAKEDIVE_PROFILE
               value: {{ .Values.trino.profile | quote }}
           {{- with include "lakedive.caMount" . }}

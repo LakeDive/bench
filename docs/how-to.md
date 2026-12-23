@@ -222,8 +222,9 @@ On a profile of an existing cluster (`cluster.type: external`, e.g. on-prem) the
 the cluster runs) and the benchmark tables live in `cluster.catalog`.`cluster.schema` there (loaded once if
 missing). An existing cluster keeps its own settings: only session properties apply, and settings the benchmark
 needs (e.g. hierarchy's `query.max-stage-count`) are listed in the report as not applied. Profiles and run configs
-never hold a password, only `password_env`; the workflow gives the trusted job the repository secret
-`TRINO_PASSWORD` (never an auto-approved one).
+never hold a password or token, only `password_env`, `token_env` or `token_file` ([token login](profiles.md#token-login));
+the workflow gives the trusted job the repository secrets `TRINO_PASSWORD` and `TRINO_TOKEN` (never an auto-approved
+one).
 
 ### Replay of a window of a cluster's queries
 

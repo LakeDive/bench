@@ -7,6 +7,7 @@
 #   LAKEDIVE_IMAGE           the LakeDive image; an upgrade changes only this variable
 #   GITLAB_TOKEN             token the bot comments and pushes results with
 #   TRINO_PASSWORD           password of the Trino user in profiles/clusters/*.yaml (you add it, masked)
+#   TRINO_TOKEN              or its bearer token, for a profile with token_env (masked, or an id_tokens entry below)
 #   BENCH_SITE_URL           your site, for the links in the bot's comments
 #   LDBENCH_PROGRESS_SERVER  optional: live progress of running benchmarks (your site's URL)
 #   LDBENCH_CA_BUNDLE        optional: path of your internal CA bundle

@@ -328,14 +328,15 @@ def _external_datasets(cfg: RunConfig, bench: benchmarks.Benchmark) -> tuple[dic
     if not host:
         raise ValueError("an external cluster needs `url` (or `url_env`)")
     catalog = cl.get("catalog") or "iceberg"
-    disc = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify)
+    disc = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify, token=acc.token)
     if disc.get("cluster_busy"):
         log.warning("the cluster reports %s running queries; timings may be noisy", disc.get("running_queries_at_start"))
     manifests = {}
     for lay in cfg.layouts:
         schema = external_schema(cl, bench.name, cfg.scale_factor, lay)
         external.ensure_external_dataset(host, catalog, schema, bench, cfg.scale_factor, lay, disc, acc.user,
-                                         password=acc.password, verify=acc.verify, no_load=bool(cl.get("no_load")),
+                                         password=acc.password, token=acc.token, verify=acc.verify,
+                                         no_load=bool(cl.get("no_load")),
                                          staging_uri=cl.get("staging_uri") or os.environ.get("LDBENCH_STAGING_URI"),
                                          staging_catalog=cl.get("staging_catalog")
                                          or os.environ.get("LDBENCH_STAGING_CATALOG"))
