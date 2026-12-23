@@ -410,8 +410,17 @@ a token with an expiry, and revocation by deleting one role binding.
 
 ```bash
 deploy/kubernetes/access/grant.sh -n ldbench -d 720h --cpu 80 --memory 320Gi \
-  --registry-auth ~/.docker/config.json -o ldbench.kubeconfig
+  --registry-auth registry-login.json -o ldbench.kubeconfig
 ```
+
+`registry-login.json` holds the login of one registry, read-only if it has such logins. Do not pass your own
+`~/.docker/config.json`: whoever holds the kubeconfig can read the pull secret, with every login in it. This makes one:
+
+```bash
+DOCKER_CONFIG=$(mktemp -d) sh -c 'docker login registry.internal && cp "$DOCKER_CONFIG/config.json" registry-login.json'
+```
+
+Check that the file has an `auth` value; Docker Desktop can keep the login in a store of its own instead.
 
 This creates the namespace, the service account `ldbench-deployer` with the role in
 `deploy/kubernetes/access/rbac.yaml`, a ResourceQuota and LimitRange (`--cpu` / `--memory`), the pull secret
@@ -424,10 +433,17 @@ could otherwise reach further:
 
 - Pod Security `baseline`: no privileged, hostPath or hostNetwork pods, so nothing reaches the nodes;
 - `access/policy.yaml` (ValidatingAdmissionPolicy, Kubernetes 1.30+): no service-account-token Secrets (they
-  would never expire) and no pods running as the service account;
+  would never expire), no pods running as the service account, and only ClusterIP Services without external
+  addresses. On an older cluster the script stops; add the same rules with Kyverno or Gatekeeper, then pass
+  `--without-admission-policy`;
 - `access/network.yaml`: the services (Trino, storage, catalog and OPA, none with authentication) accept
   connections only from the namespace's own pods; port-forwards still work, and `--allow-from-namespace`
   admits a CI runner in the cluster;
+- `access/network-egress.yaml`, only with `--restrict-egress`: pods reach each other and the cluster's DNS and
+  nothing else. Without it, pull-request code in a Trino pod can open connections to your internal network and, on
+  many clouds, to the node's metadata address. Use it for runs of code you do not trust, except with your own S3
+  storage (`stack: {mode: external}`) or a node-local DNS cache, which it blocks: there, write a policy that names
+  their addresses. Like every NetworkPolicy it needs a network plugin that enforces them;
 - pods get no API token unless they ask (the namespace's default service account mounts none).
 
 Whoever holds the kubeconfig can read the namespace's Secrets, including the registry pull secret. Revoke
@@ -459,8 +475,8 @@ All keys are described in `src/ldbench/kube/__init__.py`; `deploy/kubernetes/clu
 point for `--cluster` on the command line. What a run does:
 
 1. **Lock.** A run holds the namespace (ConfigMap `ldbench-lock` with a heartbeat); a second run waits for it
-   (`lock_timeout`, default 4 h). A lock without a heartbeat for 10 minutes was left by a killed run and is
-   taken over, by one waiting run only; what the killed run left (its release, its OPA) is removed. A run that
+   (`lock_timeout`, default 4 h). A lock that did not change for 10 minutes while a run waits was left by a killed
+   run and is taken over, by one waiting run only; what the killed run left (its release, its OPA) is removed. A run that
    finds its lock taken, or cannot renew it for 7 minutes, stops and leaves the namespace alone.
 2. **Stack.** With `mode: namespace`, SeaweedFS and the Iceberg REST catalog run in the namespace on two
    PersistentVolumeClaims, with random S3 keys kept in a Secret; datasets stay there between runs. Dataset
@@ -471,14 +487,20 @@ point for `--cluster` on the command line. What a run does:
    `src/ldbench/kube/charts/` (no chart repository needed). The pods run ldbench's rendered
    `config.properties`, worker config, `jvm.config`, catalogs, access control and resource groups as
    `/etc/trino`, the same files docker clusters mount, so benchmark and variant `config` / `jvm` /
-   `catalog` / `resource_groups` overrides apply. The catalogs, which hold the S3 keys, are a Secret;
-   `result.json` records the Helm values with secrets masked (`deployment`). Before installing, ldbench checks
+   `catalog` / `resource_groups` overrides apply. All of these are Secrets, together with the other files of the
+   image's `/etc/trino`. `result.json` records the Helm values (`deployment`) with secret settings masked and the
+   image's files by name only. Before installing, ldbench checks
    the namespace's quota and fails at once when the pods would not fit. The node of every pod is recorded
    (`effective_config.cluster.placement`); pin pods with `helm_values` (affinity) when placement matters.
 5. **Access control.** OPA runs as a Deployment in the namespace with the benchmark's policy, so access
    control profiles and variants work as on docker.
 6. **Teardown.** Pod logs are saved next to the rendered files (`.ldbench/engines/<config>/`) and the release
-   is uninstalled, also when the run fails or the job is cancelled (SIGTERM).
+   is uninstalled, also when the run fails or gets SIGTERM or Ctrl-C. A CI system kills a cancelled job after some
+   seconds (GitHub: 10), often before Helm is done. The workflows therefore end with `ldbench request cleanup`: it
+   removes the release and OPA of a killed run of the same machine and gives the lock back, if the lock is still that
+   run's. In GitLab this needs GitLab 17 and Runner 16.11 or newer: older ones skip `after_script` in a cancelled
+   job. Without it (a lost runner, `kill -9` on your machine), the next run removes them after the 10 minutes of the
+   lock. The storage and the datasets always stay.
 
 With `access: port-forward` queries pass through the API server: wall times include that hop; CPU time, input
 bytes and plans do not. For large scale factors prefer a runner inside the cluster (`access: service`), as

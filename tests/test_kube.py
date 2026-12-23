@@ -1,5 +1,7 @@
 """Kubernetes cluster type (ldbench.kube): Helm values with ldbench's files, the credential, the chart, images."""
 
+import base64
+import hashlib
 import io
 import json
 import os
@@ -29,28 +31,40 @@ def test_quantities_and_image_refs():
     assert kube.label_value("t0-484/default") == "t0-484_default"
 
 
+def _files(manifest):
+    return {k: base64.b64decode(v) for k, v in manifest["data"].items()}
+
+
 def test_values_use_ldbench_files_and_hide_secrets():
     v = kube.trino_values(
         image="registry.internal/mirror/trinodb/trino:484", workers=2, resources={"memory": "5g", "cpus": 4},
-        coordinator_etc={"config.properties": "coordinator=true\n", "node.properties": "node.environment=x\n"},
+        coordinator_etc=(coordinator_etc := {"config.properties": "coordinator=true\n"}),
         worker_etc={"config.properties": "coordinator=false\n"},
-        catalogs={"iceberg.properties": "connector.name=iceberg\ns3.aws-secret-key=s3cret\n"},
+        # the image's own files: a password under a name that says nothing, and a file that is no text
+        etc={"config.properties": b"of the image", "event-listener.properties": b"x.url=jdbc:x?user=a&pin=s3cret",
+             "tls.jks": b"\xfe\xed\x00s3cret{{ x }}"},
+        catalogs=(catalogs := {"iceberg.properties": "connector.name=iceberg\ns3.aws-secret-key=s3cret\n"}),
         label="t0-484/default", pull_secrets=["regcred"], security={},
-        extra={"coordinator": {"nodeSelector": {"pool": "bench"}}})
+        extra={"coordinator": {"nodeSelector": {"pool": "bench"}}, "env": [{"name": "DB_PASSWORD", "value": "s3cret"}]})
     assert v["image"] == {"repository": "registry.internal/mirror/trinodb/trino", "tag": "484"}
     assert v["imagePullSecrets"] == [{"name": "regcred"}]
     assert v["securityContext"] == {}
     assert v["server"]["config"]["path"] == "/etc/trino-chart"   # the chart's own files are not read
     assert v["coordinator"]["resources"]["limits"] == {"memory": "5Gi", "cpu": "4"}
     assert v["coordinator"]["nodeSelector"] == {"pool": "bench"}   # helm_values merged, the rest kept
-    assert v["coordinator"]["configMounts"][0]["path"] == "/etc/trino"
-    coordinator, worker, catalogs = v["extraManifests"]
-    assert coordinator["data"]["config.properties"] == "coordinator=true\n"
-    assert worker["data"]["config.properties"] == "coordinator=false\n"
-    assert catalogs["kind"] == "Secret"
-    shown = kube.masked_values(v)
-    assert "s3cret" not in str(shown) and "s3.aws-secret-key=***" in str(shown)
-    assert "s3cret" in str(v)   # masking does not change what is deployed
+    assert [m["path"] for m in v["coordinator"]["secretMounts"]] == ["/etc/trino", "/etc/trino/catalog"]
+    assert {m["kind"] for m in v["extraManifests"]} == {"Secret"}
+    coordinator, worker, catalog = map(_files, v["extraManifests"])
+    assert coordinator["config.properties"] == b"coordinator=true\n"   # over the image's
+    assert worker["config.properties"] == b"coordinator=false\n"
+    assert coordinator["tls.jks"] == worker["tls.jks"] == b"\xfe\xed\x00s3cret{{ x }}"
+    assert b"s3cret" in catalog["iceberg.properties"]
+    shown = kube.recorded_values(v, {"ldbench-trino-coordinator-etc": coordinator_etc, "ldbench-trino-catalog": catalogs})
+    assert "s3cret" not in str(shown) and base64.b64encode(b"s3cret").decode()[:6] not in str(shown)
+    etc, _, catalog = (m["stringData"] for m in shown["extraManifests"])
+    assert etc == {"config.properties": "coordinator=true\n", "event-listener.properties": "***", "tls.jks": "***"}
+    assert catalog == {"iceberg.properties": "connector.name=iceberg\ns3.aws-secret-key=***\n"}
+    assert "data" in v["extraManifests"][0]   # recording does not change what is deployed
 
 
 def test_templates_are_refused():
@@ -275,17 +289,34 @@ class _FakeKubectl:
             self.cm = None
         return answer()
 
-    def stale(self):
-        self._write({**self.cm["data"], "heartbeat": str(int(time.time()) - 3600)})
+
+class _Clock:
+    """kube._now, which waiting moves on; `alive` is the run that holds the lock and writes heartbeats meanwhile."""
+
+    def __init__(self):
+        self.offset, self.alive = 0.0, None
+
+    def __call__(self):
+        return time.monotonic() + self.offset
+
+    def sleep(self, seconds):
+        self.offset += seconds
+        if self.alive:
+            assert self.alive._renew() is None
+            self.alive._confirmed = self()
 
 
 @pytest.fixture
-def two_runs(monkeypatch):
-    """Two runs that want the same namespace, on a fake API server."""
+def two_runs(monkeypatch, tmp_path):
+    """Two runs that want the same namespace, on a fake API server; the second gives up after half an hour."""
     monkeypatch.delenv("LDBENCH_KUBECONFIG", raising=False)
-    monkeypatch.setattr(kube.time, "sleep", lambda s: None)
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path))
+    clock = _Clock()
+    monkeypatch.setattr(kube, "_now", clock)
+    monkeypatch.setattr(kube.time, "sleep", clock.sleep)
     fake = _FakeKubectl()
-    runs = [_kube(monkeypatch), _kube(monkeypatch, lock_timeout=0)]
+    fake.clock = clock
+    runs = [_kube(monkeypatch), _kube(monkeypatch, lock_timeout=1800)]
     for k in runs:
         monkeypatch.setattr(k, "kubectl", fake)
     yield fake, *runs
@@ -296,22 +327,74 @@ def two_runs(monkeypatch):
 def test_namespace_lock(two_runs):
     fake, a, b = two_runs
     a.acquire()
+    fake.clock.alive = a
     with pytest.raises(RuntimeError, match="in use"):
         b.acquire()   # a live run holds it
-    fake.stale()   # its run was killed an hour ago
+    fake.clock.alive, started = None, fake.clock()   # it is killed
     b.acquire()
-    assert fake.owner == b._lock_owner
+    assert fake.owner == b._lock_owner and 600 < fake.clock() - started < 700
     a.release_lock()   # not a's lock any more: left alone
     assert fake.owner == b._lock_owner
     b.release_lock()
-    a.acquire()   # free at once, without waiting for the heartbeat to get old
+    started = fake.clock()
+    a.acquire()   # free at once
+    assert fake.owner == a._lock_owner and fake.clock() - started < 10
+
+
+def test_the_clock_of_another_machine_does_not_matter(two_runs):
+    fake, a, b = two_runs
+    a.acquire()
+    fake._write({**fake.cm["data"], "heartbeat": str(int(time.time()) - 3600)})   # a machine an hour behind
+    fake.clock.alive = a
+    with pytest.raises(RuntimeError, match="in use"):
+        b.acquire()
     assert fake.owner == a._lock_owner
+
+
+def test_a_lock_that_cannot_be_created_is_an_error_at_once(two_runs, monkeypatch):
+    fake, a, _ = two_runs
+
+    def forbidden(*args, **kw):
+        if args[0] == "create":
+            return subprocess.CompletedProcess(args, 1, "", "Error from server (Forbidden): configmaps is forbidden")
+        return fake(*args, **kw)
+
+    monkeypatch.setattr(a, "kubectl", forbidden)
+    started = fake.clock()
+    with pytest.raises(RuntimeError, match="Forbidden"):
+        a.acquire()
+    assert fake.clock() - started < 10
+
+
+def test_a_run_without_heartbeats_may_not_touch_the_namespace(two_runs):
+    """E.g. a laptop that slept: the lock can be another run's before the next heartbeat finds out."""
+    fake, a, _ = two_runs
+    a.acquire()
+    fake.clock.offset += kube.Kube.STALE + 1
+    for touch in (a.uninstall, lambda: a.teardown_trino(None), lambda: a.url("trino", "ldbench-trino", 8080),
+                  lambda: kube.Kube.kubectl(a, "delete", "deployment/x")):
+        with pytest.raises(RuntimeError, match="may no longer own"):
+            touch()
+
+
+def test_time_asleep_counts(monkeypatch):
+    monkeypatch.setattr(kube.time, "CLOCK_BOOTTIME", 7, raising=False)   # Linux; macOS has no such clock
+    monkeypatch.setattr(kube.time, "clock_gettime", lambda clock: clock)
+    assert kube._now() == 7
+    monkeypatch.delattr(kube.time, "CLOCK_BOOTTIME")
+    assert kube._now() == time.CLOCK_MONOTONIC
 
 
 def test_one_of_two_waiting_runs_takes_a_stale_lock(two_runs, monkeypatch):
     fake, a, b = two_runs
     fake._write({"owner": "killed", "heartbeat": "1"})
-    fake.before_write = a.acquire   # b has read the stale lock; a, which read it too, is faster
+
+    def faster():   # b waited long enough and is about to take the lock; a, which waited too, is faster
+        fake.clock.alive = a
+        fake._write({"owner": "", "heartbeat": "0"})   # as good as stale for a
+        a.acquire()
+
+    fake.before_write = faster
     with pytest.raises(RuntimeError, match="in use"):
         b.acquire()
     assert a._lock_owner and fake.owner == a._lock_owner and b._lock_owner is None
@@ -335,7 +418,7 @@ def _run_until_stopped(k, monkeypatch, happens):
 def test_a_run_stops_when_another_one_took_its_lock(two_runs, monkeypatch):
     fake, a, _ = two_runs
     helm = []
-    monkeypatch.setattr(kube.subprocess, "run", lambda cmd, **kw: helm.append(cmd))
+    monkeypatch.setattr(kube.subprocess, "Popen", lambda cmd, **kw: helm.append(cmd))
 
     class Forward:
         stopped = False
@@ -346,7 +429,6 @@ def test_a_run_stops_when_another_one_took_its_lock(two_runs, monkeypatch):
     a._forwards["trino"] = fw = Forward()
 
     def taken():
-        fake.stale()
         fake._write({"owner": "other", "heartbeat": str(int(time.time()))})
 
     assert _run_until_stopped(a, monkeypatch, taken).code == 128 + signal.SIGTERM
@@ -378,8 +460,12 @@ def test_a_run_that_does_not_end_after_losing_its_lock_is_killed(two_runs, monke
 def test_a_heartbeat_never_renews_the_lock_of_another_run(two_runs):
     fake, a, b = two_runs
     a.acquire()
-    fake.stale()
-    fake.before_write = b.acquire   # between a's look at the lock and its heartbeat
+
+    def taken():   # between a's look at the lock and its heartbeat
+        fake._write({"owner": "", "heartbeat": "0"})
+        b.acquire()
+
+    fake.before_write = taken
     assert "Conflict" in a._renew()
     assert fake.owner == b._lock_owner and a._lost is None
     a._renew()
@@ -470,3 +556,42 @@ def test_images_get_the_tools_of_their_architecture(name):
     assert len(urls) == 2 and all("${TARGETARCH:-amd64}" in u for u in urls)
     comment = " ".join(re.findall(r"^#(.*)$", text, re.MULTILINE))
     assert re.findall(r"(\S+) (?:KUBECTL|HELM)_URL=", comment) == ["--build-arg"] * 2
+
+
+@pytest.mark.parametrize("name", ["Dockerfile", "Dockerfile.runner"])
+def test_images_refuse_other_tools_than_the_pinned_ones(name, tmp_path):
+    """The build step itself, with a download that answers with something else, and with the expected files."""
+    text = (Path(__file__).parent.parent / name).read_text()
+    args = dict(re.findall(r"^ARG (\w+)=(\S+)$", text, re.MULTILINE))
+    sums = {k: v for k, v in args.items() if "SHA256" in k}
+    assert len(set(sums.values())) == 4 and all(re.fullmatch(r"[0-9a-f]{64}", v) for v in sums.values())
+    [step] = [s for s in re.findall(r"^RUN ((?:.*\\\n)*.*)$", text, re.MULTILINE) if "KUBECTL_URL" in s]
+    for d in ("bin", "tmp", "local", "linux-x"):
+        (tmp_path / d).mkdir()
+    step = re.sub(r"/usr/local/bin|/tmp\b", lambda m: str(tmp_path / ("tmp" if m[0] == "/tmp" else "local")), step)
+    tool = tmp_path / "linux-x" / "helm"
+    tool.write_text("#!/bin/sh\necho tool\n")
+    tool.chmod(0o755)
+    subprocess.run(["tar", "-czf", "helm.tgz", "linux-x"], check=True, cwd=tmp_path)
+    (tmp_path / "bin" / "curl").write_text(   # curl -fsSL -o FILE URL
+        f'#!/bin/sh\ncase "$4" in *helm*) cp {tmp_path}/helm.tgz "$3" ;; *) cp {tool} "$3" ;; esac\n')
+    (tmp_path / "bin" / "curl").chmod(0o755)
+    path = f"{tmp_path / 'bin'}:{tmp_path / 'local'}:/usr/bin:/bin"
+    good = {"KUBECTL": hashlib.sha256(tool.read_bytes()).hexdigest(),
+            "HELM": hashlib.sha256((tmp_path / "helm.tgz").read_bytes()).hexdigest()}
+
+    def build(arch, **changed):
+        for f in (tmp_path / "local").iterdir():
+            f.unlink()
+        env = {"PATH": path, "KUBECTL_URL": "https://example.com/kubectl", "HELM_URL": "https://example.com/helm.tgz",
+               "TARGETARCH": arch, **sums, **changed}
+        r = subprocess.run(["sh", "-c", step], check=False, env=env, capture_output=True, text=True)
+        return r.returncode, sorted(f.name for f in (tmp_path / "local").iterdir())
+
+    for arch in ("amd64", "arm64"):
+        ok = {f"{tool}_SHA256_{arch.upper()}": s for tool, s in good.items()}
+        assert build(arch, **ok) == (0, ["helm", "kubectl"])
+        for one, value in ok.items():   # the other one is not what is pinned
+            code, installed = build(arch, **{one: value})
+            assert code != 0 and not installed
+    assert build("s390x")[0] != 0

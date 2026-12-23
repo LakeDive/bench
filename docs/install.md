@@ -237,7 +237,8 @@ deploy/kubernetes/access/grant.sh -n ldbench -d 720h --cpu 80 --memory 320Gi \
   --registry-auth registry-login.json -o ldbench.kubeconfig
 ```
 
-`registry-login.json` is a docker `config.json` with the registry's login; it becomes the namespace's pull secret
+`registry-login.json` is a docker `config.json` with the login of that one registry, not your own
+`~/.docker/config.json` ([how to make one](how-to.md#granting-access-cluster-admin-once)); it becomes the namespace's pull secret
 `regcred`. The kubeconfig holds only a token of the namespace's service account. What the script locks down and how to
 revoke the access: [how-to: Granting access](how-to.md#granting-access-cluster-admin-once). With a CI runner inside the
 cluster, add `--allow-from-namespace <runner namespace>` and set `access: service` in the profile. On OpenShift, set
@@ -256,12 +257,14 @@ factors and the load limits in `profiles/clusters/onprem-k8s.yaml`. On GitLab, t
 address: the install keeps your files and adds the labels, variables and schedule. On GitHub (`--provider github`),
 follow [GitHub and Cloudflare](#github-and-cloudflare) from step 2.
 
-**4. Add the secrets**, as masked CI/CD variables (GitLab) or repository secrets (GitHub):
+**4. Add the secrets**, as CI/CD variables (GitLab) or repository secrets (GitHub). In GitLab, make both *Protected*, so
+only jobs of protected branches get them (the bot's schedule runs on `main`). GitLab cannot mask a kubeconfig, because it
+has several lines; as a variable of type *File*, jobs see its path instead of its text:
 
 | name | value |
 |---|---|
-| `LDBENCH_KUBECONFIG` | the file of step 2 (GitLab: a variable of type *File*) |
-| `DOCKER_AUTH_CONFIG` | the private registry's login, the text of `registry-login.json` |
+| `LDBENCH_KUBECONFIG` | the file of step 2 (GitLab: type *File*, protected) |
+| `DOCKER_AUTH_CONFIG` | the private registry's login, the text of `registry-login.json` (GitLab: protected, and masked if GitLab accepts it) |
 
 These profiles need no `TRINO_PASSWORD`. The jobs need no Docker: ldbench reads images from the registry itself, with
 that login and the CA in `LDBENCH_CA_BUNDLE`. `LDBENCH_INSECURE_REGISTRIES=host:port` allows a registry without TLS.

@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from . import benchmarks, command_cluster, live, progress, runconfig, sqlgroups, stack, stats, tags, telemetry
+from .masking import mask_text, mask_tree
 from .util import log, sha256_text, stable_hash
 
 READ_ONLY_STATEMENT = re.compile(r"^\s*(with|select|\(|values|table|show|describe|explain)\b", re.IGNORECASE)
@@ -582,7 +583,7 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
             except Exception:  # noqa: BLE001
                 log.error("load of %s failed:\n%s", config_id, traceback.format_exc())
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
-                                                      "layout": lay, "start_error": traceback.format_exc()[-2000:]})
+                                                      "layout": lay, "start_error": mask_text(traceback.format_exc())[-2000:]})
                 prog.advance(levels_left)
                 continue
             out["telemetry"] = out.get("telemetry", []) + conf.telemetry
@@ -602,11 +603,11 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
         "benchmark": {"name": bench.name, "title": bench.title, "scale_factor": cfg.scale_factor,
                       "layout": ", ".join(cfg.layouts), "layouts": cfg.layouts},
         "settings": {"warmup": spec.warmup, "repetitions": 0, "rounds": cfg.rounds, "timeout": cfg.timeout,
-                     "resources": cfg.resources, "cluster": cfg.cluster, "queries": cfg.queries},
-        "run_config": {**cfg.raw, "kind": "load"},
+                     "resources": cfg.resources, "cluster": mask_tree(cfg.cluster), "queries": cfg.queries},
+        "run_config": {**mask_tree(cfg.raw), "kind": "load"},
         "workload_id": wid,
         "load": {**spec.__dict__, "queries": [j for j in cfg.queries]},
-        "annotations": cfg.raw.get("annotations") or {},
+        "annotations": mask_tree(cfg.raw.get("annotations") or {}),
         "configurations": list(configurations.values()),
         "load_results": per_config,
         "queries": [],
