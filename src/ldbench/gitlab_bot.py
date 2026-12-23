@@ -22,8 +22,9 @@ from urllib.parse import quote
 
 import requests
 
-from . import progress
+from . import progress, stack
 from . import request as rq
+from .masking import mask_text
 from .util import log
 
 MARKER = "<!-- ldbench-request -->"
@@ -238,6 +239,7 @@ def handle_issue(gl: GitLabClient, issue: dict, output: Path, results_repo: str 
             gl.update_issue(iid, add_labels=["benchmark: done"], remove_labels=["benchmark: running"],
                             state_event="close")
     except Exception as e:  # noqa: BLE001
-        log.error("GitLab issue #%d failed: %s", iid, e)
-        gl.add_comment(iid, f"<!-- ldbench-result -->\n### ❌ Benchmark failed\n\n```\n{str(e)[:1500]}\n```")
+        error = mask_text(stack.mask_secrets(str(e)))
+        log.error("GitLab issue #%d failed: %s", iid, error)
+        gl.add_comment(iid, f"<!-- ldbench-result -->\n### ❌ Benchmark failed\n\n```\n{error[:1500]}\n```")
         gl.update_issue(iid, add_labels=["benchmark: failed"], remove_labels=["benchmark: running"])

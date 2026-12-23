@@ -1,0 +1,2 @@
+-- DuckDB and i02 (canonical: queries/any/i02.sql)
+-- not supported: current_schema is the schema of DuckDB's own database, so the query would find no table

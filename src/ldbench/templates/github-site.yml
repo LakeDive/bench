@@ -81,18 +81,20 @@ jobs:
         env:
           SITE: ${{ vars.LAKEDIVE_SITE_DOMAIN }}
         run: |
-          code=000
-          for _ in 1 2 3 4 5 6; do
-            sleep 10   # also gives the new version time to replace the previous one
-            code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "https://$SITE/data/index.json") || true
-            [ "$code" = "000" ] || break
+          for path in data/index.json mcp; do
+            code=000
+            for _ in 1 2 3 4 5 6; do
+              sleep 10   # also gives the new version time to replace the previous one
+              code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "https://$SITE/$path") || true
+              [ "$code" = "000" ] || break
+            done
+            case "$code" in
+              2??|405) echo "::error::https://$SITE/$path answers without a login ($code)"; exit 1 ;;
+              302|401) ;;   # Cloudflare Access asks for the login (401 with Managed OAuth)
+              403) echo "::warning::https://$SITE is closed, but Cloudflare Access does not ask for a login there: check the domain of the Access application" ;;
+              503) echo "::warning::https://$SITE is closed because its login settings do not work; the Worker's log says why" ;;
+              000) echo "::warning::https://$SITE does not answer yet (a new domain needs a few minutes)" ;;
+              *) echo "::warning::https://$SITE gave an unexpected answer (HTTP $code): open it without a login and check that it refuses" ;;
+            esac
+            echo "https://$SITE/$path without a login: HTTP $code" >> "$GITHUB_STEP_SUMMARY"
           done
-          case "$code" in
-            2??) echo "::error::https://$SITE answers without a login ($code)"; exit 1 ;;
-            302) ;;   # Cloudflare Access asks for the login
-            403) echo "::warning::https://$SITE is closed, but Cloudflare Access does not ask for a login there: check the domain of the Access application" ;;
-            503) echo "::warning::https://$SITE is closed because its login settings do not work; the Worker's log says why" ;;
-            000) echo "::warning::https://$SITE does not answer yet (a new domain needs a few minutes)" ;;
-            *) echo "::warning::https://$SITE gave an unexpected answer (HTTP $code): open it without a login and check that it refuses" ;;
-          esac
-          echo "Site: https://$SITE (without a login: HTTP $code)" >> "$GITHUB_STEP_SUMMARY"

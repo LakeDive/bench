@@ -13,7 +13,9 @@ import os
 import re
 import shutil
 import tarfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -145,6 +147,13 @@ def _from_env() -> StackInfo:
 
 
 STACK = _from_env()
+
+
+def secret_keys() -> list[str]:
+    """The storage keys nobody may see, of the harness and of the engines."""
+    return [k for k in (STACK.secret_key, STACK.engine_secret_key, STACK.session_token) if k]
+
+
 EXTERNAL = os.environ.get("LDBENCH_STACK") == "external"
 # a stack chosen at run time (configure) keeps the dataset manifests only next to its data: $LDBENCH_HOME/state
 # belongs to the local stack and must not claim datasets of another one (or the reverse)
@@ -174,53 +183,152 @@ def describe() -> dict:
     return {"storage": "S3-compatible (external)", "catalog": "external Iceberg REST catalog"}
 
 
-def _redactions() -> list[tuple[re.Pattern, str]]:
-    out = [(re.compile(re.escape(x)), "***") for x in
-           (STACK.access_key, STACK.secret_key, STACK.session_token, STACK.engine_access_key, STACK.engine_secret_key)
-           if x and len(x) >= 8]
+# (text that every match contains, in lower case; what to find; its replacement)
+_Rule = tuple[str, re.Pattern, str]
+
+
+@cache
+def _key_rule(key: str) -> _Rule | None:
+    """The key as it is, URL-encoded, and as a part of JSON, where `"`, `\\` and also `/` or `=` can be escaped, more than
+    once when that JSON is a text in JSON again. Shorter keys are not masked: they would hit ordinary words and
+    numbers."""
+    if len(key) < 8:
+        return None
+
+    def forms(part: str) -> str:
+        if part.isascii() and part.isalnum():
+            return part
+        if part[0] == "\\":
+            plain = rf"\\{{{len(part)},}}"
+        else:
+            plain = rf"\\*{re.escape(part)}" + (r"|\+" if part == " " else "")
+        url = "".join(f"%(?:25)*{byte:02x}" for byte in part.encode())
+        escaped = "".join(rf"\\+u{ord(c):04x}" for c in part)
+        return f"(?:{plain}|(?i:{url}|{escaped}))"
+
+    parts = re.findall(r"[A-Za-z0-9]+|\\+|.", key, re.DOTALL)
+    same_in_all = max((p for p in parts if p.isascii() and p.isalnum()), key=len, default="")
+    return same_in_all.lower(), re.compile("".join(map(forms, parts))), "***"
+
+
+def _key_rules() -> list[_Rule]:
+    """What only a shared stack must not show, besides its secret keys."""
+    out = [r for r in map(_key_rule, filter(None, (STACK.access_key, STACK.engine_access_key))) if r]
     # keys ldbench does not know, of a role: in presigned URLs and in error messages
-    out += [(re.compile(r"(?i)(\bx-amz-(?:security-token|credential|signature)[\"']?(?:=|%3D|: ?)[\"']?)[^\s&\"',;<>]+"), r"\1***"),
-            (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{12,}\b"), "***")]
+    out.append(("x-amz-", re.compile(r"(?i)(\bx-amz-(?:security-token|credential|signature)[\"']?(?:=|%3D|: ?)[\"']?)"
+                                     r"[^\s&\"',;<>]+"), r"\1***"))
+    return out + [(k.lower(), re.compile(rf"\b{k}[A-Z0-9]{{12,}}\b"), "***") for k in ("AKIA", "ASIA")]
+
+
+# `/` and `:` as they are, escaped in JSON, and URL-encoded
+_SLASH, _COLON = (rf"(?:\\*{c}|%(?:25)?{code}|\\+u00{code})" for c, code in (("/", "2F"), (":", "3A")))
+_AFTER_ENCODED = "|".join(rf"(?<={x}{code})" for x in ("%", "%25", r"\\u00") for code in ("2F", "3A"))
+# folders at the top of many systems: `/data/x` is no path in the storage only because a bucket is called `data`
+_FOLDERS = {"app", "apps", "bin", "boot", "data", "dev", "etc", "home", "lib", "media", "mnt", "opt", "private", "proc", "raw",
+            "root", "run", "srv", "sys", "tmp", "trino", "usr", "users", "var", "volumes", "warehouse", "work", "workspace"}
+# where a host (also after a bucket) or any name starts; the code of a `/` or `:` before it ends with a letter
+_HOST_START, _START = (rf"(?:(?<![{not_after}])|{_AFTER_ENCODED})" for not_after in (r"\w-", r"\w.-"))
+
+
+def _address(text: str) -> tuple[str, str]:
+    """What every form of an address contains, and a pattern of all its forms."""
+    return (max(re.split("[/:]", text), key=len).lower(),
+            "".join({"/": _SLASH, ":": _COLON}.get(c) or re.escape(c) for c in text))
+
+
+# what stands in a result where a shared stack was named
+PLACEHOLDER = re.compile(r"<(?:(?:storage|catalog) endpoint|(?:warehouse|raw) bucket|AWS resource)>")
+
+
+def _place_rules() -> list[_Rule]:
+    out = []
     for label, urls in (("storage", (STACK.s3_endpoint_host, STACK.s3_endpoint_internal)),
                         ("catalog", (STACK.catalog_uri_host, STACK.catalog_uri_internal))):
+        to = f"<{label} endpoint>"
         for url in filter(None, dict.fromkeys(urls)):
             u = urlsplit(url if "://" in url else f"//{url}")
-            out.append((re.compile(re.escape(url.rstrip("/")), re.IGNORECASE), f"<{label} endpoint>"))
-            out.append((re.compile(rf"(?i)(?<![\w.-]){re.escape(u.netloc)}(?![\w-])"), f"<{label} endpoint>"))
-            if "." in (u.hostname or "") and not re.fullmatch(r"127\.[\d.]+", u.hostname):
-                out.append((re.compile(rf"(?i)(?<![\w-]){re.escape(u.hostname)}(?![\w-])"), f"<{label} endpoint>"))
+            host, whole = u.hostname or "", url.rstrip("/")
+            part, form = _address(whole)
+            if "." not in host and host == u.netloc.lower():
+                # one word without a port, e.g. `http://iceberg`: only in a URL or with the default port, because alone
+                # it is an ordinary word or the name of a catalog
+                end = r"(?![\w-]|\.\w)"
+                if "/" in whole:
+                    out.append((part, re.compile(rf"(?i){form}{end}"), to))
+                out += [(host, re.compile(rf"(?i)https?{_COLON}{_SLASH}{_SLASH}{re.escape(host)}{end}"), to),
+                        (host, re.compile(rf"(?i){_START}{re.escape(host)}{_COLON}(?:80|443)(?!\d)"), to)]
+                continue
+            out.append((part, re.compile(rf"(?i){form}"), to))
+            part, form = _address(u.netloc)
+            out.append((part, re.compile(rf"(?i){_START}{form}(?![\w-])"), to))
+            if "." in host and not re.fullmatch(r"127\.[\d.]+", host):
+                out.append((host, re.compile(rf"(?i){_HOST_START}{re.escape(host)}(?![\w-])"), to))
     for label, bucket in (("warehouse", STACK.warehouse_bucket), ("raw", STACK.raw_bucket)):
         # only where a bucket stands: its name may be an ordinary word of a query or a table name (not one with a dash)
-        b = re.escape(bucket) + r"(?![\w-]|\.\w)"
-        before = (r"\bs3[an]?(?:://|%3A%2F%2F)", r":s3:::", r"<storage endpoint>/",
-                  r"\bs3[.-][\w.-]*amazonaws\.com(?:\.cn)?(?::\d+)?/", r"\bbucket(?:[ _]?name)?[\"': =]+")
-        out.append((re.compile(rf"(?i)({'|'.join(before)}){b}"), rf"\1<{label} bucket>"))
+        b, to = re.escape(bucket) + r"(?![\w-]|\.\w)", f"<{label} bucket>"
+        before = (rf"s3[an]?{_COLON}{_SLASH}{_SLASH}", r":s3:::", rf"<storage endpoint>{_SLASH}",
+                  rf"\bs3[.-][\w.-]*amazonaws\.com(?:\.cn)?(?:{_COLON}\d+)?{_SLASH}",
+                  r"\bbucket(?:[ _]?name)?(?:[\\\"': =]|%3A)+",
+                  r"<bucket(?:name)?>", rf"<resource>{_SLASH}", rf"\b(?:GET|HEAD|PUT|POST|DELETE) {_SLASH}")
+        rules = [rf"(?i)({'|'.join(before)}){b}"]
+        if bucket.lower() not in _FOLDERS:
+            rules.append(rf"(?i)((?<![\w./:@%*\\-]){_SLASH}){re.escape(bucket)}(?=\?|{_SLASH}|[\"'\])]*\s*$)")
         if "-" in bucket:
-            out.append((re.compile(rf"(?i)(?<![\w.-]){b}"), f"<{label} bucket>"))
-        out.append((re.compile(rf"(?i)(?<![\w.-]){re.escape(bucket)}(?=\.(?:s3[.-]|<storage))"), f"<{label} bucket>"))
+            rules.append(rf"(?i)({_START}){b}")
+        rules.append(rf"(?i)({_START}){re.escape(bucket)}(?=\.(?:s3[.-]|<storage))")
+        out += [(bucket.lower(), re.compile(rule), rf"\1{to}") for rule in rules]
     # what is left with an account number: a role, a user, a KMS key, an access point
-    out.append((re.compile(r"\barn:aws[\w-]*:[\w-]+:[\w-]*:\d{12}:[^\s\"',)]+"), "<AWS resource>"))
+    out.append(("arn:aws", re.compile(r"\barn:aws[\w-]*:[\w-]+:[\w-]*:\d{12}:[^\s\"',)]+"), "<AWS resource>"))
     return out
 
 
-def redact(obj: Any) -> Any:
-    """A result without where the shared storage is: its endpoints, bucket names, the AWS identities that error
-    messages name, and any key. Table definitions, catalog settings and engine errors contain them. The local
-    stack's addresses are the same everywhere and stay."""
-    if not STACK.shared:
-        return obj
-    rules = _redactions()
+def mask_secrets(value: Any) -> Any:
+    """`value` (a text, or JSON-like data) without the keys of the storage, which an engine may repeat in an error, a
+    plan or its settings. Of a shared stack also without where it is: its endpoints, bucket names, and the AWS
+    identities that error messages name. The local stack's addresses are the same everywhere and stay. Mask before
+    cutting a text, or a part of the key stays."""
+    keys = [r for r in map(_key_rule, secret_keys()) if r]
+    return _without(value, keys + _key_rules(), _place_rules()) if STACK.shared else _without(value, keys, [])
+
+
+def _without(value: Any, keys: list[_Rule], places: list[_Rule]) -> Any:
+    """`value` with the rules applied to every text in it. The name of a field is not a place, unless it is a URL: a
+    host or a bucket may be called like a field. A result has millions of texts, most of them many times and without
+    any match, so each is looked at once, first for the text that a match would contain."""
+    @cache
+    def text(x: str, everything: bool) -> str:
+        low = x.lower()
+        for needle, rx, to in (*keys, *places) if everything else keys:
+            if needle in low:
+                x = rx.sub(to, x)
+        return x
 
     def clean(x: Any) -> Any:
         if isinstance(x, str):
-            for rx, to in rules:
-                x = rx.sub(to, x)
-            return x
+            return text(x, True)
         if isinstance(x, dict):
-            return {clean(k): clean(v) for k, v in x.items()}
+            return {text(k, "://" in k) if isinstance(k, str) else k: clean(v) for k, v in x.items()}
         return [clean(v) for v in x] if isinstance(x, (list, tuple)) else x
 
-    return clean(obj)
+    return clean(value)
+
+_s3_proxy: str | None = None
+
+
+def engine_s3_endpoint() -> str:
+    """Where engines reach S3: the storage, or the storage proxy while one runs (storageproxy.py)."""
+    return _s3_proxy or STACK.s3_endpoint_internal
+
+
+@contextmanager
+def s3_through(endpoint: str):
+    """Engines started inside the block use `endpoint` for S3. The catalog and the harness keep using the storage."""
+    global _s3_proxy
+    _s3_proxy = endpoint
+    try:
+        yield
+    finally:
+        _s3_proxy = None
 
 
 def stack_dir() -> Path:
@@ -379,6 +487,9 @@ def up() -> None:
 def down() -> None:
     if EXTERNAL:
         return
+    from . import storageproxy
+
+    storageproxy.stop()   # before the storage and, with Docker, the network it is in
     if runtime() == "process":
         from . import procs
 

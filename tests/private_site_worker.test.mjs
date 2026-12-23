@@ -1,7 +1,17 @@
 // The login check of the private site's Worker, with real RS256 tokens. Run by tests/test_private_site.py, or:
 //   node --test tests/private_site_worker.test.mjs
 import assert from 'node:assert/strict';
-import { beforeEach, test } from 'node:test';
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, beforeEach, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+// The deployed folder, with a stand-in for the MCP server (mcp/test/private.test.mjs tests the real one).
+const DIR = mkdtempSync(join(tmpdir(), 'private-site-'));
+after(() => rmSync(DIR, { recursive: true }));
+copyFileSync(fileURLToPath(new URL('../src/ldbench/templates/private-site/worker.mjs', import.meta.url)), join(DIR, 'worker.mjs'));
+writeFileSync(join(DIR, 'mcp.mjs'), "export const siteMcp = async () => new Response('MCP');");
 
 const TEAM = 'https://example.cloudflareaccess.com';
 const AUD = 'a'.repeat(64);
@@ -27,7 +37,7 @@ async function token(claims = {}, { header = {}, key = team.privateKey } = {}) {
 let worker, served, certs, certCalls;
 beforeEach(async () => {
   // a fresh copy of the module: its key cache starts empty
-  worker = (await import(`../src/ldbench/templates/private-site/worker.mjs?${Math.random()}`)).default;
+  worker = (await import(`${join(DIR, 'worker.mjs')}?${Math.random()}`)).default;
   served = [];
   certCalls = [];
   certs = () => Response.json(JWKS);
@@ -198,12 +208,22 @@ test('a signing key that was withdrawn stops working', async (t) => {
   await refused(await get('/', jwt));
 });
 
+test('the MCP server needs the same login and refuses pages of other sites', async () => {
+  const jwt = await token();
+  const res = await get('/mcp', jwt, { method: 'POST' });
+  assert.equal(await res.text(), 'MCP');
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal((await get('/mcp', jwt, { method: 'POST', headers: { Origin: 'https://evil.example' } })).status, 403);
+  for (const method of ['GET', 'POST', 'OPTIONS']) await refused(await get('/mcp', null, { method }));
+  await refused(await get('/mcp', await token({ exp: now() - 1 }), { method: 'POST' }));
+});
+
 test('the site is read only and has no API', async () => {
   const jwt = await token();
   for (const method of ['POST', 'PUT', 'DELETE', 'OPTIONS']) {
     assert.equal((await get('/data/index.json', jwt, { method })).status, 405);
     await refused(await get('/data/index.json', null, { method }));
   }
-  for (const p of ['/mcp', '/api/auth/me']) assert.equal((await get(p, jwt)).status, 404);
+  for (const p of ['/mcp/', '/mcp/x', '/api/auth/me']) assert.equal((await get(p, jwt)).status, 404);
   assert.deepEqual(served, []);
 });

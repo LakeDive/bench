@@ -33,10 +33,13 @@ def _memory_gb() -> float | None:
         return None
 
 
-def describe(topology: dict | None = None) -> dict:
+def describe(topology: dict | None = None, storage: dict | None = None) -> dict:
     """``topology`` (cluster type, worker count, per-container limits) is part of the machine
     class: one node and three workers on the same host are not comparable, and neither are the local
-    storage and an external one (``stack``)."""
+    storage and an external one (``stack``). So is a simulated storage delay (``storage``,
+    storageproxy.described()): a run with one is never comparable to a run without it."""
+    if storage:
+        topology = {**(topology or {}), "storage": storage}
     gh = os.environ.get("GITHUB_ACTIONS") == "true"
     runner = {
         "kind": ("github-hosted" if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" else
@@ -63,11 +66,14 @@ def describe(topology: dict | None = None) -> dict:
     res = (topology or {}).get("resources", {})
     shape = f"{cl.get('type', 'docker')}, {cl.get('workers', 0)} worker(s)" + (
         f", {res.get('memory', '')} / {res.get('cpus', 'all')} cpus per node" if res else "")
-    storage = (topology or {}).get("stack")
-    if storage:
-        shape += f" · {storage['storage']}" + (f" {storage['region']}" if storage.get("region") else "")
+    external = (topology or {}).get("stack")
+    if external:
+        shape += f" · {external['storage']}" + (f" {external['region']}" if external.get("region") else "")
     profile = (topology or {}).get("profile")
-    info["profile"] = profile
+    simulated = f"SIMULATED storage delay {storage['delay']}" if storage else None
+    # both are labels that run lists, charts and reports show
+    info["profile"] = " · ".join(x for x in (profile, simulated) if x) or None
     info["display"] = (f"{profile or runner.get('label') or runner['kind']}: {info['cpu_count']}x {info['cpu_model']}, "
-                       f"{info['memory_gb']} GB · {shape}")
+                       f"{info['memory_gb']} GB · {shape}"
+                       + (f" · {simulated}" if simulated else ""))
     return info

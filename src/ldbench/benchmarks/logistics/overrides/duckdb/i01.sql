@@ -1,0 +1,2 @@
+-- DuckDB and i01 (canonical: queries/any/i01.sql)
+-- not supported: information_schema.schemata lists the schemas of all of DuckDB's databases, not only those of the Iceberg catalog

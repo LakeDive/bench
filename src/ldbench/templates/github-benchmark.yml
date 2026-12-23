@@ -5,6 +5,7 @@
 # `lakedive-bench init-onprem --provider github` wrote this file; edit it as you like. Settings are described in
 # site.yml (the site) and below:
 #   TRINO_PASSWORD   secret: password of the Trino user in profiles/clusters/*.yaml
+#   TRINO_TOKEN      secret: or its bearer token, for a profile with token_env
 name: benchmark
 
 on:
@@ -33,7 +34,7 @@ defaults:
     shell: bash
 
 jobs:
-  # Measures. Has the Trino password and a read-only token; no other secret reaches this job.
+  # Measures. Has the Trino login and a read-only token; no other secret reaches this job.
   run:
     runs-on: ${{ inputs.runner || 'onprem-runner' }}
     container: __LAKEDIVE_IMAGE__
@@ -73,6 +74,7 @@ jobs:
         id: bench
         env:
           TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}
+          TRINO_TOKEN: ${{ secrets.TRINO_TOKEN }}
         run: ldbench request run request/request.json -o results
       - uses: actions/upload-artifact@v4
         if: always()

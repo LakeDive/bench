@@ -250,6 +250,7 @@ export interface RawQueryEntry {
   has_plan?: boolean;
   plan?: string | null;
   sql?: string | null;
+  translated?: { from: string; to: string; by: string } | null;
   error?: string | null;
   summary?: Record<string, RawQueryMetric>;
 }
@@ -281,12 +282,21 @@ export interface ConfigDiffRow {
   values: Record<string, string | null | undefined>;
 }
 
+/** A run whose S3 responses were delayed on purpose (storage proxy); absent on every other run. */
+export interface SimulatedStorage {
+  simulated: true;
+  delay: string;
+  first_byte_ms: Record<string, number>;
+  bandwidth_mib_s: number;
+  source: string;
+}
+
 export interface RawResult {
   run_id: string;
   name: string;
   started_at: string;
   duration_seconds?: number | null;
-  settings?: { repetitions?: number; warmup?: number; rounds?: number } | null;
+  settings?: { repetitions?: number; warmup?: number; rounds?: number; storage?: SimulatedStorage | null } | null;
   benchmark: { name: string; title: string; scale_factor: string | number; layout: string };
   machine: { display: string; fingerprint: string; profile?: string | null };
   dataset?: DatasetInfo | null;
@@ -302,6 +312,8 @@ export interface RawResult {
     effective_config?: Record<string, unknown>;
   }>;
   config_diff?: ConfigDiffRow[];
+  /** Runs with several engines: query id -> where their results differ, or why they were not compared. */
+  engine_results?: { difference?: Record<string, string[]>; not_compared?: Record<string, string[]> };
   has_profile?: boolean;
   visibility?: string;
   queries: RawQueryEntry[];

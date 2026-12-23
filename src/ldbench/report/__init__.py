@@ -10,7 +10,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from .. import benchmarks, command_cluster, stats
+from .. import benchmarks, command_cluster, stats, storageproxy, validate
 from .. import manifest as feature_manifest
 from ..plans import query_plan_hash
 from ..util import read_json
@@ -33,15 +33,21 @@ def load_results(paths: list[Path]) -> dict:
     merged["name"] = " + ".join(r["name"] for r in results)
     merged["run_id"] = "+".join(r["run_id"] for r in results)
     merged["configurations"], merged["queries"] = [], []
+    counted = {}
     for r in results:
         prefix = r["run_id"].split("-")[0] + ":"
         for c in r["configurations"]:
-            merged["configurations"].append({**c, "id": prefix + c["id"], "run_id": r["run_id"]})
+            merged["configurations"].append({**c, "id": prefix + c["id"], "run_id": r["run_id"],
+                                             "storage": (r.get("settings") or {}).get("storage")})
+        for cid, conf in ((r.get("storage_requests") or {}).get("configurations") or {}).items():
+            counted[prefix + cid] = {**conf, "simulated_delay": r["storage_requests"].get("simulated_delay")}
         for q in r["queries"]:
             merged["queries"].append({**q, "config_id": prefix + q["config_id"]})
     merged["comparable"] = len({r["machine"]["fingerprint"] for r in results}) == 1 and len(
         {(r["benchmark"]["name"], r["benchmark"]["scale_factor"], r["benchmark"]["layout"]) for r in results}) == 1
     merged["machines"] = [r["machine"] for r in results]
+    merged["settings"] = {k: v for k, v in results[0]["settings"].items() if k != "storage"}   # per configuration
+    merged["storage_requests"] = {"configurations": counted}
     return merged
 
 
@@ -103,6 +109,40 @@ def _median(q: dict | None, metric: str) -> float | None:
     return s["median"] if s else None
 
 
+def _compare_answers(answers: dict[str, dict], engines: dict[str, str], sql: str) -> dict:
+    """`answers`: configuration -> `result` record of the configurations that ran a query. Configurations of one
+    engine must have the same fingerprint; engines are compared through one configuration each, with the verdict of
+    the run (runner.compare_engines) or, for results of separate runs, from the rows that were kept."""
+    differ, details, unknown = False, [], []
+    first: dict[str, tuple[str, dict]] = {}
+    for cid, res in answers.items():
+        same = first.setdefault(engines[cid], (cid, res))[1]
+        differ = differ or same["fingerprint"] != res["fingerprint"]
+    (ref_id, ref), *others = first.values() if first else [(None, None)]
+    for cid, res in others:
+        verdict = next((r["agreement"] for r, other in ((res, ref_id), (ref, cid))
+                        if r.get("agreement") and other.endswith(r["agreement"]["with"])), None) \
+            or validate.compare_results(res, ref, sql)
+        if verdict["status"] != "match":
+            (details if verdict["status"] == "mismatch" else unknown).append(
+                f"{cid} vs {ref_id}: {verdict.get('detail', '')}")
+    out: dict[str, Any] = {"results_differ": differ or bool(details)}
+    if details:
+        out["difference"] = details
+    if unknown:
+        out["not_compared"] = unknown
+    return out
+
+
+def _several_engines(a: dict) -> bool:
+    return len({c.get("engine") or "trino" for c in a["configs"]}) > 1
+
+
+def _sum(values: list[float | None]) -> float | None:
+    """None when no query reported the metric (an engine that does not have it), not 0."""
+    return None if values and all(v is None for v in values) else sum(v or 0 for v in values)
+
+
 def analyze(result: dict, baseline: str | None = None) -> dict:
     configs = [c for c in result["configurations"] if "start_error" not in c]
     failed_configs = [c for c in result["configurations"] if "start_error" in c]
@@ -110,6 +150,7 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
         return {"configs": [], "failed_configs": failed_configs, "baseline": None, "queries": [], "totals": {},
                 "changes": [], "cpu_changes": [], "input_changes": [], "common_queries": 0, "config_diff": []}
     base = baseline or configs[0]["id"]
+    engines = {c["id"]: c.get("engine") or "trino" for c in configs}
     by = {(q["config_id"], q["query"]): q for q in result["queries"]}
     qids = list(dict.fromkeys(q["query"] for q in result["queries"]))
     rows, changes, cpu_changes, input_changes = [], [], [], []
@@ -141,7 +182,8 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
                 bi, hi = _median(bq, "physical_input_bytes"), cell["input_bytes"]
                 cell["input_ratio"] = (hi / bi) if bi and hi is not None else None
                 bp = query_plan_hash(bq)
-                cell["plan_changed"] = bool(bp and cell["plan_hash"] and bp != cell["plan_hash"])
+                cell["plan_changed"] = bool(bp and cell["plan_hash"] and bp != cell["plan_hash"]
+                                            and engines[c["id"]] == engines[base])   # plans of one engine only
                 r = cell["ratio"]
                 if r and r["significant"] and abs(r["ratio"] - 1) >= SIGNIFICANT_CHANGE:
                     changes.append({"query": qid, "config": c["id"], "ratio": r["ratio"], "low": r["low"],
@@ -157,11 +199,14 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
                     input_changes.append({"query": qid, "config": c["id"], "ratio": cell["input_ratio"],
                                           "base_bytes": bi, "bytes": hi, "plan_changed": cell["plan_changed"]})
             cells[c["id"]] = cell
-        fps = {v["fingerprint"] for v in cells.values() if v and v.get("fingerprint") and v["status"] == "ok"}
+        answers = {cid: by[(cid, qid)]["result"] for cid, v in cells.items()
+                   if v and v.get("fingerprint") and v["status"] == "ok"}
         ok_everywhere = all(v and v["status"] == "ok" for v in cells.values())
         if ok_everywhere:
             all_ok.append(qid)
-        rows.append({"query": qid, "cells": cells, "results_differ": len(fps) > 1, "ok_everywhere": ok_everywhere})
+        sql = next((q["sql"] for (_, name), q in by.items() if name == qid and q.get("sql")), "")
+        rows.append({"query": qid, "cells": cells, **_compare_answers(answers, engines, sql),
+                     "ok_everywhere": ok_everywhere})
 
     totals = {}
     for c in configs:
@@ -175,8 +220,8 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
         validations = [r["cells"][cid]["validation"] for r in rows if r["cells"][cid]]
         totals[cid] = {
             "total_ms": sum(m for m in medians if m is not None),
-            "total_cpu_ms": sum(r["cells"][cid]["cpu_ms"] or 0 for r in rows if r["query"] in all_ok),
-            "total_input_bytes": sum(r["cells"][cid]["input_bytes"] or 0 for r in rows if r["query"] in all_ok),
+            "total_cpu_ms": _sum([r["cells"][cid]["cpu_ms"] for r in rows if r["query"] in all_ok]),
+            "total_input_bytes": _sum([r["cells"][cid]["input_bytes"] for r in rows if r["query"] in all_ok]),
             "geomean_ratio": stats.geomean(ratios) if cid != base else 1.0,
             "cpu_geomean_ratio": stats.geomean(cpu_ratios) if cid != base else 1.0,
             "ok": statuses.count("ok"), "error": statuses.count("error"),
@@ -221,6 +266,7 @@ def config_diff(configs: list[dict]) -> list[dict]:
     JVM, session). Shows exactly what changed between versions and variants."""
     flat = {c["id"]: _flatten({"catalog": c.get("effective_config", {}).get("catalogs", {}),
                                "config.properties": c.get("effective_config", {}).get("config.properties", {}),
+                               "settings": c.get("effective_config", {}).get("settings", {}),
                                "session": c.get("session", {}),
                                "resource groups": (c.get("overrides") or {}).get("resource_groups") or {},
                                "jvm.config": _jvm_options(c.get("effective_config", {}).get("jvm.config", []))})
@@ -272,16 +318,24 @@ def _label(c: dict) -> str:
     return c["id"] + (f" ({c['version']})" if c.get("version") else "")
 
 
+def _machines(result: dict) -> str:
+    """The machine of a run; of a merged report every different one."""
+    machines = result.get("machines") or [result["machine"]]
+    return "; ".join(dict.fromkeys(str(m.get("display")) for m in machines))
+
+
 def markdown(result: dict, a: dict) -> str:
     b = result["benchmark"]
     lines = [f"## ldbench: {result['name']}", "",
              (f"{b['title']} SF{b['scale_factor']}, layout `{b['layout']}`, "
              f"{result['settings']['repetitions']} measured runs per query "
              f"({result['settings']['warmup']} warmup, {result['settings']['rounds']} round(s)). "
-             f"Machine: {result['machine']['display']}."), ""]
+             f"Machine: {_machines(result)}."), ""]
     about = (result.get("run_config") or {}).get("description")
     if about and about != result["name"]:
         lines[1:1] = ["", f"Testing: {' '.join(about.split())[:500]}"]
+    for notice in storageproxy.simulated_notices(result):
+        lines += [f"> **{notice}**", ""]
     if not result.get("comparable", True):
         lines += [("> **Warning:** these results come from different machines or datasets; "
                   "timings are not comparable."), ""]
@@ -305,6 +359,19 @@ def markdown(result: dict, a: dict) -> str:
         if c.get("overrides_not_applied"):
             lines += [(f"> **{c['id']}** runs on an existing cluster that keeps its own settings; not applied: "
                       f"`{json.dumps(c['overrides_not_applied'])}`"), ""]
+        if c.get("benchmark_settings_not_applied"):
+            lines += [(f"> **{c['id']}** runs without the benchmark's Trino settings: "
+                       f"`{json.dumps(c['benchmark_settings_not_applied'])}`"), ""]
+        translated = [q for q in result["queries"] if q["config_id"] == c["id"] and q.get("translated")]
+        if translated:
+            t = translated[0]["translated"]
+            names = ", ".join(q["query"] for q in translated[:MAX_LISTED])
+            more = len(translated) - MAX_LISTED
+            lines += [(f"> **{c['id']}** ran {len(translated)} queries translated from the {t['from']} SQL to "
+                       f"{t['to']} by {t['by']}: {names}{f' and {more} more' if more > 0 else ''}"), ""]
+        if c.get("not_supported"):
+            lines += [f"> **{c['id']}**: the engine {c['engine']} does not support {', '.join(c['not_supported'])}", ""]
+    lines += [x for cid, text in restart_notes(a["configs"]) for x in (f"> **{cid}**: {text}", "")]
     features = feature_manifest.markdown(result.get("manifest"))
     if features:
         lines += [features]
@@ -360,9 +427,18 @@ def markdown(result: dict, a: dict) -> str:
                 lines.append(f"| {r['query']} | " + " | ".join("–" if v is None else f"{v:,.0f}" for v in vals) + " |")
         lines += ["", "</details>", ""]
     lines += _cold_markdown(cold_and_warm(result, a["configs"]))
+    lines += storageproxy.markdown(result)
     differ = [r["query"] for r in a["queries"] if r["results_differ"]]
     if differ:
         lines += [f"**Result sets differ between configurations:** {', '.join(differ)}", ""]
+        lines += [f"- {r['query']}, {html.escape(d[:300], quote=False)}" for r in a["queries"] for d in r.get("difference", [])]
+        lines += [""] if lines[-1] else []
+    if _several_engines(a):
+        lines += [f"Results of different engines are compared cell by cell: {validate.ENGINE_RULES}.", ""]
+    unknown = [f"{r['query']} ({html.escape(d, quote=False)})" for r in a["queries"] for d in r.get("not_compared", [])]
+    if unknown:
+        more = f"; and {len(unknown) - MAX_LISTED} more" if len(unknown) > MAX_LISTED else ""
+        lines += [f"**Results of different engines not compared:** {'; '.join(unknown[:MAX_LISTED])}{more}", ""]
     if a["config_diff"]:
         lines += ["<details><summary>Settings that differ between configurations</summary>", "",
                   "| setting | " + " | ".join(c["id"] for c in a["configs"]) + " |",
@@ -382,10 +458,23 @@ def _env() -> Environment:
     return env
 
 
+def restart_notes(configs: list[dict]) -> list[tuple[str, str]]:
+    """(configuration, text) for engines that ended during the run and were started again."""
+    out = []
+    for c in configs:
+        why = (c.get("effective_config") or {}).get("restarts") or []
+        if why:
+            reasons = "; ".join(f"{w} ({n}x)" if (n := why.count(w)) > 1 else w for w in dict.fromkeys(why))
+            times = "once" if len(why) == 1 else f"{len(why)} times"
+            out.append((c["id"], f"the engine ended {times} during the run and started again with cold caches: {reasons}"))
+    return out
+
+
 def html_report(result: dict, a: dict, root: str | None = None, repo: str | None = None) -> str:
     data = payload(result, a)
     return _env().get_template("run.html").render(
         r=result, a=a, root=root, repo=repo, page="run", markdown=markdown(result, a),
+        restarts=restart_notes(a["configs"]),
         data_json=json.dumps(data, separators=(",", ":"), default=str).replace("</", "<\\/"))
 
 
@@ -458,13 +547,20 @@ def payload(result: dict, a: dict) -> dict:
                 "validation": (q.get("validation") or {}).get("status"),
                 "validation_detail": (q.get("validation") or {}).get("detail"),
                 "override": (q.get("override") or {}).get("reason"),
+                **({"translated": f"from the {q['translated']['from']} SQL by {q['translated']['by']}"}
+                   if q.get("translated") else {}),
                 "plan_hash": query_plan_hash(q),
                 "plan_changed": cell.get("plan_changed", False),
                 "rows": (q.get("result") or {}).get("rows"),
                 "values": values,
             }
         sql = next((q.get("sql") for q in result["queries"] if q["query"] == qid and q.get("sql")), None)
+        for cid, cell in cells.items():
+            text = by[(cid, qid)].get("sql")
+            if text is not None and text != sql:   # another engine: its override or translation ("": none)
+                cell["sql"] = text
         queries.append({"q": qid, "cells": cells, "results_differ": row["results_differ"],
+                        **{k: row[k] for k in ("difference", "not_compared") if k in row},
                         "ok_everywhere": row["ok_everywhere"], "sql": sql, "about": descriptions.get(qid)})
     plans = {}
     for q in result["queries"]:
@@ -486,8 +582,9 @@ def payload(result: dict, a: dict) -> dict:
         "meta": {"name": result["name"], "run_id": result["run_id"], "benchmark": b["title"],
                  "benchmark_id": b["name"], "scale_factor": b["scale_factor"], "layout": b["layout"],
                  "started_at": result["started_at"], "duration_seconds": result.get("duration_seconds"),
-                 "machine": result["machine"].get("display"), "fingerprint": result["machine"].get("fingerprint"),
+                 "machine": _machines(result), "fingerprint": result["machine"].get("fingerprint"),
                  "settings": result.get("settings"), "comparable": result.get("comparable", True),
+                 "simulated": storageproxy.simulated_notices(result),
                  "description": (result.get("run_config") or {}).get("description"),
                  "request": (result.get("run_config") or {}).get("request"),
                  "kind": (result.get("run_config") or {}).get("kind", "manual"),
@@ -508,6 +605,7 @@ def payload(result: dict, a: dict) -> dict:
         "changes": a["changes"],
         "config_diff": a["config_diff"],
         "significant_change": SIGNIFICANT_CHANGE,
+        **({"engine_rules": validate.ENGINE_RULES} if _several_engines(a) else {}),
     }
 
 

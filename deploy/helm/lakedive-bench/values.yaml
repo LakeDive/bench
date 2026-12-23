@@ -31,6 +31,7 @@ trino:
   catalog: iceberg     # a writable catalog
   user: ldbench
   profile: trino       # the profile's name
+  login: password      # or token: the profile reads the CI/CD variable TRINO_TOKEN, which you add to the project
   password: ""         # optional: else add TRINO_PASSWORD to the project's CI/CD variables yourself
 
 # Optional: sign-in with GitLab, for AI agents (MCP) and "my runs" on the site. A GitLab OAuth application

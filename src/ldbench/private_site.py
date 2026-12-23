@@ -61,20 +61,22 @@ class InstallError(RuntimeError):
 
 
 # What a kubernetes profile changes in templates/github-benchmark.yml: ldbench deploys the targets, so the form names
-# them, and the measuring step gets the kubeconfig and the registry login instead of a Trino password.
+# them, and the measuring step gets the kubeconfig and the registry login instead of a Trino login.
 KUBERNETES = (
-    ("#   TRINO_PASSWORD   secret: password of the Trino user in profiles/clusters/*.yaml\n",
+    (("#   TRINO_PASSWORD   secret: password of the Trino user in profiles/clusters/*.yaml\n"
+      "#   TRINO_TOKEN      secret: or its bearer token, for a profile with token_env\n"),
      ("#   LDBENCH_KUBECONFIG   secret: the kubeconfig that deploy/kubernetes/access/grant.sh wrote\n"
       "#   DOCKER_AUTH_CONFIG   secret: login of your private registry (the JSON of a docker config.json)\n")),
     ("      description: {type: string, required: true}\n",
      ("      description: {type: string, required: true}\n"
       "      baseline: {type: string, default: latest, description: 'release, image:<ref> or latest'}\n"
       "      change: {type: string, default: '', description: 'second target (optional)'}\n")),
-    ("  # Measures. Has the Trino password and a read-only token;",
+    ("  # Measures. Has the Trino login and a read-only token;",
      "  # Measures. Has the kubeconfig, the registry login and a read-only token;"),
     ("          REQ_BASELINE: external\n",
      "          REQ_BASELINE: ${{ inputs.baseline }}\n          REQ_CHANGE: ${{ inputs.change }}\n"),
-    ("          TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n",
+    (("          TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n"
+      "          TRINO_TOKEN: ${{ secrets.TRINO_TOKEN }}\n"),
      ("          LDBENCH_KUBECONFIG: ${{ secrets.LDBENCH_KUBECONFIG }}\n"
       "          DOCKER_AUTH_CONFIG: ${{ secrets.DOCKER_AUTH_CONFIG }}\n"
       "          LDBENCH_NO_BUILDS: '1'   # code under test never builds next to the kubeconfig: image: targets\n")),
@@ -92,7 +94,7 @@ KUBERNETES = (
 
 
 # What temporary servers on AWS change: the measuring job of templates/github-benchmark.yml becomes the three jobs of
-# templates/github-aws.yml, and a schedule sweeps up. Trino's address and password have no part in it.
+# templates/github-aws.yml, and a schedule sweeps up. Trino's address and login have no part in it.
 AWS = (
     (KUBERNETES[0][0],
      ("# NEVER RUN ON AWS YET: try it with small servers first. Setup, IAM roles and limits: deploy/aws-ec2-k3s/README.md\n"
@@ -398,14 +400,17 @@ def check_assets(public: Path) -> int:
 
 
 def build(out: Path, env: Mapping[str, str], results: Path | None = None, app: Path | None = None) -> int:
-    """Write the deployable folder: worker.mjs, wrangler.json and public/ (the UI and the data). Returns the number
-    of files in public/."""
+    """Write the deployable folder: worker.mjs with its mcp.mjs, wrangler.json and public/ (the UI and the data).
+    Returns the number of files in public/."""
     from . import site
 
     s = settings(env)
     app = app or APP / "site"
     if not (app / "index.html").is_file():
         raise InstallError(f"no built site in {app}: run this from the LakeDive image")
+    mcp = APP / "mcp" / "dist" / "index.js"
+    if not mcp.is_file():
+        raise InstallError(f"no MCP server in {mcp}: run this from the LakeDive image")
     if out.exists() and any(out.iterdir()):
         raise InstallError(f"{out} is not empty")
     public = out / "public"
@@ -421,5 +426,6 @@ def build(out: Path, env: Mapping[str, str], results: Path | None = None, app: P
         site.build_data(results, public, env.get("GITHUB_REPOSITORY"), run_workflow=RUN_WORKFLOW, request_form=form)
     count = check_assets(public)
     shutil.copy(TEMPLATES / "private-site" / "worker.mjs", out / "worker.mjs")
+    shutil.copy(mcp, out / "mcp.mjs")
     (out / "wrangler.json").write_text(json.dumps(wrangler_config(s), indent=2) + "\n")
     return count

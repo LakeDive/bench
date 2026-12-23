@@ -14,7 +14,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from . import attributes, benchmarks, profiles, runconfig
+from . import attributes, benchmarks, login, profiles, runconfig
 from . import manifest as feature_manifest
 from .util import strip_generated_footer
 
@@ -32,6 +32,10 @@ TARGET_PATTERNS = [
     rf"pr(?:-base)?:(?:{_NAME}/{_NAME}#)?\d+",
 ]
 _TARGET_RX = re.compile("^(?:" + "|".join(TARGET_PATTERNS) + ")$")
+
+# Engines a request can run, reviewed like the profiles. A request has no field for the engine; one that is added
+# may only offer these, and an installed plugin (engines.GROUP) never belongs here.
+ENGINES = ("trino",)
 
 BENCHMARK_LABELS = {"tpch": "tpch", "tpc-h": "tpch", "tpcds": "tpcds", "tpc-ds": "tpcds"}
 
@@ -121,6 +125,7 @@ def validate(req: Request) -> Request:
         prof = profiles.cluster(req.profile)
         if prof.get("status") != "available":
             errs.append(f"cluster profile `{req.profile}` is {prof.get('status')}: it has no hardware yet")
+        errs += login.profile_problems(prof)
         req.scale_factor = benchmarks.format_sf(req.scale_factor)
         allowed = profiles.scale_factors(prof, req.benchmark)
         if req.scale_factor not in allowed and not req.replay_table:   # a replay reads no benchmark data
@@ -417,6 +422,13 @@ def to_run_config(req: Request) -> dict:
         d["load"] = {k: p[k] for k in ("users", "duration", "ramp", "think_time") if k in p}
         d["load"]["preset"] = req.load_preset
         d["telemetry"] = {"interval": "5s"}
+    return _reviewed_engines(d)
+
+
+def _reviewed_engines(d: dict) -> dict:
+    refused = {t.get("engine", d.get("engine", "trino")) for t in d["targets"]} - set(ENGINES)
+    if refused:
+        raise RequestError(f"requests can run the engines {', '.join(ENGINES)}, not {', '.join(sorted(refused))}")
     return d
 
 

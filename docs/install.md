@@ -14,7 +14,7 @@ Pick one way to run it:
 | [**Kubernetes (Helm)**](#kubernetes-helm) (recommended) | a cluster and Helm 3 | site and AI agents (MCP) on your domain |
 | [**Docker Compose**](#docker-compose) | one machine with Docker | site and AI agents (MCP) on that machine |
 | [**GitLab only**](#gitlab-only) | nothing else | site on GitLab Pages, no AI agents |
-| [**GitHub and Cloudflare**](#github-and-cloudflare) | a private GitHub repository and a domain on Cloudflare | site behind your Cloudflare login, runs from its request form, no AI agents |
+| [**GitHub and Cloudflare**](#github-and-cloudflare) | a private GitHub repository and a domain on Cloudflare | site behind your Cloudflare login, runs from its request form, AI agents that read the results |
 
 The first three use GitLab, and so do the steps from here to [Good to know](#good-to-know). With GitHub, go to
 [its own section](#github-and-cloudflare).
@@ -84,6 +84,8 @@ helm install bench lakedive-bench.tgz -n lakedive --create-namespace -f values.y
 ```
 
 **5. Add the Trino password** to the GitLab project: Settings → CI/CD → Variables, `TRINO_PASSWORD`, masked.
+For a [token](profiles.md#token-login) instead, set `trino.login: token` in the values file and add `TRINO_TOKEN`
+(`TRINO_LOGIN=token` for Docker Compose and `setup`, `--login token` for `init-onprem`).
 
 That's it. Open the site at your `url`, and open an issue with the **benchmark** template to try it
 ([how a request works](#how-a-request-works)).
@@ -168,7 +170,7 @@ deploy: without it, there is nothing to deploy.
 
 | name | kind | value |
 |---|---|---|
-| `TRINO_PASSWORD` | secret | password of the Trino user |
+| `TRINO_PASSWORD` | secret | password of the Trino user, or `TRINO_TOKEN` with its token |
 | `CLOUDFLARE_API_TOKEN` | secret | the token of step 4 |
 | `CLOUDFLARE_ACCOUNT_ID` | variable | your account ID |
 | `LAKEDIVE_SITE_NAME` | variable | name of the Worker, for example `bench-private`. A deploy replaces a Worker of that name, so pick a new one |
@@ -200,6 +202,24 @@ issues here can start a run too, so give no automation such a token.
 If your repository has issues switched off, delete `.github/workflows/request.yml`. The site then links to the form in the
 Actions tab.
 
+### Connect AI agents
+
+The site has a read-only [MCP server](ai-agents.md) at `https://bench.example.com/mcp`, with the same login as its pages.
+Cloudflare Access signs the agent's user in. LakeDive adds no key, no GitHub token and no user list for it.
+
+1. Zero Trust → Access controls → Applications → the application of the site → Advanced settings: turn on
+   [**Managed OAuth**](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/).
+2. In its settings, allow localhost and loopback clients for agents on people's machines. For an agent that runs
+   elsewhere, add exactly the redirect address its vendor documents.
+3. `claude mcp add --transport http lakedive https://bench.example.com/mcp`, or another client of [that page](ai-agents.md).
+
+Access applies the policy of the site again each time the agent's token is renewed (every 15 minutes by default),
+and the Worker checks the login on every call. Without Managed OAuth agents cannot connect, and nothing else changes.
+
+Agents compare runs, plans and profiles. They cannot start a run, on purpose: that needs a person's GitHub login.
+This follows Cloudflare's documentation and is tested against the Worker on a local machine. It was not yet tried with a real
+Access application.
+
 ### Temporary servers on AWS
 
 **A template that was never run on AWS.** Without a cluster of your own, a request can start Trino servers for the time of
@@ -226,7 +246,7 @@ workflow removes what is left.
 ### How the site stays private
 
 - The Worker checks every request before it reads any file: pages, scripts, data and profiles alike. It checks the
-  signature, issuer, audience and expiry of the token that Cloudflare Access adds.
+  signature, issuer, audience and expiry of the token that Cloudflare Access adds. That includes `/mcp`.
 - That holds on every address. The `workers.dev` and preview addresses are switched off, and would refuse too.
 - Flame graphs are web pages that a run produced. They open in a sandbox and cannot read the rest of the site.
 - When the login is missing or set up wrongly, the site refuses everybody. A missing setting stops the deploy.
@@ -236,12 +256,14 @@ workflow removes what is left.
 
 The name of the site is not secret: like that of every HTTPS site, it appears in public certificate logs.
 
-Everyone who can read the repository can read the results. Someone you remove from the Access policy keeps access
-until their session ends, or until you revoke it in Zero Trust.
+Everyone who can read the repository can read the results. The Access policy decides who can read the site, so let it name
+the same people. With [GitHub as the login method](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/github/)
+it can name the GitHub team that has access to the repository. Neither the site nor its MCP server asks GitHub again:
+someone you remove keeps access until their session ends, or until you revoke it in Zero Trust.
 
 ### Not there yet
 
-- **AI agents**: no MCP server on this site.
+- **AI agents that start runs**: they only read.
 - **Approvals**: there is no label with which a writer starts the request of somebody else. They open it themselves.
 - **Machines in the cloud** other than the untested template for AWS above.
 - **Files over 25 MiB**: Cloudflare takes no larger file. The site workflow then stops and names the file. The
@@ -261,8 +283,9 @@ patched image), settings, access control and load, like the hosted profiles. Wha
 **Use a release newer than v0.3.0 in the commands below.** v0.3.0 does not have them yet.
 
 **1. Mirror the images** (air-gapped only), on a machine with Docker that reaches both the internet and your registry,
-after `docker login registry.internal`. This prints the `docker` commands for the storage, the catalog, OPA and the
-Trino releases you name (the release that loads the data is always included); check them, then pipe them to `sh`:
+after `docker login registry.internal`. This prints the `docker` commands for the storage, the catalog, OPA,
+the storage proxy and the Trino releases you name (the release that loads the data is always included); check them, then
+pipe them to `sh`:
 
 ```bash
 docker run --rm ghcr.io/lakedive/bench:v0.3.0 \

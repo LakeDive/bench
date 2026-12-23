@@ -60,9 +60,10 @@ benchmark to flatter its change. Branch and pull request runs are listed on the
 - **Table format: Iceberg only.** Every benchmark reads Iceberg tables (Parquet, format v2)
   through an Iceberg REST catalog on S3-compatible storage. Hive, Delta Lake or other
   connectors are not implemented yet.
-- **Engine: Trino only.** The engine plugin interface (`src/ldbench/engines/base.py`) is
-  engine-agnostic and everything else (data, queries, validation, reports) is shared, but Trino is
-  the only plugin so far.
+- **Engines: Trino, and DuckDB for local runs** ([how they compare](docs/how-to.md#trino-and-duckdb-in-one-run)).
+  The rest (data, queries, validation, reports) is shared. Other engines can be installed next to ldbench as
+  [plugins](#adding-an-engine-or-connector) for local runs; requests on bench.lakedive.org run Trino only, and so do
+  load tests, replays, JMH and `check-sql`.
 - **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two ldbench benchmarks:
   **hierarchy** (20 queries: `WITH RECURSIVE` over 30-level trees, 15 to 22 joins of every kind, CTEs
   read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (34 queries: Trino
@@ -110,6 +111,7 @@ uv run ldbench compare 483 484 -q quick -n 3              # Trino release 483 (b
 uv run ldbench compare 483 484 -b tpcds --rounds 2        # same two Trino releases, full TPC-DS
 uv run ldbench compare 484 github:me/trino@my-branch -m 'avg\s*\('   # Trino 484 vs your branch, queries using avg()
 uv run ldbench compare 484 pr:12345 -b tpcds -q tag:window             # Trino 484 vs trinodb/trino PR 12345, window queries
+uv run ldbench gate results/<run_id> --confirm                        # exit code: 0 pass, 1 regression, 2 can't tell
 uv run ldbench dataset build -b logistics --sf 1                      # access control benchmark
 uv run ldbench compare 484 -b logistics \
     --variants src/ldbench/profiles/variants/access-control.yaml      # no access control vs OPA vs batched OPA
@@ -158,7 +160,7 @@ bench.lakedive.org) and **on-prem installs** next to a company's own Trino clust
   run in your own project and network.
 - **Or GitHub and Cloudflare.** `lakedive-bench init-onprem --provider github` writes the workflows for a private
   repository: they run what a person with write access requests on the site, push it to that repository's `results`
-  branch and deploy the site to your own Cloudflare account. A Worker checks the Cloudflare Access login before every file and refuses everything when the
+  branch and deploy the site to your own Cloudflare account, with a read-only MCP server. A Worker checks the Cloudflare Access login before every file and refuses everything when the
   login is not set up.
 
 Setup: [install](docs/install.md) · [upgrading](docs/upgrade.md) · [adding a profile](docs/profiles.md).
@@ -181,7 +183,11 @@ Setup: [install](docs/install.md) · [upgrading](docs/upgrade.md) · [adding a p
 
 - **Canonical queries** are the official generator output (TPC-H `qgen -d`, TPC-DS kit templates
   with the specification's qualification parameters, ClickBench's own Trino queries). An engine
-  that cannot run one uses an override file with a stated reason, shown in the report.
+  that cannot run one uses an override file with a stated reason, shown in the report. Engines with another SQL
+  dialect get the canonical query translated by SQLGlot, and results show the text each engine ran. A query that
+  would mean something else there (integer division, a group in a regular expression) needs an override.
+- **Engines must agree:** results of different engines are compared cell by cell: integers, text and dates exactly,
+  other numbers with the tolerance of the answer check (0.01). The order of rows is not checked.
 - **Write once, read by everyone:** all targets read the same Iceberg snapshot.
 - **Version-aware configuration:** Trino renames catalog properties between releases; profiles in
   `src/ldbench/engines/trino/profiles.yaml` pick the right ones per version, and the report lists
@@ -254,6 +260,9 @@ Per query and configuration, over the measured runs:
   dynamic filters
 - the distributed plan (and whether it changed), its joins by kind and distribution (e.g. `SemiJoin
   PARTITIONED`), the result fingerprint, and validation status
+- optional: **S3 requests** per query by operation and purpose, counted by a proxy in a separate untimed pass
+  (`--storage-requests`), and runs with the simulated latency of a cloud object store (`--storage-delay`); see
+  [Storage requests and simulated latency](docs/how-to.md#storage-requests-and-simulated-latency)
 
 The summary lists significant changes of wall time **and of CPU time** (what Trino's own release benchmarks flag
 regressions on; less sensitive to noisy neighbours), the CPU geomean per configuration, and every query whose
@@ -366,12 +375,14 @@ ldbench targets resolve SPEC... | targets releases --every 10
 ldbench run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
 ldbench compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m REGEX]
                   [--variants FILE] [--access-control opa|opa-batched] [--workers N | --cluster FILE]
+                  [--storage-requests] [--storage-delay s3-standard]
 ldbench sweep --every 10 [--from 405] [--to latest]
 ldbench jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
 ldbench load TARGET... [-b tpcds] [--users 1,4,16] [--duration 3m] [--mix 'tag:x=80,tag:y=20'] [--variants FILE]
 ldbench replay plan|run --profile P --table T --from F --to T [--filter 'users=x; !sources=y'] [--speed 1,2]
 ldbench runs annotate RUN [--label L] [--notes TEXT] | runs export RUN... [--workload ID --out DIR]
 ldbench report RESULT.json [OTHER.json ...] [--markdown summary.md] | report --workload ID [--label L]
+ldbench gate RESULT.json [--baseline NAME] [--max-slowdown 20%] [--confirm] [--markdown FILE] [--json FILE]
 ldbench request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by the workflows
 ldbench profiles list|check
 ldbench publish RUN_DIR --results-repo PATH
@@ -390,14 +401,18 @@ src/ldbench/
   benchmarks/<name>/      benchmark.yaml (tables, scale factors, layouts, subsets, overrides, user queries,
                           tags), queries/, answers/, overrides/<engine>/, descriptions.yaml, schema.yaml,
                           opa/ (access control policy)
+  engines/                engine interface (base.py), plugin lookup, `ldbench engines check` (conformance.py)
   engines/trino/          target resolution and builds, version profiles, engine plugin, OPA default policy
+  engines/duckdb/         DuckDB releases in a process of their own (worker.py)
   profiles/               cluster profiles, presets, variants, access control (reviewed choices for requests)
   stack.py dataset.py     shared storage and catalog, dataset build
+  storageproxy.py         optional S3 proxy: requests per query, simulated latency
   hiergen.py loggen.py    generated data of the hierarchy and logistics benchmarks (numpy, seeded)
   tags.py jmh.py          query tags (from the SQL), JMH comparisons
   runner.py validate.py   execution, metrics, plans, answer validation
   request.py              request parsing and validation (issues, forms)
   stats.py report/ site.py  statistics, reports, results site
+  gate.py                 pass or fail of a run for CI (`ldbench gate`)
 scripts/                  query generation from the official tools, overrides, docs
 deploy/kubernetes/        service account grant for a Kubernetes namespace (cluster type kubernetes)
 deploy/aws-ec2-k3s/       example scripts for temporary servers on AWS (cluster type command; not run on AWS yet)
@@ -410,12 +425,26 @@ docs/                     the docs (also rendered at bench.lakedive.org/docs), b
 
 ## Adding an engine or connector
 
-1. Add `src/ldbench/engines/<name>/` exposing `ENGINE` with `resolve()` and `start()`
-   (see `engines/base.py`) and register it in `engines/__init__.py`.
-2. Point it at the shared Iceberg REST catalog (`stack.STACK`). Another table format needs a
-   loader for it in `dataset.py` and a catalog section in the engine's profiles.
-3. Run `ldbench check-sql -b tpch -t <target> --engine <name>` and add overrides under
-   `benchmarks/<b>/overrides/<name>/` only where needed, each with a `-- reason:` line.
+1. Implement `Engine`, `RunningEngine` and `EngineSession` of [`engines/base.py`](src/ldbench/engines/base.py) and
+   expose the engine as `ENGINE`. What an engine cannot do (plans, telemetry, profiles, ...) it leaves out of
+   `capabilities`; results then say "not supported".
+2. Announce it in your own package, which can stay private, and install that next to ldbench:
+
+   ```toml
+   [project.entry-points."ldbench.engines"]
+   myengine = "my_package.ldbench_engine:ENGINE"
+   ```
+
+   Its code runs with the rights of ldbench, so install only plugins you trust. Built-in names cannot be replaced.
+   A built-in engine is a package in `src/ldbench/engines/` registered in `engines/__init__.py`.
+3. Read the tables from the shared Iceberg REST catalog (`stack.STACK`). Trino writes them. Another table format
+   needs a loader for it in `dataset.py`.
+4. Run `ldbench engines list` and `ldbench engines check <name>` (starts the engine, checks types, errors, cancel
+   and stop), then a run config with `engine: <name>` on one of its `targets`.
+5. Add overrides only for queries that cannot be translated or need another form, each with a `-- reason:` line: in
+   the directory the plugin names in `overrides_dir`, or `benchmarks/<b>/overrides/<name>/` for a built-in engine.
+   If the engine cannot answer a query correctly in any form, write a file with only comments and the line
+   `-- not supported: <why>`: the query is then reported as an error with that text and never runs.
 
 After changing benchmark definitions, regenerate `docs/benchmarks.md` with
 `uv run python scripts/make_docs.py` (and `scripts/make_generated_schemas.py` after changing a data generator).

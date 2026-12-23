@@ -118,6 +118,10 @@ def test_the_scripts_are_in_the_repository(repo):
         assert os.access(repo / path, os.X_OK)
 
 
+def test_no_login_of_an_existing_trino_is_left_in_the_workflow(repo):
+    assert "TRINO_" not in (repo / ".github" / "workflows" / "benchmark.yml").read_text()
+
+
 def test_rights_of_each_job(flows):
     jobs = flows["benchmark.yml"]["jobs"]
     read, login = {"contents": "read"}, {"contents": "read", "id-token": "write"}

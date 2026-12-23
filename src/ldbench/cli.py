@@ -16,8 +16,21 @@ from pathlib import Path
 import click
 import yaml
 
-from . import __version__, benchmarks, command_cluster, dataset, profiles, report, runconfig, site, stack
+from . import (
+    __version__,
+    benchmarks,
+    command_cluster,
+    dataset,
+    login,
+    profiles,
+    report,
+    runconfig,
+    site,
+    stack,
+)
 from .engines import get as get_engine
+from .engines import trino_only
+from .engines.base import PULLED_SPEC
 from .engines.trino import target as trino_target
 
 
@@ -121,13 +134,14 @@ def layouts(benchmark) -> None:
 # ---------------------------------------------------------------- images (private registries, air-gapped)
 def _needed_images(trino: str) -> list[tuple[str, str]]:
     """(source on the internet, reference ldbench uses with the current settings) of every image a run can need."""
-    from . import dataset, stack
+    from . import dataset, stack, storageproxy
     from .engines.trino import OPA_IMAGE
     from .engines.trino import target as tgt
 
     out = [("chrislusf/seaweedfs:4.55", stack.SEAWEEDFS_IMAGE),
            ("apache/iceberg-rest-fixture:1.10.1", stack.REST_CATALOG_IMAGE),
-           ("openpolicyagent/opa:1.5.1", OPA_IMAGE)]
+           ("openpolicyagent/opa:1.5.1", OPA_IMAGE),
+           (storageproxy.TAG, storageproxy.IMAGE)]
     releases = [x.strip() for x in trino.split(",") if x.strip()]
     if dataset.DEFAULT_LOADER not in releases:
         releases.append(dataset.DEFAULT_LOADER)   # writes every dataset
@@ -144,7 +158,7 @@ def images_cmd() -> None:
 @images_cmd.command("list")
 @click.option("--trino", default="", help="Trino releases to include, e.g. 483,484 (the dataset loader always is).")
 def images_list(trino) -> None:
-    """Every image ldbench can pull (stack, OPA, Trino releases) and the reference it uses with the current
+    """Every image ldbench can pull (stack, OPA, storage proxy, Trino releases) and the reference it uses with the current
     LDBENCH_IMAGE_REGISTRY / LDBENCH_*_IMAGE settings. The LakeDive image itself is not listed (docs/install.md)."""
     for source, used in _needed_images(trino):
         click.echo(f"{source:45s} -> {used}")
@@ -170,6 +184,53 @@ def images_mirror(prefix, trino, dry_run) -> None:
                 run(cmd, capture=True)
         if not dry_run:
             click.echo(f"{source} -> {dest}")
+
+
+# ---------------------------------------------------------------- engines
+@main.group("engines")
+def engines_cmd() -> None:
+    """Built-in engines and the engine plugins installed next to ldbench."""
+
+
+@engines_cmd.command("list")
+def engines_list() -> None:
+    """Every engine, where it comes from and what it supports (loads the installed plugins)."""
+    from .engines import listing
+
+    for e in listing():
+        click.echo(f"{e['name']:15s} {e['origin']:30s} " + (
+            e["error"] or f"SQL dialect {e['sql_dialect']}; supports {', '.join(e['capabilities']) or 'the basics'}"))
+
+
+@engines_cmd.command("check")
+@click.argument("name")
+@click.option("--target", "-t", default="latest", show_default=True, help="Target to start, in the engine's own form.")
+@click.option("--memory", default="4g", show_default=True, help="Engine memory limit.")
+@click.option("--cluster", "cluster_file", type=click.Path(exists=True), default=None,
+              help="YAML with a cluster section (default: the engine's own default cluster).")
+def engines_check(name, target, memory, cluster_file) -> None:
+    """Test an engine: start it, run a query, check the returned types, a failing query, cancel and stop.
+
+    Needs the storage stack (started if necessary), but no dataset. Exits with 1 when a check fails."""
+    from .engines import conformance
+
+    cluster = yaml.safe_load(Path(cluster_file).read_text()) if cluster_file else None
+    cluster = cluster.get("cluster", cluster) if cluster else {}
+    try:
+        engine = get_engine(name)
+        runconfig.check_cluster(engine, cluster)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    if cluster.get("type") == "kubernetes":   # it brings its own stack
+        _prepare_kubernetes([cluster])
+    elif cluster.get("type") != "external":
+        stack.ensure_up()
+    with command_cluster.guard([cluster]):
+        ok = conformance.check(engine, target, cluster or None, {"memory": memory}, report=lambda what, error: click.echo(
+            f"{'ok ' if error is None else 'ERR'} {what}{'' if error is None else ': ' + stack.mask_secrets(error)}"))
+    if command_cluster.failed():
+        raise TeardownFailed("the engine is checked")
+    sys.exit(0 if ok else 1)
 
 
 # ---------------------------------------------------------------- targets
@@ -227,7 +288,7 @@ def sweep_versions(every: int, from_: int | None, to: str) -> list[int]:
 @click.option("--match", "-m", default=None, help="Regex searched in the canonical SQL.")
 @click.option("--access-control", default="opa", show_default=True,
               help="List queries runnable with this access control (none: without).")
-@click.option("--engine", default="trino", show_default=True, help="Show overrides for this engine.")
+@click.option("--engine", default="trino", show_default=True, help="Show the SQL and overrides of this engine.")
 @click.option("--show", is_flag=True, help="Print the SQL that would run.")
 def queries_cmd(benchmark, sf, selection, tag_list, match, access_control, engine, show) -> None:
     """List the queries a selection would run with their tags, e.g. `ldbench queries -b all -t window` or
@@ -248,8 +309,14 @@ def queries_cmd(benchmark, sf, selection, tag_list, match, access_control, engin
                 raise click.ClickException(str(e)) from e
             continue
         for qid in selected:
-            q = bench.query(qid, scale, engine)
             prefix = f"{name:11s} " if benchmark == "all" else ""
+            try:
+                q = bench.query(qid, scale, engine)
+            except ValueError as e:
+                if isinstance(e, benchmarks.TranslationError):   # one query of an engine with another dialect
+                    click.echo(f"{prefix}{qid:20s} {' '.join(tags.query_tags(name, qid))}  [{e}]")
+                    continue
+                raise click.ClickException(str(e)) from e
             click.echo(f"{prefix}{qid:20s} {' '.join(tags.query_tags(name, qid))}"
                        f"{'  [override: ' + q.override['reason'] + ']' if q.override else ''}")
             if show:
@@ -278,6 +345,10 @@ def check_sql(benchmark, target, engine, access_control) -> None:
     """Plan every query on empty tables (no data, no execution) to find needed overrides."""
     from . import sqlcheck
 
+    try:
+        trino_only("check-sql plans queries", {target: engine})
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
     results = sqlcheck.check(benchmark, target, engine, access_control=access_control)
     for r in results:
         mark = "ok " if r["status"] == "ok" else "ERR"
@@ -361,17 +432,21 @@ def _run(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
         if kinds - {"kubernetes"}:
             raise click.ClickException("a run with a kubernetes cluster cannot also run targets on "
                                        f"{', '.join(sorted(kinds - {'kubernetes'}))} clusters: they share one stack")
-        from . import kube
-
-        try:
-            for cl in sections:   # refuses clusters that cannot share a run, before anything is deployed
-                kube.get(cl)
-            for cl in sections:
-                kube.prepare(cl)
-        except ValueError as e:
-            raise click.ClickException(str(e)) from e
+        _prepare_kubernetes(sections)
     with command_cluster.guard(sections):
         return _measure(cfg, cfg_dict, output, build_dataset)
+
+
+def _prepare_kubernetes(sections: list[dict]) -> None:
+    from . import kube
+
+    try:
+        for cl in sections:   # refuses clusters that cannot share a run, before anything is deployed
+            kube.get(cl)
+        for cl in sections:
+            kube.prepare(cl)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
 
 
 def _replay(cfg_dict: dict, output: Path) -> Path:
@@ -389,7 +464,6 @@ def _measure(cfg, cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     # finishes before the first measurement, so it cannot affect the results.
     # Source builds need most of the CPU and memory, so they run alone and one at a time;
     # image pulls overlap with the dataset build.
-    import re as _re
     from concurrent.futures import ThreadPoolExecutor
 
     from . import progress, runner
@@ -397,7 +471,7 @@ def _measure(cfg, cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     progress.get().phase("preparing", "targets and datasets")
 
     def is_pull(t) -> bool:
-        return bool(_re.fullmatch(r"(?:latest|(?:release:|trino:)?\d+|image:.+)", t.source.strip()))
+        return bool(PULLED_SPEC.fullmatch(t.source.strip()))
 
     for t in cfg.targets:
         if not is_pull(t):
@@ -496,6 +570,23 @@ _compare_options = [
                  help="Access control profile (profiles/access/: opa, opa-batched); runs the queries that need it."),
 ]
 
+# compare and sweep only: a load test runs many queries at a time
+_storage_options = [
+    click.option("--storage-requests", is_flag=True,
+                 help="Also count S3 requests per query, in a separate untimed pass behind the storage proxy."),
+    click.option("--storage-delay", default=None,
+                 help="Simulate a slower object store in the whole run: a delay profile (profiles/storage/), e.g. "
+                      "s3-standard. The result is marked as simulated."),
+]
+
+
+def _apply_compare_options(d: dict, kw: dict) -> dict:
+    d["access_control"] = kw["access_control"]
+    for key in ("storage_requests", "storage_delay"):   # only when asked for: run configs without them stay the same
+        if kw[key]:
+            d[key] = kw[key]
+    return d
+
 
 @main.command("compare")
 @click.argument("targets", nargs=-1, required=True)
@@ -505,11 +596,11 @@ def compare_cmd(targets, kind, output, queries, match, warmup, repetitions, roun
     """Compare targets, e.g. `ldbench compare 483 github:me/trino@my-branch`. The first is the baseline."""
     d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"],
                       kw["variants"], kw["name"] or " vs ".join(targets), kind, kw["workers"], kw["cluster_file"])
-    d["access_control"] = kw["access_control"]
+    _apply_compare_options(d, kw)
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 
-for _opt in reversed(_compare_options):
+for _opt in reversed(_compare_options + _storage_options):
     compare_cmd = _opt(compare_cmd)
 
 
@@ -527,11 +618,11 @@ def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rou
                       f"{min(versions)}..{max(versions)}", "sweep", kw["workers"], kw["cluster_file"])
     for t, v in zip(d["targets"], sorted(versions)):
         t["name"] = f"trino-{v}"
-    d["access_control"] = kw["access_control"]
+    _apply_compare_options(d, kw)
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 
-for _opt in reversed(_compare_options):
+for _opt in reversed(_compare_options + _storage_options):
     sweep_cmd = _opt(sweep_cmd)
 
 
@@ -816,19 +907,51 @@ def runs_annotate(run, notes, add_notes, labels, removed, attrs, removed_attrs, 
     click.echo(f"{path}: labels {a['labels']}, attributes {a.get('attributes', {})}, notes {a.get('notes', '')!r}")
 
 
+def login_options(f):
+    for opt in (
+        click.option("--token-file", type=click.Path(path_type=Path), default=None,
+                     help="File with a bearer token (JWT), read again for every request so it can be renewed."),
+        click.option("--token-env", default=None,
+                     help="Environment variable holding a bearer token (JWT), instead of a password."),
+        click.option("--password-env", default=None, show_default="TRINO_PASSWORD",
+                     help="Environment variable holding Basic Auth password (if set)."),
+    ):
+        f = opt(f)
+    return f
+
+
+def _login(url: str, password_env: str | None, token_env: str | None, token_file: Path | None) -> dict:
+    """The login keys of a cluster section."""
+    if token_env is None and token_file is None:
+        out = {"password_env": "TRINO_PASSWORD" if password_env is None else password_env}
+    else:
+        # abspath, not resolve(): a renewed Kubernetes token file is a symlink that moves
+        out = {"password_env": password_env, **({"token_env": token_env} if token_env is not None else {}),
+               **({"token_file": os.path.abspath(token_file)} if token_file is not None else {})}
+    try:
+        login.check({"type": "external", "url": url, **out}, "login")
+    except login.LoginError as e:
+        raise click.UsageError(str(e)) from None
+    return out
+
+
 @main.command("discover")
 @click.option("--host", required=True, help="Remote Trino coordinator URL, e.g. https://trino.internal:8443.")
 @click.option("--catalog", required=True, help="Target writable Trino catalog (Iceberg, Delta, Hive, etc.).")
 @click.option("--user", default="ldbench", show_default=True)
-@click.option("--password-env", default="TRINO_PASSWORD", show_default=True,
-              help="Environment variable holding Basic Auth password (if set).")
+@login_options
 @click.option("--insecure", is_flag=True, default=False, help="Skip TLS certificate verification.")
-def discover_cmd(host, catalog, user, password_env, insecure) -> None:
+def discover_cmd(host, catalog, user, password_env, token_env, token_file, insecure) -> None:
     """Auto-discover a remote Trino cluster's version, nodes, workers, connector, and hardware."""
     from . import external
+    from .engines.trino import external_access
 
-    pw = os.environ.get(password_env) or None
-    info = external.discover_cluster(host, catalog, user, password=pw, verify=external.resolve_verify(insecure))
+    try:
+        acc = external_access({"url": host, "user": user, "insecure": insecure,
+                               **_login(host, password_env, token_env, token_file)})
+    except login.LoginError as e:
+        raise click.ClickException(str(e)) from None
+    info = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify, token=acc.token)
     click.echo(json.dumps(info, indent=2))
 
 
@@ -837,8 +960,7 @@ def discover_cmd(host, catalog, user, password_env, insecure) -> None:
 @click.option("--catalog", required=True, help="Target writable Trino catalog (Iceberg, Delta, Hive, etc.).")
 @click.option("--schema", default=None, help="Target schema (default: lakedive_<bench>_sf<sf>_<layout>).")
 @click.option("--user", default="ldbench", show_default=True)
-@click.option("--password-env", default="TRINO_PASSWORD", show_default=True,
-              help="Environment variable holding Basic Auth password (if set).")
+@login_options
 @click.option("--insecure", is_flag=True, default=False, help="Skip TLS certificate verification.")
 @click.option("--benchmark", "-b", default="tpch", show_default=True)
 @click.option("--sf", default="1", show_default=True)
@@ -857,8 +979,8 @@ def discover_cmd(host, catalog, user, password_env, insecure) -> None:
 @click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
 @click.option("--results-repo", default=None, help="Remote GitHub or GitLab repo URL to push results to.")
 @click.option("--publish", is_flag=True, default=False, help="Opt-in: push result.json to --results-repo (results branch).")
-def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark, sf, layout, queries, match,
-                 warmup, repetitions, variants, no_load, staging_uri, staging_catalog, name, description,
+def external_cmd(host, catalog, schema, user, password_env, token_env, token_file, insecure, benchmark, sf, layout,
+                 queries, match, warmup, repetitions, variants, no_load, staging_uri, staging_catalog, name, description,
                  output, results_repo, publish) -> None:
     """Benchmark an existing remote/on-prem Trino cluster with auto-discovery and optional Git publish."""
     from . import external
@@ -867,12 +989,16 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
     if variants:
         extra = yaml.safe_load(Path(variants).read_text())
         vlist = extra["variants"] if isinstance(extra, dict) else extra
-    result_path = external.run_external(
-        host=host, catalog=catalog, benchmark_name=benchmark, sf=sf, layout=layout, schema=schema,
-        user=user, password_env=password_env, insecure=insecure, queries_spec=queries, match=match,
-        warmup=warmup, repetitions=repetitions, variants=vlist, no_load=no_load,
-        staging_uri=staging_uri, staging_catalog=staging_catalog, name=name, description=description, output=output,
-    )
+    keys = _login(host, password_env, token_env, token_file)
+    try:
+        result_path = external.run_external(
+            host=host, catalog=catalog, benchmark_name=benchmark, sf=sf, layout=layout, schema=schema,
+            user=user, **keys, insecure=insecure, queries_spec=queries, match=match,
+            warmup=warmup, repetitions=repetitions, variants=vlist, no_load=no_load,
+            staging_uri=staging_uri, staging_catalog=staging_catalog, name=name, description=description, output=output,
+        )
+    except login.LoginError as e:
+        raise click.ClickException(str(e)) from None
     _finish(result_path)
     if publish and results_repo:
         from .publishing import push_results
@@ -902,7 +1028,9 @@ def gitlab_ci_template(image: str, image_registry: str | None = None) -> str:
               help="Private registry prefix with the mirrored images (ldbench images mirror), e.g. "
                    "registry.internal/mirror.")
 @click.option("--catalog", default="iceberg", show_default=True, help="Target writable Trino catalog.")
-@click.option("--user", default="ldbench", show_default=True, help="Trino Basic Auth username.")
+@click.option("--user", default="ldbench", show_default=True, help="Trino user name.")
+@click.option("--login", "login_method", type=click.Choice(["password", "token"]), default="password", show_default=True,
+              help="The profile reads the secret TRINO_PASSWORD or TRINO_TOKEN (a bearer token).")
 @click.option("--registry", default="ghcr.io/lakedive", show_default=True,
               help="Where the LakeDive image is (your registry in an air-gapped network).")
 @click.option("--version", "version", default=f"v{__version__}", show_default=True,
@@ -911,8 +1039,8 @@ def gitlab_ci_template(image: str, image_registry: str | None = None) -> str:
               "(instead of --registry and --version).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("."), show_default=True,
               help="Directory to initialize.")
-def init_onprem(provider, profile, host, kubernetes_namespace, aws, image_registry, catalog, user, registry, version, image,
-                out: Path) -> None:
+def init_onprem(provider, profile, host, kubernetes_namespace, aws, image_registry, catalog, user, login_method, registry,
+                version, image, out: Path) -> None:
     """Write the on-prem repository files into a directory, for GitHub or by hand (`setup` does it for GitLab)."""
     from . import private_site
 
@@ -977,7 +1105,7 @@ def init_onprem(provider, profile, host, kubernetes_namespace, aws, image_regist
             f"  url: {host}\n"
             f"  catalog: {catalog}\n"
             f"  user: {user}\n"
-            f"  password_env: TRINO_PASSWORD\n"
+            f"  {login_method}_env: TRINO_{login_method.upper()}\n"
             f"resources: {{}}\n"
             f"scale_factors: {{tpch: [1, 10, 100], tpcds: [1, 10, 100]}}\n"
             f"max_targets: 1\n"
@@ -1095,12 +1223,15 @@ def private_site_cmd(out: Path, results_dir: Path | None, site_dir: Path | None)
 @click.option("--trino-user", envvar="TRINO_USER", default="ldbench", show_default=True)
 @click.option("--trino-password", envvar="TRINO_PASSWORD", default=None,
               help="Optional: set as the TRINO_PASSWORD CI/CD variable (else add it in GitLab).")
+@click.option("--trino-login", envvar="TRINO_LOGIN", type=click.Choice(["password", "token"]), default="password",
+              show_default=True, help="The first cluster profile reads the CI/CD variable TRINO_PASSWORD or TRINO_TOKEN "
+              "(a bearer token, which you add in GitLab).")
 @click.option("--profile", envvar="LAKEDIVE_PROFILE", default="trino", show_default=True,
               help="Name of the first cluster profile.")
 @click.option("--pages", is_flag=True, envvar="LAKEDIVE_PAGES",
               help="No server: publish the site with GitLab Pages (adds the site schedule).")
 def setup_cmd(gitlab_url, project, token, image, site_url, trino_url, trino_catalog, trino_user, trino_password,
-              profile, pages) -> None:
+              trino_login, profile, pages) -> None:
     """Prepare a GitLab project for the issue bot. Safe to run again: adds only what is missing, never changes
     your files, and updates the image variable (that is the whole upgrade)."""
     from . import onprem
@@ -1108,7 +1239,7 @@ def setup_cmd(gitlab_url, project, token, image, site_url, trino_url, trino_cata
     done = onprem.setup_gitlab(
         gitlab_url, project, token, image=image or onprem.default_image(), site_url=site_url, trino_url=trino_url,
         trino_catalog=trino_catalog, trino_user=trino_user, profile=profile, trino_password=trino_password or None,
-        progress=not pages, pages=pages)
+        progress=not pages, pages=pages, trino_login=trino_login)
     for item in done["created"]:
         click.echo(f"  + {item}")
     for item in done["kept"]:
@@ -1322,6 +1453,63 @@ def report_cmd(results, out_html, out_md, baseline, workload, same_as, results_d
     if out_md:
         click.echo(out_md.read_text())
     click.echo(f"wrote {out_html}" + (f" and {out_md}" if out_md else ""))
+
+
+def _gate_options(f):
+    from . import gate
+
+    for c in reversed(gate.CHECKS):
+        name = "slowdown" if c.key == "wall" else f"{c.key}-increase"
+        f = click.option(f"--min-{name}", f"min_{c.key}", default=None,
+                         help=f"Smaller absolute changes in {c.label} never fail.  [default: {c.fmt(c.min_change)}]")(f)
+        f = click.option(f"--max-{name}", f"max_{c.key}", default=None,
+                         help=f"Allowed increase in {c.label}.  [default: {c.max_increase:.0%}]")(f)
+    return f
+
+
+@main.command("gate")
+@click.argument("results", nargs=-1, required=True, type=click.Path(path_type=Path))
+@click.option("--baseline", default=None,
+              help="Target the others are compared with, in the same variant and layout (default: the first), or a "
+                   "configuration id to compare everything with, e.g. for variants of one target.")
+@_gate_options
+@click.option("--confirm", is_flag=True,
+              help="Run the slower queries again on this machine and fail only on what is slower again.")
+@click.option("--markdown", "out_md", type=click.Path(path_type=Path), default=None,
+              help="Also write a pull request comment.")
+@click.option("--json", "out_json", type=click.Path(path_type=Path), default=None, help="Also write every check as JSON.")
+@click.pass_context
+def gate_cmd(ctx, results, baseline, confirm, out_md, out_json, **kw) -> None:
+    """Fail when a run got slower or wrong: exit 0 pass, 1 regression, 2 can't tell.
+
+    RESULTS is the result.json (or run directory) of one benchmark run with the baseline and the change.
+    """
+    from . import gate
+    from .util import log, write_json
+
+    try:
+        if len(results) != 1:
+            raise gate.GateError("the baseline and the change must come from the same run; to look at runs of different "
+                                 "days side by side use `ldbench report`")
+        limits = {c.key: kw[f"max_{c.key}"] for c in gate.CHECKS}
+        minimums = {c.key: kw[f"min_{c.key}"] for c in gate.CHECKS}
+        checks = gate.checks_with(limits, minimums)
+        result = gate.load_result(results[0])
+        verdict = gate.evaluate(result, baseline, checks, required=[k for k, v in limits.items() if v is not None])
+        if confirm:
+            run_dir = results[0] if results[0].is_dir() else results[0].parent
+            verdict = gate.confirm(result, verdict, checks, run_dir / "confirm")
+        click.echo(gate.text(verdict, checks), nl=False)
+        if out_md:
+            out_md.parent.mkdir(parents=True, exist_ok=True)
+            out_md.write_text(gate.markdown(verdict, checks))
+        if out_json:
+            write_json(out_json, verdict)
+    except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001 - exit 1 means "regression", nothing else may use it
+        log.debug("gate failed", exc_info=True)
+        click.echo(f"gate: can't tell: {gate.clean(e) or type(e).__name__}", err=True)
+        ctx.exit(gate.UNKNOWN)
+    ctx.exit(verdict["exit_code"])
 
 
 @main.command("publish")
@@ -1716,6 +1904,7 @@ def profiles_list() -> None:
     click.echo("variants: " + ", ".join(profiles.variants()))
     click.echo("access control: none, " + ", ".join(profiles.access_controls()))
     click.echo("load tests: " + ", ".join(profiles.load_presets()))
+    click.echo("storage delays (run configs and --storage-delay only): " + ", ".join(profiles.storage_delays()))
 
 
 @profiles_cmd.command("check")
@@ -1740,7 +1929,7 @@ def profiles_check(repo_root: Path) -> None:
     form = yaml.safe_load((repo_root / ".github/ISSUE_TEMPLATE/benchmark.yml").read_text())
     form_opts = {b["id"]: [o.split()[0] for o in b["attributes"].get("options", [])]
                  for b in form["body"] if b.get("type") == "dropdown"}
-    problems = []
+    problems = [x for p in profiles.clusters().values() for x in login.profile_problems(p)]
     for key, want in expected.items():
         if inputs[key].get("options") != want:
             problems.append(f"benchmark.yml input {key}: {inputs[key].get('options')} != {want}")

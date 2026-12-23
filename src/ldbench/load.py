@@ -30,6 +30,7 @@ from typing import Any
 
 from . import benchmarks, live, progress, runconfig, sqlgroups, stats, tags, telemetry
 from .masking import mask_text, mask_tree
+from .stack import mask_secrets
 from .util import log, sha256_text, stable_hash
 
 READ_ONLY_STATEMENT = re.compile(r"^\s*(with|select|\(|values|table|show|describe|explain)\b", re.IGNORECASE)
@@ -54,7 +55,7 @@ def _short_error(e: Exception) -> tuple[str, str | None, str | None]:
     name = getattr(e, "error_name", None)
     etype = getattr(e, "error_type", None)
     msg = getattr(e, "message", None) or str(e)
-    return str(msg)[:300], name, etype
+    return mask_secrets(str(msg))[:300], name, etype
 
 
 def classify_error(name: str | None) -> str:
@@ -580,9 +581,10 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                     finally:   # finished levels keep their events when a later one fails
                         out["events"] += driver.events
             except Exception:  # noqa: BLE001
-                log.error("load of %s failed:\n%s", config_id, traceback.format_exc())
+                error = mask_text(mask_secrets(traceback.format_exc()))
+                log.error("load of %s failed:\n%s", config_id, error)
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
-                                                      "layout": lay, "start_error": mask_text(traceback.format_exc())[-2000:]})
+                                                      "layout": lay, "start_error": error[-2000:]})
                 prog.advance(levels_left)
                 continue
             out["telemetry"] = out.get("telemetry", []) + conf.telemetry
