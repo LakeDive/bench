@@ -110,6 +110,7 @@ uv run ldbench compare 483 484 -q quick -n 3              # Trino release 483 (b
 uv run ldbench compare 483 484 -b tpcds --rounds 2        # same two Trino releases, full TPC-DS
 uv run ldbench compare 484 github:me/trino@my-branch -m 'avg\s*\('   # Trino 484 vs your branch, queries using avg()
 uv run ldbench compare 484 pr:12345 -b tpcds -q tag:window             # Trino 484 vs trinodb/trino PR 12345, window queries
+uv run ldbench gate results/<run_id>                                  # exit code: 0 pass, 1 regression, 2 can't tell
 uv run ldbench dataset build -b logistics --sf 1                      # access control benchmark
 uv run ldbench compare 484 -b logistics \
     --variants src/ldbench/profiles/variants/access-control.yaml      # no access control vs OPA vs batched OPA
@@ -372,6 +373,7 @@ ldbench load TARGET... [-b tpcds] [--users 1,4,16] [--duration 3m] [--mix 'tag:x
 ldbench replay plan|run --profile P --table T --from F --to T [--filter 'users=x; !sources=y'] [--speed 1,2]
 ldbench runs annotate RUN [--label L] [--notes TEXT] | runs export RUN... [--workload ID --out DIR]
 ldbench report RESULT.json [OTHER.json ...] [--markdown summary.md] | report --workload ID [--label L]
+ldbench gate RESULT.json [--baseline NAME] [--max-slowdown 20%] [--confirm] [--markdown FILE] [--json FILE]
 ldbench request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by the workflows
 ldbench profiles list|check
 ldbench publish RUN_DIR --results-repo PATH
@@ -398,6 +400,7 @@ src/ldbench/
   runner.py validate.py   execution, metrics, plans, answer validation
   request.py              request parsing and validation (issues, forms)
   stats.py report/ site.py  statistics, reports, results site
+  gate.py                 pass or fail of a run for CI (`ldbench gate`)
 scripts/                  query generation from the official tools, overrides, docs
 deploy/kubernetes/        example deployer for multi-node profiles
 deploy/helm/              the Helm chart of on-prem installs (also inside the image: `lakedive-bench chart`)

@@ -1,0 +1,354 @@
+"""`ldbench gate`: which result files pass, fail or cannot be judged."""
+
+import copy
+import json
+
+import pytest
+from click.testing import CliRunner
+
+from ldbench import gate, machine, runconfig, runner
+from ldbench.cli import main
+from ldbench.engines.base import ResolvedTarget
+
+SLOW = [1300, 1310, 1290, 1305, 1295, 1302]
+FAST = [1000, 1010, 990, 1005, 995, 1002]
+
+
+def query(config, qid="q01", wall=FAST, cpu=None, read=5e6, status="ok", rows=1, fingerprint="f", validation="match",
+          **stats):
+    """One query record, shaped like runner.QueryRecord.as_dict()."""
+    executions = [{"round": 0, "rep": 0, "warmup": True, "ok": True, "wall_ms": 9e9, "stats": {"total_cpu_ms": 9e9}}]
+    for i, w in enumerate(wall):
+        s = {"total_cpu_ms": (cpu or wall)[i], "physical_input_bytes": read, **stats}
+        executions.append({"round": i // 3, "rep": i % 3, "warmup": False, "ok": True, "wall_ms": w,
+                           "stats": {k: v for k, v in s.items() if v is not None}})
+    error = "boom | `x` @someone" if status == "error" else None
+    return {"config_id": config, "query": qid, "status": status, "error": error, "summary": {},
+            "executions": executions, "validation": {"status": validation},
+            "result": {"rows": rows, "fingerprint": fingerprint}}
+
+
+def result(*queries, configs=("base/default", "change/default"), rounds=2, repetitions=3, planned=None, bench="tpch"):
+    configurations = []
+    for cid in configs:
+        target, variant, *layout = cid.split("/")
+        configurations.append({"id": cid, "target": target, "variant": variant, "layout": layout[0] if layout else "l",
+                               "access_control": variant if variant.startswith("opa") else None,
+                               "image": f"img:{target}", "source": {"commit": target}})
+    return {"run_id": "r1", "name": "n", "benchmark": {"name": bench, "scale_factor": "1"},
+            "settings": {"rounds": rounds, "repetitions": repetitions,
+                         "queries": planned or list(dict.fromkeys(q["query"] for q in queries))},
+            "run_config": {"kind": "manual"}, "configurations": configurations, "queries": list(queries)}
+
+
+def judge(r, baseline=None, **kw):
+    return gate.evaluate(r, baseline, **kw)
+
+
+def found(g, status):
+    return [(f["query"], f["change"], f["check"]) for f in g["findings"] if f["status"] == status]
+
+
+# ---------------------------------------------------------------- limits
+def test_same_build_passes_and_slower_fails():
+    assert judge(result(query("base/default"), query("change/default")))["exit_code"] == 0
+    g = judge(result(query("base/default"), query("change/default", wall=SLOW)))
+    assert g["exit_code"] == 1
+    assert found(g, "regression") == [("q01", "change/default", "wall"), ("q01", "change/default", "cpu")]
+    assert judge(result(query("base/default", wall=SLOW), query("change/default")))["exit_code"] == 0   # faster
+
+
+@pytest.mark.parametrize(("base", "change", "status"), [
+    ([1000] * 6, [1190] * 6, "ok"),              # certain, but under 20%
+    ([300] * 6, [390] * 6, "ok"),                # 30%, but less than 100 ms
+    ([1000] * 6, [1250] * 6, "regression"),
+    ([1000, 900, 1500, 1000, 1000, 1500], [1000, 900, 1500, 1500, 1500, 1000], "noisy"),
+    ([0] * 6, [50] * 6, "ok"),
+    ([0] * 6, [500] * 6, "regression"),          # no ratio to nothing, still more
+    ([0, 0, 0, 0, 0, 900], [0, 0, 500, 500, 500, 500], "noisy"),
+    ([0] * 6, [0] * 6, "ok"),
+])
+def test_limit_and_minimum_and_interval(base, change, status):
+    assert gate.compare(gate.CHECKS[0], base, change)["status"] == status
+
+
+def test_every_check_has_its_own_limit():
+    r = result(query("base/default", storage_requests=100), query("change/default", read=9e6, storage_requests=200))
+    assert found(judge(r), "regression") == [("q01", "change/default", "requests"), ("q01", "change/default", "bytes")]
+    loose = gate.checks_with({"bytes": "100%"}, {"requests": "1000"})
+    assert judge(r, checks=loose)["exit_code"] == 0
+
+
+@pytest.mark.parametrize("bad", ["0.1", "10", "-5%", "x%", ""])
+def test_percent_needs_a_sign(bad):
+    with pytest.raises(gate.GateError):
+        gate.parse_percent(bad)
+
+
+def test_amounts():
+    assert gate.parse_percent("12.5%") == 0.125
+    assert (gate.parse_amount("1.5s", "time"), gate.parse_amount("2 MB", "bytes")) == (1500, 2e6)
+    for text, kind in (("5", "time"), ("5ms", "bytes"), ("5MB", "count")):
+        with pytest.raises(gate.GateError):
+            gate.parse_amount(text, kind)
+
+
+# ---------------------------------------------------------------- unknown is not a pass
+@pytest.mark.parametrize("n", [0, 1, 2])
+def test_fewer_than_three_samples_cannot_tell(n):
+    g = judge(result(query("base/default"), query("change/default", wall=SLOW[:n]), repetitions=1, rounds=1))
+    assert (g["exit_code"], g["queries_compared"]) == (2, 0)
+
+
+def test_metric_nobody_reports_is_listed_and_a_limit_for_it_cannot_be_judged():
+    r = result(query("base/default"), query("change/default"))
+    assert (judge(r)["exit_code"], judge(r)["not_checked"]) == (0, ["requests"])
+    assert "storage requests" in gate.text(judge(r))
+    assert judge(r, required=["requests"])["exit_code"] == 2
+
+
+def test_metric_missing_on_one_side_or_for_one_query():
+    one_side = judge(result(query("base/default"), query("change/default", read=None)))
+    assert (one_side["exit_code"], found(one_side, "unknown")) == (2, [("q01", "change/default", "bytes")])
+    one_query = judge(result(query("base/default"), query("change/default"), query("base/default", "q02", read=None),
+                             query("change/default", "q02", read=None)))
+    assert (one_query["exit_code"], found(one_query, "unknown")) == (2, [("q02", "change/default", "bytes")])
+
+
+def test_query_on_one_side_only():
+    for only in ("base/default", "change/default"):
+        g = judge(result(query("base/default"), query("change/default"), query(only, "q02")))
+        assert (g["exit_code"], found(g, "unknown")) == (2, [("q02", "change/default", None)])
+
+
+def test_planned_query_without_a_record():
+    g = judge(result(query("base/default"), query("change/default"), planned=["q01", "q02"]))
+    assert (g["exit_code"], found(g, "unknown")) == (2, [("q02", "change/default", None)])
+
+
+def test_interrupted_round():
+    g = judge(result(query("base/default"), query("change/default", wall=FAST[:3])))
+    assert (g["exit_code"], g["queries_compared"]) == (2, 1)
+    # a regression that shows anyway stays one
+    assert judge(result(query("base/default"), query("change/default", wall=SLOW[:3])))["exit_code"] == 1
+
+
+# ---------------------------------------------------------------- errors and wrong results
+@pytest.mark.parametrize(("base", "change", "code"), [
+    ("ok", "error", 1), ("error", "error", 0), ("error", "ok", 0),
+    ("ok", "wrong_result", 1), ("error", "wrong_result", 1), ("wrong_result", "wrong_result", 1),
+    ("wrong_result", "ok", 0),
+])
+def test_failed_queries(base, change, code):
+    g = judge(result(query("base/default"), query("change/default"),
+                     query("base/default", "q02", status=base), query("change/default", "q02", status=change)))
+    assert g["exit_code"] == code
+    if code == 0:   # listed, not silent
+        assert found(g, "note") == [("q02", "change/default", None)]
+
+
+def test_nothing_compared_is_not_a_pass():
+    g = judge(result(query("base/default", status="error"), query("change/default", status="error")))
+    assert g["exit_code"] == 2
+
+
+def test_wrong_result_without_a_reference_answer():
+    def run(**kw):
+        return judge(result(query("base/default", validation="no-reference", rows=2),
+                            query("change/default", validation="no-reference", **kw)))
+    assert run(rows=0, fingerprint="g")["exit_code"] == 1
+    ties = run(rows=2, fingerprint="g")
+    assert (ties["exit_code"], len(found(ties, "note"))) == (0, 1)
+    assert found(run(rows=2), "note") == []
+
+
+def test_rows_that_differ_in_order_or_rounding_are_the_same():
+    a, b = (query(c, validation="no-reference", rows=2, fingerprint=c) for c in ("base/default", "change/default"))
+    a["result"]["data"] = [["x", 1.0], [None, 2.004]]
+    b["result"]["data"] = [[None, 2.006], ["x", 1.0]]
+    assert found(judge(result(a, b)), "note") == []
+
+
+# ---------------------------------------------------------------- configurations
+def test_start_errors():
+    r = result(query("base/default"), query("change/default"))
+    failed = {"id": "change/default", "target": "change", "variant": "default", "layout": "l", "start_error": "no"}
+    assert judge({**r, "configurations": [r["configurations"][0], failed]})["exit_code"] == 1
+    failed = {**failed, "id": "base/default", "target": "base"}
+    assert judge({**r, "configurations": [failed, r["configurations"][1]]})["exit_code"] == 2
+
+
+def test_targets_are_compared_in_the_same_variant_and_layout():
+    ids = [f"{t}/{v}/{lay}" for t in ("base", "a", "b") for v in ("x", "y") for lay in ("l1", "l2")]
+    r = result(*(query(i, wall=SLOW if "/y/" in i else FAST) for i in ids), configs=ids)
+    assert (judge(r)["exit_code"], judge(r)["queries_compared"]) == (0, 8)
+    r = result(*(query(i, wall=SLOW if i == "b/y/l2" else FAST) for i in ids), configs=ids)
+    assert {f[1] for f in found(judge(r), "regression")} == {"b/y/l2"}
+    # a configuration as baseline: everything against it
+    r = result(query("t/x"), query("t/y", wall=SLOW), configs=("t/x", "t/y"))
+    assert judge(r, "t/x")["exit_code"] == 1
+    with pytest.raises(gate.GateError, match="t/x, t/y"):
+        judge(r)
+    with pytest.raises(gate.GateError, match="no target or configuration"):
+        judge(r, "nope")
+
+
+def test_regression_wins_over_cannot_tell():
+    g = judge(result(query("base/default"), query("change/default", wall=SLOW), query("base/default", "q02")))
+    assert found(g, "unknown") and g["exit_code"] == 1
+
+
+def test_queries_that_need_access_control():
+    ids = ("base/none", "base/opa", "change/none", "change/opa")
+    qs = [query(i, bench_q) for i in ids for bench_q in ("j05", "j05_exists") if bench_q == "j05" or i.endswith("opa")]
+    r = result(*qs, configs=ids, bench="logistics")
+    assert judge(r)["exit_code"] == 0 and judge(r)["queries_compared"] == 3
+    # against one configuration without access control: said, not guessed; the filtered rows are not wrong results
+    r["queries"][-2]["result"] = {"rows": 0, "fingerprint": "filtered"}
+    r["queries"][-2]["validation"] = {"status": "no-reference"}
+    g = judge(r, "base/none")
+    assert g["exit_code"] == 0 and ("j05_exists", "change/opa", None) in found(g, "note")
+
+
+# ---------------------------------------------------------------- command
+def run_cli(tmp_path, r, *args):
+    p = tmp_path / "result.json"
+    p.write_text(r if isinstance(r, str) else json.dumps(r))
+    return CliRunner().invoke(main, ["gate", str(p), *args])
+
+
+def test_exit_codes_and_outputs(tmp_path):
+    ok = result(query("base/default"), query("change/default"))
+    assert run_cli(tmp_path, ok, "--baseline", "base").exit_code == 0
+    bad = result(query("base/default"), query("change/default", status="error"))
+    bad["queries"][1]["query"] = bad["queries"][0]["query"] = "q01 | @team"
+    bad["settings"]["queries"] = ["q01 | @team"]
+    md, js = tmp_path / "o" / "gate.md", tmp_path / "o" / "gate.json"
+    res = run_cli(tmp_path, bad, "--markdown", str(md), "--json", str(js))
+    assert res.exit_code == 1 and res.stdout.startswith("gate: regression (1)")
+    assert "| `q01 \\| @team` | `change/default` | `new error: boom \\| 'x' @someone` |  |" in md.read_text()
+    out = json.loads(js.read_text())
+    assert (out["verdict"], out["exit_code"], out["findings"][0]["status"]) == ("regression", 1, "regression")
+
+
+@pytest.mark.parametrize("bad", ["", "[]", "{}", '{"configurations": [], "queries": []}', '{"run_config": {"kind": "load"}}',
+                                 '{"configurations": [{}], "queries": [{}]}'])
+def test_unusable_input_exits_with_2(tmp_path, bad):
+    assert run_cli(tmp_path, bad).exit_code == 2
+
+
+@pytest.mark.parametrize("kind", ["load", "replay"])
+def test_load_and_replay_are_refused(tmp_path, kind):
+    r = result(query("base/default"), query("change/default"))
+    r["run_config"]["kind"] = kind
+    res = run_cli(tmp_path, r)
+    assert res.exit_code == 2 and "not gated" in res.stderr
+
+
+def test_other_refusals_exit_with_2(tmp_path):
+    ok = result(query("base/default"), query("change/default"))
+    two = CliRunner().invoke(main, ["gate", str(tmp_path), str(tmp_path)])
+    assert two.exit_code == 2 and "same run" in two.stderr
+    assert CliRunner().invoke(main, ["gate", str(tmp_path / "missing.json")]).exit_code == 2
+    assert CliRunner().invoke(main, ["gate", str(tmp_path)]).exit_code == 2          # no result.json: killed run
+    assert run_cli(tmp_path, ok, "--max-slowdown", "0.1").exit_code == 2
+    assert run_cli(tmp_path, ok, "--max-requests-increase", "5%").exit_code == 2     # nobody reports requests
+
+
+# ---------------------------------------------------------------- --confirm
+class FakeEngine:
+    moved = None   # a target whose tag or branch now is another build
+
+    def resolve(self, spec):
+        image = "img:moved" if spec == self.moved else f"img:{spec}"
+        return ResolvedTarget("trino", spec, image, "1", 1, {"commit": spec})
+
+
+@pytest.fixture
+def rerun(monkeypatch, tmp_path):
+    """A slow q01, a fast q02, and a runner whose next result the test chooses."""
+    first = result(query("base/default"), query("change/default", wall=SLOW), query("base/default", "q02"),
+                   query("change/default", "q02"))
+    first["run_config"] = {"benchmark": "tpch", "scale_factor": 1, "queries": "all", "match": "x", "repetitions": 3,
+                           "rounds": 2, "cluster": {"type": "docker"},
+                           "targets": [{"name": "base", "source": "base"}, {"name": "change", "source": "change"}]}
+    monkeypatch.setattr(runner, "get_engine", lambda name: FakeEngine())
+    monkeypatch.setattr(machine, "describe", lambda *a, **kw: {"fingerprint": "m"})
+    first["machine"] = {"fingerprint": "m"}
+    calls = []
+
+    def go(second, first=first):
+        def run_benchmark(cfg, output):
+            calls.append(cfg)
+            if isinstance(second, Exception):
+                raise second
+            path = output / "r2" / "result.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(second))
+            return path
+
+        monkeypatch.setattr(runner, "run_benchmark", run_benchmark)
+        monkeypatch.setattr("ldbench.report.write_report", lambda *a, **k: {})
+        return gate.confirm(first, gate.evaluate(first), gate.CHECKS, tmp_path / "confirm")
+
+    go.first, go.calls = first, calls
+    return go
+
+
+def test_confirm_keeps_only_what_fails_again(rerun):
+    g = rerun(result(query("base/default"), query("change/default", wall=SLOW)))
+    assert g["exit_code"] == 1 and rerun.calls[0].queries == ["q01"]
+    assert (rerun.calls[0].rounds, rerun.calls[0].repetitions) == (2, 3)
+    g = rerun(result(query("base/default"), query("change/default")))
+    assert (g["exit_code"], found(g, "regression")) == (0, [])
+    assert "but not in the re-run" in gate.text(g) and "see confirm/r2" in gate.text(g)
+    # only the CPU time is up again
+    g = rerun(result(query("base/default"), query("change/default", cpu=SLOW)))
+    assert found(g, "regression") == [("q01", "change/default", "cpu")]
+
+
+def test_confirm_with_nothing_to_confirm_does_not_run(rerun):
+    first = result(query("base/default"), query("change/default", status="error"))
+    assert rerun(RuntimeError("must not run"), first)["exit_code"] == 1
+    assert rerun.calls == []
+
+
+def test_confirm_that_cannot_tell(rerun):
+    few = result(query("base/default"), query("change/default", wall=FAST[:2]))
+    interrupted = result(query("base/default"), query("change/default", wall=FAST[:3]))
+    for second in (RuntimeError("dataset is not built"), few, interrupted, result(query("base/default"))):
+        assert rerun(second)["exit_code"] == 2
+    assert rerun(result(query("base/default"), query("change/default", status="error")))["exit_code"] == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"run_config": None},
+    {"run_config": {"targets": []}},
+    {"machine": {"fingerprint": "other"}},
+    {"cluster": {"type": "command", "deploy": "touch /tmp/x"}},
+    {"cluster": {"type": "external"}},
+    {"target_cluster": {"type": "command", "deploy": "touch /tmp/x"}},
+])
+def test_confirm_refuses_an_unsafe_rerun(rerun, change):
+    first = copy.deepcopy(rerun.first)
+    if "cluster" in change:
+        first["run_config"]["cluster"] = change["cluster"]
+    elif "target_cluster" in change:
+        first["run_config"]["targets"][1]["cluster"] = change["target_cluster"]
+    else:
+        first.update(change)
+    g = rerun(RuntimeError("must not run"), first)
+    assert g["exit_code"] == 2 and rerun.calls == []
+    assert "not possible" in gate.text(g)
+
+
+def test_confirm_refuses_another_build(rerun, monkeypatch):
+    monkeypatch.setattr(FakeEngine, "moved", "change")
+    g = rerun(RuntimeError("must not run"))
+    assert g["exit_code"] == 2 and rerun.calls == [] and "another build" in g["confirm"]["error"]
+
+
+def test_confirm_config_is_a_valid_run_config(rerun):
+    cfg = gate.confirm_config(rerun.first, gate.evaluate(rerun.first))
+    assert isinstance(cfg, runconfig.RunConfig) and cfg.raw["queries"] == ["q01"] and "match" not in cfg.raw
+    assert rerun.first["run_config"]["queries"] == "all"   # the first result is not changed

@@ -58,6 +58,7 @@ src/ldbench/
   tags.py                query tags derived from the SQL (sqlglot) + manual tags from benchmark.yaml
   jmh.py                 JMH comparisons of two builds
   validate.py stats.py   answer checks, fingerprints, bootstrap ratios
+  gate.py                regression gate: one result.json -> exit 0 pass, 1 regression, 2 can't tell; --confirm re-run
   report/ site.py        Markdown + HTML reports (report/loadreport.py: load and replay, resource groups, load.json
                          and CSV exports), results site (load runs in data/runs.json, runs/<id>/load.json + CSV)
   publishing.py          publish a run into the results branch (listed or unlisted): GitHub workflow and GitLab bot
@@ -187,6 +188,7 @@ access control and JMH are Trino-only.
 | goal | how |
 |---|---|
 | compare a change to its base | `ldbench compare pr-base:N pr:N -b tpcds` or an issue request |
+| pass or fail in CI | `ldbench gate results/<run_id>` after a `compare` with `--rounds 2` or more |
 | fast feedback | `-q quick` and preset `quick`; or a regex `-m 'avg\s*\('`; or tags `-q tag:window` |
 | one kind of query everywhere | `ldbench queries -b all -t point-lookup`; workflow `by-tag` |
 | data layout effects | `--layout date-partitioned` (several layouts in one request) |

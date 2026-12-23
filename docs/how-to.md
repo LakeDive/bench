@@ -123,6 +123,67 @@ Maintainers can also start runs directly: **Actions → benchmark → Run workfl
 On shared GitHub runners, trust CPU time, input bytes and plan changes more than small wall-time
 differences.
 
+## A regression gate
+
+`ldbench gate` turns a finished benchmark run into an exit code, for CI:
+
+```bash
+uv run ldbench compare 484 github:me/trino@my-branch -b tpch --rounds 2 -n 5
+uv run ldbench gate results/<run_id> --markdown comment.md --json gate.json
+```
+
+| exit code | meaning |
+|---|---|
+| 0 | pass: no check failed |
+| 1 | regression; it wins when other queries cannot be judged |
+| 2 | can't tell: something could not be compared, or the command could not do its job |
+
+Every other target is compared with the baseline (`--baseline NAME`, default: the first target) in the same variant
+and layout. To compare the variants of one target, give a configuration id such as `t0-484/default`. The baseline and the
+change must come from the same run; `ldbench report` shows runs of different days side by side. Load and replay runs
+are refused.
+
+A query fails a check when its median grew by more than the limit **and** by at least the minimum change **and** the 95%
+interval excludes "no change":
+
+| check | limit | minimum change | metric in `result.json` |
+|---|---|---|---|
+| wall time | `--max-slowdown 20%` | `--min-slowdown 100ms` | `wall_ms` |
+| CPU time | `--max-cpu-increase 20%` | `--min-cpu-increase 100ms` | `total_cpu_ms` |
+| storage requests | `--max-requests-increase 10%` | `--min-requests-increase 10` | `storage_requests`: not reported yet, so not checked (profile mode counts requests, but only once per query) |
+| bytes read | `--max-bytes-increase 5%` | `--min-bytes-increase 1MB` | `physical_input_bytes`, from storage or a file system cache |
+
+- **Always a regression:** a wrong result (also when the baseline's is wrong), a query that fails only on the change, a
+  changed engine that does not start and, without an official answer, another number of rows than the baseline.
+- **Can't tell:** fewer than 3 measured runs on a side, missing runs (an interrupted run), a query or a metric that only
+  one side has, a baseline that did not start.
+- **Listed, without changing the exit code:** queries that fail on both sides or only on the baseline, increases over
+  the limit that are within the noise, and queries that return as many rows as the baseline but other ones. Several
+  benchmark queries do that on the same build, because of ties under a `LIMIT`, so check these yourself.
+- A metric that the run does not report is named as not checked. If you set a limit for it, the gate can't tell.
+
+**How often does it fail an unchanged build?** The defaults come from published runs on the free GitHub runners. No run
+measures the same build twice, so the rounds of one configuration, each on a fresh cluster, were compared with each
+other in both directions (53 configurations with 4 rounds, from 21 runs; median 22 queries). Share of comparisons that
+would have failed:
+
+| limit for wall and CPU time (minimum 100 ms) | 1 round of 3 runs | 1 round of 5 | 2 rounds of 5 | 1 round of 5, and the same check again in a re-run |
+|---|---|---|---|---|
+| 10% | 45% | 41% | 27% | 7% |
+| **20% (default)** | 23% | 16% | 7% | 1% |
+| 25% | 15% | 8% | 2% | 0% |
+
+With the defaults and 2 rounds, a 30% slowdown of a query of 0.5 s or longer was found in 98% of the cases, a 20% one in
+60%. On a quiet machine of your own you can lower the limits. Use at least two rounds: they alternate the targets. Bytes
+read almost never vary by 5%: 2 false alarms in 17,020 query comparisons of 3 runs, none with 5.
+
+`--confirm` runs the queries that got slower (or read more) again, with the run config recorded in `result.json` and
+all its targets, and fails only on what is over the same limit again. The re-run is kept in `<run>/confirm/`. Wrong
+results and errors are not re-run: they fail at once. A re-run needs the same kind of machine, the datasets already
+built there, a cluster that ldbench starts itself, and targets that still are the builds that were measured (a branch
+may have moved; tarball targets cannot be checked). Otherwise the result is "can't tell". It starts the images named
+in `result.json`, so use it where you ran the benchmark, not on a file from someone else.
+
 ## Profiling a change (profile mode)
 
 Set **profile_mode** (workflow form, **Profile mode** in the issue form, `profile_mode: true` in a
