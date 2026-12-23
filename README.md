@@ -63,7 +63,7 @@ benchmark to flatter its change. Branch and pull request runs are listed on the
 - **Engines: Trino, and DuckDB for local runs** ([how they compare](docs/how-to.md#trino-and-duckdb-in-one-run)).
   The rest (data, queries, validation, reports) is shared. Other engines can be installed next to ldbench as
   [plugins](#adding-an-engine-or-connector) for local runs; requests on bench.lakedive.org run Trino only, and so do
-  replays, JMH and `check-sql`. Load tests run Trino and plugins with the capability `concurrent_sessions`, not DuckDB.
+  replays, JMH and `check-sql`. Load tests run Trino, DuckDB and plugins with the capability `concurrent_sessions`.
 - **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two ldbench benchmarks:
   **hierarchy** (20 queries: `WITH RECURSIVE` over 30-level trees, 15 to 22 joins of every kind, CTEs
   read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (34 queries: Trino
@@ -356,7 +356,7 @@ page and in Compare, on the hosted site and on an on-prem deployment. Details:
 | `by-tag.yml` | form (maintainers) | the queries with given tags from every benchmark that has them, one run each |
 | `jmh.yml` | form (maintainers) / called by `issue-jmh.yml` | a JMH benchmark of Trino's test sources, two builds on one runner, read-only token |
 | `site.yml` | after publishing / template changes | build the site from the `results` branch and deploy Pages |
-| `ci.yml` | push / PR | lint, profile choices, plan every query on the latest Trino |
+| `ci.yml` | push / PR | lint, tests, profile choices, plan every query on the latest Trino, DuckDB on TPC-H SF1 |
 
 Requests only choose from reviewed options in `src/ldbench/profiles/`: **cluster profiles**
 (where Trino runs, nodes, memory, allowed scale factors), **presets** (warmup / repetitions /
@@ -407,6 +407,7 @@ src/ldbench/
                           opa/ (access control policy)
   engines/                engine interface (base.py), plugin lookup, `ldbench engines check` (conformance.py)
   engines/trino/          target resolution and builds, version profiles, engine plugin, OPA default policy
+  engines/_process.py     what engines that are a Python library share: packages, process, limits (and _worker.py)
   engines/duckdb/         DuckDB releases in a process of their own (worker.py)
   profiles/               cluster profiles, presets, variants, access control (reviewed choices for requests)
   stack.py dataset.py     shared storage and catalog, dataset build
