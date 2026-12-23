@@ -509,14 +509,32 @@ What to know before reading the numbers:
   in that process. Trino's time also has HTTP and JSON between the server and the client. For short queries and large
   results that is a visible part of the difference.
 - **CPU and memory.** Both get `resources`. Trino in Docker gets a share of all CPUs and the kernel's memory limit.
-  DuckDB is bound to that many CPUs with as many threads, and its process is ended when it uses more than `memory`
-  (checked every 10 ms). Its own `memory_limit` is 80% of that, and it spills to disk like by default. A query that
-  ends the process fails; the next one starts a new process with cold caches (`restarts` in the results).
+  In the process runtime (no Docker) nothing enforces Trino's limits: it sees `cpus` processors but can use more CPU
+  time, and `memory` only sizes its heap. DuckDB always runs as a process, bound to that many CPUs with as many
+  threads, and is ended when it uses more than `memory` (checked every 10 ms). Its own `memory_limit` is 80% of that.
+  It spills to disk, up to 10 times `memory` (`max_temp_directory_size`).
+- **Restarts.** A query that ends the DuckDB process fails; the next one starts a new process with cold caches. The
+  summary and the report say how often that happened and why.
 - **Warm-up.** The same for all: `warmup` runs of each query that do not count. Trino needs them more (JIT compiler).
 - **Caches.** Both keep file data in memory by default (Trino's image up to 2 GB), so after a warm-up they may read
-  nothing from storage. To compare them reading from storage, turn off both: `config: {enable_external_file_cache:
-  false}` for DuckDB and `config: {cache-manager.config-files: null}` for Trino. The bytes read from storage show it.
-- **Statistics.** Bytes read from storage, planning and analysis time come from DuckDB's profile, spilled bytes only
-  from 2.0.
+  nothing from storage. To compare them reading from storage, turn off both:
+
+  ```yaml
+  targets:
+    - {name: trino, source: "484", catalog: {iceberg: {iceberg.metadata-cache.enabled: "false"}}}
+    - {name: duckdb, engine: duckdb, source: "2.0.1", config: {enable_external_file_cache: false}}
+  ```
+
+  Taking the cache manager out of Trino's `config` is not enough: 484 then keeps a cache with default settings. To
+  check a run, look at the executions in `result.json`. Trino with the cache has `scan_bytes_read_cache`; without it,
+  that and `scan_bytes_read_storage` are missing and `physical_input_bytes` is what it read from storage. DuckDB 1.5
+  has the same `scan_bytes_read_storage` in every execution, not 0 after the first. DuckDB 2 does not say; its
+  `settings` show the option, and it still keeps a few KB of metadata.
+- **Statistics.** Planning and analysis time come from DuckDB's profile, spilled bytes only from 2.0, bytes read from
+  storage only from 1.5: 2.0 also counts the catalog's answers and its spill files. The number of 1.5 has the data
+  files but not the Iceberg manifests.
   DuckDB does not report CPU time or input rows as Trino defines them, so the report shows none. `process_cpu_ms` in
   `result.json` is the CPU time of its process as the operating system measures it.
+- **Different answers.** The summary lists queries whose rows differ between the engines. On ClickBench about 15 of
+  the 43 do, although both are right: they have a `LIMIT` that cuts through rows with equal sort values, or no
+  `ORDER BY`, and each engine picks other rows. The summary says so for queries with a `LIMIT`.

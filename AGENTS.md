@@ -14,8 +14,9 @@ Principles every change must keep:
 
 1. **Canonical queries are the source of truth.** Benchmark queries are the official generator output (TPC-H,
    TPC-DS, ClickBench) or, for ldbench's own benchmarks, the checked-in SQL files. An engine that cannot run a
-   query gets an override file with a `-- reason:` line; never edit canonical files to make an engine pass. Trino
-   runs the files byte for byte; other dialects get them translated by SQLGlot at run time.
+   query gets an override file with a `-- reason:` line (or only `-- not supported: <why>`); never edit canonical
+   files to make an engine pass. Trino runs the files byte for byte; other dialects get them translated by SQLGlot
+   at run time.
 2. **Requests only pick reviewed names.** Cluster profiles, presets, variants and access control profiles live in
    `src/ldbench/profiles/` and are added by pull request. Nobody passes Trino properties, worker counts or
    shell text through a request. Requests run the engines in `request.ENGINES`; an installed engine plugin is

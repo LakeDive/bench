@@ -434,6 +434,8 @@ docs/                     the docs (also rendered at bench.lakedive.org/docs), b
    and stop), then a run config with `engine: <name>` on one of its `targets`.
 5. Add overrides only for queries that cannot be translated or need another form, each with a `-- reason:` line: in
    the directory the plugin names in `overrides_dir`, or `benchmarks/<b>/overrides/<name>/` for a built-in engine.
+   If the engine cannot answer a query correctly in any form, write a file with only comments and the line
+   `-- not supported: <why>`: the query is then reported as an error with that text and never runs.
 
 After changing benchmark definitions, regenerate `docs/benchmarks.md` with
 `uv run python scripts/make_docs.py` (and `scripts/make_generated_schemas.py` after changing a data generator).
