@@ -14,6 +14,7 @@ import secrets
 import shutil
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 
 from .util import log, read_json, result_file, run, write_json_gz
@@ -73,38 +74,40 @@ def publish_run(run_dir: Path, results_repo: Path, unlisted: bool) -> tuple[Path
     return dest, token
 
 
-def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "results", replace: bool = True) -> str | None:
+def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "results", replace: bool = True,
+                 env: dict[str, str] | None = None) -> str | None:
     """Clone the results branch of `repo_url`, publish the run into it and push (retrying on concurrent pushes);
     returns the share token of an unlisted run. Without `replace`, a run that the branch has already may only be
-    published again unchanged, which does nothing."""
+    published again unchanged, which does nothing. `env` is for git only (its login)."""
+    git = partial(run, env=env)
     with tempfile.TemporaryDirectory(prefix="lakedive-publish-") as tmp:
         dest = Path(tmp) / "repo"
-        clone = run(["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(dest)], capture=True,
+        clone = git(["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(dest)], capture=True,
                     check=False)
         if clone.returncode != 0:
-            run(["git", "init", "-q", str(dest)])
-            run(["git", "-C", str(dest), "checkout", "-q", "--orphan", branch])
-            run(["git", "-C", str(dest), "remote", "add", "origin", repo_url])
+            git(["git", "init", "-q", str(dest)])
+            git(["git", "-C", str(dest), "checkout", "-q", "--orphan", branch])
+            git(["git", "-C", str(dest), "remote", "add", "origin", repo_url])
         known = (dest / ("unlisted" if unlisted else "runs") / run_dir.name).exists()
         _, token = publish_run(run_dir, dest, unlisted)
         if known and not replace:
-            if run(["git", "-C", str(dest), "status", "--porcelain"], capture=True).stdout.strip():
+            if git(["git", "-C", str(dest), "status", "--porcelain"], capture=True).stdout.strip():
                 raise RuntimeError(f"{branch} already has a run {run_dir.name} with other content; it was not changed")
             log.info("%s already has run %s", branch, run_dir.name)
             return token
-        run(["git", "-C", str(dest), "config", "user.name", "lakedive-bot"])
-        run(["git", "-C", str(dest), "config", "user.email", "maintainers@lakedive.org"])
-        run(["git", "-C", str(dest), "add", "-A"])
-        run(["git", "-C", str(dest), "commit", "-q", "-m", f"Add run {run_dir.name}"])
+        git(["git", "-C", str(dest), "config", "user.name", "lakedive-bot"])
+        git(["git", "-C", str(dest), "config", "user.email", "maintainers@lakedive.org"])
+        git(["git", "-C", str(dest), "add", "-A"])
+        git(["git", "-C", str(dest), "commit", "-q", "-m", f"Add run {run_dir.name}"])
         for attempt in range(1, 6):
-            if run(["git", "-C", str(dest), "push", "origin", f"HEAD:{branch}"], capture=True,
-                   check=False).returncode == 0:
+            push = git(["git", "-C", str(dest), "push", "origin", f"HEAD:{branch}"], capture=True, check=False)
+            if push.returncode == 0:
                 log.info("published %s to %s (%s%s)", run_dir.name, repo_url, branch, ", unlisted" if unlisted else "")
                 return token
-            if run(["git", "-C", str(dest), "pull", "--rebase", "origin", branch], capture=True,
+            if git(["git", "-C", str(dest), "pull", "--rebase", "origin", branch], capture=True,
                    check=False).returncode != 0:
                 # e.g. another job published other content under this id. A rebase that stopped leaves HEAD on their
                 # commit: the next push would have nothing to push and look like a success
-                run(["git", "-C", str(dest), "rebase", "--abort"], capture=True, check=False)
+                git(["git", "-C", str(dest), "rebase", "--abort"], capture=True, check=False)
             time.sleep(attempt * 3)
-    raise RuntimeError(f"failed to push {run_dir.name} to {repo_url} ({branch})")
+    raise RuntimeError(f"failed to push {run_dir.name} to {repo_url} ({branch}): {push.stderr.strip()[-300:]}")

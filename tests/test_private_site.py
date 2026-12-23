@@ -512,7 +512,9 @@ def test_site_runs_the_login_check_before_every_file(tmp_path, app, results):
     assert cfg["workers_dev"] is False and cfg["preview_urls"] is False
     assert cfg["routes"] == [{"pattern": "bench.example.com", "custom_domain": True}]
     assert (cfg["name"], cfg["account_id"]) == ("bench-private", SETTINGS["CLOUDFLARE_ACCOUNT_ID"])
-    assert cfg["vars"] == {"ACCESS_TEAM_DOMAIN": "https://example.cloudflareaccess.com", "ACCESS_AUD": "a" * 64}
+    assert cfg["vars"] == {"ACCESS_TEAM_DOMAIN": "https://example.cloudflareaccess.com", "ACCESS_AUD": "a" * 64,
+                           "LAKEDIVE_RESULTS_SOURCE": private_site.repository_source("github.com", "acme/bench"),
+                           "LAKEDIVE_RUNS": "0"}
     assert cfg["observability"]["logs"]["invocation_logs"] is False
     assert (out / cfg["main"]).read_text() == (private_site.TEMPLATES / "private-site" / "worker.mjs").read_text()
     assert (out / "mcp.mjs").read_text() == "export const siteMcp = null;\n", "next to the Worker, not in public/"
