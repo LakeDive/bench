@@ -248,8 +248,9 @@ export function indexQueries(res: RawResult | null | undefined): Map<string, Map
   return out;
 }
 
-/** SQL is stored once per query in the compact result; find it on any configuration. */
-export function sqlFor(res: RawResult | null | undefined, query: string): string | null {
+/** The SQL an entry ran. The compact result stores it with the first configuration and with those that ran another text. */
+export function sqlFor(res: RawResult | null | undefined, query: string, entry?: RawQueryEntry): string | null {
+  if (entry?.sql != null) return entry.sql;
   for (const q of res?.queries || []) if (q.query === query && q.sql) return q.sql;
   return null;
 }

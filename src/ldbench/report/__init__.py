@@ -87,6 +87,10 @@ def _compare_answers(answers: dict[str, dict], engines: dict[str, str], sql: str
     return out
 
 
+def _several_engines(a: dict) -> bool:
+    return len({c.get("engine") or "trino" for c in a["configs"]}) > 1
+
+
 def _sum(values: list[float | None]) -> float | None:
     """None when no query reported the metric (an engine that does not have it), not 0."""
     return None if values and all(v is None for v in values) else sum(v or 0 for v in values)
@@ -299,6 +303,13 @@ def markdown(result: dict, a: dict) -> str:
         if c.get("overrides_not_applied"):
             lines += [(f"> **{c['id']}** runs on an existing cluster that keeps its own settings; not applied: "
                       f"`{json.dumps(c['overrides_not_applied'])}`"), ""]
+        translated = [q for q in result["queries"] if q["config_id"] == c["id"] and q.get("translated")]
+        if translated:
+            t = translated[0]["translated"]
+            names = ", ".join(q["query"] for q in translated[:MAX_LISTED])
+            more = len(translated) - MAX_LISTED
+            lines += [(f"> **{c['id']}** ran {len(translated)} queries translated from the {t['from']} SQL to "
+                       f"{t['to']} by {t['by']}: {names}{f' and {more} more' if more > 0 else ''}"), ""]
         if c.get("not_supported"):
             lines += [f"> **{c['id']}**: the engine {c['engine']} does not support {', '.join(c['not_supported'])}", ""]
     features = feature_manifest.markdown(result.get("manifest"))
@@ -360,7 +371,7 @@ def markdown(result: dict, a: dict) -> str:
         lines += [f"**Result sets differ between configurations:** {', '.join(differ)}", ""]
         lines += [f"- {r['query']}, {html.escape(d, quote=False)[:300]}" for r in a["queries"] for d in r.get("difference", [])]
         lines += [""] if lines[-1] else []
-    if len({c.get("engine") or "trino" for c in a["configs"]}) > 1:
+    if _several_engines(a):
         lines += [f"Results of different engines are compared cell by cell: {validate.ENGINE_RULES}.", ""]
     unknown = [f"{r['query']} ({html.escape(d, quote=False)})" for r in a["queries"] for d in r.get("not_compared", [])]
     if unknown:
@@ -460,13 +471,20 @@ def payload(result: dict, a: dict) -> dict:
                 "validation": (q.get("validation") or {}).get("status"),
                 "validation_detail": (q.get("validation") or {}).get("detail"),
                 "override": (q.get("override") or {}).get("reason"),
+                **({"translated": f"from the {q['translated']['from']} SQL by {q['translated']['by']}"}
+                   if q.get("translated") else {}),
                 "plan_hash": query_plan_hash(q),
                 "plan_changed": cell.get("plan_changed", False),
                 "rows": (q.get("result") or {}).get("rows"),
                 "values": values,
             }
         sql = next((q.get("sql") for q in result["queries"] if q["query"] == qid and q.get("sql")), None)
+        for cid, cell in cells.items():
+            text = by[(cid, qid)].get("sql")
+            if text is not None and text != sql:   # another engine: its override or translation ("": none)
+                cell["sql"] = text
         queries.append({"q": qid, "cells": cells, "results_differ": row["results_differ"],
+                        **{k: row[k] for k in ("difference", "not_compared") if k in row},
                         "ok_everywhere": row["ok_everywhere"], "sql": sql, "about": descriptions.get(qid)})
     plans = {}
     for q in result["queries"]:
@@ -510,6 +528,7 @@ def payload(result: dict, a: dict) -> dict:
         "changes": a["changes"],
         "config_diff": a["config_diff"],
         "significant_change": SIGNIFICANT_CHANGE,
+        **({"engine_rules": validate.ENGINE_RULES} if _several_engines(a) else {}),
     }
 
 

@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from ldbench import benchmarks, engines, report, runconfig, runner, stack, validate
+from ldbench import benchmarks, engines, report, runconfig, runner, site, stack, validate
 from ldbench import request as rq
 from ldbench.cli import main
 from ldbench.engines import conformance
@@ -361,6 +361,16 @@ def two_engines(acme, monkeypatch, tmp_path):
     return run
 
 
+def _refuse(part: str, real):
+    """benchmarks.translate that cannot translate the query with `part`."""
+    def translate(sql, dialect, benchmark):
+        if part in sql:
+            raise benchmarks.TranslationError("cannot translate to duckdb, write an override: x")
+        return real(sql, dialect, benchmark)
+
+    return translate
+
+
 def test_a_plugin_runs_next_to_trino(two_engines):
     res, analysis, summary, seen = two_engines(telemetry=True, profile_mode=True)
     trino, acme = res["configurations"]
@@ -401,6 +411,32 @@ def test_a_different_answer_of_another_engine_is_reported(two_engines, acme, mon
     assert "- q06, acme/default vs base/default: no matching row of the other engine for ['a', 0.4]" in summary
 
 
+def test_reports_and_site_show_the_sql_every_engine_ran(two_engines, monkeypatch, tmp_path):
+    monkeypatch.setattr(benchmarks, "translate", _refuse("l_shipdate > date", benchmarks.translate))
+    res, _, summary, _ = two_engines(queries="q01,q03,q06,q15")
+    assert "**acme/default** ran 2 queries translated from the trino SQL to duckdb by sqlglot" in summary
+    assert ": q01, q06\n" in summary   # q03 failed, q15 has an override
+    page = json.loads(re.search(r'<script id="data" type="application/json">(.*?)</script>',
+                                next((tmp_path / "out").glob("*/report.html")).read_text(), re.DOTALL).group(1))
+    ran = {(q["query"], q["config_id"]): q["sql"] for q in res["queries"]}
+    assert "integers, text" in page["engine_rules"]
+    for q in page["queries"]:
+        ours, theirs = q["cells"]["base/default"], q["cells"]["acme/default"]
+        assert q["sql"] == ran[q["q"], "base/default"] and "sql" not in ours and "translated" not in ours
+        assert theirs["sql"] == ran[q["q"], "acme/default"] != q["sql"]
+        assert ("translated" in theirs) == (q["q"] in ("q01", "q06"))
+    compact = {(e["query"], e["config_id"]): e for e in site._compact_result(res)["queries"]}
+    assert {k: e["sql"] for k, e in compact.items()} == ran
+    assert compact["q01", "acme/default"]["translated"]["to"] == "duckdb"
+
+
+def test_the_site_stores_the_sql_of_one_engine_once(two_engines):
+    targets = [{"name": "a", "source": "483"}, {"name": "b", "source": "484"}]
+    res, _, summary, _ = two_engines(targets=targets)
+    assert ["sql" in e for e in site._compact_result(res)["queries"]] == [True, True, False, False]
+    assert "different engines" not in summary
+
+
 def test_a_difference_in_a_query_with_a_limit_says_so(two_engines, acme, monkeypatch):
     monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer", lambda self, sql: ([("b", 0.125)], ["n", "v"]))
     _, _, summary, _ = two_engines(queries="q03,q06")
@@ -409,14 +445,7 @@ def test_a_difference_in_a_query_with_a_limit_says_so(two_engines, acme, monkeyp
 
 
 def test_a_query_that_cannot_be_translated_fails_alone(two_engines, monkeypatch):
-    real = benchmarks.translate
-
-    def translate(sql, dialect, benchmark):
-        if "l_quantity < 24" in sql:
-            raise benchmarks.TranslationError("cannot translate to duckdb, write an override: x")
-        return real(sql, dialect, benchmark)
-
-    monkeypatch.setattr(benchmarks, "translate", translate)
+    monkeypatch.setattr(benchmarks, "translate", _refuse("l_quantity < 24", benchmarks.translate))
     res, *_ = two_engines(profile_mode=True, rounds=2)
     status = {(r["config_id"], r["query"]): (r["status"], r["error"]) for r in res["queries"]}
     assert status["acme/default", "q06"][0] == "error" and "write an override" in status["acme/default", "q06"][1]

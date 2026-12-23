@@ -926,10 +926,11 @@ function BenchmarkRunDetail() {
                                 tags={queryMeta?.[q]?.tags}
                                 tagDescriptions={meta?.tags}
                                 sides={[
-                                  { label: baseId, entry: baseEntry },
+                                  { label: baseId, entry: baseEntry, sql: sqlFor(ready, q, baseEntry) },
                                   ...configs
                                     .filter((c) => c.id !== baseId)
-                                    .map((c) => ({ label: c.id, entry: index.get(c.id)?.get(q) })),
+                                    .map((c) => ({ label: c.id, entry: index.get(c.id)?.get(q) }))
+                                    .map((s) => ({ ...s, sql: s.entry && sqlFor(ready, q, s.entry) })),
                                 ]}
                                 planSides={[
                                   { label: baseId, runId: ready.run_id, basePath: basePath || undefined, configId: baseId, planHash: baseEntry?.plan_hash },
@@ -943,7 +944,6 @@ function BenchmarkRunDetail() {
                                       planHash: index.get(c.id)?.get(q)?.plan_hash,
                                     })),
                                 ]}
-                                sql={sqlFor(ready, q)}
                               />
                             </td>
                           </tr>

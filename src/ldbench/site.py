@@ -398,7 +398,7 @@ def _compact_result(r: dict, a: dict | None = None) -> dict:
     measured run arrays for client-side 95% bootstrap CIs; moves multi-MB plan texts to
     lazy per-query files under `runs/<run_id>/plans/<query>.json`.
     """
-    seen_sql: set[str] = set()
+    first_sql: dict[str, str] = {}
     compact_queries = []
     for q in r.get("queries") or []:
         qid = q.get("query") or ""
@@ -424,9 +424,11 @@ def _compact_result(r: dict, a: dict | None = None) -> dict:
             "error": q.get("error"),
             "summary": summary,
         }
-        if q.get("sql") and qid not in seen_sql:
+        if q.get("sql") is not None and q["sql"] != first_sql.get(qid):   # once, and where another engine ran another text
             entry["sql"] = q["sql"]
-            seen_sql.add(qid)
+            first_sql.setdefault(qid, q["sql"])
+        if q.get("translated"):
+            entry["translated"] = q["translated"]
         compact_queries.append(entry)
     return {
         "run_id": r.get("run_id"),
