@@ -138,7 +138,7 @@ export interface ProfileTimeline {
   series: Array<{ stage: string; cpu_ms: number[] | null; scheduled_ms: number[] | null }>;
 }
 
-export const PHASES = ['queued', 'analysis', 'planning', 'starting', 'running', 'result', 'finishing', 'client', 'unaccounted'] as const;
+export const PHASES = ['queued', 'analysis', 'planning', 'starting', 'running', 'finishing', 'result', 'client', 'unaccounted'] as const;
 export type Phase = (typeof PHASES)[number];
 
 export interface QueryProfile {
@@ -221,5 +221,9 @@ export function sum(values: Num[]): Num {
   return values.length ? total : null;
 }
 
-/** Received from other tasks, over all workers. */
-export const networkBytes = (p: QueryProfile): Num => sum((p.workers || []).map((w) => w.exchange_bytes_in));
+/** Whether some entries of one of these lists are missing because of the size. */
+export const isCut = (p: QueryProfile, ...lists: string[]) => p.cut.some((c) => lists.includes(c.what));
+
+/** Received from other tasks, over all workers; not known when some of them were cut. */
+export const networkBytes = (p: QueryProfile): Num =>
+  isCut(p, 'workers') ? null : sum((p.workers || []).map((w) => w.exchange_bytes_in));

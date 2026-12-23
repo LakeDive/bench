@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { matchOperators, OperatorGroup, shortName } from '../../operatorMatch';
-import { ProfileOperator, QueryProfile, sum } from '../../queryProfile';
+import { isCut, ProfileOperator, QueryProfile, sum } from '../../queryProfile';
 import { SegmentedControl } from '../../ui/controls';
 import { Side } from './Overview';
 import { bytes, BarValue, Column, count, DataTable, ms, pct, Section, SideTag, Value } from './parts';
@@ -190,7 +190,7 @@ export function OperatorChanges({ sides }: { sides: [Side, Side] }) {
   const label = match.time === 'cpu_ms' ? 'CPU' : 'Scheduled';
   const sameEngine = a.engine.name === b.engine.name;
   const max = Math.max(...rows.map((r) => Math.abs(r.diff ?? 0)), 0.001);
-  const cut = (p: QueryProfile) => p.cut.some((c) => c.what === 'operators' || c.what === 'stages');
+  const cut = (p: QueryProfile) => isCut(p, 'operators', 'stages');
   const side = (p: QueryProfile, of: (g: OperatorGroup) => ProfileOperator[], time: (g: OperatorGroup) => number | null) => (g: OperatorGroup) =>
     of(g).length ? (
       <Value v={time(g)} fmt={ms} />

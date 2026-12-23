@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { makeAxisTimeFormatter } from '../../utils';
-import { ProfileExchange, ProfileScan, ProfileWorker, Pruning, QueryProfile, StorageRequests, sum } from '../../queryProfile';
+import { isCut, ProfileExchange, ProfileScan, ProfileWorker, Pruning, QueryProfile, StorageRequests, sum } from '../../queryProfile';
 import { useChartTheme } from '../../ui/chartTheme';
 import { tableHeadClass } from '../../ui/controls';
 import { bytes, BarValue, Column, count, DataTable, ms, pct, Section, Swatch, Value } from './parts';
@@ -246,7 +246,9 @@ export function Traffic({ profile }: { profile: QueryProfile }) {
   ];
   const heading = 'text-[13px] font-semibold text-fg';
   return (
-    <Section title="Workers and traffic" note="Names of workers are made up in every profile: w1 of another profile need not be the same machine.">
+    <Section title="Workers and traffic" note={`Names of workers are made up in every profile: w1 of another profile need not be the same machine.${
+        isCut(profile, 'exchanges', 'stages') ? ' Some exchanges are missing because of their size, so their sums are too low.' : ''
+      }`}>
       <div className="grid gap-4 xl:grid-cols-2">
         {workers.length > 0 && (
           <div className="space-y-2 min-w-0">
