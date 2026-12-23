@@ -69,13 +69,15 @@ KUBERNETES = (
       "          DOCKER_AUTH_CONFIG: ${{ secrets.DOCKER_AUTH_CONFIG }}\n"
       "          LDBENCH_NO_BUILDS: '1'   # code under test never builds next to the kubeconfig: image: targets\n")),
     ("        run: ldbench request run request/request.json -o results\n",
-     ("        run: ldbench request run request/request.json -o results\n"
-      "      # a cancelled job kills the run before its Trino is removed; does nothing after a run that ended by itself\n"
+     ("        # exec: a cancelled job signals only the step's shell, and that would not pass it on\n"
+      "        run: exec ldbench request run request/request.json -o results\n"
+      "      # a cancelled job has 10 seconds, too few to remove Trino: this ends the run if it is still going and\n"
+      "      # removes its Trino. It does nothing after a run that ended by itself\n"
       "      - name: Remove what a cancelled run left in the namespace\n"
       "        if: always()\n"
       "        env:\n"
       "          LDBENCH_KUBECONFIG: ${{ secrets.LDBENCH_KUBECONFIG }}\n"
-      "        run: ldbench request cleanup\n")),
+      "        run: ldbench request cleanup --stop\n")),
 )
 
 

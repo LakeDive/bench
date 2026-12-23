@@ -495,10 +495,11 @@ point for `--cluster` on the command line. What a run does:
 5. **Access control.** OPA runs as a Deployment in the namespace with the benchmark's policy, so access
    control profiles and variants work as on docker.
 6. **Teardown.** Pod logs are saved next to the rendered files (`.ldbench/engines/<config>/`) and the release
-   is uninstalled, also when the run fails or gets SIGTERM or Ctrl-C. A CI system kills a cancelled job after some
-   seconds (GitHub: 10), often before Helm is done. The workflows therefore end with `ldbench request cleanup`: it
-   removes the release and OPA of a killed run of the same machine and gives the lock back, if the lock is still that
-   run's. In GitLab this needs GitLab 17 and Runner 16.11 or newer: older ones skip `after_script` in a cancelled
+   is uninstalled, also when the run fails or gets SIGTERM or Ctrl-C. A CI system ends a cancelled job after
+   some seconds (GitHub: 10), often before Helm is done. The workflows therefore end with
+   `ldbench request cleanup --stop`: it ends the job's run if it is still going, removes the release and OPA it left
+   and gives the lock back, if the lock is still that run's. Without `--stop`, for use by hand, it leaves runs that are
+   still going alone. When something could not be removed, the lock stays and the command fails; run it again. In GitLab this needs GitLab 17 and Runner 16.11 or newer: older ones skip `after_script` in a cancelled
    job. Without it (a lost runner, `kill -9` on your machine), the next run removes them after the 10 minutes of the
    lock. The storage and the datasets always stay.
 
@@ -643,7 +644,7 @@ cluster:
 - **A killed ldbench** runs no teardown, and a cancelled CI job kills it: GitHub signals only the shell of the step and
   ends the rest within 10 seconds. `ldbench request cleanup` on the same machine then runs the profile's teardown and
   verify scripts with the same run id, from a note in `LDBENCH_HOME`. The workflows of this repository do that in a step
-  with `if: always()`. It also tries a teardown again that failed, and leaves runs alone that are still going. The note
+  with `if: always()`, with `--stop`, which first ends the job's run if it is still going. It also tries a teardown again that failed, and leaves runs alone that are still going. The note
   holds no commands, so this works for reviewed profiles, not for a cluster file given with `--cluster`.
 - **A dead machine** cannot clean up, so let the servers stop themselves at `LDBENCH_EXPIRES_AT`.
 - **One deployment for several configurations.** With `restart`, the servers stay for the next configuration with the

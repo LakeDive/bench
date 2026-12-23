@@ -1,5 +1,6 @@
 """Clusters deployed by scripts (`cluster.type: command`): real scripts, real processes, real signals."""
 
+import json
 import os
 import re
 import signal
@@ -14,7 +15,7 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
-from ldbench import cli, profiles, request
+from ldbench import cli, kube, profiles, request
 from ldbench import command_cluster as cc
 from ldbench.engines import trino
 from ldbench.engines.base import ResolvedTarget
@@ -390,8 +391,8 @@ def _kill(p: subprocess.Popen) -> None:
     p.stderr.close()   # not read to its end: the servers have it too
 
 
-def _cleanup(where: Path) -> tuple[int, str]:
-    r = subprocess.run([sys.executable, "-m", "ldbench.cli", "request", "cleanup"], cwd=where, text=True,
+def _cleanup(where: Path, *args) -> tuple[int, str]:
+    r = subprocess.run([sys.executable, "-m", "ldbench.cli", "request", "cleanup", *args], cwd=where, text=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
     return r.returncode, r.stdout
 
@@ -413,6 +414,52 @@ def test_cleanup_after_a_killed_run(place, profile):
     assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place) and not _notes(place)
     assert len({line.split(" ", 1)[1] for line in _lines(place / "calls")}) == 1   # the same id and expiry
     assert _cleanup(place)[0] == 0 and len(_calls(place)) == 3
+
+
+def _cancelled(where: Path, change: str = "") -> int:
+    """A step of a cancelled GitHub job whose shell did not pass the signals on; returns the pid of its ldbench."""
+    code = DRIVER.format(tests=str(Path(__file__).parent), change=change, body=MEASURE)
+    (where / "driver.py").write_text(code)
+    with (where / "log").open("w") as out:
+        step = subprocess.Popen(["bash", "-e", "-c", f"{sys.executable} driver.py\ntrue"], cwd=where, stdout=out,
+                                stderr=out, start_new_session=True)
+    _wait((where / "measuring").exists)
+    step.send_signal(signal.SIGINT)
+    time.sleep(0.3)
+    step.send_signal(signal.SIGTERM)
+    time.sleep(0.3)
+    step.kill()
+    step.wait()
+    [note] = _notes(where)
+    return json.loads(note.read_text())["pid"]
+
+
+def test_the_last_step_of_a_cancelled_job(place, profile, monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ID", "7")
+    pid = _cancelled(place)
+    assert kube._process_start(pid) and _alive(place)   # nobody told it
+    monkeypatch.setenv("GITHUB_RUN_ID", "8")            # another job on the same machine
+    assert _cleanup(place, "--stop")[0] == 0 and _alive(place)
+    monkeypatch.setenv("GITHUB_RUN_ID", "7")
+    code, out = _cleanup(place, "--stop")
+    assert code == 0, out
+    assert not kube._process_start(pid) and not _alive(place) and not _notes(place)
+    assert _calls(place) == ["deploy", "teardown", "verify"]   # by the run itself, not by both
+
+
+def test_a_cancelled_run_that_does_not_end(place, profile, monkeypatch):
+    """It is killed after a while, with the teardown script that hangs, before the teardown starts again."""
+    teardown = "test -e tried || { touch tried; sleep 100; }; " + SCRIPTS["teardown"]
+    profile(teardown=teardown)
+    monkeypatch.setenv("GITHUB_RUN_ID", "7")
+    monkeypatch.setattr(kube, "STOP_WAIT", 2)
+    cc.profiles.clusters.cache_clear()
+    pid = _cancelled(place, f"teardown={teardown!r}")
+    r = CliRunner().invoke(cli.main, ["request", "cleanup", "--stop"])
+    cc.profiles.clusters.cache_clear()
+    assert r.exit_code == 0, r.output
+    assert not kube._process_start(pid) and not _alive(place) and not _notes(place)
+    assert _calls(place) == ["deploy", "teardown", "verify"]
 
 
 def test_cleanup_stops_the_deploy_script_first(place, profile):

@@ -40,6 +40,8 @@ if name == "helm":
         time.sleep(float(os.environ.get("INSTALL_SECONDS", "0")))
     if args[0] == "uninstall" and os.environ.get("UNINSTALL_FAILS"):
         fail("Error: the server is gone")
+    if args[0] == "uninstall" and (state / "pid").exists():
+        time.sleep(float(os.environ.get("UNINSTALL_SECONDS", "0")))
 elif args[0] == "create":
     if lock.exists():
         fail("Error from server (AlreadyExists)")
@@ -74,6 +76,10 @@ class Tools:
     def owner(self) -> str:
         return json.loads((self.state / "lock").read_text())["data"]["owner"]
 
+    @property
+    def notes(self) -> list[Path]:
+        return sorted((self.state / "home" / kube.RECORDS).glob("*.json"))
+
     def wait(self, text: str) -> None:
         for _ in range(200):
             if text in self.calls:
@@ -96,13 +102,17 @@ def tools(monkeypatch, tmp_path):
     monkeypatch.setattr(kube.tempfile, "tempdir", str(tmp_path / "tmp"))
     monkeypatch.setenv("LDBENCH_KUBECONFIG", KUBECONFIG)
     monkeypatch.setattr(kube, "_sessions", {})
+    for name in ("CI_JOB_ID", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"):
+        monkeypatch.delenv(name, raising=False)
     return Tools(tmp_path)
+
+
+RUN = "from ldbench import cli, kube\nk = kube.get({'namespace': 'bench', 'access': 'service'})\nk.acquire()\n"
 
 
 def _start(tools, code: str, **env) -> subprocess.Popen:
     """A run in a process of its own, once it holds the namespace and does something in it."""
-    return subprocess.Popen([sys.executable, "-c", "from ldbench import cli, kube\n"
-                             "k = kube.get({'namespace': 'bench', 'access': 'service'})\nk.acquire()\n" + code],
+    return subprocess.Popen([sys.executable, "-c", RUN + code],
                             env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
@@ -174,7 +184,96 @@ def test_cleanup_reports_what_it_could_not_remove(tools, monkeypatch):
     run.communicate()
     monkeypatch.setenv("UNINSTALL_FAILS", "1")
     res = CliRunner().invoke(main, ["request", "cleanup"])
-    assert res.exit_code != 0 and tools.owner == ""   # the next run tries again
+    assert res.exit_code != 0 and tools.owner and len(tools.notes) == 1   # the lock and a note stay
+    monkeypatch.delenv("UNINSTALL_FAILS")
+    monkeypatch.setattr(kube, "_process_start", lambda pid: "")   # the first cleanup ended
+    assert CliRunner().invoke(main, ["request", "cleanup"]).exit_code == 0
+    assert tools.owner == "" and not tools.notes
+
+
+def _github_cancels(step: subprocess.Popen) -> None:
+    """GitHub's runner signals the shell of the step, not what the shell started: SIGINT, SIGTERM 7.5 s later."""
+    step.send_signal(signal.SIGINT)
+    try:
+        step.wait(1)
+    except subprocess.TimeoutExpired:
+        step.send_signal(signal.SIGTERM)
+        step.wait(10)
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+def test_cleanup_of_a_cancelled_step_whose_run_goes_on(tools, monkeypatch, stubborn):
+    monkeypatch.setenv("GITHUB_RUN_ID", "7")
+    code = "k.helm('install', 'ldbench')\nimport signal, time\n"
+    if stubborn:   # e.g. in a long call of a library
+        code += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\nk._run(['helm', 'install'], None, None, True)\n"
+        monkeypatch.setattr(kube, "STOP_WAIT", 1)
+    script = tools.state / "run.py"
+    script.write_text(RUN + code + "time.sleep(60)\n")
+    step = subprocess.Popen(["bash", "-e", "-c", f"{sys.executable} {script}\ntrue"], start_new_session=True,
+                            env={**os.environ, "INSTALL_SECONDS": "60" if stubborn else "0"})
+    tools.wait("helm install")
+    time.sleep(0.5)
+    [note] = tools.notes
+    pid = json.loads(note.read_text())["pid"]
+    _github_cancels(step)
+    assert not _gone(pid)   # nobody told it
+    assert CliRunner().invoke(main, ["request", "cleanup"]).exit_code == 0 and not _gone(pid)
+    monkeypatch.setenv("GITHUB_RUN_ID", "8")   # another job on the same machine
+    assert CliRunner().invoke(main, ["request", "cleanup", "--stop"]).exit_code == 0 and not _gone(pid)
+    monkeypatch.setenv("GITHUB_RUN_ID", "7")
+    res = CliRunner().invoke(main, ["request", "cleanup", "--stop"])
+    assert res.exit_code == 0, res.output
+    assert _gone(pid) and _gone(int((tools.state / "pid").read_text()))
+    assert "helm uninstall" in tools.calls.split("helm install")[-1] and "delete deployment/ldbench-opa" in tools.calls
+    assert tools.owner == "" and not tools.notes and not list((tools.state / "tmp").iterdir())
+
+
+def test_stop_is_for_ci_jobs(tools):
+    res = CliRunner().invoke(main, ["request", "cleanup", "--stop"])
+    assert res.exit_code != 0 and "CI job" in res.output
+
+
+def test_a_second_signal_during_the_removal_keeps_the_lock(tools, monkeypatch):
+    """The next run would start next to what is left, and nothing would know about it any more."""
+    run = _start(tools, "k._left.add('OPA')\nk.helm('install', 'ldbench')\n"
+                        "from pathlib import Path\nk.teardown_trino(Path('/'))\nk.remove_opa(Path('/'))",
+                 UNINSTALL_SECONDS="30")
+    tools.wait("helm uninstall")
+    time.sleep(0.3)
+    run.send_signal(signal.SIGTERM)
+    out, _ = run.communicate(timeout=20)
+    assert "could not be removed, so its lock stays" in out
+    assert tools.owner and len(tools.notes) == 1 and not list((tools.state / "tmp").iterdir())
+    assert CliRunner().invoke(main, ["request", "cleanup"]).exit_code == 0
+    assert "delete deployment/ldbench-opa" in tools.calls and tools.owner == "" and not tools.notes
+
+
+def test_a_damaged_note_does_not_stop_the_cleanup(tools):
+    run = _start(tools, "import time; time.sleep(60)")
+    tools.wait("create configmap")
+    time.sleep(0.5)
+    run.kill()
+    run.communicate()
+    folder = tools.notes[0].parent
+    for name, text in (("0", "{"), ("1", "{}"), ("2", "[]")):   # before the good one
+        (folder / f"{name}.json").write_text(text)
+    res = CliRunner().invoke(main, ["request", "cleanup"])
+    assert res.exit_code != 0 and "helm uninstall" in tools.calls and tools.owner == ""
+    assert [f.name for f in tools.notes] == ["0.json", "1.json", "2.json"]
+
+
+def test_a_run_killed_before_it_has_the_lock_leaves_no_kubeconfig(tools):
+    code = ("import time\nfrom ldbench import kube\nkube.get({'namespace': 'bench'})\n"
+            "print('there', flush=True)\ntime.sleep(60)")
+    run = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    assert run.stdout.readline() == "there\n"
+    run.kill()
+    run.communicate()
+    [left] = (tools.state / "tmp").iterdir()
+    assert "s3cret-token" in (left / "kubeconfig").read_text()
+    assert CliRunner().invoke(main, ["request", "cleanup"]).exit_code == 0
+    assert not list((tools.state / "tmp").iterdir()) and not tools.notes
 
 
 def test_a_run_that_is_killed_after_losing_its_lock_leaves_no_secret_and_no_helm(tools):
@@ -335,7 +434,8 @@ def test_untrusted_runs_never_get_the_kubeconfig():
         assert json.dumps(s).count("KUBECONFIG") == 2
     assert steps[1]["if"] == ("always() && (inputs.cluster_type == 'kubernetes' || inputs.cluster_type == 'command') && "
                               "!inputs.untrusted")
-    assert steps[1]["run"] == "uv run ldbench request cleanup"
+    assert steps[1]["run"] == "uv run ldbench request cleanup --stop"
+    assert steps[0]["run"].startswith("exec uv run ldbench request run ")
     # the caller passes the untrusted flag for every request nobody approved
     text = (ROOT / ".github" / "workflows" / "benchmark.yml").read_text()
     jobs = [j for j in yaml.safe_load(text)["jobs"].values() if "bench-job.yml" in str(j.get("uses"))]
@@ -349,5 +449,5 @@ def test_untrusted_runs_never_get_the_kubeconfig():
 
 def test_the_gitlab_job_cleans_up_too():
     job = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text())["issue-bot"]
-    assert job["after_script"] == ["ldbench request cleanup"]
+    assert job["after_script"] == ["ldbench request cleanup --stop"]
     assert re.search(r"after_script:", (ROOT / "src/ldbench/templates/gitlab-ci.yml").read_text())

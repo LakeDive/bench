@@ -1495,18 +1495,22 @@ def request_prepare(request_file: Path, out: Path) -> None:
 
 
 @request_cmd.command("cleanup")
-def request_cleanup() -> None:
+@click.option("--stop", is_flag=True, help="First end the runs of this CI job that are still going. For the last step "
+                                           "of a job: a cancelled step can end before the run it started.")
+def request_cleanup(stop: bool) -> None:
     """Remove what a killed run of this machine left in its Kubernetes namespace, and the servers of its command
-    cluster: a cancelled CI job ends before they are gone. For the end of a CI job; does nothing when every run ended
-    by itself."""
+    cluster. Runs that are still going are left alone. Does nothing when every run ended by itself."""
     from . import kube
 
-    try:
-        servers = command_cluster.cleanup()   # first: these cost money
-        if not kube.cleanup() or not servers:
-            raise click.ClickException("not everything could be removed (see above); the next run tries again")
-    except (RuntimeError, ValueError) as e:
-        raise click.ClickException(str(e)) from e
+    if stop and not kube.ci_job():
+        raise click.ClickException("--stop ends the runs of a CI job, and this is none: end the run itself")
+    servers = command_cluster.cleanup(stop)   # first: these cost money
+    namespaces = kube.cleanup(stop)
+    if not servers:
+        raise click.ClickException("servers may still be running, see above. Run this again, or remove them yourself")
+    if not namespaces:
+        raise click.ClickException("not everything could be removed, see above. Run this again; the next run in the "
+                                   "namespace also removes it, after 10 minutes")
 
 
 @request_cmd.command("run")

@@ -295,11 +295,13 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   headroom and the image's 80% heap it needs pods of about 9 GB or more (default 10g; `cluster.loader`).
 - **Quotas and Helm.** A ResourceQuota that refuses a pod does not fail `helm install --wait`: it waits out its
   timeout. `Kube.check_quota` compares the release's pods with the quota first.
-- **Results are published.** Configuration goes into `result.json` only through `masking.py`. Files of an image are
-  named there, never copied: their settings can have any name.
+- **Results are published.** Configuration goes into `result.json` only through `masking.py`, whose name rule is the
+  only one (`clusterprofile.py` uses it too). Files of an image are named there, never copied: their settings can have
+  any name. Shell commands and broken YAML become a hash with the names in them.
 - **The namespace lock.** Change `ldbench-lock` only with `Kube._write_lock` (it names the `resourceVersion` that was
   read), and change the namespace only through `Kube.kubectl` / `Kube.helm`: they refuse once the run lost the lock.
   A killed run leaves a note in `.ldbench/kube-runs/`; `ldbench request cleanup` works from it.
+  GitHub signals only a step's shell on cancel, so the shell must `exec` ldbench, and the clean-up step stops the run.
 - **Trino and temporary S3 keys.** No Trino version has a property for a session token. Engines on an external stack
   get a long-lived pair or no keys at all (the SDK's default chain on their own machine); `stack._external_from_env`
   decides. `s3.auth-type` / `s3.use-web-identity-token-credentials-provider` are not needed: the default chain

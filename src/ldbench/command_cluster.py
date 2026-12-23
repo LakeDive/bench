@@ -38,7 +38,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import kube, profiles
-from .masking import mask_text
+from .masking import mask_command
 from .telemetry import seconds
 from .util import home, log, read_json, stable_hash, write_json
 
@@ -124,7 +124,7 @@ class Deployment:
         self.restarts += restart
         what = "restart" if restart else "deploy"
         log.info("cluster %s (run %s, expires %s): %s", what, self.run_id, self.expires_at,
-                 mask_text(self.cluster[what]))
+                 mask_command(self.cluster[what]))
         out: list = []
         _in_thread(lambda: out.append(self._try_start(what)))
         if out[0]:
@@ -174,7 +174,7 @@ class Deployment:
         write_json(self._record, {
             "run_id": self.run_id, "expires_at": self.expires_at, "profile": profile, "env": self.env,
             "host": socket.gethostname(), "pid": os.getpid(), "started": kube._process_start(os.getpid()),
-            "script": script and {"pid": script, "started": kube._process_start(script)}})
+            "job": kube.ci_job(), "script": script and {"pid": script, "started": kube._process_start(script)}})
 
     def url(self) -> str:
         """The coordinator: `url` of the profile, or what the deploy script found out."""
@@ -245,7 +245,7 @@ class Deployment:
         for n in range(1, attempts + 1):
             if self.attempts:
                 time.sleep(min(RETRY_PAUSE * 4 ** (len(self.attempts) - 1), MAX_PAUSE))
-            log.info("cluster teardown (attempt %d of %d): %s", n, attempts, mask_text(command))
+            log.info("cluster teardown (attempt %d of %d): %s", n, attempts, mask_command(command))
             code = self._script(command, timeout)
             checked = self._script(verify, timeout) if verify else None
             self.attempts.append({"exit_code": code, **({"verify_exit_code": checked} if verify else {})})
@@ -328,26 +328,32 @@ def finish() -> list[dict]:
     return [d.record() for d in _deployments if d._deployed]
 
 
-def cleanup() -> bool:
+def cleanup(stop: bool = False) -> bool:
     """Tear down what runs of this machine left that were killed, or whose teardown failed. Runs that are still going
-    are left alone. Returns False when something may still be there."""
+    are left alone; `stop` ends those of the same CI job first. Returns False when something may still be there."""
     done = True
     for f in sorted((home() / RECORDS).glob("*.json")):
         try:
-            done = _cleanup_run(f) and done
+            done = _cleanup_run(f, stop) and done
         except Exception as e:  # noqa: BLE001 - a damaged note, a profile that is gone: go on with the others
             log.error("%s: %s", f, e or type(e).__name__)
             done = False
     return done
 
 
-def _cleanup_run(f: Path) -> bool:
+def _cleanup_run(f: Path, stop: bool) -> bool:
     note = read_json(f)
     if note["host"] != socket.gethostname():   # LDBENCH_HOME on a shared disk: another machine's run
         return True
     if note["started"] and kube._process_start(note["pid"]) == note["started"]:
-        log.info("run %s is still running", note["run_id"])
-        return True
+        if not stop or note["job"] != kube.ci_job():
+            log.info("run %s is still running", note["run_id"])
+            return True
+        log.info("stopping run %s", note["run_id"])
+        kube._stop(note["pid"], note["started"])
+        if not f.exists():   # it removed everything itself
+            return True
+        note = read_json(f)   # it may have started another script
     script = note["script"]
     if script and script["started"]:   # it has a session of its own, so it can outlive ldbench
         def ended():

@@ -162,7 +162,9 @@ def test_workflows_of_a_kubernetes_profile(tmp_path):
     assert steps[clean] == {"LDBENCH_KUBECONFIG": "${{ secrets.LDBENCH_KUBECONFIG }}"}
     assert [n for n, env in steps.items() if "secrets." in str(env)] == ["Run", clean]
     [step] = [s for _, s in _steps(flow) if s.get("name") == clean]
-    assert step["if"] == "always()" and step["run"] == "ldbench request cleanup"
+    assert step["if"] == "always()" and step["run"] == "ldbench request cleanup --stop"
+    [run] = [s for _, s in _steps(flow) if s.get("name") == "Run"]
+    assert run["run"].startswith("exec ldbench request run ")
     assert all("${{" not in s.get("run", "") for _, s in _steps(flow))
 
     assert init(tmp_path / "bad", "--image-registry", "x\n    env: {A: b}").exit_code != 0
