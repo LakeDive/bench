@@ -50,9 +50,9 @@ MAX_ASSET_BYTES = 25 * 2**20
 MAX_ASSETS_FREE = 20_000
 MAX_ASSETS = 100_000
 
-# Variables of the deployed Worker: its address, which results it shows, the number of runs, and a hash of each run in
+# Variables of the deployed Worker: which results it shows, the number of runs, and a hash of each run in
 # LAKEDIVE_RUNS_1, _2, ... private_publish.py reads them before it replaces a site.
-ADDRESS_VAR, SOURCE_VAR, RUNS_VAR = "LAKEDIVE_SITE_ADDRESS", "LAKEDIVE_RESULTS_SOURCE", "LAKEDIVE_RUNS"
+SOURCE_VAR, RUNS_VAR = "LAKEDIVE_RESULTS_SOURCE", "LAKEDIVE_RUNS"
 # Cloudflare takes 64 variables per Worker (128 on a paid plan) of 5 KB each:
 # https://developers.cloudflare.com/workers/platform/limits/#environment-variables
 HASH_CHARS, HASHES_PER_VAR, MAX_HASH_VARS = 8, 600, 50
@@ -343,11 +343,14 @@ def fetch_results(dest: Path) -> bool:
     return clone_results(f"{server}/{repo}.git", dest, git_env(server, os.environ.get("GITHUB_TOKEN")))
 
 
-def clone_results(url: str, dest: Path, env: Mapping[str, str]) -> bool:
-    """Clone the results branch of a repository, with `env` for git; False when there is none yet."""
-    r = subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch", "results", url, str(dest)],
-                       check=False, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C", **env})
+def clone_results(url: str, dest: Path, login: Mapping[str, str], env: Mapping[str, str] | None = None) -> bool:
+    """Clone the results branch of a repository; False when there is none yet. `login` is the environment of the git that
+    reaches the server, `env` [default: the same] of the one that writes the files and can start filters."""
+    r = subprocess.run(["git", "clone", "--quiet", "--no-checkout", "--depth", "1", "--branch", "results", url, str(dest)],
+                       check=False, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C", **login})
     if r.returncode == 0:
+        subprocess.run(["git", "-C", str(dest), "reset", "--quiet", "--hard"], check=True,
+                       env={**os.environ, **(login if env is None else env)})
         return True
     # only this answer means "no results yet"; anything else must not replace the site with an empty one
     if "Remote branch results not found" not in r.stderr:
@@ -459,7 +462,7 @@ def wrangler_config(s: Mapping[str, str], source: str | None = None, served: Ite
             "not_found_handling": "single-page-application",
         },
         "vars": {"ACCESS_TEAM_DOMAIN": s["team"], "ACCESS_AUD": s["aud"],
-                 ADDRESS_VAR: s["domain"], **({SOURCE_VAR: source} if source else {}), **run_variables(served)},
+                 **({SOURCE_VAR: source} if source else {}), **run_variables(served)},
         # the automatic request log would store the visitors' login tokens
         "observability": {"enabled": True, "logs": {"enabled": True, "invocation_logs": False}},
     }

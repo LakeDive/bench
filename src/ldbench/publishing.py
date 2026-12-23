@@ -82,17 +82,21 @@ def publish_run(run_dir: Path, results_repo: Path, unlisted: bool) -> tuple[Path
 
 
 def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "results", replace: bool = True,
-                 env: dict[str, str] | None = None, before_push: Callable[[Path], None] | None = None) -> str | None:
+                 env: dict[str, str] | None = None, login: dict[str, str] | None = None,
+                 before_push: Callable[[Path], None] | None = None) -> str | None:
     """Clone the results branch of `repo_url`, publish the run into it and push (retrying on concurrent pushes);
     returns the share token of an unlisted run. Without `replace`, a run that the branch has already may only be
-    published again unchanged, which does nothing. `env` is for git only (its login). `before_push`
-    gets the clone and can stop the push."""
-    git = partial(run, env=env)
+    published again unchanged, which does nothing. `env` is for git only, and `login` [default: env]
+    for the git commands that reach the server: the others can start programs of this computer (filters, merge
+    drivers), which must not see it. `before_push` gets the clone and can stop the push."""
+    git, remote = partial(run, env=env), partial(run, env=env if login is None else login)
     with tempfile.TemporaryDirectory(prefix="lakedive-publish-") as tmp:
         dest = Path(tmp) / "repo"
-        clone = git(["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(dest)], capture=True,
-                    check=False)
-        if clone.returncode != 0:
+        clone = remote(["git", "clone", "--no-checkout", "--depth", "1", "--branch", branch, repo_url, str(dest)],
+                       capture=True, check=False)
+        if clone.returncode == 0:
+            git(["git", "-C", str(dest), "reset", "-q", "--hard"])
+        else:
             git(["git", "init", "-q", str(dest)])
             git(["git", "-C", str(dest), "checkout", "-q", "--orphan", branch])
             git(["git", "-C", str(dest), "remote", "add", "origin", repo_url])
@@ -110,12 +114,13 @@ def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "re
         if before_push:
             before_push(dest)
         for attempt in range(1, 6):
-            push = git(["git", "-C", str(dest), "push", "origin", f"HEAD:{branch}"], capture=True, check=False)
+            push = remote(["git", "-C", str(dest), "push", "origin", f"HEAD:{branch}"], capture=True, check=False)
             if push.returncode == 0:
                 log.info("published %s to %s (%s%s)", run_dir.name, repo_url, branch, ", unlisted" if unlisted else "")
                 return token
-            if git(["git", "-C", str(dest), "pull", "--rebase", "origin", branch], capture=True,
-                   check=False).returncode != 0:
+            fetch = remote(["git", "-C", str(dest), "fetch", "origin", branch], capture=True, check=False)
+            if fetch.returncode == 0 and git(["git", "-C", str(dest), "rebase", "FETCH_HEAD"], capture=True,
+                                             check=False).returncode != 0:
                 # e.g. another job published other content under this id. A rebase that stopped leaves HEAD on their
                 # commit: the next push would have nothing to push and look like a success
                 git(["git", "-C", str(dest), "rebase", "--abort"], capture=True, check=False)

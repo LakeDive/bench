@@ -80,6 +80,9 @@ if name == "wrangler":
             sys.exit("X [ERROR] A request to the Cloudflare API failed.")
         if fails != "nothing":
             state.write_text(json.dumps(config))
+            if fails == "address":   # the Worker is there, and then its address is not
+                sys.exit("X [ERROR] Publishing to Custom Domain was skipped, fix conflict and try again")
+            (place / "address.json").write_text(json.dumps([config["routes"][0]["pattern"], config["name"]]))
             with open(os.environ["WRANGLER_OUTPUT_FILE_PATH"], "a") as f:
                 f.write('{"type":"wrangler-session","version":1}\\n{"type":"deploy","version":1}\\n')
     elif what in said:
@@ -129,6 +132,7 @@ class World:
         self.answers = {"data/index.json": (302, f"{TEAM}/cdn-cgi/access/login/x"), "mcp": (401, "")}
         self.asked: list[tuple[str, str | None]] = []
         self.terminal = True
+        self.cloudflare, self.cloudflare_seen = None, []   # (status, answer) instead of the usual one
 
     def program(self, name: str, body: str) -> None:
         text = PROGRAM.format(python=sys.executable, place=str(self.place)) + body
@@ -151,8 +155,9 @@ class World:
         return [p for p in self.started("wrangler") if p["args"][0] == "deploy" and "--dry-run" not in p["args"]]
 
     def published(self) -> list[str]:
+        env = {"PATH": os.environ["PATH"], "HOME": "/nowhere"}
         r = subprocess.run([GIT, "-C", str(self.bare), "ls-tree", "-r", "--name-only", "results"], check=False,
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=env)
         return sorted({p.split("/")[1] for p in r.stdout.split() if p.startswith("runs/")})
 
     def __call__(self, *args, code: int | None = 0):
@@ -177,11 +182,26 @@ def world(tmp_path, monkeypatch, caplog):
 
     class Api(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path.startswith("/cloudflare/"):
+                return self.cloudflare()
             w.api_seen.append((self.path, self.headers["Authorization"]))
             self.send_response(w.api_status)
             self.send_header("Location", self.path)
             self.end_headers()
             self.wfile.write(json.dumps(w.visibility).encode())
+
+        def cloudflare(self):
+            """Who has the address: https://developers.cloudflare.com/api/resources/workers/subresources/domains/"""
+            w.cloudflare_seen.append((self.path, self.headers["Authorization"]))
+            file, asked = w.place / "address.json", self.path.partition("hostname=")[2]
+            hostname, service = json.loads(file.read_text()) if file.exists() else (None, None)
+            found = [{"id": "d", "zone_name": "example.com", "hostname": hostname, "service": service,
+                      "environment": "production", "enabled": True}] if hostname == asked else []
+            status, answer = w.cloudflare or (200, {"success": True, "errors": [], "messages": [], "result": found})
+            self.send_response(status)
+            self.send_header("Location", self.path)
+            self.end_headers()
+            self.wfile.write(answer.encode() if isinstance(answer, str) else json.dumps(answer).encode())
 
         def log_message(self, *args):
             pass
@@ -203,6 +223,7 @@ def world(tmp_path, monkeypatch, caplog):
     (api, api_url), (site, w.url) = _serve(Api), _serve(Site)
     monkeypatch.setattr(pp, "SERVICES", tuple(dataclasses.replace(s, api=f"{api_url}/{s.tool}/") for s in pp.SERVICES))
     monkeypatch.setattr(pp, "address", lambda s: w.url)
+    monkeypatch.setattr(pp, "CLOUDFLARE_API", f"{api_url}/cloudflare/")
     monkeypatch.setattr(pp, "terminal", lambda: w.terminal)
     monkeypatch.setattr(site_data, "_build_meta", lambda out: {})   # slow, and the same for every site
     for name, value in (("SETTLE_S", 0), ("RETRY_S", 0.01), ("CHECK_S", 0.1)):
@@ -243,7 +264,7 @@ def test_a_run_becomes_a_site(world, tmp_path, caplog):
     assert worker["assets"]["run_worker_first"] is True
     assert worker["workers_dev"] is False and worker["preview_urls"] is False
     assert worker["vars"] == {"ACCESS_TEAM_DOMAIN": TEAM, "ACCESS_AUD": "a" * 64,
-                              "LAKEDIVE_SITE_ADDRESS": "bench.example.com", **private_site.run_variables([f"runs/{RUN}"]),
+                              **private_site.run_variables([f"runs/{RUN}"]),
                               "LAKEDIVE_RESULTS_SOURCE": private_site.repository_source("github.com", "acme/bench-results")}
     assert [" ".join(p["args"][:2]) for p in world.started("wrangler")] == [
         "deployments status", "deployments status", "deploy --config"]
@@ -270,8 +291,10 @@ def test_every_token_reaches_only_its_program(world, tmp_path, caplog):
         assert cloudflare == ({"CLOUDFLARE_API_TOKEN": "cf-secret-1"} if p["program"] == "wrangler" else {}), p["args"]
         assert "gh-secret-2" not in env and "gl-secret-3" not in env   # git gets it as a header
         if p["program"] == "git":
-            assert p["env"]["GIT_CONFIG_VALUE_0"] == login and "GIT_TRACE_CURL" not in p["env"]
-            assert p["env"]["GIT_CONFIG_KEY_1"] == "core.hooksPath" and "other-secret-4" not in env
+            to_server = {"clone", "fetch", "push"} & set(p["args"][:4])
+            assert (login in env) == (login.split()[-1] in env) == bool(to_server), p["args"]
+            assert "'core.hooksPath'='/dev/null'" in p["env"]["GIT_CONFIG_PARAMETERS"]
+            assert "GIT_TRACE_CURL" not in p["env"] and "other-secret-4" not in env
         else:
             assert login.split()[-1] not in env and "-secret-" not in env.replace("cf-secret-1", "")
     # no install script of a package runs
@@ -406,7 +429,8 @@ def test_each_service_gets_its_own_token(world, tmp_path):
     world("--results-repo", "https://gitlab.com/acme/bench-results", "--replace-site")
     assert world.api_seen == [("/gh/repos/acme/bench-results", "Bearer gh-secret-2"),
                               ("/glab/projects/acme%2Fbench-results", "Bearer gl-secret-3")]
-    logins = {(p["env"]["GIT_CONFIG_KEY_0"], p["env"]["GIT_CONFIG_VALUE_0"]) for p in world.started("git")}
+    logins = {(p["env"]["GIT_CONFIG_KEY_0"], p["env"]["GIT_CONFIG_VALUE_0"]) for p in world.started("git")
+              if "GIT_CONFIG_KEY_0" in p["env"]}
     assert logins == {(f"http.https://{host}/.extraheader", private_site.git_env("", token, user)["GIT_CONFIG_VALUE_0"])
                       for host, token, user in (("github.com", "gh-secret-2", "x-access-token"), ("gitlab.com", "gl-secret-3", "oauth2"))}
 
@@ -508,8 +532,10 @@ def test_what_somebody_else_added_meanwhile_is_on_the_site(world, tmp_path, monk
 
 
 def _git(*args) -> str:
+    """The tests' own git, without the settings of the test."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {"HOME": "/nowhere"}
     return subprocess.run([GIT, "-c", "user.name=x", "-c", "user.email=x@example.com", *map(str, args)], check=True,
-                          capture_output=True, text=True).stdout
+                          capture_output=True, text=True, env=env).stdout
 
 
 @pytest.fixture
@@ -560,6 +586,8 @@ def test_every_repository_variable_of_git_is_removed():
     ("url.https://github.com/other/.pushInsteadOf", "https://github.com/acme/"),
     ("url.git@github.example.com:.insteadOf", "https://github.com/"),
     ("url.https://github.com:8443/.insteadOf", "https://github.com/"),
+    ("url.ssh://git@github.example.com:2222/.insteadOf", "https://github.com/"),
+    ("remote.origin.vcs", "other"),
     ("remote.origin.pushurl", "{public}"),
     ("remote.origin.pushurl", "https://github.com/acme/other.git")])
 @pytest.mark.parametrize("branch", [False, True])
@@ -603,6 +631,128 @@ def test_another_way_to_the_same_repository_works(world, tmp_path, base, caplog)
     _git("config", "--file", os.environ["GIT_CONFIG_GLOBAL"], f"url.{base}.insteadOf", "https://github.com/")
     res = world(_run(tmp_path / "out"), "--results-repo", REPO)
     assert world.published() == [RUN] and "pw-secret-7" not in res.output + caplog.text
+
+
+@pytest.mark.parametrize(("repo", "to", "ok"), [
+    ("https://git.example.com/acme/x", "ssh://git@git.example.com:2222/acme/x", False),
+    ("https://git.example.com/acme/x", "ssh://git@git.example.com:22/acme/x", True),
+    ("https://git.example.com/acme/x", "git@git.example.com:acme/x", True),
+    ("https://git.example.com/acme/x", "https://git.example.com:8443/acme/x", False),
+    ("https://git.example.com:8443/acme/x", "https://git.example.com:8443/acme/x.git", True),
+    ("https://git.example.com:8443/acme/x", "https://git.example.com/acme/x", False),
+    ("https://git.example.com:2222/acme/x", "ssh://git@git.example.com:2222/acme/x", False),
+    ("ssh://git@git.example.com:2222/acme/x", "ssh://git@git.example.com:2222/acme/x", True),
+    ("ssh://git@git.example.com:2222/acme/x", "git@git.example.com:acme/x", False),
+    ("ssh://git@git.example.com:2222/acme/x", "https://git.example.com/acme/x", True),
+    ("ssh://git@git.example.com:2222/acme/x", "https://git.example.com:2222/acme/x", False),
+    ("https://git.example.com/acme/x", "https://git.example.com/Acme/x", False),
+    ("https://github.com/acme/x", "ssh://git@ssh.github.com:443/Acme/x", True)])
+def test_another_port_is_another_server(world, tmp_path, repo, to, ok):
+    clone = tmp_path / "clone"
+    _git("init", "-q", clone)
+    _git("-C", clone, "remote", "add", "origin", to)
+    if ok:
+        assert pp.check_remote(clone, pp.results_at(repo), {}) is to.startswith("https://")
+    else:
+        with pytest.raises(private_site.InstallError, match="another address"):
+            pp.check_remote(clone, pp.results_at(repo), {})
+
+
+@pytest.mark.parametrize("how", ["global", "GIT_CONFIG_PARAMETERS"])
+def test_programs_of_git_do_not_see_the_login(world, tmp_path, how):
+    """Every setting that makes git start a program in clone, fetch, reset, add, commit, rebase or push."""
+    seen = tmp_path / "seen"
+    seen.mkdir()
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+
+    def program(path: Path, then: str = "exit 0") -> str:
+        path.write_text(f'#!/bin/sh\nenv > "{seen}/{path.name}.$$"\n{then}\n')
+        path.chmod(0o755)
+        return str(path)
+
+    for hook in ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-checkout", "pre-push", "pre-rebase",
+                 "reference-transaction", "post-index-change", "pre-auto-gc", "post-rewrite", "post-merge"):
+        program(hooks / hook)
+    attributes = tmp_path / "attributes"
+    attributes.write_text("* filter=mine merge=mine diff=mine\n")
+    trace = tmp_path / "trace2"
+    settings = {
+        "core.hooksPath": hooks, "core.fsmonitor": program(tmp_path / "monitor"), "core.attributesFile": attributes,
+        "filter.mine.clean": program(tmp_path / "clean", "cat"), "filter.mine.smudge": program(tmp_path / "smudge", "cat"),
+        "merge.mine.driver": program(tmp_path / "merge"), "diff.mine.textconv": program(tmp_path / "textconv", 'cat "$1"'),
+        "diff.external": program(tmp_path / "diff"), "commit.gpgSign": "true", "push.gpgSign": "if-asked",
+        "gpg.program": program(tmp_path / "gpg"), "core.editor": program(tmp_path / "editor"),
+        "sequence.editor": program(tmp_path / "sequence"), "core.pager": program(tmp_path / "pager"),
+        "credential.helper": program(tmp_path / "helper"), "credential.https://github.com.helper": program(tmp_path / "own"),
+        "core.askPass": program(tmp_path / "askpass"), "core.sshCommand": program(tmp_path / "ssh"),
+        "gc.auto": "1", "gc.recentObjectsHook": program(tmp_path / "recent"), "trailer.x.command": program(tmp_path / "trailer"),
+        "commit.verbose": "true"}
+    if how == "global":
+        for key, value in settings.items():
+            _git("config", "--file", os.environ["GIT_CONFIG_GLOBAL"], key, value)
+        _git("config", "--file", os.environ["GIT_CONFIG_GLOBAL"], "trace2.eventTarget", trace)
+        _git("config", "--file", os.environ["GIT_CONFIG_GLOBAL"], "trace2.configParams", "http.*")
+    else:
+        os.environ["GIT_CONFIG_PARAMETERS"] = " ".join(f"'{k}'='{v}'" for k, v in settings.items())
+    os.environ["GIT_ASKPASS"] = str(tmp_path / "askpass")
+    _git("-C", world.bare, "config", "core.hooksPath", "/dev/null")   # the server is another computer
+    world(_run(tmp_path / "out"), "--results-repo", REPO)
+    os.environ.update(TOKENS)
+    world(_run(tmp_path / "out", SECOND), "--results-repo", REPO)
+    assert world.published() == [RUN, SECOND]
+    started = {p.name.partition(".")[0] for p in seen.iterdir()}
+    assert started <= {"clean", "smudge", "merge", "textconv", "diff"} and "clean" in started, "the others are off"
+    login = private_site.git_env("https://github.com", TOKENS["GITHUB_TOKEN"])["GIT_CONFIG_VALUE_0"].split()[-1]
+    assert not [p.name for p in seen.iterdir() if login in p.read_text()]
+    assert not trace.exists()
+
+
+def _refusing_server():
+    """A git server that asks for another login."""
+    class Refuses(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="x"')
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    return _serve(Refuses)
+
+
+@pytest.mark.parametrize("token", [True, False])
+def test_credential_helpers_run_only_without_a_token(world, tmp_path, token):
+    server, url = _refusing_server()
+    helper = tmp_path / "helper"
+    helper.write_text(f"#!/bin/sh\nenv > {tmp_path}/asked\n")
+    helper.chmod(0o755)
+    _git("config", "--file", os.environ["GIT_CONFIG_GLOBAL"], "credential.helper", helper)
+    _git("config", "--file", os.environ["GIT_CONFIG_GLOBAL"], f"credential.{url}.helper", helper)
+    os.environ["GIT_ASKPASS"] = str(helper)
+    _, login = pp.git_login(pp.results_at(REPO), {"GITHUB_TOKEN": "gh-secret-2"} if token else {}, os.environ)
+    r = subprocess.run([GIT, "ls-remote", f"{url}/x.git"], check=False, env={**os.environ, **login}, capture_output=True)
+    server.shutdown()
+    assert r.returncode != 0 and (tmp_path / "asked").exists() is not token
+
+
+def test_ssh_goes_on_working_and_gets_no_token(world, tmp_path):
+    """The user's ssh program and key, also when git's settings turn https into ssh."""
+    ssh = tmp_path / "ssh"
+    ssh.write_text(f"""#!/bin/sh\nenv >> {tmp_path}/ssh.log\nfor last; do :; done
+eval "$(echo "$last" | sed "s#'/*acme/#'{tmp_path}/server/acme/#")"\n""")
+    ssh.chmod(0o755)
+    _git("config", "--file", os.environ["GIT_CONFIG_GLOBAL"], "core.sshCommand", ssh)
+    _git("config", "--file", os.environ["GIT_CONFIG_GLOBAL"], "url.git@github.com:.insteadOf", "https://github.com/")
+    world.program("git", f"os.execv({GIT!r}, ['git', *args])\n")   # no stand-in for the server: git starts ssh
+    for run in (RUN, SECOND):
+        os.environ.update(TOKENS)
+        world(_run(tmp_path / "out", run), "--results-repo", REPO)
+    assert world.published() == [RUN, SECOND]
+    log = (tmp_path / "ssh.log").read_text()
+    assert "GIT_TERMINAL_PROMPT" in log and "AUTHORIZATION" not in log
+    assert not [token for token in TOKENS.values() if token in log]
 
 
 def test_a_message_of_git_has_no_login():
@@ -744,19 +894,69 @@ def test_unlisted_runs_count_too(world, folder, tmp_path):
     assert "do not have: 1." in world("--results-repo", folder, code=1).output
 
 
-def test_without_a_terminal_no_address_is_taken(world, folder, tmp_path):
+def test_without_a_terminal_no_address_is_taken(world, folder, tmp_path, caplog):
     """wrangler takes it from another Worker or DNS record when it cannot ask."""
     world.terminal = False
     res = world(_run(tmp_path / "out"), "--results-repo", folder, code=1)
     assert "does not have the address bench.example.com yet" in res.output and "--replace-site" in res.output
     assert world.deploys() == [] and list(folder.iterdir()) == []
+    os.environ.update(TOKENS)
     world(tmp_path / "out" / RUN, "--results-repo", folder, "--replace-site")
+    os.environ.update(TOKENS)
     world("--results-repo", folder)   # its own address
+    assert set(world.cloudflare_seen) == {
+        (f"/cloudflare/accounts/{'0123456789abcdef' * 2}/workers/domains?hostname=bench.example.com", "Bearer cf-secret-1")}
+    os.environ.update(TOKENS)
     os.environ["LAKEDIVE_SITE_DOMAIN"] = "other.example.com"
     assert "does not have the address other.example.com yet" in world("--results-repo", folder, code=1).output
-    assert len(world.deploys()) == 2
+    assert len(world.deploys()) == 2 and "cf-secret-1" not in caplog.text
+    seen = len(world.cloudflare_seen)
     world.terminal = True             # wrangler asks
     world("--results-repo", folder)
+    assert len(world.cloudflare_seen) == seen
+
+
+def test_a_worker_whose_address_was_refused_does_not_have_it(world, folder, tmp_path):
+    """wrangler uploads the Worker first: after a "no", or without the permission, it is there without the address."""
+    world.say(**{"deploy worker.mjs": "address"})
+    world(_run(tmp_path / "out"), "--results-repo", folder, code=1)
+    assert world.worker()["main"] == "worker.mjs"
+    world.say()
+    world.terminal = False
+    for _ in range(2):
+        os.environ.update(TOKENS)
+        assert "does not have the address" in world("--results-repo", folder, code=1).output
+    assert len(world.deploys()) == 1
+
+
+def _owner(**changes):
+    return {"success": True, "result": [{"hostname": "bench.example.com", "service": "bench-private", **changes}]}
+
+
+@pytest.mark.parametrize(("answer", "ok"), [
+    ((200, _owner()), True), ((200, _owner(service="another")), False), ((200, _owner(hostname="x.example.com")), False),
+    ((200, _owner(service=None)), False), ((200, {"success": True, "result": []}), False),
+    ((200, {**_owner(), "success": False}), False), ((200, {"success": True, "result": None}), False),
+    ((200, {"success": True, "result": ["x"]}), False), ((200, []), False), ((200, "no json"), False),
+    ((301, _owner()), False), ((403, _owner()), False), ((500, "cf-secret-1"), False)])
+def test_only_cloudflare_says_who_has_the_address(world, folder, caplog, answer, ok):
+    world("--results-repo", folder)
+    os.environ.update(TOKENS)
+    world.terminal, world.cloudflare = False, answer
+    res = world("--results-repo", folder, code=0 if ok else 1)
+    assert (len(world.deploys()) == 2) is ok and "cf-secret-1" not in res.output + caplog.text
+
+
+def test_nobody_to_ask_who_has_the_address(world, folder, monkeypatch, caplog):
+    world("--results-repo", folder)
+    world.terminal = False
+    res = world("--results-repo", folder, code=1)   # wrangler's own login
+    assert "CLOUDFLARE_API_TOKEN is not set" in res.output and world.cloudflare_seen == []
+    os.environ.update(TOKENS)
+    monkeypatch.setattr(pp, "CLOUDFLARE_API", "http://127.0.0.1:9/")
+    res = world("--results-repo", folder, code=1)
+    assert "gave no answer: ConnectionError" in res.output and "cf-secret-1" not in res.output + caplog.text
+    assert len(world.deploys()) == 1
 
 
 V1, V2 = "11111111-2222-3333-4444-555555555555", "66666666-7777-8888-9999-000000000000"

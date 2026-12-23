@@ -355,9 +355,11 @@ the data and the MCP server without a login.
 Then open the address: Cloudflare asks for the login. [Connect AI agents](#connect-ai-agents) works the same.
 
 If something else uses the address already, wrangler asks before it takes it. In a script or a pipe there is no terminal
-to ask in, and wrangler would just take it. So the command stops there when the Worker does not have this address yet.
-Make the first deploy in a terminal. Or look in the dashboard that nothing uses the address, and add `--replace-site`
-this one time.
+to ask in, and wrangler would just take it. So the command first asks Cloudflare who has the address. It goes on only when
+that is the Worker of this site already, and stops when it is not, or when it cannot tell. It can ask only with
+`CLOUDFLARE_API_TOKEN`, not with the login of `wrangler login`. Make the first deploy in a terminal. Or look in the
+dashboard that nothing else uses the address, and add `--replace-site` this one time. The same holds after a deploy where
+you answered "no": the Worker is there then, but without the address.
 
 ### Later
 
@@ -391,7 +393,8 @@ this one time.
   it and this command use the same repository, or different sites.
 - **Two people who publish at the same moment**: the later deploy wins. Both sites contain everything that was in the
   results repository when they were built, so publish again if a run is missing.
-- **Tokens** go only to the program that needs them, never to npm, the build, a command line or a file. But npm and the
+- **Tokens** go only where they are needed: the repository's to its service and to git, Cloudflare's to wrangler and to the
+  question who has the address. Never to npm, the build, a command line, a message or a file. But npm and the
   packages run as your user, like any program you start. Their versions are locked and their install scripts are off.
 - **Links**: the site links to no repository, workflow or request form. If the results are in a private repository on
   github.com that also has the workflows of the GitHub install, set `GITHUB_REPOSITORY=owner/name` to that repository.

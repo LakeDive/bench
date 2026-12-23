@@ -10,9 +10,9 @@ Here one command does what the workflows of a private GitHub install do:
   deploy    with the wrangler of templates/private-site/wrangler/package-lock.json
   check     without a login the site must refuse; if it answers, a Worker that refuses everything takes its place
 
-Tokens leave the environment first. Git and the check of the repository get theirs, wrangler gets Cloudflare's, and
-npm and the build get none: what they start with is listed in PASSED_ON. When something cannot be told, the command
-stops.
+Tokens leave the environment first. The git commands that reach the server and the check of the repository get theirs.
+Cloudflare's goes to wrangler, and without a terminal to one request to Cloudflare: who has the site's address? Npm and
+the build get none: what they start with is listed in PASSED_ON. When something cannot be told, the command stops.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ import requests
 
 from . import private_site, site
 from .onprem import REPO_ROOT, TEMPLATES
-from .private_site import ADDRESS_VAR, FOLDER_ID, SOURCE_VAR, InstallError
+from .private_site import FOLDER_ID, SOURCE_VAR, InstallError
 from .publishing import publish_run, push_results
 from .util import log, read_json
 
@@ -44,6 +44,7 @@ NODE = (22, 19)   # what the pinned wrangler asks for
 WRANGLER = TEMPLATES / "private-site" / "wrangler"
 
 CLOUDFLARE_TOKEN = "CLOUDFLARE_API_TOKEN"
+CLOUDFLARE_API = "https://api.cloudflare.com/client/v4/"
 # other names of a Cloudflare login that wrangler reads; no program gets them
 OTHER_LOGINS = ("CF_API_TOKEN", "CLOUDFLARE_API_KEY", "CF_API_KEY", "CLOUDFLARE_EMAIL", "CF_EMAIL")
 # What git may take from the environment: settings, logins and how to connect. The rest (GIT_DIR, GIT_WORK_TREE,
@@ -148,6 +149,7 @@ class Repository:
     server: str    # https://host[:port], or "" for ssh
     host: str
     path: str      # owner/name
+    port: str = ""   # ":2222" when it is not the usual one of https or ssh
 
     @property
     def service(self) -> Service | None:
@@ -155,10 +157,10 @@ class Repository:
 
 
 def _parse(url: str) -> tuple[str, str, str] | None:
-    """(host, port of https, owner/name) of a repository's URL as git takes it; None for anything else."""
+    """(host, unusual port, owner/name) of a repository's URL as git takes it; None for anything else."""
     host = r"(?P<host>[A-Za-z0-9][A-Za-z0-9.-]*)"
     m = (re.fullmatch(rf"https://(?:[^/@\s]*@)?{host}(?P<port>:\d+)?/(?P<path>.+)", url)
-         or re.fullmatch(rf"ssh://(?:[\w.-]+@)?{host}(?::\d+)?/(?P<path>.+)", url)
+         or re.fullmatch(rf"ssh://(?:[\w.-]+@)?{host}(?P<port>:\d+)?/(?P<path>.+)", url)
          or re.fullmatch(rf"[\w.-]+@{host}:(?P<path>.+)", url))
     path = m["path"].strip("/").removesuffix(".git") if m else ""
     if not m or not re.fullmatch(r"[A-Za-z0-9_~-][\w.~-]*(?:/[A-Za-z0-9_~-][\w.~-]*)*", path, re.ASCII):
@@ -167,7 +169,7 @@ def _parse(url: str) -> tuple[str, str, str] | None:
     # www.github.com, ssh.github.com and altssh.gitlab.com are the same service
     name = next((s.host for s in SERVICES if name.endswith(f".{s.host}")), name)
     port = m.groupdict().get("port") or ""
-    return name, "" if port == ":443" else port, path
+    return name, "" if port == (":443" if url.startswith("https://") else ":22") else port, path
 
 
 def results_at(text: str) -> Repository | Path:
@@ -185,9 +187,9 @@ def results_at(text: str) -> Repository | Path:
                            "git@host:owner/name")
     name, port, path = parsed
     if not text.startswith("https://"):
-        return Repository(text, "", name, path)
+        return Repository(text, "", name, path, port)
     server = f"https://{name}{port}"
-    return Repository(f"{server}/{path}.git", server, name, path)
+    return Repository(f"{server}/{path}.git", server, name, path, port)
 
 
 def _bearer(token: str):
@@ -232,34 +234,55 @@ def check_private(repo: Repository, tokens: Mapping[str, str], said_private: boo
                            "so nothing was sent there. The results and the site's files must be in a private repository")
 
 
-def git_login(repo: Repository, tokens: Mapping[str, str], environ: Mapping[str, str]) -> dict[str, str]:
-    """Environment for git. Without a token git uses its own login."""
+def git_login(repo: Repository, tokens: Mapping[str, str], environ: Mapping[str, str]) -> tuple[dict, dict]:
+    """Environments for git: for commands that stay on this computer, and with the login for those that reach the server.
+    Without a token git uses its own login there."""
     service = repo.service
     try:
         own = [(environ[f"GIT_CONFIG_KEY_{i}"], environ[f"GIT_CONFIG_VALUE_{i}"])
                for i in range(int(environ.get("GIT_CONFIG_COUNT") or 0))]
     except (KeyError, ValueError):
         own = []
-    # a hook of this computer would see the token, and a signature would ask for a key
-    config = [*own, ("core.hooksPath", os.devnull), ("commit.gpgsign", "false")]
+    # Programs that git would start and nobody needs here. Git reads GIT_CONFIG_PARAMETERS last, so these win.
+    off = {"core.hooksPath": os.devnull, "core.fsmonitor": "false", "commit.gpgSign": "false", "push.gpgSign": "false",
+           "maintenance.auto": "false", "gc.auto": "0"}
+
+    def env(token: str | None, off: Mapping[str, str]) -> dict[str, str]:
+        parameters = [environ.get("GIT_CONFIG_PARAMETERS", ""), *(f"'{k}'='{v}'" for k, v in off.items())]
+        # the trace settings of a config file would write what git does, with its settings, to another file
+        return {**private_site.git_env(repo.server, token, service.user if service else "", own),
+                "GIT_CONFIG_PARAMETERS": " ".join(parameters).strip(),
+                "GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0"}
+
     token = tokens.get(service.token) if service and repo.server else None
-    return private_site.git_env(repo.server, token, service.user if service else "", config)
+    local = env(None, off)
+    # with a token nobody needs the programs that ask for a login; an empty helper removes all others
+    return local, {**env(token, off | {"credential.helper": ""}), "GIT_ASKPASS": ""} if token else local
 
 
-def check_remote(clone: Path, repo: Repository, git: Mapping[str, str]) -> None:
+def check_remote(clone: Path, repo: Repository, git: Mapping[str, str]) -> bool:
     """Stop unless git reads from and pushes to the repository that was checked. Its settings can send both elsewhere
-    (insteadOf, pushInsteadOf, pushurl, includeIf), so ask git itself, in the clone that pushes."""
-    env = {**os.environ, **git}
+    (insteadOf, pushInsteadOf, pushurl, includeIf), so ask git itself, in the clone that pushes. Returns whether
+    it uses https."""
+    env, https = {**os.environ, **git}, False
+    # a program that git would start in the place of its own transport
+    other = _start(["git", "-C", str(clone), "config", "--get-all", "remote.origin.vcs"], env).stdout.strip()
     for args in (["origin"], ["--push", "--all", "origin"]):
         r = _start(["git", "-C", str(clone), "remote", "get-url", *args], env)
         urls = r.stdout.splitlines()
-        for at in [_parse(u) for u in urls] if r.returncode == 0 and urls else [None]:
+        for url in urls if r.returncode == 0 and urls else [""]:
+            at, by_https = _parse(url), url.startswith("https://")
+            https |= by_https
             same_path = at and (at[2].lower() == repo.path.lower() if repo.service else at[2] == repo.path)
-            if not at or at[0] != repo.host or not same_path or (at[1] and f"https://{at[0]}{at[1]}" != repo.server):
+            # another port is another server; from https to ssh and back only the usual port is known to be the same
+            port = repo.port if by_https == bool(repo.server) else ""
+            same_port = at and (at[1] == port or (repo.service and not by_https))   # ssh.github.com:443
+            if other or not at or at[0] != repo.host or not same_path or not same_port:
                 raise InstallError(f"git on this computer would not use {repo.path} on {repo.host}, but another address, "
                                    "so nothing was sent. See `git config --show-origin --get-regexp "
-                                   "'insteadof|pushurl'` and remove that setting, or name the other address in "
+                                   "'insteadof|pushurl|vcs'` and remove that setting, or name the other address in "
                                    "--results-repo")
+    return https
 
 
 def check_folder(folder: Path) -> None:
@@ -335,8 +358,8 @@ def _check_links(folder: Path) -> None:
 class Results:
     """The results the site is built from: `before` they change, `add` runs, then `latest` is the folder to build from."""
 
-    def __init__(self, at: Repository | Path, tmp: Path, git: Mapping[str, str], dry_run: bool):
-        self.at, self.tmp, self.git, self.dry_run = at, tmp, git, dry_run
+    def __init__(self, at: Repository | Path, tmp: Path, git: Mapping[str, str], login: Mapping[str, str], dry_run: bool):
+        self.at, self.tmp, self.git, self.login, self.dry_run = at, tmp, git, login, dry_run
         self.before = self._fetch("before")
         self.added: set[str] = set()
         self.new_id = secrets.token_hex(16)   # for a folder that has none
@@ -354,7 +377,7 @@ class Results:
                 add_run(run, folder)
             else:
                 push_results(run, self.at.url, unlisted=False, replace=False, env=dict(self.git),
-                             before_push=lambda clone: check_remote(clone, self.at, self.git))
+                             login=dict(self.login), before_push=lambda clone: check_remote(clone, self.at, self.git))
         self.added = {r.name for r in runs} - known
         for run in sorted(self.added):
             log.info("%s run %s", "dry run: would add" if self.dry_run else "added", run)
@@ -382,8 +405,9 @@ class Results:
             # before anything is read: another repository without results would look like the first publish
             for cmd in (["init", "-q", str(empty)], ["-C", str(empty), "remote", "add", "origin", self.at.url]):
                 _start(["git", *cmd], {**os.environ, **self.git})
-            check_remote(empty, self.at, self.git)
-            if private_site.clone_results(self.at.url, folder, self.git):
+            if not check_remote(empty, self.at, self.git):
+                self.login = self.git   # ssh signs in by itself
+            if private_site.clone_results(self.at.url, folder, self.login, self.git):
                 check_remote(folder, self.at, self.git)
             else:
                 log.info("%s has no results branch yet", self.at.path)
@@ -445,7 +469,7 @@ def install_wrangler(tmp: Path, env: Mapping[str, str]) -> Path:
 
 @dataclass(frozen=True)
 class Wrangler:
-    """The pinned wrangler; the only program that gets the Cloudflare token."""
+    """The pinned wrangler; the only program that gets the Cloudflare token (address_problem asks with it too)."""
 
     program: Path
     env: Mapping[str, str]
@@ -545,6 +569,28 @@ def refusal(now: list[dict[str, str]] | None, source: str, served: set[str]) -> 
     return f"runs that it shows and the results do not have: {len(lost)}" if lost else None
 
 
+def address_problem(token: str | None, s: Mapping[str, str]) -> str | None:
+    """None when Cloudflare says that the site's address belongs to its Worker already. The Worker itself cannot tell:
+    wrangler uploads it before it handles the address.
+    https://developers.cloudflare.com/api/resources/workers/subresources/domains/methods/list/"""
+    unknown = f"it is not known whether the Worker {s['name']} has the address {s['domain']}"
+    if not token:
+        return f"{unknown} ({CLOUDFLARE_TOKEN} is not set, so ldbench cannot ask Cloudflare)"
+    try:
+        r = requests.get(f"{CLOUDFLARE_API}accounts/{s['account']}/workers/domains", params={"hostname": s["domain"]},
+                         auth=_bearer(token), timeout=30, allow_redirects=False)
+        data = r.json() if r.status_code == 200 else None
+    except (requests.RequestException, ValueError) as e:
+        return f"{unknown} (Cloudflare gave no answer: {type(e).__name__})"
+    found = data.get("result") if isinstance(data, dict) and data.get("success") is True else None
+    if not isinstance(found, list) or not all(isinstance(d, dict) for d in found):
+        return f"{unknown} (Cloudflare answers with HTTP {r.status_code})"
+    owners = [d.get("service") for d in found if d.get("hostname") == s["domain"]]
+    if owners != [s["name"]]:
+        return f"the Worker {s['name']} does not have the address {s['domain']} yet"
+    return None
+
+
 def check_deployed(wrangler: Wrangler, tmp: Path, s: Mapping[str, str], source: str, served: set[str]) -> None:
     """Stop when the deploy would take something away: runs of the site that is there, or an address in use."""
     folder = tmp / "now"
@@ -555,12 +601,10 @@ def check_deployed(wrangler: Wrangler, tmp: Path, s: Mapping[str, str], source: 
         raise InstallError(f"the site was not deployed, because the Worker {s['name']} would lose something: {why}. "
                            "Check --results-repo and LAKEDIVE_SITE_NAME. If it is right to replace it, add "
                            "--replace-site")
-    here = now is not None and all(v.get(ADDRESS_VAR) == s["domain"] for v in now)
-    if not here and not terminal():
-        raise InstallError(f"the site was not deployed: the Worker {s['name']} does not have the address {s['domain']} yet. "
-                           "Without a terminal wrangler cannot ask, and takes the address from another Worker or DNS "
-                           "record that uses it. Run this in a terminal, or look in the Cloudflare dashboard that nothing "
-                           "uses the address and add --replace-site")
+    if not terminal() and (problem := address_problem(wrangler.token, s)):
+        raise InstallError(f"the site was not deployed: {problem}. Without a terminal wrangler cannot ask, and takes the "
+                           "address from another Worker or DNS record that uses it. Run this in a terminal, or look in the "
+                           "Cloudflare dashboard that nothing else uses the address and add --replace-site")
 
 
 # ---------------------------------------------------------------- the check
@@ -690,6 +734,7 @@ def publish(run_dirs: Sequence[Path], results_repo: str, *, said_private: bool =
     if len({r.name for r in runs}) < len(runs):
         raise InstallError("a run is named twice")
     git: Mapping[str, str] = {}
+    login: Mapping[str, str] = {}
     if isinstance(at, Path):
         check_folder(at)
     else:
@@ -697,12 +742,12 @@ def publish(run_dirs: Sequence[Path], results_repo: str, *, said_private: bool =
             log.info("dry run: not asked whether %s is private", at.path)
         else:
             check_private(at, tokens, said_private)
-        git = git_login(at, tokens, os.environ)
+        git, login = git_login(at, tokens, os.environ)
 
     with tempfile.TemporaryDirectory(prefix="lakedive-site-") as name:   # only its owner can read it
         tmp = Path(name).resolve()
         check_shown(runs, tmp)
-        results = Results(at, tmp, git, dry_run)
+        results = Results(at, tmp, git, login, dry_run)
         app, mcp_file = build_app(tmp, env, site_dir, mcp)
         wrangler = Wrangler(install_wrangler(tmp, env), env, tokens.get(CLOUDFLARE_TOKEN))
         folder, source = tmp / "site", results.source()
