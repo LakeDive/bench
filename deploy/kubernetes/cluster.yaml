@@ -1,12 +1,14 @@
-# Cluster section for `ldbench compare --cluster deploy/kubernetes/cluster.yaml ...`
-# (or paste it under `cluster:` in a run config). Requires kubectl/helm access to the
-# cluster, LDBENCH_STACK=external with S3 + Iceberg REST catalog reachable from the pods,
-# and a coordinator URL reachable from where ldbench runs (for example a self-hosted
-# GitHub runner inside the cluster).
+# Cluster section for `ldbench compare|load|dataset build --cluster deploy/kubernetes/cluster.yaml ...` (or the
+# `cluster:` of a cluster profile): Trino in a namespace someone granted with access/grant.sh. All keys are
+# described in src/ldbench/kube/__init__.py; docs/how-to.md, "Running on Kubernetes", walks through it.
 cluster:
-  type: command
-  workers: 4
-  url: http://ldbench-trino.ldbench.svc.cluster.local:8080
-  deploy: deploy/kubernetes/deploy.sh
-  teardown: helm uninstall ldbench --namespace ldbench --wait
+  type: kubernetes
+  workers: 2
+  namespace: ldbench
+  kubeconfig_env: LDBENCH_KUBECONFIG   # the kubeconfig grant.sh wrote (its text or its path)
+  access: port-forward                 # `service` when ldbench itself runs in the cluster
+  stack: {mode: namespace, storage: 50Gi}
+  # image_pull_secrets: [regcred]      # private registry
+  # pod_security_context: none         # OpenShift
+  loader: {workers: 0}                 # one 10 GB pod writes the datasets
   startup_timeout: 900

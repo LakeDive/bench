@@ -18,13 +18,13 @@ from pathlib import Path
 import requests
 import yaml
 
-from .util import home, log, run, runtime, wait_until
+from .util import home, log, mirrored, run, runtime, wait_until
 
 NETWORK = "ldbench"
 PROJECT = "ldbench"
 
-SEAWEEDFS_IMAGE = os.environ.get("LDBENCH_SEAWEEDFS_IMAGE", "chrislusf/seaweedfs:4.55")
-REST_CATALOG_IMAGE = os.environ.get("LDBENCH_REST_CATALOG_IMAGE", "apache/iceberg-rest-fixture:1.10.1")
+SEAWEEDFS_IMAGE = os.environ.get("LDBENCH_SEAWEEDFS_IMAGE") or mirrored("chrislusf/seaweedfs:4.55")
+REST_CATALOG_IMAGE = os.environ.get("LDBENCH_REST_CATALOG_IMAGE") or mirrored("apache/iceberg-rest-fixture:1.10.1")
 
 
 @dataclass(frozen=True)
@@ -53,7 +53,9 @@ def _from_env() -> StackInfo:
         LDBENCH_S3_ENDPOINT  LDBENCH_S3_ACCESS_KEY  LDBENCH_S3_SECRET_KEY  LDBENCH_S3_REGION
         LDBENCH_CATALOG_URI  LDBENCH_WAREHOUSE_BUCKET  LDBENCH_RAW_BUCKET
 
-    Engines and the harness then use the same endpoints, so they must be reachable from both.
+    Engines and the harness use the same endpoints unless LDBENCH_S3_ENDPOINT_INTERNAL /
+    LDBENCH_CATALOG_URI_INTERNAL give the ones engines see (e.g. a stack inside a Kubernetes
+    namespace: service names for the pods, port-forwards for the harness).
     """
     if os.environ.get("LDBENCH_STACK") != "external":
         if runtime() == "process":
@@ -64,7 +66,8 @@ def _from_env() -> StackInfo:
     e = os.environ
     s3 = e["LDBENCH_S3_ENDPOINT"]
     catalog = e["LDBENCH_CATALOG_URI"]
-    return StackInfo(s3_endpoint_internal=s3, s3_endpoint_host=s3, catalog_uri_internal=catalog,
+    return StackInfo(s3_endpoint_internal=e.get("LDBENCH_S3_ENDPOINT_INTERNAL") or s3, s3_endpoint_host=s3,
+                     catalog_uri_internal=e.get("LDBENCH_CATALOG_URI_INTERNAL") or catalog,
                      catalog_uri_host=catalog, access_key=e["LDBENCH_S3_ACCESS_KEY"],
                      secret_key=e["LDBENCH_S3_SECRET_KEY"], region=e.get("LDBENCH_S3_REGION", "us-east-1"),
                      warehouse_bucket=e.get("LDBENCH_WAREHOUSE_BUCKET", "warehouse"),
@@ -73,6 +76,21 @@ def _from_env() -> StackInfo:
 
 STACK = _from_env()
 EXTERNAL = os.environ.get("LDBENCH_STACK") == "external"
+# a stack chosen at run time (configure) keeps the dataset manifests only next to its data: $LDBENCH_HOME/state
+# belongs to the local stack and must not claim datasets of another one (or the reverse)
+MANIFESTS_IN_STACK = False
+
+
+def configure(info: StackInfo) -> None:
+    """Use a stack ldbench did not start, chosen at run time (e.g. the one a Kubernetes cluster profile deploys into
+    its namespace) instead of the LDBENCH_STACK environment."""
+    global STACK, EXTERNAL, MANIFESTS_IN_STACK
+    if MANIFESTS_IN_STACK and info != STACK:
+        raise ValueError("a run uses one stack: two kubernetes cluster sections with different stacks cannot be "
+                         "combined")
+    STACK, EXTERNAL, MANIFESTS_IN_STACK = info, True, True
+    log.info("stack: storage %s (engines: %s), catalog %s (engines: %s)", info.s3_endpoint_host,
+             info.s3_endpoint_internal, info.catalog_uri_host, info.catalog_uri_internal)
 
 
 def stack_dir() -> Path:
@@ -144,13 +162,14 @@ def _compose(*args: str, capture: bool = False):
     return run(["docker", "compose", "-f", str(stack_dir() / "docker-compose.yml"), *args], capture=capture)
 
 
-def s3_filesystem():
+def s3_filesystem(create_buckets: bool = False):
+    """`create_buckets`: also on an external stack (only `ldbench stack up` asks for it)."""
     from pyarrow import fs
 
     scheme, _, host = STACK.s3_endpoint_host.partition("://")
     return fs.S3FileSystem(
         access_key=STACK.access_key, secret_key=STACK.secret_key, region=STACK.region,
-        endpoint_override=host, scheme=scheme, allow_bucket_creation=not EXTERNAL,
+        endpoint_override=host, scheme=scheme, allow_bucket_creation=create_buckets or not EXTERNAL,
     )
 
 
@@ -196,7 +215,9 @@ def _up_process() -> None:
 
 
 def up() -> None:
-    if runtime() == "process":
+    if EXTERNAL:
+        log.info("external stack: nothing to start; checking it and creating missing buckets")
+    elif runtime() == "process":
         _up_process()
     else:
         write_compose()
@@ -205,7 +226,7 @@ def up() -> None:
                what="Iceberg REST catalog")
 
     def s3_ready() -> bool:
-        s3 = s3_filesystem()
+        s3 = s3_filesystem(create_buckets=True)
         for bucket in (STACK.warehouse_bucket, STACK.raw_bucket):
             s3.create_dir(bucket)
         return True
@@ -215,6 +236,8 @@ def up() -> None:
 
 
 def down() -> None:
+    if EXTERNAL:
+        return
     if runtime() == "process":
         from . import procs
 
