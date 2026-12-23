@@ -177,10 +177,13 @@ def _step(flows, job, name):
     return step["run"]
 
 
-def test_only_a_private_repository_at_its_default_branch_with_a_cleanup_role(flows):
+def test_only_a_private_repository_at_its_default_branch_with_a_cleanup_role_and_a_results_bucket(flows):
     script = _step(flows, "check", "The repository must be private and complete")
-    good = {"PRIVATE": "true", "REVIEWED": "true", "CLEANUP": "arn:aws:iam::111122223333:role/cleanup"}
-    for env in (good, *({**good, k: v} for k in good for v in ("", "false") if (k, v) != ("CLEANUP", "false"))):
+    good = {"PRIVATE": "true", "REVIEWED": "true", "CLEANUP": "arn:aws:iam::111122223333:role/cleanup",
+            "RESULTS": "acme-results", "RAW": "acme-raw", "WAREHOUSE": "acme-warehouse"}
+    bad = [{"PRIVATE": ""}, {"PRIVATE": "false"}, {"REVIEWED": ""}, {"REVIEWED": "false"}, {"CLEANUP": ""},
+           {"RESULTS": ""}, {"RESULTS": "acme-raw"}, {"RESULTS": "acme-warehouse"}]
+    for env in (good, *({**good, **change} for change in bad)):
         r = subprocess.run(["bash", "-ec", script], env={**os.environ, **env}, check=False, capture_output=True)
         assert (r.returncode == 0) is (env == good), env
 

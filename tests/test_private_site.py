@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
-from ldbench import private_site, profiles, request, site
+from ldbench import private_site, profiles, publishing, request, site
 from ldbench.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -388,6 +389,33 @@ def test_publish_never_replaces_a_run(tmp_path, remote):
     for where in ("forged", "more"):
         res = publish(where)
         assert res.exit_code == 1 and "already has a run" in res.output and head() == before
+
+
+def test_the_loser_of_two_publishers_of_one_id_does_not_report_success(tmp_path, remote, monkeypatch):
+    """Another job publishes the id between our clone and our push."""
+    _run(tmp_path / "earlier", "20261130-101500-abc123")
+    assert CliRunner().invoke(main, ["publish-github", str(tmp_path / "earlier"), "--run-id", "20261130-101500-abc123"]).exit_code == 0
+    theirs, ours = _run(tmp_path / "theirs", queries=["theirs"]), _run(tmp_path / "ours", queries=["ours"])
+    real_run, url = publishing.run, f"file://{remote}"
+    raced = []
+
+    def run(cmd, **kwargs):
+        if "push" in cmd and not raced:
+            raced.append(True)
+            publishing.push_results(theirs, url, False, replace=False)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(publishing, "run", run)
+    monkeypatch.setattr(publishing.time, "sleep", lambda s: None)
+    with pytest.raises(RuntimeError, match="failed to push"):
+        publishing.push_results(ours, url, False, replace=False)
+    stored = subprocess.run(["git", "-C", str(remote), "show", f"results:runs/{RUN}/result.json.gz"], check=True, capture_output=True)
+    assert json.loads(gzip.decompress(stored.stdout))["queries"] == ["theirs"]
+    raced.clear()   # another id at the same moment: both get in
+    other = _run(tmp_path / "other", "20261203-101500-abc123")
+    theirs = _run(tmp_path / "third", "20261204-101500-abc123")
+    publishing.push_results(other, url, False, replace=False)
+    assert {p.split("/")[1] for p in _published(remote)} >= {"20261203-101500-abc123", "20261204-101500-abc123"}
 
 
 @pytest.mark.parametrize("run_id", ["../../etc", "", "a/b/c/d/e", "-rf-------", "20261201-101500-other1"])

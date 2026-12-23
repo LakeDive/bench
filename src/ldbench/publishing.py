@@ -92,6 +92,10 @@ def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "re
                    check=False).returncode == 0:
                 log.info("published %s to %s (%s%s)", run_dir.name, repo_url, branch, ", unlisted" if unlisted else "")
                 return token
-            run(["git", "-C", str(dest), "pull", "--rebase", "origin", branch], capture=True, check=False)
+            if run(["git", "-C", str(dest), "pull", "--rebase", "origin", branch], capture=True,
+                   check=False).returncode != 0:
+                # e.g. another job published other content under this id. A rebase that stopped leaves HEAD on their
+                # commit: the next push would have nothing to push and look like a success
+                run(["git", "-C", str(dest), "rebase", "--abort"], capture=True, check=False)
             time.sleep(attempt * 3)
     raise RuntimeError(f"failed to push {run_dir.name} to {repo_url} ({branch})")

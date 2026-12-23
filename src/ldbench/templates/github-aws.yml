@@ -17,10 +17,15 @@
           PRIVATE: ${{ github.event.repository.private }}
           REVIEWED: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           CLEANUP: ${{ vars.LDBENCH_AWS_CLEANUP_ROLE }}
+          RESULTS: ${{ vars.LDBENCH_RESULTS_BUCKET }}
+          RAW: ${{ vars.LDBENCH_RAW_BUCKET }}
+          WAREHOUSE: ${{ vars.LDBENCH_WAREHOUSE_BUCKET }}
         run: |
           [ "$PRIVATE" = "true" ] || { echo "::error::this repository is public, so its results would be too"; exit 1; }
           [ "$REVIEWED" = "true" ] || { echo "::error::servers are only started from the default branch"; exit 1; }
           [ -n "$CLEANUP" ] || { echo "::error::LDBENCH_AWS_CLEANUP_ROLE is not set, so nothing could remove the servers"; exit 1; }
+          [ -n "$RESULTS" ] && [ "$RESULTS" != "$RAW" ] && [ "$RESULTS" != "$WAREHOUSE" ] ||
+            { echo "::error::LDBENCH_RESULTS_BUCKET must be set to a bucket of its own: Trino could change the results"; exit 1; }
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
       # inputs reach the code only through the environment and are validated there
