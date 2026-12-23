@@ -241,6 +241,10 @@ def answers(base, change, sql="SELECT 1", **stored):
     ([["a", 1.0], ["b", 2.0]], [["a", 2.0], ["b", 1.0]]), ([["a"], ["a"], ["b"]], [["a"], ["b"], ["b"]]),
     ([["a", 1.5]], [["a"]]), ([[1.5], [1.5], [3.5]], [[1.5], [3.5], [3.5]]),
     ([[2.5e18]], [[2.500001e18]]), ([[2.0**53 - 1]], [[2.0**53 - 2]]),
+    # integers may be kept as integers
+    ([[20_000_000]], [[20_000_001]]), ([[2**53 + 1]], [[2**53]]), ([[8]], [[9.0]]), ([[2**60]], [[2.0**61]]),
+    ([[1, 2**60 + 1]], [[1, 2**60 + 2]]), ([[[1, 2]]], [[[1, 3]]]), ([[{"map": [["a", 1]]}]], [[{"map": [["a", 2]]}]]),
+    ([[[1.5]]], [[[1.7]]]), ([["{}"]], [[1.5]]), ([[8, 1.5]], [[9, 1.5]]),
 ])
 def test_other_values_without_a_limit_are_a_wrong_result(base, change):
     code, reasons = answers(base, change)
@@ -256,10 +260,29 @@ def test_other_values_without_a_limit_are_a_wrong_result(base, change):
 @pytest.mark.parametrize(("base", "change"), [
     ([["b", 2.0], ["a", 1.0]], [["a", 1.0], ["b", 2.0]]), ([[1e12 + 0.5]], [[1e12 + 0.75]]), ([[1]], [[1.0]]),
     ([[1.049, "x"], [1.051, "x"]], [[1.052, "x"], [1.048, "x"]]), ([[float("nan"), 1.5]], [[float("nan"), 1.5]]),
+    ([[8]], [[8.0]]), ([[2**60 + 1, 2.5e18]], [[2**60 + 1, 2.5e18 + 512]]), ([[8], [1.5]], [[8.0], [1.505]]),
+    ([[[1, 2.5]]], [[[1, 2.5000001]]]), ([[{"map": [["a", 0.1 + 0.2]]}]], [[{"map": [["a", 0.3]]}]]),
+    ([["a", 1.5], [2.0]], [["a", 1.5000001], [2.0]]),          # two statements
     ([[2.513100748937735e18]], [[2.5131007489380163e18]]),     # AVG(UserID) of one build in two runs
 ])
 def test_the_same_values(base, change):
     assert answers(base, change) == (0, [])
+
+
+def test_a_large_integer_against_a_rounded_float_cannot_be_told():
+    for change in ([[2.0**60]], [[2**60 + 1.0]]):
+        code, reasons = answers([[2**60 + 1]], change)
+        assert code == 0 and "too close" in reasons[0]
+
+
+def test_large_integers_with_one_fingerprint():
+    """The fingerprint rounds integers from 2^53 on; the rows, or the hash of results too large to keep, do not."""
+    assert answers([[2**60]], [[2**60 + 1]], fingerprint="f")[0] == 1
+    assert answers([[1]], [[1]], rows=2000, fingerprint="f") == (0, [])
+    assert answers([[1]], [[1]], rows=2000, exact="e") == (0, [])
+    a, b = (query(c, validation="no-reference", rows=2000, fingerprint="f") for c in ("base/default", "change/default"))
+    a["result"]["exact"], b["result"]["exact"] = "e1", "e2"
+    assert found(judge(result(a, b)), "note")
 
 
 def test_rows_that_were_not_stored_are_listed():

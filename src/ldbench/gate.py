@@ -176,32 +176,57 @@ def _runs(result: dict, config: dict, query: str) -> bool:
         return True
 
 
+_EXACT = 2**53     # from here on a float no longer holds every integer
+
+
+def _split_cell(v, column_has_fractions: bool) -> tuple[object, list]:
+    """(what must be equal, the numbers that _agree compares) of one stored cell; lists and maps cell by cell."""
+    if isinstance(v, dict):
+        v = [[k, x] for k, x in v.items()]
+    if isinstance(v, list):
+        parts = [_split_cell(x, True) for x in v]
+        return [p[0] for p in parts], [n for p in parts for n in p[1]]
+    if not _number(v):
+        return v, []
+    if column_has_fractions or abs(v) >= _EXACT:
+        return {}, [v]     # no cell looks like this
+    return int(v), []
+
+
+def _agree(v: float, w: float) -> bool:
+    if isinstance(v, int) and isinstance(w, int):
+        return v == w
+    if min(abs(v), abs(w)) >= _EXACT:
+        # an average already varies between runs of one build (by 2e-13 in ClickBench q03)
+        return abs(float(v) - float(w)) <= 1e-9 * abs(v) if isinstance(v, float) and isinstance(w, float) \
+            else float(v) == float(w)
+    return abs(v - w) <= max(validate.ABS_TOL, validate.REL_TOL * abs(v))
+
+
 def _same_rows(a: dict, b: dict) -> bool | None:
     """Whether two recorded results hold the same rows in any order; None: cannot be said from what was stored.
-    A column with fractions may differ by the tolerance of the answer check, everything else must be equal. Results
-    store integers as 2.0, so a column of whole numbers counts as integers, but only below 2^53: larger numbers are
-    rounded, or are an average that already varies between runs of one build (by 2e-13 in ClickBench q03)."""
-    if a.get("fingerprint") and a["fingerprint"] == b.get("fingerprint"):
-        return True
+    Whole numbers must be equal, whether the result keeps them as integers (8) or as floats (8.0, older results). Only
+    columns with fractions get the tolerance of the answer check. From 2^53 on a float may be a rounded integer: two
+    floats may differ by 1e-9 of their value, and an integer that equals a float after rounding cannot be told."""
     rows, others = a.get("data") or [], b.get("data") or []
-    if len(rows) != a["rows"] or len(others) != b["rows"]:
-        return None   # the runner stores up to 1,000 rows
-    if len({len(r) for r in (*rows, *others)}) != 1:
-        return False
-    fractions = [any(_number(v) and v != int(v) for v in column) for column in zip(*rows, *others)]
+    if len(rows) != a["rows"] or len(others) != b["rows"]:   # the runner stores up to 1,000 rows
+        # `exact` also tells integers from 2^53 on apart, which the fingerprint rounds
+        keys = [k for k in ("exact", "fingerprint") if a.get(k) and b.get(k)]
+        return True if keys and a[keys[0]] == b[keys[0]] else None
+    # (width of the row, column): queries of two statements (TPC-DS q14, q23) have rows of two widths
+    fractions = {(len(r), i) for r in (*rows, *others) for i, v in enumerate(r) if _number(v) and v != int(v)}
     groups: dict[str, tuple[list, list]] = {}   # rows with equal exact cells
     for side, all_rows in enumerate((rows, others)):
         for r in all_rows:
-            tolerance = [None if not _number(v) else validate.REL_TOL if f else 1e-9 if abs(v) >= 2**53 else None
-                         for v, f in zip(r, fractions)]
-            key = json.dumps([t or (float(v) if _number(v) else v) for v, t in zip(r, tolerance)]
-                             + [t is None for t in tolerance])
-            groups.setdefault(key, ([], []))[side].append([(v, t) for v, t in zip(r, tolerance) if t])
+            cells = [_split_cell(v, (len(r), i) in fractions) for i, v in enumerate(r)]
+            groups.setdefault(json.dumps([c[0] for c in cells]), ([], []))[side].append([n for c in cells for n in c[1]])
 
     def close(x: list, y: list) -> bool:
-        return all(abs(v - w) <= max(validate.ABS_TOL, t * abs(v)) for (v, t), (w, _) in zip(x, y))
+        return all(map(_agree, x, y))
 
-    certain = True
+    # an integer against a float of this size: equal at best after rounding
+    certain = not any(len({type(n) for n in numbers if abs(n) >= _EXACT}) > 1
+                      for ours, theirs in groups.values() for numbers in zip(*ours, *theirs))
     for ours, theirs in groups.values():
         if len(ours) != len(theirs):
             return False
