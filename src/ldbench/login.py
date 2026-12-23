@@ -131,13 +131,14 @@ class TokenAuth(requests.auth.AuthBase):
 
     def __init__(self, url: str, env: str | None = None, file: str | None = None):
         self._env, self._file = env, file
+        if _origin(url)[0] in ("http", "https"):
+            # as requests writes it (international names, odd separators): the checks must see the host it will use
+            url = requests.Request("GET", url).prepare().url or ""
         self._origin = _origin(url)
         scheme, host, _ = self._origin
         if scheme != "https" and not (scheme == "http" and _is_this_machine(host)):
             raise LoginError("a token is only sent over https (plain http only to localhost); the cluster's url is "
                              f"{scheme or '?'}://{host}")
-        url = requests.Request("GET", url).prepare().url or ""   # as requests writes it (international names)
-        self._origin = _origin(url)
         if scheme == "http" and requests.utils.select_proxy(url, requests.utils.get_environ_proxies(url)):
             raise LoginError(f"the proxy settings of the environment (HTTP_PROXY or ALL_PROXY) apply to {host}, so the "
                              f"token would go to the proxy in clear text; add {host} to NO_PROXY")
@@ -210,6 +211,11 @@ class TokenAuth(requests.auth.AuthBase):
     def _clean(self, sent: _Cleaner | None, r: requests.Response, *_args: Any, **_kw: Any) -> None:
         """Remove tokens from a response (body, headers, reason): the one its request sent, which may be older than
         the last ones when the request was slow, and the last ones, which an error may repeat later."""
+        login = r.request.headers.get("Authorization")
+        if login is not None and (sent is None or login != f"Bearer {sent.token}"):
+            # requests does this after a redirect to a host that ~/.netrc lists
+            raise LoginError("the cluster redirected a request and ~/.netrc has another login for that host; the run "
+                             "would continue as that user. Remove the entry, or use the address it redirects to")
         for clean in dict.fromkeys([*([sent] if sent else []), *self._sent]):
             r._content = clean(r.content)
             r.reason = clean(r.reason)

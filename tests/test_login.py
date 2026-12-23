@@ -366,8 +366,25 @@ def test_redirects_and_links_to_another_address_do_not_carry_the_token(server, c
         other.server_close()
 
 
+def test_a_netrc_login_never_replaces_the_token(server, tmp_path, monkeypatch):
+    """After a redirect to a host in ~/.netrc, requests logs in as that user by itself."""
+    netrc = tmp_path / "netrc"
+    netrc.write_text("machine 127.0.0.1 login someone password other-secret\n")
+    netrc.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(netrc))
+    session = _session(server)
+    session.execute("SELECT 1")   # no redirect: the token is used
+    _assert_only_with_token(server)
+    server.redirect_to = server.url
+    with pytest.raises(login.LoginError, match="netrc") as e:
+        session.execute("SELECT 1")
+    assert "other-secret" not in str(e.value) and "someone" not in str(e.value)
+    _assert_no_token(str(e.value))
+
+
 @pytest.mark.parametrize("url", ["http://trino.example.com:8080", "http://10.0.0.1", "http://localhost.example.com",
-                                 "http://127.0.0.1.example.com", "ftp://localhost", "trino.example.com:8443", ""])
+                                 "http://127.0.0.1.example.com", "http://example.com\\@localhost:8080",
+                                 "ftp://localhost", "trino.example.com:8443", ""])
 def test_no_token_over_plain_http(monkeypatch, url):
     monkeypatch.setenv("TRINO_TOKEN", TOKEN)
     monkeypatch.delenv("TRINO_HOST", raising=False)
