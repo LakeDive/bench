@@ -113,14 +113,16 @@ class Worker:
         self.db.execute("SET enable_external_access = false")
         return info
 
-    def _attach(self, uri: str, s3_endpoint: str, access_key: str, secret_key: str, region: str) -> None:
+    def _attach(self, uri: str, s3_endpoint: str, access_key: str, secret_key: str, region: str,
+                path_style: bool) -> None:
         self.secret = secret_key
-        scheme, _, host = s3_endpoint.partition("://")
+        scheme, _, host = s3_endpoint.rpartition("://")
+        endpoint = f"ENDPOINT {quote(host)}, " if host else ""   # without one: AWS S3 in that region
         self.db.execute("SET enable_server_cert_verification = true")   # off by default
         try:
             self.db.execute(f"CREATE SECRET ldbench (TYPE s3, KEY_ID {quote(access_key)}, SECRET {quote(secret_key)}, "
-                            f"REGION {quote(region)}, ENDPOINT {quote(host)}, URL_STYLE 'path', "
-                            f"USE_SSL {str(scheme == 'https').lower()})")
+                            f"REGION {quote(region)}, {endpoint}URL_STYLE {quote('path' if path_style else 'vhost')}, "
+                            f"USE_SSL {str(scheme != 'http').lower()})")
         except Exception:  # noqa: BLE001 - DuckDB's errors quote the statement
             raise RuntimeError("DuckDB did not accept the storage credentials") from None
         self.db.execute(f"ATTACH '' AS iceberg (TYPE iceberg, ENDPOINT {quote(uri)}, AUTHORIZATION_TYPE 'none', "

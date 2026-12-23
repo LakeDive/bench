@@ -137,6 +137,41 @@ def test_bad_image_or_profile_writes_nothing(tmp_path, args):
     assert not (tmp_path / "repo").exists()
 
 
+def test_workflows_of_a_kubernetes_profile(tmp_path):
+    """The form names the targets; the kubeconfig and the registry login reach the measuring step only, which cannot
+    build code under test; the step that cleans up after it has the kubeconfig too."""
+    def init(out, *args):
+        return CliRunner().invoke(main, ["init-onprem", "--provider", "github", "--profile", "k8s", "--image", IMAGE,
+                                         "--kubernetes-namespace", "bench", "--out", str(out), *args])
+
+    res = init(tmp_path, "--image-registry", "registry.example.com:5000/mirror")
+    assert res.exit_code == 0, res.output
+    text = (tmp_path / ".github" / "workflows" / "benchmark.yml").read_text()
+    flow = yaml.safe_load(text)
+    assert "TRINO_" not in text and "__" not in text
+    form = flow[True]["workflow_dispatch"]["inputs"]   # yaml reads the key `on` as True
+    assert form["baseline"]["default"] == "latest" and form["change"]["default"] == ""
+    assert flow["jobs"]["run"]["env"] == {"LDBENCH_PROFILES_DIR": "profiles",
+                                          "LDBENCH_IMAGE_REGISTRY": "registry.example.com:5000/mirror"}
+    steps = {s.get("name"): s.get("env") or {} for _, s in _steps(flow)}
+    assert steps["Check the request"]["REQ_BASELINE"] == "${{ inputs.baseline }}"
+    assert steps["Check the request"]["REQ_CHANGE"] == "${{ inputs.change }}"
+    assert steps["Run"] == {"LDBENCH_KUBECONFIG": "${{ secrets.LDBENCH_KUBECONFIG }}",
+                            "DOCKER_AUTH_CONFIG": "${{ secrets.DOCKER_AUTH_CONFIG }}", "LDBENCH_NO_BUILDS": "1"}
+    clean = "Remove what a cancelled run left in the namespace"
+    assert steps[clean] == {"LDBENCH_KUBECONFIG": "${{ secrets.LDBENCH_KUBECONFIG }}"}
+    assert [n for n, env in steps.items() if "secrets." in str(env)] == ["Run", clean]
+    [step] = [s for _, s in _steps(flow) if s.get("name") == clean]
+    assert step["if"] == "always()" and step["run"] == "ldbench request cleanup --stop"
+    [run] = [s for _, s in _steps(flow) if s.get("name") == "Run"]
+    assert run["run"].startswith("exec ldbench request run ")
+    assert all("${{" not in s.get("run", "") for _, s in _steps(flow))
+
+    assert init(tmp_path / "bad", "--image-registry", "x\n    env: {A: b}").exit_code != 0
+    assert init(tmp_path / "bad", "--host", "https://trino.internal").exit_code != 0
+    assert not (tmp_path / "bad").exists()
+
+
 # ---------------------------------------------------------------- publish-github
 
 

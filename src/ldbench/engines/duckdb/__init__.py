@@ -30,7 +30,7 @@ from typing import Any
 
 import requests
 
-from ...stack import STACK
+from ... import stack
 from ...util import home, log, read_json, write_json
 from ..base import ResolvedTarget, StatementResult
 
@@ -426,6 +426,19 @@ def _checked_settings(config: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def _storage() -> dict[str, Any]:
+    """The catalog and the storage as this machine reaches them, with the engines' keys. The stack is read now: a
+    Kubernetes cluster section chooses it during the run."""
+    s = stack.STACK
+    access, secret = ((s.access_key, s.secret_key) if s.engine_access_key is None else
+                      (s.engine_access_key, s.engine_secret_key))
+    if not access:
+        raise ValueError("DuckDB cannot use the AWS credential chain here: give engines a key pair of their own "
+                         "(LDBENCH_S3_ENGINE_ACCESS_KEY, LDBENCH_S3_ENGINE_SECRET_KEY)")
+    return {"uri": s.catalog_uri_host, "s3_endpoint": s.s3_endpoint_host, "access_key": access, "secret_key": secret,
+            "region": s.region, "path_style": s.path_style}
+
+
 class DuckDBEngine:
     name = "duckdb"
     sql_dialect = "duckdb"
@@ -435,6 +448,9 @@ class DuckDBEngine:
     def __init__(self) -> None:
         self._latest: str | None = None
         self._lock = threading.Lock()
+
+    def check_stack(self) -> None:
+        _storage()
 
     def resolve(self, spec: str) -> ResolvedTarget:
         version = str(spec).strip()
@@ -474,9 +490,8 @@ class DuckDBEngine:
         request = {
             "cpus": cpu_ids, "extensions": _extension_files(_build_dir(target.version)), "defaults": defaults,
             "settings": settings, "report": [*SETTINGS, "TimeZone"],
-            "allowed": [STACK.warehouse, STACK.catalog_uri_host.rstrip("/") + "/"],
-            "catalog": {"uri": STACK.catalog_uri_host, "s3_endpoint": STACK.s3_endpoint_host,
-                        "access_key": STACK.access_key, "secret_key": STACK.secret_key, "region": STACK.region}}
+            "allowed": [stack.STACK.warehouse, stack.STACK.catalog_uri_host.rstrip("/") + "/"],
+            "catalog": _storage()}
         log.info("starting DuckDB %s", target.version)
         return RunningDuckDB(target, workdir, request, {"memory": memory, "cpus": cpus}, memory_bytes)
 

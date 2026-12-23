@@ -7,9 +7,13 @@
 #   LAKEDIVE_IMAGE           the LakeDive image; an upgrade changes only this variable
 #   GITLAB_TOKEN             token the bot comments and pushes results with
 #   TRINO_PASSWORD           password of the Trino user in profiles/clusters/*.yaml (you add it, masked)
+#   TRINO_TOKEN              or its bearer token, for a profile with token_env (masked, or an id_tokens entry below)
 #   BENCH_SITE_URL           your site, for the links in the bot's comments
 #   LDBENCH_PROGRESS_SERVER  optional: live progress of running benchmarks (your site's URL)
 #   LDBENCH_CA_BUNDLE        optional: path of your internal CA bundle
+#   LDBENCH_KUBECONFIG       kubernetes profiles: the kubeconfig of deploy/kubernetes/access/grant.sh (type File)
+#   DOCKER_AUTH_CONFIG       kubernetes profiles: login of a private registry (the JSON of a docker config.json)
+#   LDBENCH_IMAGE_REGISTRY   optional: your registry with the images of `ldbench images mirror`
 #
 # Pipeline schedules (branch main):
 #   LakeDive issue bot              every 2 minutes
@@ -48,6 +52,9 @@ issue-bot:
         --results-repo "$RESULTS_REPO_URL"
         --site-url "$BENCH_SITE_URL"
         -o results
+  # kubernetes profiles: ends a cancelled run and removes its Trino; does nothing after a run that ended by itself
+  after_script:
+    - ldbench request cleanup --stop
   artifacts:
     when: always
     paths:

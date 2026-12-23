@@ -341,6 +341,10 @@ def _community_entries(summaries: list[dict]) -> list[dict]:
 
 
 def _query_rows(r: dict, a: dict) -> list[dict]:
+    """One row per query and non-baseline configuration, listed across runs (Explore, the MCP server's
+    explore_query_changes). A run with a simulated storage delay is left out: only its own page can say what it is."""
+    if (r.get("settings") or {}).get("storage"):
+        return []
     rows = []
     base = a.get("baseline")
     bcfg = next((c for c in a["configs"] if c["id"] == base), None)

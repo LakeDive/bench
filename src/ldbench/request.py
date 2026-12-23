@@ -14,7 +14,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from . import attributes, benchmarks, profiles, runconfig
+from . import attributes, benchmarks, login, profiles, runconfig
 from . import manifest as feature_manifest
 from .util import strip_generated_footer
 
@@ -125,6 +125,7 @@ def validate(req: Request) -> Request:
         prof = profiles.cluster(req.profile)
         if prof.get("status") != "available":
             errs.append(f"cluster profile `{req.profile}` is {prof.get('status')}: it has no hardware yet")
+        errs += login.profile_problems(prof)
         req.scale_factor = benchmarks.format_sf(req.scale_factor)
         allowed = profiles.scale_factors(prof, req.benchmark)
         if req.scale_factor not in allowed and not req.replay_table:   # a replay reads no benchmark data
@@ -142,6 +143,9 @@ def validate(req: Request) -> Request:
                         "runs), not " + ", ".join(f"`{t[:40]}`" for t in req.targets))
         if not external and "external" in req.targets:
             errs.append(f"target `external` needs a profile of an existing cluster; `{req.profile}` starts its own")
+        if req.profile_mode and (prof.get("cluster") or {}).get("type") not in (None, "docker", "process"):
+            errs.append(f"profile mode attaches a profiler to docker containers; profile `{req.profile}` runs "
+                        f"{(prof.get('cluster') or {}).get('type')} clusters")
     except (ValueError, TypeError) as e:
         errs.append(str(e))
     errs += _replay_errors(req)

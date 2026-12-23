@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import duckdb as package
 import pytest
 
-from ldbench import benchmarks, engines, runconfig, runner
+from ldbench import benchmarks, engines, runconfig, runner, stack
 from ldbench.engines import duckdb as engine
 from ldbench.engines.duckdb import worker
 
@@ -428,14 +428,67 @@ def test_the_catalog_is_read_only_and_certificates_are_checked():
             self.statements.append(sql)
 
     catalog = {"uri": "https://example.com/catalog", "access_key": "a", "secret_key": "b", "region": "x"}
+    w = worker.Worker()
+    w.db = Db()
+    w._attach(**catalog, s3_endpoint="", path_style=False)   # AWS S3
+    assert w.db.statements[1] == ("CREATE SECRET ldbench (TYPE s3, KEY_ID 'a', SECRET 'b', REGION 'x', "
+                                  "URL_STYLE 'vhost', USE_SSL true)")
     for scheme in ("http", "https"):
         w = worker.Worker()
         w.db = Db()
-        w._attach(**catalog, s3_endpoint=f"{scheme}://example.com")
+        w._attach(**catalog, s3_endpoint=f"{scheme}://example.com", path_style=True)
+        assert "ENDPOINT 'example.com', URL_STYLE 'path'" in w.db.statements[1]
         verify, secret, attach = w.db.statements
         assert attach.startswith("ATTACH ''") and attach.endswith("READ_ONLY)")
         assert secret.startswith("CREATE SECRET") and f"USE_SSL {str(scheme == 'https').lower()}" in secret
         assert verify == "SET enable_server_cert_verification = true"
+
+
+def external_stack(**changes):
+    return stack.StackInfo(**{"s3_endpoint_internal": "http://in-the-cluster:8333", "s3_endpoint_host": "https://s3.example.com",
+                              "catalog_uri_host": "https://catalog.example.com", "access_key": "harness-key",
+                              "secret_key": "harness-secret", "session_token": "harness-token", "engine_access_key": "own-key",
+                              "engine_secret_key": "own-secret", "region": "eu-west-1", "shared": True, **changes})
+
+
+def test_on_an_external_stack_duckdb_gets_the_keys_of_the_engines(start, monkeypatch):
+    """Also when the stack is chosen after ldbench was imported, like the one of a Kubernetes namespace."""
+    requests = []
+    monkeypatch.setattr(engine, "RunningDuckDB", lambda target, workdir, request, *args: requests.append(request))
+    monkeypatch.setattr(stack, "STACK", external_stack())
+    start()
+    assert requests[0]["catalog"] == {
+        "uri": "https://catalog.example.com", "s3_endpoint": "https://s3.example.com", "access_key": "own-key",
+        "secret_key": "own-secret", "region": "eu-west-1", "path_style": True}
+    assert "https://catalog.example.com/" in requests[0]["allowed"] and "harness-" not in json.dumps(requests)
+    monkeypatch.setattr(stack, "STACK", external_stack(engine_access_key="", engine_secret_key=""))
+    with pytest.raises(ValueError, match="LDBENCH_S3_ENGINE_ACCESS_KEY"):
+        start()
+    monkeypatch.setattr(stack, "STACK", external_stack(engine_access_key=None, engine_secret_key=None))
+    start()
+    assert requests[1]["catalog"]["access_key"] == "harness-key"
+
+
+@pytest.mark.parametrize("changes, message", [
+    ({"storage_requests": True}, "engine duckdb: it would read past"),
+    ({"storage_delay": "s3-standard"}, "engine duckdb: it would read past"),
+    ({"cluster": {"type": "kubernetes", "namespace": "bench"}}, "duckdb does not support a kubernetes"),
+    ({"cluster": {"type": "command", "deploy": "x"}}, "duckdb does not support a command")])
+def test_what_only_trino_supports_is_refused_before_anything_starts(changes, message):
+    with pytest.raises(ValueError, match=message):
+        runconfig.from_dict({"targets": [{"source": "484"}, {"source": "2.0.1", "engine": "duckdb"}], **changes})
+
+
+def test_a_storage_without_keys_for_engines_is_refused_before_anything_starts(monkeypatch):
+    both = {"targets": [{"source": "484"}, {"source": "2.0.1", "engine": "duckdb"}]}
+    monkeypatch.setattr(stack, "STACK", external_stack(engine_access_key="", engine_secret_key=""))
+    with pytest.raises(ValueError, match="LDBENCH_S3_ENGINE_ACCESS_KEY"):
+        runconfig.from_dict(both)
+    assert runconfig.from_dict({"targets": [{"source": "484"}]})     # Trino has the credential chain
+    in_kubernetes = {"source": "484", "cluster": {"type": "kubernetes", "namespace": "bench"}}
+    assert runconfig.from_dict({"targets": [in_kubernetes, both["targets"][1]]})   # the run chooses that stack later
+    monkeypatch.setattr(stack, "STACK", external_stack())
+    assert runconfig.from_dict(both)
 
 
 KILLED = """
@@ -503,8 +556,8 @@ def test_the_process_gets_no_secret_it_does_not_need(start, monkeypatch):
     r = start()
     proc = Path(f"/proc/{r.process.proc.pid}")
     assert b"do-not-pass-on" not in (proc / "environ").read_bytes()
-    assert engine.STACK.secret_key.encode() not in (proc / "cmdline").read_bytes()
-    assert engine.STACK.secret_key not in json.dumps(r.effective_config)
+    assert stack.STACK.secret_key.encode() not in (proc / "cmdline").read_bytes()
+    assert stack.STACK.secret_key not in json.dumps(r.effective_config)
 
 
 def test_errors_never_show_the_storage_secret():
@@ -516,7 +569,7 @@ def test_errors_never_show_the_storage_secret():
     w = worker.Worker()
     w.db = Db()
     catalog = {"uri": "http://example.com", "s3_endpoint": "http://example.com", "access_key": "a",
-               "secret_key": "top-secret", "region": "x"}
+               "secret_key": "top-secret", "region": "x", "path_style": True}
     w.start = lambda m: w._attach(**catalog)
     answer = w.answer({"op": "start", "id": 1})
     assert not answer["ok"] and "top-secret" not in answer["error"] and "credentials" in answer["error"]

@@ -111,6 +111,7 @@ uv run ldbench compare 483 484 -q quick -n 3              # Trino release 483 (b
 uv run ldbench compare 483 484 -b tpcds --rounds 2        # same two Trino releases, full TPC-DS
 uv run ldbench compare 484 github:me/trino@my-branch -m 'avg\s*\('   # Trino 484 vs your branch, queries using avg()
 uv run ldbench compare 484 pr:12345 -b tpcds -q tag:window             # Trino 484 vs trinodb/trino PR 12345, window queries
+uv run ldbench gate results/<run_id> --confirm                        # exit code: 0 pass, 1 regression, 2 can't tell
 uv run ldbench dataset build -b logistics --sf 1                      # access control benchmark
 uv run ldbench compare 484 -b logistics \
     --variants src/ldbench/profiles/variants/access-control.yaml      # no access control vs OPA vs batched OPA
@@ -259,6 +260,9 @@ Per query and configuration, over the measured runs:
   dynamic filters
 - the distributed plan (and whether it changed), its joins by kind and distribution (e.g. `SemiJoin
   PARTITIONED`), the result fingerprint, and validation status
+- optional: **S3 requests** per query by operation and purpose, counted by a proxy in a separate untimed pass
+  (`--storage-requests`), and runs with the simulated latency of a cloud object store (`--storage-delay`); see
+  [Storage requests and simulated latency](docs/how-to.md#storage-requests-and-simulated-latency)
 
 The summary lists significant changes of wall time **and of CPU time** (what Trino's own release benchmarks flag
 regressions on; less sensitive to noisy neighbours), the CPU geomean per configuration, and every query whose
@@ -371,12 +375,14 @@ ldbench targets resolve SPEC... | targets releases --every 10
 ldbench run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
 ldbench compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m REGEX]
                   [--variants FILE] [--access-control opa|opa-batched] [--workers N | --cluster FILE]
+                  [--storage-requests] [--storage-delay s3-standard]
 ldbench sweep --every 10 [--from 405] [--to latest]
 ldbench jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
 ldbench load TARGET... [-b tpcds] [--users 1,4,16] [--duration 3m] [--mix 'tag:x=80,tag:y=20'] [--variants FILE]
 ldbench replay plan|run --profile P --table T --from F --to T [--filter 'users=x; !sources=y'] [--speed 1,2]
 ldbench runs annotate RUN [--label L] [--notes TEXT] | runs export RUN... [--workload ID --out DIR]
 ldbench report RESULT.json [OTHER.json ...] [--markdown summary.md] | report --workload ID [--label L]
+ldbench gate RESULT.json [--baseline NAME] [--max-slowdown 20%] [--confirm] [--markdown FILE] [--json FILE]
 ldbench request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by the workflows
 ldbench profiles list|check
 ldbench publish RUN_DIR --results-repo PATH
@@ -400,13 +406,16 @@ src/ldbench/
   engines/duckdb/         DuckDB releases in a process of their own (worker.py)
   profiles/               cluster profiles, presets, variants, access control (reviewed choices for requests)
   stack.py dataset.py     shared storage and catalog, dataset build
+  storageproxy.py         optional S3 proxy: requests per query, simulated latency
   hiergen.py loggen.py    generated data of the hierarchy and logistics benchmarks (numpy, seeded)
   tags.py jmh.py          query tags (from the SQL), JMH comparisons
   runner.py validate.py   execution, metrics, plans, answer validation
   request.py              request parsing and validation (issues, forms)
   stats.py report/ site.py  statistics, reports, results site
+  gate.py                 pass or fail of a run for CI (`ldbench gate`)
 scripts/                  query generation from the official tools, overrides, docs
-deploy/kubernetes/        example deployer for multi-node profiles
+deploy/kubernetes/        service account grant for a Kubernetes namespace (cluster type kubernetes)
+deploy/aws-ec2-k3s/       example scripts for temporary servers on AWS (cluster type command; not run on AWS yet)
 deploy/helm/              the Helm chart of on-prem installs (also inside the image: `lakedive-bench chart`)
 Dockerfile                the one on-prem image: runner, site, MCP server, chart, Compose file
 docs/                     the docs (also rendered at bench.lakedive.org/docs), benchmarks, funding, plans

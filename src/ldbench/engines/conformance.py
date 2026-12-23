@@ -14,9 +14,8 @@ from typing import Any
 
 import sqlglot
 
-from .. import validate
+from .. import stack, validate
 from ..benchmarks import CANONICAL_DIALECT, translate
-from ..stack import STACK
 from .base import CAPABILITIES, PULLED_SPEC, Engine
 
 TYPED = ("SELECT 7 AS an_int, CAST(12.34 AS DECIMAL(10, 2)) AS a_decimal, CAST(1.5 AS DOUBLE) AS a_double, "
@@ -112,7 +111,8 @@ def _resolve(engine: Engine, spec: str):
 
 def _effective_config(running) -> None:
     text = json.dumps(running.effective_config)   # stored in result.json and published
-    _expect(STACK.secret_key not in text, "effective_config contains the storage secret key; it is published")
+    _expect(not any(k in text for k in stack.secret_keys()),
+            "effective_config contains the storage secret key; it is published")
 
 
 def _typed_rows(session, sql: Callable[[str], str]) -> None:

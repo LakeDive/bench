@@ -25,6 +25,9 @@ CAPABILITIES: dict[str, tuple[str, str]] = {
     "cpu_profile": ("running", "cpu_profile"),          # profile mode: an extra, untimed pass
     "access_control": ("engine", "start"),              # start() accepts `access_control`
     "external": ("engine", "prepare_external"),         # existing clusters that hold their own tables
+    "kubernetes": ("engine", "start"),                  # start() deploys into a namespace (kube)
+    "command": ("engine", "start"),                     # start() deploys with a profile's scripts (command_cluster)
+    "storage_proxy": ("engine", "start"),               # start() reads S3 at stack.engine_s3_endpoint()
 }
 
 # Targets that only need a download: resolved in parallel. Others may be built, one at a time.
@@ -147,6 +150,8 @@ class Engine(Protocol):
     #   timeout_settings(timeout) -> dict | None         session properties that limit a query to `timeout` ("10m").
     #                                                    Without it the core cancels the query itself.
     #   single_node: bool                                True: a run config with workers is refused before it starts
+    #   check_stack() -> None                            ValueError when the engine cannot read `ldbench.stack.STACK`,
+    #                                                    e.g. without keys for it; called before a run starts
     #   overrides_dir: Path                              the plugin's own query overrides,
     #                                                    <benchmark>/[sf<N>/]<query>.sql with a `-- reason:` line
     #   monitoring_catalogs: tuple[str, ...]             catalogs start() has to add for sampler() / cpu_profile()
