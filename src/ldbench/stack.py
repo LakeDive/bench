@@ -189,6 +189,22 @@ def _key_rules() -> list[_Rule]:
     return out + [(k.lower(), re.compile(rf"\b{k}[A-Z0-9]{{12,}}\b"), "***") for k in ("AKIA", "ASIA")]
 
 
+# `/` and `:` as they are, escaped in JSON, and URL-encoded
+_SLASH, _COLON = (rf"(?:\\*{c}|%(?:25)?{code}|\\+u00{code})" for c, code in (("/", "2F"), (":", "3A")))
+_AFTER_ENCODED = "|".join(rf"(?<={x}{code})" for x in ("%", "%25", r"\\u00") for code in ("2F", "3A"))
+# folders at the top of many systems: `/data/x` is no path in the storage only because a bucket is called `data`
+_FOLDERS = {"app", "apps", "bin", "boot", "data", "dev", "etc", "home", "lib", "media", "mnt", "opt", "private", "proc", "raw",
+            "root", "run", "srv", "sys", "tmp", "trino", "usr", "users", "var", "volumes", "warehouse", "work", "workspace"}
+# where a host (also after a bucket) or any name starts; the code of a `/` or `:` before it ends with a letter
+_HOST_START, _START = (rf"(?:(?<![{not_after}])|{_AFTER_ENCODED})" for not_after in (r"\w-", r"\w.-"))
+
+
+def _address(text: str) -> tuple[str, str]:
+    """What every form of an address contains, and a pattern of all its forms."""
+    return (max(re.split("[/:]", text), key=len).lower(),
+            "".join({"/": _SLASH, ":": _COLON}.get(c) or re.escape(c) for c in text))
+
+
 def _place_rules() -> list[_Rule]:
     out = []
     for label, urls in (("storage", (STACK.s3_endpoint_host, STACK.s3_endpoint_internal)),
@@ -197,32 +213,34 @@ def _place_rules() -> list[_Rule]:
         for url in filter(None, dict.fromkeys(urls)):
             u = urlsplit(url if "://" in url else f"//{url}")
             host, whole = u.hostname or "", url.rstrip("/")
+            part, form = _address(whole)
             if "." not in host and host == u.netloc.lower():
                 # one word without a port, e.g. `http://iceberg`: only in a URL or with the default port, because alone
                 # it is an ordinary word or the name of a catalog
                 end = r"(?![\w-]|\.\w)"
                 if "/" in whole:
-                    out.append((whole.lower(), re.compile(rf"(?i){re.escape(whole)}{end}"), to))
-                out += [(host, re.compile(rf"(?i)\bhttps?://{re.escape(host)}{end}"), to),
-                        (host, re.compile(rf"(?i)(?<![\w.-]){re.escape(host)}:(?:80|443)(?!\d)"), to)]
+                    out.append((part, re.compile(rf"(?i){form}{end}"), to))
+                out += [(host, re.compile(rf"(?i)https?{_COLON}{_SLASH}{_SLASH}{re.escape(host)}{end}"), to),
+                        (host, re.compile(rf"(?i){_START}{re.escape(host)}{_COLON}(?:80|443)(?!\d)"), to)]
                 continue
-            out += [(whole.lower(), re.compile(re.escape(whole), re.IGNORECASE), to),
-                    (u.netloc.lower(), re.compile(rf"(?i)(?<![\w.-]){re.escape(u.netloc)}(?![\w-])"), to)]
+            out.append((part, re.compile(rf"(?i){form}"), to))
+            part, form = _address(u.netloc)
+            out.append((part, re.compile(rf"(?i){_START}{form}(?![\w-])"), to))
             if "." in host and not re.fullmatch(r"127\.[\d.]+", host):
-                out.append((host, re.compile(rf"(?i)(?<![\w-]){re.escape(host)}(?![\w-])"), to))
-    for label, bucket, default in (("warehouse", STACK.warehouse_bucket, StackInfo.warehouse_bucket),
-                                   ("raw", STACK.raw_bucket, StackInfo.raw_bucket)):
+                out.append((host, re.compile(rf"(?i){_HOST_START}{re.escape(host)}(?![\w-])"), to))
+    for label, bucket in (("warehouse", STACK.warehouse_bucket), ("raw", STACK.raw_bucket)):
         # only where a bucket stands: its name may be an ordinary word of a query or a table name (not one with a dash)
         b, to = re.escape(bucket) + r"(?![\w-]|\.\w)", f"<{label} bucket>"
-        before = (r"\bs3[an]?(?:://|%3A%2F%2F)", r":s3:::", r"<storage endpoint>/",
-                  r"\bs3[.-][\w.-]*amazonaws\.com(?:\.cn)?(?::\d+)?/", r"\bbucket(?:[ _]?name)?[\"': =]+",
-                  r"<bucket(?:name)?>", r"<resource>/", r"\b(?:GET|HEAD|PUT|POST|DELETE) /")
+        before = (rf"s3[an]?{_COLON}{_SLASH}{_SLASH}", r":s3:::", rf"<storage endpoint>{_SLASH}",
+                  rf"\bs3[.-][\w.-]*amazonaws\.com(?:\.cn)?(?:{_COLON}\d+)?{_SLASH}",
+                  r"\bbucket(?:[ _]?name)?(?:[\\\"': =]|%3A)+",
+                  r"<bucket(?:name)?>", rf"<resource>{_SLASH}", rf"\b(?:GET|HEAD|PUT|POST|DELETE) {_SLASH}")
         rules = [rf"(?i)({'|'.join(before)}){b}"]
-        if bucket != default:   # `/warehouse/...` is a folder on many systems, and the default name tells nothing
-            rules.append(rf"(?i)((?<![\w./:@%*-])/){re.escape(bucket)}(?=[/?])")
+        if bucket.lower() not in _FOLDERS:
+            rules.append(rf"(?i)((?<![\w./:@%*\\-]){_SLASH}){re.escape(bucket)}(?=\?|{_SLASH}|[\"'\])]*\s*$)")
         if "-" in bucket:
-            rules.append(rf"(?i)((?<![\w.-])){b}")
-        rules.append(rf"(?i)((?<![\w.-])){re.escape(bucket)}(?=\.(?:s3[.-]|<storage))")
+            rules.append(rf"(?i)({_START}){b}")
+        rules.append(rf"(?i)({_START}){re.escape(bucket)}(?=\.(?:s3[.-]|<storage))")
         out += [(bucket.lower(), re.compile(rule), rf"\1{to}") for rule in rules]
     # what is left with an account number: a role, a user, a KMS key, an access point
     out.append(("arn:aws", re.compile(r"\barn:aws[\w-]*:[\w-]+:[\w-]*:\d{12}:[^\s\"',)]+"), "<AWS resource>"))

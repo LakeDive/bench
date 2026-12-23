@@ -3,10 +3,12 @@
 import http.server
 import json
 import os
+import random
 import re
 import threading
 from pathlib import Path
 from unittest import mock
+from urllib.parse import quote, urlsplit
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -402,6 +404,49 @@ def test_bucket_named_by_a_storage_error(external):
     for text in ("/data/acmeraw/x", "tpch/acmeraw/x", "https://example.org/acmeraw/x", "a/acmeraw", "/acmeraw.parquet", "/acmeraws/x",
                  "/warehouse/tablespace/external/hive", "acmeraw", "<Name>acmeraw</Name>", "SELECT x /acmeraw FROM t"):
         assert stack.redact(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    "https%3A%2F%2Fs3.example.com%3A9000%2Facmeraw%2Fx", "https%253A%252F%252Fs3.example.com", r"https:\u002F\u002Fs3.example.com\u002Fx",
+    r'{"u":"https:\/\/s3.example.com:9000\/acmeraw\/x"}', "u=https%3a%2f%2fcat.example.com%2fv1", "to%3As3.example.com",
+    "http%3A%2F%2Fnessie%2Fv1", r"http:\/\/nessie\/v1", "http%3A%2F%2Fminio%3A9000%2Fx", "at minio%3A9000",
+    r"s3:\/\/acmeraw\/x", r's3a:\u002F\u002Facmeraw', "path=%2Facmeraw%2Fx", r'"\/acmeraw\/x"', "%2Facme-lake%2Fx", r"\u002Facme-lake",
+    r'{\"bucket\":\"acmeraw\"}', "bucket%3Aacmeraw", "resource: /acmeraw", "[/acmeraw]", '"/acmeraw"\n', "/acmeraw"])
+def test_places_in_urls_that_are_encoded_or_escaped(external, text):
+    external(LDBENCH_S3_ENDPOINT="https://s3.example.com:9000", LDBENCH_S3_ENDPOINT_INTERNAL="http://minio:9000",
+             LDBENCH_CATALOG_URI="https://cat.example.com", LDBENCH_CATALOG_URI_INTERNAL="http://nessie",
+             LDBENCH_WAREHOUSE_BUCKET="acme-lake", LDBENCH_RAW_BUCKET="acmeraw", **LONG)
+    out = stack.redact(text)
+    assert "<" in out and not any(place in out for place in ("example.com", "nessie", "minio", "acme")), out
+
+
+@pytest.mark.parametrize("bucket", ["data", "tmp", "trino", "home", "usr", "var", "warehouse"])
+def test_a_bucket_named_like_a_folder_does_not_change_paths(external, bucket):
+    external(**AWS, **LONG, LDBENCH_RAW_BUCKET=bucket)
+    for text in (f"node.data-dir=/{bucket}/trino", f"-v /{bucket}/x:/{bucket}/x", f"cannot open '/{bucket}/a.log'", f"/{bucket}",
+                 rf'"\/{bucket}\/x"', f"dir=%2F{bucket}%2Fx"):
+        assert stack.redact(text) == text
+    for text in (f"GET /{bucket}/x", f"s3://{bucket}/x", f"<Resource>/{bucket}/x</Resource>"):
+        assert stack.redact(text) == text.replace(bucket, "<raw bucket>")
+
+
+def test_the_quick_check_never_skips_what_a_rule_would_change(external):
+    rnd, hidden = random.Random(1), 0
+    for endpoint, catalog, bucket in (("https://S3.example.com:9000/", "http://nessie/ice", "acmeraw"), ("http://minio", "http://[fd00::5]:80", "acme-raw"),
+                                      ("http://10.0.0.5:9000", "https://cat.example.com", "Acme.raw")):
+        external(LDBENCH_S3_ENDPOINT=endpoint, LDBENCH_CATALOG_URI=catalog, LDBENCH_RAW_BUCKET=bucket, **LONG)
+        rules = [*stack._key_rules(), *stack._place_rules()]
+        parts = [endpoint, catalog, bucket, urlsplit(endpoint).netloc, urlsplit(catalog).netloc, "long-lived-secret", "AKIALONGLIVED"]
+        glue = ["", " ", "/", "%2F", "%3A", "\\/", "\\u002F", ":80", ".", "-", "a", '"', "s3://", "bucket=", "GET /", "x-amz-signature="]
+        forms = [str, str.upper, str.lower, quote, lambda p: quote(p, safe=""), lambda p: p.replace("/", "\\/")]
+        for _ in range(3000):
+            text = "".join(rnd.choice(glue) + rnd.choice(forms)(rnd.choice(parts)) for _ in range(rnd.randint(1, 4)))
+            expected = text
+            for _, rx, to in rules:
+                expected = rx.sub(to, expected)
+            assert stack.redact(text) == expected
+            hidden += expected != text
+    assert hidden > 5000
 
 
 def test_a_large_result_is_looked_through_once_per_text(external, monkeypatch):
