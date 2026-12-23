@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import ssl
 import stat
 import subprocess
 import threading
@@ -10,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+import requests
 
 from ldbench import images, kube, util
 
@@ -103,6 +105,36 @@ def test_mirror_and_registry_credentials(monkeypatch):
     assert images.credentials("other.io") is None
     assert images.split_ref("registry.internal:5000/mirror/trinodb/trino:484") == (
         "registry.internal:5000", "mirror/trinodb/trino", "484")
+
+
+def test_an_internal_ca_is_added_to_the_usual_ones(monkeypatch, tmp_path):
+    def trusted():
+        return {ca["serialNumber"] for ca in ssl.create_default_context(cafile=images._verify()).get_ca_certs()}
+
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("LDBENCH_CA_BUNDLE", raising=False)
+    assert images._verify() is True
+    end = "-----END CERTIFICATE-----"
+    public = Path(requests.certs.where()).read_text()
+    first, second = (c + end for c in public.split(end)[:2])
+    (tmp_path / "usual.pem").write_text(first)
+    (tmp_path / "internal.pem").write_text(second)
+    monkeypatch.setenv("LDBENCH_CA_BUNDLE", str(tmp_path / "internal.pem"))
+    assert len(trusted()) > 50   # the public CAs still count
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "usual.pem"))
+    assert len(trusted()) == 2
+    used = []
+
+    def send(self, request, verify=None, **kw):
+        used.append(verify)
+        r = requests.Response()
+        r.status_code, r._content = 200, b'{"tags": []}'
+        return r
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    images.list_tags("registry.internal/x")
+    assert used == [images._verify()]   # requests itself would take REQUESTS_CA_BUNDLE alone
 
 
 def test_quota_is_checked_before_installing(monkeypatch):
