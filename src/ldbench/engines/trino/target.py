@@ -442,7 +442,7 @@ def source_of(spec: str) -> dict:
 
 
 def _commit_of(url: str, ref: str) -> str:
-    out = run(["git", "ls-remote", url, ref, f"refs/heads/{ref}", f"refs/tags/{ref}"], capture=True)
+    out = run(["git", "ls-remote", "--", url, ref, f"refs/heads/{ref}", f"refs/tags/{ref}"], capture=True)
     lines = [ln.split() for ln in out.stdout.splitlines() if ln.strip()]
     if lines:
         return lines[0][0]

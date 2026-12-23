@@ -11,14 +11,15 @@ from __future__ import annotations
 import copy
 import re
 import statistics
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import benchmarks, runconfig, stats, validate
+from . import benchmarks, profiles, runconfig, stats, validate
 from .report import _measured, fmt_bytes, fmt_ms
 from .report.loadreport import is_load
-from .util import read_json, result_file
+from .util import read_json, result_file, runtime
 
 PASS, REGRESSION, UNKNOWN = 0, 1, 2          # exit codes
 VERDICTS = {PASS: "pass", REGRESSION: "regression", UNKNOWN: "can't tell"}
@@ -26,6 +27,13 @@ VERDICTS = {PASS: "pass", REGRESSION: "regression", UNKNOWN: "can't tell"}
 
 class GateError(ValueError):
     """The gate cannot judge this input (exit 2)."""
+
+
+def clean(s: object) -> str:
+    """Text of a result file for one line of a terminal or a CI log: no line breaks, no terminal escapes, no
+    workflow commands (`::error::` at the start of a line, `##[error]` anywhere)."""
+    out = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in str(s))
+    return re.sub(r"##+\[", "#[", " ".join(out.split())).lstrip(": ")
 
 
 @dataclass(frozen=True)
@@ -142,10 +150,10 @@ def _pairs(result: dict, baseline: str | None) -> tuple[str, list[tuple[dict | N
 
 def _requires(result: dict, query: str) -> str | None:
     """The access control family a query needs."""
-    try:
-        return (benchmarks.load(result["benchmark"]["name"]).user_queries.get(query) or {}).get("requires")
-    except (KeyError, OSError, ValueError):
+    name = (result.get("benchmark") or {}).get("name")
+    if name not in benchmarks.available():   # the name comes from the file and is used in a path
         return None
+    return (benchmarks.load(name).user_queries.get(query) or {}).get("requires")
 
 
 def _runs(result: dict, config: dict, query: str) -> bool:
@@ -312,39 +320,143 @@ def _to_confirm(gate: dict) -> list[dict]:
     return [f for f in gate["findings"] if f["status"] == "regression" and f["check"]]
 
 
+# A result file may come from someone else, so nothing in its run config is trusted: every setting is known, has the
+# expected form, and cannot name a command, or a file or program of this machine. Other settings refuse the re-run.
+_NOT_REPEATED = {"name", "kind", "description", "queries", "match", "profile", "preset", "profile_mode", "manifest", "request",
+                 "annotations"}     # do not change what is measured
+_OVERRIDES = {"catalog", "config", "session", "jvm", "resource_groups"}
+_TARGET_KEYS = {"name", "source", "label", "engine", "cluster", *_OVERRIDES}
+_VARIANT_KEYS = {"name", "description", "access_control", *_OVERRIDES}
+_REPEATED = {
+    "engine": lambda v: v == "trino",       # whose builds _check_builds can compare
+    "benchmark": lambda v: v in benchmarks.available(),
+    "scale_factor": lambda v: re.fullmatch(r"\d{1,6}(\.\d{1,6})?", str(v)),
+    "layout": lambda v: v is None or isinstance(v, str), "layouts": lambda v: _all_text(v),
+    "loaders": lambda v: _all_text(v), "access_control": lambda v: v is None or isinstance(v, str),
+    "warmup": lambda v: _count(v, 0), "repetitions": lambda v: _count(v, 1), "rounds": lambda v: _count(v, 1),
+    "timeout": lambda v: re.fullmatch(r"\d{1,6}(\.\d{1,3})?(ms|s|m|h)", str(v)),
+    "capture_plans": lambda v: isinstance(v, bool),
+    # both end up in jvm.config or in the arguments of docker run
+    "resources": lambda v: isinstance(v, dict) and set(v) <= {"memory", "cpus"}
+    and re.fullmatch(r"\d{1,6}([kmg]i?b?)?", str(v.get("memory", 1)).lower())
+    and re.fullmatch(r"\d{1,4}(\.\d{1,3})?", str(v.get("cpus", 1))),
+    "cluster": lambda v: _local_cluster(v),
+    "targets": lambda v: isinstance(v, list) and all(isinstance(t, (str, int, dict)) for t in v),
+    "variants": lambda v: v is None or (isinstance(v, list) and all(isinstance(x, dict) for x in v)),
+}
+
+
+def _all_text(v) -> bool:
+    return isinstance(v, str) or (isinstance(v, list) and all(isinstance(x, str) for x in v))
+
+
+def _count(v, least: int) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and least <= v <= 1000
+
+
+def _local_cluster(v) -> bool:
+    if v is None:
+        return True
+    if isinstance(v, dict) and v.get("type", "docker") not in ("docker", "process"):
+        raise GateError(f"only clusters that ldbench starts on this machine can be re-run, not {v['type']!r}")
+    return isinstance(v, dict) and set(v) <= {"type", "workers"} and _count(v.get("workers", 0), 0)
+
+
+def _check_source(name: str, source: str) -> None:
+    """The target forms that shared runs accept. No part may start with "-": git and docker would read an option."""
+    from .request import _TARGET_RX
+
+    if len(source) > 200 or not _TARGET_RX.fullmatch(source) or source == "external" or \
+            re.search(r"(?:^|[:/@#])-", source):
+        raise GateError(f"target {name}: {source[:80]!r} is not a release, an image, a GitHub ref or a pull request")
+
+
+def _check_settings(d: dict, what: str, keys: set[str], process: bool) -> None:
+    """One target or variant. In the process runtime Trino runs on this machine without a container, where JVM options
+    run commands and config and catalog properties name files and plugins: only the reviewed variants may set them."""
+    unknown = sorted(set(d) - keys)
+    if unknown:
+        raise GateError(f"{what} has settings a re-run does not know: {', '.join(unknown)}")
+    if clean(d.get("name", "")) != str(d.get("name", "")):
+        raise GateError(f"{what}: the name has control characters or a workflow command")
+    mine = {k: d[k] for k in _OVERRIDES if d.get(k)}
+    reviewed = [{k: v[k] for k in _OVERRIDES if v.get(k)} for f in profiles.variants().values() for v in f["variants"]]
+    if mine in reviewed:
+        return
+    on_host = [k for k in ("jvm", "config", "catalog") if k in mine]
+    if process and on_host:
+        raise GateError(f"{what} sets {', '.join(on_host)}, which could run commands here: the process runtime starts "
+                        "Trino without a container")
+    if "{" in str([list(p.values()) for p in (mine.get("catalog") or {}).values()]):
+        raise GateError(f"{what} sets a catalog property with a placeholder")
+
+
+def _checked_config(recorded) -> dict:
+    """A copy of the recorded run config with nothing in it that could run a command here (GateError otherwise)."""
+    if not isinstance(recorded, dict) or not recorded.get("targets"):
+        raise GateError("the result does not contain its run config")
+    raw = {k: copy.deepcopy(v) for k, v in recorded.items() if k not in _NOT_REPEATED}
+    unknown = sorted(set(raw) - set(_REPEATED))
+    if unknown:
+        raise GateError(f"the run config has settings a re-run does not know: {', '.join(unknown)}")
+    for k, v in raw.items():
+        if not _REPEATED[k](v):
+            raise GateError(f"the recorded {k} cannot be used: {str(v)[:80]!r}")
+    raw["targets"] = [t if isinstance(t, dict) else {"source": str(t)} for t in raw["targets"]]
+    process = runtime() == "process" or "process" in [(c.get("cluster") or {}).get("type") for c in (raw, *raw["targets"])
+                                                      if isinstance(c.get("cluster") or {}, dict)]
+    for t in raw["targets"]:
+        name = str(t.get("name") or t.get("source"))[:80]
+        _check_source(name, str(t.get("source")))
+        _check_settings(t, f"target {name}", _TARGET_KEYS, process)
+        if not _REPEATED["engine"](t.get("engine", "trino")) or not _local_cluster(t.get("cluster")):
+            raise GateError(f"target {name}: the recorded engine or cluster cannot be used")
+    for v in raw.get("variants") or []:
+        _check_settings(v, f"variant {str(v.get('name'))[:80]}", _VARIANT_KEYS, process)
+    return raw
+
+
+def _build(configuration: dict) -> tuple:
+    source = configuration.get("source") or {}
+    return configuration.get("image"), source.get("commit"), source.get("digest")
+
+
+def _check_builds(result: dict, cfg: runconfig.RunConfig) -> None:
+    """The targets still are the builds that were measured. A branch is looked up before anything is built."""
+    from . import runner
+    from .engines.trino import target as trino_target
+
+    then = {c["target"]: c for c in result["configurations"] if "start_error" not in c}
+    for t in cfg.targets:
+        if t.name not in then:
+            raise GateError(f"{t.name} did not start in the first run")
+        release = re.search(r"(?:^github:|//github\.com/)trinodb/trino(?:@|/tree/|/commit/)\d+$", t.source)   # resolves to the published image
+        if t.source.startswith(("github:", "https:", "pr")) and not release and \
+                trino_target.source_of(t.source)["commit"] != _build(then[t.name])[1]:
+            raise GateError(f"{t.name} ({t.source}) is now another build than the one that was measured")
+    for t in cfg.targets:
+        now = runner.get_engine(t.engine).resolve(t.source)
+        if (now.image, now.source.get("commit"), now.source.get("digest")) != _build(then[t.name]):
+            raise GateError(f"{t.name} ({t.source}) is now another build than the one that was measured")
+
+
 def confirm_config(result: dict, gate: dict) -> runconfig.RunConfig:
     """The run config of a re-run of the failing queries: the one recorded in result.json, with the same targets,
     variants, layouts, warmup, repetitions and rounds. Raises GateError when a re-run here would not measure the same
-    thing, or would run commands taken from a result file."""
-    raw = copy.deepcopy(result.get("run_config"))
-    if not isinstance(raw, dict) or not raw.get("targets"):
-        raise GateError("the result does not contain its run config")
-    clusters = [raw.get("cluster"), *(t.get("cluster") for t in raw["targets"] if isinstance(t, dict))]
-    for kind in ((c or {}).get("type", "docker") for c in clusters):
-        if kind not in ("docker", "process"):
-            raise GateError(f"only clusters that ldbench starts on this machine can be re-run, not {kind!r}")
+    thing, or could run something else than ldbench and the builds themselves."""
+    raw = _checked_config(result.get("run_config"))
+    raw["name"] = f"{clean(result.get('name'))} (confirm)"
     raw["queries"] = list(dict.fromkeys(f["query"] for f in _to_confirm(gate)))
-    raw["name"] = f"{result.get('name')} (confirm)"
-    for k in ("match", "profile_mode"):
-        raw.pop(k, None)
     try:
         cfg = runconfig.from_dict(raw)
-    except (KeyError, TypeError, ValueError) as e:
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
         raise GateError(f"the recorded run config cannot be used: {e}") from e
 
     from . import runner
 
     if runner.describe_machine(cfg)["fingerprint"] != (result.get("machine") or {}).get("fingerprint"):
         raise GateError("the run was measured on another kind of machine")
-    recorded = {c["target"]: c for c in result["configurations"] if "start_error" not in c}
-    for t in cfg.targets:
-        if t.name not in recorded:
-            raise GateError(f"{t.name} did not start in the first run")
-        now, then = runner.get_engine(t.engine).resolve(t.source), recorded[t.name]
-        build = then.get("source") or {}
-        if (now.image, now.source.get("commit"), now.source.get("digest")) != \
-                (then.get("image"), build.get("commit"), build.get("digest")):
-            raise GateError(f"{t.name} ({t.source}) is now another build than the one that was measured")
+    _check_builds(result, cfg)
     return cfg
 
 

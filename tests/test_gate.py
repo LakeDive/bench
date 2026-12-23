@@ -6,9 +6,10 @@ import json
 import pytest
 from click.testing import CliRunner
 
-from ldbench import gate, machine, runconfig, runner
+from ldbench import gate, machine, profiles, runconfig, runner
 from ldbench.cli import main
 from ldbench.engines.base import ResolvedTarget
+from ldbench.engines.trino import target as trino_target
 
 SLOW = [1300, 1310, 1290, 1305, 1295, 1302]
 FAST = [1000, 1010, 990, 1005, 995, 1002]
@@ -256,12 +257,18 @@ def test_other_refusals_exit_with_2(tmp_path):
 
 
 # ---------------------------------------------------------------- --confirm
+SOURCES = {"base": "483", "change": "github:acme/trino@fix"}
+
+
 class FakeEngine:
-    moved = None   # a target whose tag or branch now is another build
+    moved = None     # a target whose tag now is another build
+    resolved: list = []   # noqa: RUF012 - every resolve: a build or a pull
 
     def resolve(self, spec):
-        image = "img:moved" if spec == self.moved else f"img:{spec}"
-        return ResolvedTarget("trino", spec, image, "1", 1, {"commit": spec})
+        self.resolved.append(spec)
+        name = next(n for n, s in SOURCES.items() if s == spec)
+        image = "img:moved" if name == self.moved else f"img:{name}"
+        return ResolvedTarget("trino", spec, image, "1", 1, {"commit": name})
 
 
 @pytest.fixture
@@ -271,8 +278,10 @@ def rerun(monkeypatch, tmp_path):
                    query("change/default", "q02"))
     first["run_config"] = {"benchmark": "tpch", "scale_factor": 1, "queries": "all", "match": "x", "repetitions": 3,
                            "rounds": 2, "cluster": {"type": "docker"},
-                           "targets": [{"name": "base", "source": "base"}, {"name": "change", "source": "change"}]}
+                           "targets": [{"name": n, "source": s} for n, s in SOURCES.items()]}
+    monkeypatch.setattr(FakeEngine, "resolved", [])
     monkeypatch.setattr(runner, "get_engine", lambda name: FakeEngine())
+    monkeypatch.setattr(trino_target, "source_of", lambda spec: {"commit": "change"})
     monkeypatch.setattr(machine, "describe", lambda *a, **kw: {"fingerprint": "m"})
     first["machine"] = {"fingerprint": "m"}
     calls = []
@@ -343,9 +352,88 @@ def test_confirm_refuses_an_unsafe_rerun(rerun, change):
 
 
 def test_confirm_refuses_another_build(rerun, monkeypatch):
-    monkeypatch.setattr(FakeEngine, "moved", "change")
+    monkeypatch.setattr(FakeEngine, "moved", "base")
     g = rerun(RuntimeError("must not run"))
     assert g["exit_code"] == 2 and rerun.calls == [] and "another build" in g["confirm"]["error"]
+    # a branch that moved is noticed before it is built
+    FakeEngine.resolved.clear()
+    monkeypatch.setattr(trino_target, "source_of", lambda spec: {"commit": "newer"})
+    g = rerun(RuntimeError("must not run"))
+    assert g["exit_code"] == 2 and FakeEngine.resolved == [] and "another build" in g["confirm"]["error"]
+
+
+def refused(rerun, edit):
+    """The re-run is refused before any target is resolved or looked up."""
+    first = copy.deepcopy(rerun.first)
+    edit(first["run_config"])
+    g = rerun(RuntimeError("must not run"), first)
+    assert (g["exit_code"], rerun.calls, FakeEngine.resolved) == (2, [], []), g["confirm"]
+    return g["confirm"]["error"]
+
+
+def test_confirm_never_runs_a_command_from_the_result(rerun, monkeypatch, tmp_path):
+    marker = tmp_path / "ran"
+    monkeypatch.undo()   # the real engine and git
+    monkeypatch.setattr(machine, "describe", lambda *a, **kw: {"fingerprint": "m"})
+    first = copy.deepcopy(rerun.first)
+    first["run_config"]["targets"][0]["source"] = f"git:--upload-pack=touch {marker};@{tmp_path}"
+    g = gate.confirm(first, gate.evaluate(first), gate.CHECKS, tmp_path / "confirm")
+    assert g["exit_code"] == 2 and not marker.exists()
+    with pytest.raises(Exception, match="ls-remote"):
+        trino_target._commit_of(f"--upload-pack=touch {marker};", str(tmp_path))
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("source", [
+    "git:https://example.com/x.git@main", "tarball:/tmp/x.tar.gz", "tarball:https://example.com/x.tar.gz", "external",
+    "github:acme/trino@--upload-pack", "github:-acme/trino@x", "image:-v/x", "image:acme/-x", "484\n", "x" * 201, ""])
+def test_confirm_only_takes_reviewed_target_forms(rerun, source):
+    assert "is not a release" in refused(rerun, lambda c: c["targets"][1].update(source=source))
+
+
+JVM, CONFIG = ["-XX:OnOutOfMemoryError=touch /tmp/x"], {"plugin.dir": "/tmp/x"}
+
+
+@pytest.mark.parametrize("settings", [{"jvm": JVM}, {"config": CONFIG},
+                                      {"catalog": {"iceberg": {"hive.config.resources": "/etc/passwd"}}}])
+@pytest.mark.parametrize("where", ["target", "variant"])
+def test_confirm_without_containers_refuses_settings_that_reach_the_host(rerun, monkeypatch, settings, where):
+    def edit(c):
+        if where == "target":
+            c["targets"][0].update(settings)
+        else:
+            c["variants"] = [{"name": "default", **settings}]
+
+    monkeypatch.setenv("LDBENCH_RUNTIME", "process")
+    assert next(iter(settings)) in refused(rerun, edit)
+    monkeypatch.delenv("LDBENCH_RUNTIME")
+    first = copy.deepcopy(rerun.first)
+    edit(first["run_config"])
+    assert rerun(rerun.first, first)["exit_code"] == 1     # inside a container they only reach the container
+    first["run_config"]["cluster"] = {"type": "process"}
+    assert rerun(rerun.first, first)["exit_code"] == 2
+
+
+def test_confirm_without_containers_takes_reviewed_variants(rerun, monkeypatch):
+    monkeypatch.setenv("LDBENCH_RUNTIME", "process")
+    first = copy.deepcopy(rerun.first)
+    first["run_config"]["variants"] = copy.deepcopy(profiles.variants()["large-dynamic-filters"]["variants"])
+    first["run_config"]["targets"][0]["session"] = {"task_concurrency": 1}
+    assert gate.confirm_config(first, gate.evaluate(first)).variants[1].overrides.config
+    first["run_config"]["variants"][1]["config"]["plugin.dir"] = "/tmp/x"
+    with pytest.raises(gate.GateError, match="config"):
+        gate.confirm_config(first, gate.evaluate(first))
+
+
+@pytest.mark.parametrize("change", [
+    {"resources": {"memory": "1g\n-XX:OnOutOfMemoryError=x"}}, {"resources": {"memory": "1g", "pids": 1}},
+    {"resources": {"cpus": "--privileged"}}, {"cluster": {"type": "docker", "deploy": "x"}},
+    {"benchmark": "../../../tmp/x"}, {"engine": "acme"}, {"timeout": "1\nx"}, {"repetitions": 10**9}, {"rounds": "2"},
+    {"storage_delay": "5ms"}, {"targets": "x"}, {"access_control": "../x"},
+    {"variants": [{"name": "default", "catalog": {"iceberg": {"x": "{s3_secret_key}"}}}]},
+    {"variants": [{"name": "default", "init": "x"}]}, {"variants": [{"name": "a\n::error::b"}]}])
+def test_confirm_refuses_settings_it_does_not_know(rerun, change):
+    refused(rerun, lambda c: c.update(change))
 
 
 def test_confirm_config_is_a_valid_run_config(rerun):
