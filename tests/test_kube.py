@@ -1,7 +1,12 @@
 """Kubernetes cluster type (ldbench.kube): Helm values with ldbench's files, the credential, the chart, images."""
 
+import json
 import os
+import signal
 import stat
+import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -96,9 +101,6 @@ def test_mirror_and_registry_credentials(monkeypatch):
 
 
 def test_quota_is_checked_before_installing(monkeypatch):
-    import json
-    import subprocess
-
     monkeypatch.delenv("LDBENCH_KUBECONFIG", raising=False)
     k = _kube(monkeypatch, namespace="bench")
     quota = {"items": [{"metadata": {"name": "ldbench"},
@@ -112,49 +114,191 @@ def test_quota_is_checked_before_installing(monkeypatch):
 
 
 class _FakeKubectl:
-    """kubectl create/get/delete of one ConfigMap, for the namespace lock."""
+    """The API server's side of one ConfigMap, for the namespace lock: every write gives it a new resourceVersion, and
+    a replace that names another version than the current one is a conflict. `before_write` runs once, between what a
+    run read and what it writes next."""
 
     def __init__(self):
-        self.cm = None
+        self.cm: dict | None = None
+        self.version = 0
+        self.before_write = None
+        self.down = False
+        self.changes: list[tuple] = []   # apply, delete and helm calls
 
-    def __call__(self, *args, check=True, **kw):
-        import json
-        import subprocess
+    def _write(self, data):
+        self.version += 1
+        self.cm = {"metadata": {"name": "ldbench-lock", "resourceVersion": str(self.version)}, "data": data}
 
+    @property
+    def owner(self):
+        return self.cm["data"]["owner"]
+
+    def __call__(self, *args, input=None, check=True, **kw):
+        def answer(code=0, out="", err=""):
+            if check and code:
+                raise RuntimeError(err)
+            return subprocess.CompletedProcess(args, code, out, err)
+
+        if self.down:
+            return answer(1, err="Unable to connect to the server")
         verb = args[0]
-        if verb == "create":
-            if self.cm is not None:
-                return subprocess.CompletedProcess(args, 1, "", "AlreadyExists")
-            self.cm = dict(a.split("=", 1)[1].split("=", 1) for a in args if a.startswith("--from-literal="))
-            return subprocess.CompletedProcess(args, 0, "", "")
         if verb == "get":
             if self.cm is None:
-                return subprocess.CompletedProcess(args, 1, "", "NotFound")
-            return subprocess.CompletedProcess(args, 0, json.dumps({"data": self.cm}), "")
-        if verb == "delete":
+                return answer(1, err="Error from server (NotFound): configmaps not found")
+            return answer(out=json.dumps(self.cm))
+        if verb in ("delete", "replace", "patch") and self.before_write:
+            hook, self.before_write = self.before_write, None
+            hook()
+        if verb == "create":
+            if self.cm is not None:
+                return answer(1, err="Error from server (AlreadyExists): configmaps already exists")
+            self._write(dict(a.split("=", 1)[1].split("=", 1) for a in args if a.startswith("--from-literal=")))
+        elif verb == "replace":
+            new = json.loads(input)
+            if self.cm is None:
+                return answer(1, err="Error from server (NotFound): configmaps not found")
+            if new["metadata"]["resourceVersion"] != self.cm["metadata"]["resourceVersion"]:
+                return answer(1, err="Error from server (Conflict): the object has been modified")
+            self._write(new["data"])
+        elif verb == "patch":
+            self._write({**self.cm["data"], **json.loads(args[-1])["data"]})
+        elif verb == "delete" and args[1:3] == ("configmap", "ldbench-lock"):
             self.cm = None
-        return subprocess.CompletedProcess(args, 0, "", "")
+        return answer()
+
+    def stale(self):
+        self._write({**self.cm["data"], "heartbeat": str(int(time.time()) - 3600)})
 
 
-def test_namespace_lock(monkeypatch):
-    import time
-
+@pytest.fixture
+def two_runs(monkeypatch):
+    """Two runs that want the same namespace, on a fake API server."""
     monkeypatch.delenv("LDBENCH_KUBECONFIG", raising=False)
-    fake = _FakeKubectl()
-    a, b = _kube(monkeypatch), _kube(monkeypatch, lock_timeout=0)
-    monkeypatch.setattr(a, "kubectl", fake)
-    monkeypatch.setattr(b, "kubectl", fake)
     monkeypatch.setattr(kube.time, "sleep", lambda s: None)
+    fake = _FakeKubectl()
+    runs = [_kube(monkeypatch), _kube(monkeypatch, lock_timeout=0)]
+    for k in runs:
+        monkeypatch.setattr(k, "kubectl", fake)
+    yield fake, *runs
+    for k in runs:
+        k._heartbeat.set()
+
+
+def test_namespace_lock(two_runs):
+    fake, a, b = two_runs
     a.acquire()
     with pytest.raises(RuntimeError, match="in use"):
         b.acquire()   # a live run holds it
-    fake.cm["heartbeat"] = str(int(time.time()) - 3600)   # its run was killed an hour ago
+    fake.stale()   # its run was killed an hour ago
     b.acquire()
-    assert fake.cm["owner"] == b._lock_owner
+    assert fake.owner == b._lock_owner
     a.release_lock()   # not a's lock any more: left alone
-    assert fake.cm is not None
+    assert fake.owner == b._lock_owner
     b.release_lock()
-    assert fake.cm is None
+    a.acquire()   # free at once, without waiting for the heartbeat to get old
+    assert fake.owner == a._lock_owner
+
+
+def test_one_of_two_waiting_runs_takes_a_stale_lock(two_runs, monkeypatch):
+    fake, a, b = two_runs
+    fake._write({"owner": "killed", "heartbeat": "1"})
+    fake.before_write = a.acquire   # b has read the stale lock; a, which read it too, is faster
+    with pytest.raises(RuntimeError, match="in use"):
+        b.acquire()
+    assert a._lock_owner and fake.owner == a._lock_owner and b._lock_owner is None
+
+
+def _run_until_stopped(k, monkeypatch, happens):
+    """`k` holds the lock and measures; `happens` to it. Returns how its main thread was stopped."""
+    monkeypatch.setattr(k, "BEAT", 0.05, raising=False)
+    before = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        kube._exit_on_sigterm()
+        k.acquire()
+        happens()
+        with pytest.raises(SystemExit) as stopped:
+            threading.Event().wait(10)   # the run, in its main thread
+        return stopped.value
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+def test_a_run_stops_when_another_one_took_its_lock(two_runs, monkeypatch):
+    fake, a, _ = two_runs
+    helm = []
+    monkeypatch.setattr(kube.subprocess, "run", lambda cmd, **kw: helm.append(cmd))
+
+    class Forward:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    a._forwards["trino"] = fw = Forward()
+
+    def taken():
+        fake.stale()
+        fake._write({"owner": "other", "heartbeat": str(int(time.time()))})
+
+    assert _run_until_stopped(a, monkeypatch, taken).code == 128 + signal.SIGTERM
+    assert fw.stopped and not a._forwards   # no statement of this run reaches the other run's Trino
+    for touch in (a.uninstall, lambda: a.teardown_trino(None), lambda: a.remove_opa(None),
+                  lambda: a.url("trino", "ldbench-trino", 8080), lambda: kube.Kube.kubectl(a, "delete", "deployment/x"),
+                  lambda: kube.Kube.kubectl(a, "apply", "-f", "-")):
+        with pytest.raises(RuntimeError, match="no longer owns"):
+            touch()
+    assert not helm   # neither helm nor kubectl was started
+    heartbeat = fake.cm["data"]
+    a.close()
+    assert fake.owner == "other" and fake.cm["data"] == heartbeat
+
+
+@pytest.mark.parametrize("ends", [True, False])
+def test_a_run_that_does_not_end_after_losing_its_lock_is_killed(two_runs, monkeypatch, ends):
+    fake, a, _ = two_runs
+    killed = threading.Event()
+    monkeypatch.setattr(kube.os, "_exit", lambda code: killed.set())
+    monkeypatch.setattr(kube.logging, "shutdown", lambda: None)
+    monkeypatch.setattr(a, "GRACE", 0.5)
+    _run_until_stopped(a, monkeypatch, lambda: fake._write({"owner": "other", "heartbeat": str(int(time.time()))}))
+    if ends:   # otherwise e.g. a thread still builds a dataset, through the other run's Trino
+        a.close()
+    assert killed.wait(1) is not ends
+
+
+def test_a_heartbeat_never_renews_the_lock_of_another_run(two_runs):
+    fake, a, b = two_runs
+    a.acquire()
+    fake.stale()
+    fake.before_write = b.acquire   # between a's look at the lock and its heartbeat
+    assert "Conflict" in a._renew()
+    assert fake.owner == b._lock_owner and a._lost is None
+    a._renew()
+    assert "another run took it over" in a._lost
+
+
+def test_a_run_stops_before_its_lock_looks_stale(two_runs, monkeypatch):
+    fake, a, _ = two_runs
+    monkeypatch.setattr(a, "GIVE_UP", 0.2)
+    _run_until_stopped(a, monkeypatch, lambda: setattr(fake, "down", True))
+    assert "no heartbeat could be written" in a._lost
+    k = kube.Kube   # ended before others take the lock, with two kubectl calls that hang
+    assert k.GIVE_UP + 2 * 30 + k.GRACE < k.STALE
+
+
+def test_a_failed_heartbeat_is_tried_again(two_runs, monkeypatch):
+    fake, a, _ = two_runs
+    monkeypatch.setattr(a, "BEAT", 0.02)
+    a.acquire()
+    fake.down = True
+    time_ = threading.Event()
+    time_.wait(0.1)
+    fake.down = False
+    version = fake.version
+    time_.wait(0.3)
+    assert a._lost is None and fake.version > version
+    a.release_lock()
+    assert fake.owner == ""
 
 
 def test_profile_stack_keeps_manifests_out_of_local_state(monkeypatch, tmp_path):
