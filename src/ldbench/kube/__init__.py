@@ -223,11 +223,11 @@ class Kube:
                                       {} if sec == "none" else dict(sec))
         self.timeout = int(cluster.get("startup_timeout", 900))
         self.env: dict[str, str] = {}
-        self._tmp: Path | None = None
-        self._kubeconfig()
         for tool in ("kubectl", "helm"):
             if not shutil.which(tool):
                 raise RuntimeError(f"cluster type kubernetes needs {tool} on the PATH")
+        self._tmp: Path | None = None   # files with secrets: the kubeconfig, Helm values
+        self._kubeconfig()
         self._forwards: dict[str, _Forward] = {}
         self.stack_ready = False
         self.lock_timeout = float(cluster.get("lock_timeout", 4 * 3600))
@@ -238,18 +238,32 @@ class Kube:
 
     def _kubeconfig(self) -> None:
         var = self.cluster.get("kubeconfig_env") or "LDBENCH_KUBECONFIG"
-        value = os.environ.get(var, "")
-        if not value:
+        value = os.environ.get(var)
+        if value is None:
             return   # kubectl's own lookup ($KUBECONFIG, ~/.kube/config, or the pod's service account)
-        if "\n" not in value and Path(value).expanduser().is_file():   # a file variable (GitLab) or a path
-            self.env["KUBECONFIG"] = str(Path(value).expanduser())
+        if not value.strip():   # a CI secret that is missing: never fall back to a credential nobody named
+            raise ValueError(f"{var} is set but empty: give it the kubeconfig of the namespace's service account, or "
+                             "unset it to use kubectl's own lookup")
+        if "\n" in value.strip() or "apiVersion" in value or value.lstrip().startswith("{"):
+            self.env["KUBECONFIG"] = str(self._secret_file("kubeconfig", value))
             return
-        self._tmp = Path(tempfile.mkdtemp(prefix="ldbench-kube-"))
-        path = self._tmp / "kubeconfig"
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(value)
-        self.env["KUBECONFIG"] = str(path)
+        try:
+            found = Path(value.strip()).expanduser().is_file()   # a file variable (GitLab) or a path
+        except (OSError, RuntimeError, ValueError):   # its message would hold the value, which may be a token
+            found = False
+        if not found:
+            raise ValueError(f"{var} is neither a kubeconfig nor the path of one (its value is not shown here)")
+        self.env["KUBECONFIG"] = str(Path(value.strip()).expanduser())
+
+    def _secret_file(self, name: str, text: str) -> Path:
+        """A file only this user can read, removed when the run ends."""
+        if not self._tmp:
+            self._tmp = Path(tempfile.mkdtemp(prefix="ldbench-kube-"))
+        path = self._tmp / name
+        path.unlink(missing_ok=True)
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(text)
+        return path
 
     def _env(self) -> dict[str, str]:
         return {**os.environ, **self.env}
@@ -620,12 +634,8 @@ class Kube:
         self.uninstall()   # a release left by a run that was killed
         workers = int((values.get("server") or {}).get("workers") or 0)
         self.check_quota(workers + 1, ((values.get("coordinator") or {}).get("resources") or {}).get("limits") or {})
-        tmp = Path(tempfile.mkdtemp(prefix="ldbench-values-"))
+        f = self._secret_file("values.json", json.dumps(values))   # holds the S3 keys
         try:
-            f = tmp / "values.json"
-            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # holds the S3 keys
-            with os.fdopen(fd, "w") as fh:
-                json.dump(values, fh)
             log.info("helm install %s (%s) into namespace %s", self.release, self._chart_args()[0], self.namespace)
             self.helm("install", self.release, *self._chart_args(), "-f", str(f), "--wait",
                       "--timeout", f"{self.timeout}s", timeout=self.timeout + 120)
@@ -633,7 +643,7 @@ class Kube:
             self.save_logs(None)
             raise
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            f.unlink(missing_ok=True)
         return self.url("trino", FULLNAME, 8080)
 
     def placement(self) -> dict[str, str]:
