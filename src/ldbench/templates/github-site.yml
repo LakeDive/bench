@@ -46,6 +46,7 @@ jobs:
       - name: Build the site
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          LDBENCH_OWN_PROFILES: '1'   # the form offers the cluster profiles of this repository only
           LDBENCH_PROFILES_DIR: profiles
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           LAKEDIVE_SITE_NAME: ${{ vars.LAKEDIVE_SITE_NAME }}

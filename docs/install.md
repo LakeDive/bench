@@ -14,7 +14,7 @@ Pick one way to run it:
 | [**Kubernetes (Helm)**](#kubernetes-helm) (recommended) | a cluster and Helm 3 | site and AI agents (MCP) on your domain |
 | [**Docker Compose**](#docker-compose) | one machine with Docker | site and AI agents (MCP) on that machine |
 | [**GitLab only**](#gitlab-only) | nothing else | site on GitLab Pages, no AI agents |
-| [**GitHub and Cloudflare**](#github-and-cloudflare) | a private GitHub repository and a domain on Cloudflare | site behind your Cloudflare login, no issue bot, no AI agents |
+| [**GitHub and Cloudflare**](#github-and-cloudflare) | a private GitHub repository and a domain on Cloudflare | site behind your Cloudflare login, runs from its request form, no AI agents |
 
 The first three use GitLab, and so do the steps from here to [Good to know](#good-to-know). With GitHub, go to
 [its own section](#github-and-cloudflare).
@@ -149,7 +149,7 @@ docker run --rm -v "$PWD:/repo" ghcr.io/lakedive/bench:v0.3.0 \
   init-onprem --provider github --profile trino --host https://trino.internal:8443 --out /repo
 ```
 
-That is a cluster profile and two workflows, **benchmark** and **site**. The image in them stays on that release
+That is a cluster profile, the workflows **benchmark**, **request** and **site**, and the request form. The image in them stays on that release
 until you [upgrade](upgrade.md).
 
 **2. Add a runner**: a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners) with Docker
@@ -179,7 +179,26 @@ deploy: without it, there is nothing to deploy.
 Without `LAKEDIVE_SITE_DOMAIN` the benchmarks still run and publish to the `results` branch, just without a site.
 
 **6. Start the site workflow** (Actions → **site** → Run workflow) and open the address: Cloudflare asks for the
-login, then the site shows no runs yet. **Actions → benchmark → Run workflow** adds the first one.
+login, then the site shows no runs yet. **Request a run** on the site adds the first one.
+
+### Who can start a run
+
+People with **write access to the repository**, the same as for *Run workflow* in the Actions tab. The Cloudflare login
+only lets somebody read.
+
+1. The site's request page offers the cluster profiles of your repository, and nothing else.
+2. **Open the request** goes to a prefilled issue in your repository. The site holds no GitHub token: GitHub asks for
+   its own login, and submitting the issue is the request.
+3. The **request** workflow asks GitHub what the author may do. With write access it checks every field, starts the
+   run and comments what runs and where the results are. Without, it only answers. A label, an edit or a comment
+   never starts anything.
+
+Nobody else approves a run, and there is no limit on how many a person starts. **Actions → benchmark → Run workflow**
+still works. A token of a writer that may only create
+issues here can start a run too, so give no automation such a token.
+
+If your repository has issues switched off, delete `.github/workflows/request.yml`. The site then links to the form in the
+Actions tab.
 
 ### How the site stays private
 
@@ -189,7 +208,7 @@ login, then the site shows no runs yet. **Actions → benchmark → Run workflow
 - Flame graphs are web pages that a run produced. They open in a sandbox and cannot read the rest of the site.
 - When the login is missing or set up wrongly, the site refuses everybody. A missing setting stops the deploy.
 - After each deploy the workflow asks for the site's data without a login and fails if it gets any.
-- Both workflows stop when the repository is public. Its results would be public with it.
+- The workflows stop when the repository is public. Its results would be public with it.
 - The job that measures gets neither the token that writes to the repository nor the Cloudflare token.
 
 The name of the site is not secret: like that of every HTTPS site, it appears in public certificate logs.
@@ -200,11 +219,14 @@ until their session ends, or until you revoke it in Zero Trust.
 ### Not there yet
 
 - **AI agents**: no MCP server on this site.
-- **The request form and the issue bot**: runs start from the Actions tab. The site's request page links there.
+- **Approvals**: there is no label with which a writer starts the request of somebody else. They open it themselves.
 - **Machines in the cloud**: the benchmark runs on a cluster you already have.
 - **Files over 25 MiB**: Cloudflare takes no larger file. The site workflow then stops and names the file. The
-  site stays as it was, and the results are safe on the `results` branch. The free Workers plan also takes at most
-  20,000 files per site.
+  site stays as it was, and the results are safe on the `results` branch.
+- **More files than your Workers plan takes**: 20,000 per site on the free plan. A run adds about 33 files today, so
+  that is roughly 600 runs. To see it coming, open the last run of the **site** workflow: the step *Build the site*
+  ends with `N files ready`, and warns when there are more than 20,000. Remove old runs from the `results` branch, or
+  use a paid plan, before that.
 
 ## Trino in a Kubernetes namespace
 

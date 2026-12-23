@@ -9,7 +9,8 @@ Requests from the GitHub/GitLab form or an issue can only pick names defined her
 * ``load/<name>.yaml``      concurrent-user load tests (user levels, duration per level)
 
 Set ``LDBENCH_PROFILES_DIR`` to overlay private on-prem profiles on top of the built-in ones
-without forking or modifying this repository (zero-conflict upstream upgrades).
+without forking or modifying this repository (zero-conflict upstream upgrades). With ``LDBENCH_OWN_PROFILES`` set,
+only the cluster profiles of that directory count: a private install must not offer the machines of the hosted service.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ def _dirs() -> list[Path]:
 @cache
 def clusters() -> dict[str, dict]:
     out = {}
-    for base in _dirs():
+    for base in _dirs()[1:] if os.environ.get("LDBENCH_OWN_PROFILES") else _dirs():
         sub = base / "clusters"
         if not sub.is_dir():
             continue
