@@ -230,7 +230,7 @@ Datasets are always written by Trino. Load, replay, JMH and `check-sql` are Trin
 | access control cost | `-b logistics --variants src/ldbench/profiles/variants/access-control.yaml` |
 | recursive / many-join planning | `-b hierarchy` |
 | a function or operator | `ldbench jmh BASE HEAD -m <module> -b <JMH regex>`; anyone: JMH issue form or MCP `open_jmh_issue` |
-| where time goes | `profile_mode: true` (flame graphs, operator summaries); issue form **Profile mode**; MCP `open_benchmark_issue(profile_mode=true)` then `get_run_profiling(share_token=...)` |
+| where time goes | `profile_mode: true` (flame graphs, operator summaries); issue form **Profile mode**; MCP `open_benchmark_issue(profile_mode=true)` then `get_run_profiling(share_token=...)`, `get_query_profile(share_token=..., query=...)` |
 | many releases | `ldbench sweep --every 10` |
 | S3 requests per query | `ldbench compare ... --storage-requests`: `storage_requests` in result.json, table in summary.md |
 | effect of slow object storage | `ldbench compare ... --storage-delay s3-standard`; the result is marked as simulated |

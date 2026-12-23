@@ -6,6 +6,20 @@ export function usePageTitle(title: string) {
   }, [title]);
 }
 
+/** Keep search engines away from unlisted runs. */
+export function useNoIndex(active: boolean) {
+  useEffect(() => {
+    if (!active) return;
+    const tag = document.createElement('meta');
+    tag.name = 'robots';
+    tag.content = 'noindex, nofollow';
+    document.head.appendChild(tag);
+    return () => {
+      document.head.removeChild(tag);
+    };
+  }, [active]);
+}
+
 export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);

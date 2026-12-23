@@ -11,6 +11,7 @@ export interface PlanSideRef {
   basePath?: string; // defaults to `/runs/${encodeURIComponent(runId)}`; e.g. `/u/${token}` for unlisted runs
   configId: string;
   planHash?: string | null;
+  hasProfile?: boolean; // the run was profiled, so it can have query profiles
 }
 
 /** Compute LCS-based line diff so duplicate & reordered Trino plan lines highlight accurately. */

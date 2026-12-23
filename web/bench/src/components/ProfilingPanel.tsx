@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { ExternalLink, Flame } from 'lucide-react';
 import { fmtBytes, fmtTime, useJson } from '../utils';
-import { Select, shortId, tableHeadClass } from '../ui/controls';
+import { chipClass, Select, shortId, tableHeadClass } from '../ui/controls';
+import { ProfileEntry, profilePage } from '../queryProfile';
 import { EmptyState, Skeleton } from '../ui/states';
 
 interface ProfileOperator {
@@ -16,6 +18,7 @@ interface ProfileConfigData {
   dir?: string;
   files?: string[];
   errors?: string[];
+  query_profiles?: { queries?: Record<string, ProfileEntry> };
   queries?: Record<
     string,
     {
@@ -83,6 +86,11 @@ function ProfilingContent({ basePath }: { basePath: string }) {
     return [...agg.entries()].filter(([, v]) => v !== 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
   }, [data]);
 
+  const profiled = Object.entries(data?.query_profiles?.queries || {})
+    .filter(([, p]) => p.file)
+    .map(([q]) => q)
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
   if (loading) {
     return (
       <div className="mt-4 space-y-3" role="status" aria-label="Loading profiling data">
@@ -117,6 +125,21 @@ function ProfilingContent({ basePath }: { basePath: string }) {
               </option>
             ))}
           </Select>
+        </div>
+      )}
+
+      {profiled.length > 0 && (
+        <div className="space-y-2.5">
+          <h4 className="text-[13px] font-semibold text-fg">
+            Query profiles <span className="font-normal text-muted">phases, stages, operators, storage and cache of one execution</span>
+          </h4>
+          <div className="flex flex-wrap gap-1.5">
+            {profiled.map((q) => (
+              <Link key={q} to={profilePage(basePath, q, cfgId)} className={chipClass(false, 'font-mono')}>
+                {q}
+              </Link>
+            ))}
+          </div>
         </div>
       )}
 

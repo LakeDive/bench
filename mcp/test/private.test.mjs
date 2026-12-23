@@ -35,6 +35,12 @@ console.error = (line) => logged.push(line);
 const FILES = {
   "/data/meta.json": { benchmarks: { tpch: { title: "TPC-H", queries: { q01: {} } } }, profiles: {} },
   "/data/runs.json": [{ run_id: "r1", benchmark_id: "tpch" }],
+  "/runs/r1/profile.json": { "a/x": { dir: "profiles/a/x", query_profiles: { queries: { q01: { file: "queries/q01.json", findings: [] } } } } },
+  "/runs/r1/profiles/a/x/queries/q01.json": {
+    format: "ldbench.query_profile/v1", engine: { name: "acme", version: "1" }, statement: { index: 1, count: 1 }, wall_ms: 7,
+    phases_ms: {}, planning: { cpu_ms: null, steps: null }, time: {}, memory: {}, io: {}, storage: null, workers: null, stages: [],
+    operators: null, exchanges: null, cut: [], not_reported: [],
+  },
   "/runs/r1/result.json": { run_id: "r1", configurations: [{ id: "SECRET" }], queries: [] },
 };
 let read = [], broken = false;
@@ -91,7 +97,7 @@ for (const bad of ["{", "[]", "null", '{"id":1}', '{"id":1,"method":{}}']) check
 
 const tools = (await mcp(good, rpc("tools/list"))).json.result.tools;
 const text = JSON.stringify(tools);
-check("only tools that read the site", tools.length === 12 && !tools.some((t) => /^open_|my_|unlisted/.test(t.name)));
+check("only tools that read the site", tools.length === 13 && !tools.some((t) => /^open_|my_|unlisted/.test(t.name)));
 check("the texts name this site and only tools it has", !/lakedive\.org|open_\w+_issue|get_my_/.test(text) && text.includes("bench.example.com"));
 for (const name of ["open_benchmark_issue", "open_jmh_issue", "list_my_benchmark_requests", "get_my_benchmark_request", "get_unlisted_run_summary", "constructor", ""]) {
   const r = await mcp(good, call(name));
@@ -103,6 +109,9 @@ check("data and links are this site's", list.benchmarks[0].published_runs === 1 
   && read.length === 2 && read.every((u) => u.startsWith(`${SITE}/data/`)));
 const run = JSON.parse((await mcp(good, call("get_run_summary", { run_id: "r1" }))).json.result.content[0].text);
 check("a run is read, and not called public", run.configurations[0].id === "SECRET" && run.visibility === "private");
+const profile = JSON.parse((await mcp(good, call("get_query_profile", { run_id: "r1", query: "q01" }))).json.result.content[0].text);
+check("a query profile comes from this site", profile.wall_ms === 7 && profile.report_url.startsWith(`${SITE}/runs/r1/queries/q01`)
+  && read.every((u) => u.startsWith(SITE)));
 const missing = await mcp(good, call("get_run_summary", { run_id: "../../data/x" }));
 check("a missing run is an error, not the app's page", missing.json.result.isError === true && !missing.text.includes("doctype"));
 check("no path outside /runs", read.every((u) => u.startsWith(`${SITE}/runs/`)));

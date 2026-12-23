@@ -869,8 +869,8 @@ function BenchmarkCompare() {
                                       { label: labelB, entry: r.eb, sql: r.eb && sqlFor(readyB, r.query, r.eb) },
                                     ]}
                                     planSides={[
-                                      { label: labelA, runId: readyA.run_id, basePath: basePathA || undefined, configId: cfgA, planHash: r.ea?.plan_hash },
-                                      { label: labelB, runId: readyB.run_id, basePath: basePathB || undefined, configId: cfgB, planHash: r.eb?.plan_hash },
+                                      { label: labelA, runId: readyA.run_id, basePath: basePathA || undefined, configId: cfgA, planHash: r.ea?.plan_hash, hasProfile: readyA.has_profile },
+                                      { label: labelB, runId: readyB.run_id, basePath: basePathB || undefined, configId: cfgB, planHash: r.eb?.plan_hash, hasProfile: readyB.has_profile },
                                     ]}
                                   />
                                 </td>
