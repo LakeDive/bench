@@ -287,6 +287,7 @@ GitLab. Read the first run's output to the end.
 
 **1. What the computer needs:**
 
+- Linux or macOS. On Windows use WSL, which is not tested
 - git, Python 3.11 or newer with [uv](https://docs.astral.sh/uv/), and Node.js 22.19 or newer with npm
 - a checkout of this repository. The site is built from it. The image cannot do this, because it has no npm:
 
@@ -301,7 +302,17 @@ GitLab. Read the first run's output to the end.
 self-hosted application. Its public hostname is the address of the site, for example `bench.example.com`, with no path. Its
 policy says who may sign in. Do this before the first deploy.
 
-**3. Set the settings** in the shell:
+**3. Set the settings.** Put them in a file outside the checkout, for example `~/bench-site.env`:
+
+```bash
+export CLOUDFLARE_ACCOUNT_ID=0123456789abcdef0123456789abcdef
+export LAKEDIVE_SITE_NAME=bench-private
+export LAKEDIVE_SITE_DOMAIN=bench.example.com
+export LAKEDIVE_ACCESS_TEAM=example.cloudflareaccess.com
+export LAKEDIVE_ACCESS_AUD=<the 64 characters of the AUD tag>
+```
+
+Then `source ~/bench-site.env`. A new shell knows none of them: do it again there, also before `--check-only`.
 
 | variable | where it comes from |
 |---|---|
@@ -311,7 +322,8 @@ policy says who may sign in. Do this before the first deploy.
 | `LAKEDIVE_ACCESS_TEAM` | your team domain, for example `example.cloudflareaccess.com` (Zero Trust → Settings) |
 | `LAKEDIVE_ACCESS_AUD` | the **Application Audience (AUD) tag** of the application of step 2 |
 
-Two logins are needed. Type tokens with `read -rs NAME && export NAME`, so that they are not in the shell's history:
+Two logins are needed. Do not write tokens into that file. Type each one in the shell where you publish, so that it is
+in no file and not in the shell's history: `read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN`.
 
 - **Cloudflare**: `CLOUDFLARE_API_TOKEN` with *Account → Workers Scripts → Edit* on your account and *Zone → Workers
   Routes → Edit* on the site's domain only. Or leave it out and sign in once with `npx wrangler@4.177.0 login`.
@@ -324,8 +336,10 @@ Two logins are needed. Type tokens with `read -rs NAME && export NAME`, so that 
 - **A private repository** on github.com or gitlab.com, for example `https://github.com/acme/bench-results`. It can be
   empty; the runs go to its `results` branch. The command asks the service first. A public or internal repository, or no
   clear answer, stops it. For another host it cannot ask: add `--results-repo-is-private` if only people who may see the
-  results can read the repository.
-- **A folder**, for example `~/bench-results`. Create it first and keep a backup: it is the only copy. The file
+  results can read the repository. When git's own settings (`insteadOf`, `pushurl`) lead to another repository than the
+  one you name, the command stops too.
+- **A folder**, for example `~/bench-results`. Create it first and keep a backup: it is the only copy. Keep it outside
+  any git checkout: a commit there could publish the results, so the command stops when git does not ignore it. The file
   `.lakedive-results-id` in it tells the site which results it shows, so it moves with the folder.
 
 **5. Try it, then publish.** Runs are the folders `results/<run_id>` that `ldbench run` wrote:
@@ -336,19 +350,23 @@ uv run ldbench publish-private-site results/<run_id> --results-repo https://gith
 ```
 
 `--dry-run` builds everything, but pushes, deploys and checks nothing. It does not ask whether the repository is private.
-The real command adds the run, builds the site, deploys it, and asks for the data and the MCP server without a login.
+The real command first compares with the site that is there, then adds the run, builds the site, deploys it, and asks for
+the data and the MCP server without a login.
 Then open the address: Cloudflare asks for the login. [Connect AI agents](#connect-ai-agents) works the same.
 
-If something else uses the address already, wrangler asks before it takes it. In a script, without a terminal, it takes it
-without asking.
+If something else uses the address already, wrangler asks before it takes it. In a script or a pipe there is no terminal
+to ask in, and wrangler would just take it. So the command stops there when the Worker does not have this address yet.
+Make the first deploy in a terminal. Or look in the dashboard that nothing uses the address, and add `--replace-site`
+this one time.
 
 ### Later
 
 - **Add runs**: the same command with the new run folders. A run that is there already is never replaced.
 - **Remove a run**: delete `runs/<run_id>` from the folder, or from the `results` branch with a commit. Then run the command
-  without a run folder and with `--replace-site`, because the site would show fewer runs than before. Git keeps the run
-  in the history of the branch.
-- **Check again**: `uv run ldbench publish-private-site --check-only`. It changes nothing.
+  without a run folder and with `--dry-run`: it says how many runs the site will have. Look at `--results-repo` once more,
+  because the next step compares nothing. Then run it with `--replace-site` instead of `--dry-run`. Without that it stops,
+  because the site would lose a run. Git keeps the run in the history of the branch.
+- **Check again**: `uv run ldbench publish-private-site --check-only`, with the settings of step 3. It changes nothing.
 - **Update LakeDive**: `git pull && uv sync` in the checkout, then the command without a run folder.
 - **Take the site down**: Workers & Pages → the Worker → Settings → Delete. Delete the Access application after that, not
   before. The results stay where they are.
@@ -365,7 +383,10 @@ without asking.
 ### What it does not do
 
 - **It replaces a site only with the same results.** It stops when the deployed site shows the results of another
-  repository or folder, or more runs than the results have, or when it cannot tell. `--replace-site` deploys anyway.
+  repository or folder, or a run that the results do not have, or when it cannot tell. The results then stay as they were
+  too. `--replace-site` deploys anyway.
+- **More than 30,000 runs**: the Worker keeps a short hash of each run in its variables, and Cloudflare limits those. The
+  command then stops. The limit on the number of files comes much earlier.
 - **Use one results source per site.** The site workflow of the GitHub install deploys without this comparison, so let
   it and this command use the same repository, or different sites.
 - **Two people who publish at the same moment**: the later deploy wins. Both sites contain everything that was in the
@@ -373,7 +394,8 @@ without asking.
 - **Tokens** go only to the program that needs them, never to npm, the build, a command line or a file. But npm and the
   packages run as your user, like any program you start. Their versions are locked and their install scripts are off.
 - **Links**: the site links to no repository, workflow or request form. If the results are in a private repository on
-  github.com that also has the workflows of the GitHub install, set `GITHUB_REPOSITORY=owner/name` to get them.
+  github.com that also has the workflows of the GitHub install, set `GITHUB_REPOSITORY=owner/name` to that repository.
+  The site then links to it and to its **benchmark** workflow, not to the issue form.
 
 The limits of [the GitHub install](#not-there-yet) on file size and number of files hold here too.
 
