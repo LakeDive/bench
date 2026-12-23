@@ -634,15 +634,18 @@ cluster:
 | `LDBENCH_WORKERS`, `LDBENCH_MEMORY`, `LDBENCH_CPUS` | size of the cluster and of each server |
 
 - **Teardown.** It runs when a configuration is done, when a deploy fails or Trino does not get ready, and on SIGTERM,
-  SIGINT and SIGHUP (a cancelled job, Ctrl-C, a closed terminal), where a running deploy script is stopped first. More
+  SIGINT and SIGHUP (Ctrl-C, a closed terminal), where a running deploy script is stopped first. More
   signals do not cut it short. When it or `verify_teardown` fails, it is tried again after 15 seconds, one minute and
   then every two minutes, `teardown_attempts` times, and as often once more at the end of the run.
 - **When it still fails**, the log says so with the run id, no further cluster is deployed, and `deployments` in
   `result.json` and the summary record it. The results are written and published, but ldbench exits with code 80, so
   that a CI job is not green while servers cost money.
-- **What ldbench cannot do.** A killed process or a dead machine runs no teardown. GitHub kills a cancelled job about
-  10 seconds after the first signal. So let the servers stop themselves at `LDBENCH_EXPIRES_AT`, and in a workflow set
-  `LDBENCH_RUN_ID` for the job and run the teardown script again in a step with `if: always()`.
+- **A killed ldbench** runs no teardown, and a cancelled CI job kills it: GitHub signals only the shell of the step and
+  ends the rest within 10 seconds. `ldbench request cleanup` on the same machine then runs the profile's teardown and
+  verify scripts with the same run id, from a note in `LDBENCH_HOME`. The workflows of this repository do that in a step
+  with `if: always()`. It also tries a teardown again that failed, and leaves runs alone that are still going. The note
+  holds no commands, so this works for reviewed profiles, not for a cluster file given with `--cluster`.
+- **A dead machine** cannot clean up, so let the servers stop themselves at `LDBENCH_EXPIRES_AT`.
 - **One deployment for several configurations.** With `restart`, the servers stay for the next configuration with the
   same cluster and resources. The script gets the new variables, must replace the image and the configuration, and
   return after the old Trino has stopped; ldbench checks that Trino is younger than the restart. Results are then not

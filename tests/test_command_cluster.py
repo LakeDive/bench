@@ -359,6 +359,95 @@ def test_other_clusters_keep_their_signal_handling(place):
     assert (signal.getsignal(signal.SIGTERM), threading.active_count()) == before
 
 
+# ---------------------------------------------------------------- a killed ldbench
+@pytest.fixture
+def profile(place, monkeypatch):
+    """The scripts belong to a reviewed cluster profile, `own`."""
+    monkeypatch.setenv("LDBENCH_HOME", str(place / "home"))
+    monkeypatch.setenv("LDBENCH_PROFILES_DIR", str(place / "profiles"))
+    monkeypatch.setenv("SECRET_FOR_SCRIPTS", "hunter2")
+
+    def write(**change):
+        (place / "profiles" / "clusters").mkdir(parents=True, exist_ok=True)
+        (place / "profiles" / "clusters" / "own.yaml").write_text(
+            yaml.safe_dump({"name": "own", "cluster": _cluster(**change)}))
+    write()
+    return write
+
+
+def _kill(p: subprocess.Popen) -> None:
+    p.kill()
+    p.wait(timeout=20)
+    p.stderr.close()   # not read to its end: the servers have it too
+
+
+def _cleanup(where: Path) -> tuple[int, str]:
+    r = subprocess.run([sys.executable, "-m", "ldbench.cli", "request", "cleanup"], cwd=where, text=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+    return r.returncode, r.stdout
+
+
+def _notes(where: Path) -> list[Path]:
+    return list((where / "home" / "command-runs").glob("*"))
+
+
+def test_cleanup_after_a_killed_run(place, profile):
+    p = _run(place)
+    _wait((place / "measuring").exists)
+    code, out = _cleanup(place)
+    assert code == 0 and "still running" in out and _alive(place)
+    _kill(p)
+    [note] = _notes(place)
+    assert _alive(place) and "hunter2" not in note.read_text() and "sleep" not in note.read_text()
+    code, out = _cleanup(place)
+    assert code == 0, out
+    assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place) and not _notes(place)
+    assert len({line.split(" ", 1)[1] for line in _lines(place / "calls")}) == 1   # the same id and expiry
+    assert _cleanup(place)[0] == 0 and len(_calls(place)) == 3
+
+
+def test_cleanup_stops_the_deploy_script_first(place, profile):
+    """It has a session of its own: killing ldbench does not end it, and it would go on starting servers."""
+    more = "; sleep 1; touch deploying; sleep 1.5; sleep 300 & echo $! >> servers"
+    profile(deploy=SCRIPTS["deploy"] + more)
+    p = _run(place, change=f"deploy={SCRIPTS['deploy'] + more!r}")
+    _wait((place / "deploying").exists)
+    _kill(p)
+    code, out = _cleanup(place)
+    assert code == 0 and "stopping the script" in out
+    time.sleep(1.5)
+    assert len(_lines(place / "servers")) == 1 and not _alive(place)
+
+
+def test_cleanup_tries_a_failed_teardown_again(place, profile):
+    change = {"teardown": "test -e over || exit 3; " + SCRIPTS["teardown"], "teardown_attempts": 1}
+    profile(**change)
+    p = _run(place, "work()", ", ".join(f"{k}={v!r}" for k, v in change.items()))
+    assert p.wait(timeout=20) == 0
+    p.stderr.close()
+    code, out = _cleanup(place)
+    assert code != 0 and "TEARDOWN FAILED" in out and _notes(place) and _alive(place)
+    (place / "over").touch()
+    assert _cleanup(place)[0] == 0 and not _notes(place) and not _alive(place)
+
+
+def test_cleanup_does_not_know_the_scripts_of_a_file(place, profile):
+    profile(teardown="touch wrong")   # not the scripts of this run
+    p = _run(place)
+    _wait((place / "measuring").exists)
+    _kill(p)
+    code, out = _cleanup(place)
+    assert code != 0 and "run its teardown yourself, with LDBENCH_RUN_ID=ldb-" in out
+    assert _calls(place) == ["deploy"] and not (place / "wrong").exists() and _notes(place)
+
+
+def test_no_note_stays_after_a_normal_end(place, profile):
+    with cc.guard([_cluster()]):
+        cc.start(_cluster(), _env(), "a").release()
+        assert _notes(place)
+    assert not _notes(place)
+
+
 # ---------------------------------------------------------------- the engine
 @pytest.fixture
 def engine(place, monkeypatch):

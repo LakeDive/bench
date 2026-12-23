@@ -1494,12 +1494,14 @@ def request_prepare(request_file: Path, out: Path) -> None:
 
 @request_cmd.command("cleanup")
 def request_cleanup() -> None:
-    """Remove what a killed run of this machine left in its Kubernetes namespace: a cancelled CI job ends before its
-    Trino is uninstalled. For the end of a CI job; does nothing when every run ended by itself."""
+    """Remove what a killed run of this machine left in its Kubernetes namespace, and the servers of its command
+    cluster: a cancelled CI job ends before they are gone. For the end of a CI job; does nothing when every run ended
+    by itself."""
     from . import kube
 
     try:
-        if not kube.cleanup():
+        servers = command_cluster.cleanup()   # first: these cost money
+        if not kube.cleanup() or not servers:
             raise click.ClickException("not everything could be removed (see above); the next run tries again")
     except (RuntimeError, ValueError) as e:
         raise click.ClickException(str(e)) from e
