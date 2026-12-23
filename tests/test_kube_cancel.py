@@ -234,6 +234,17 @@ def test_stop_is_for_ci_jobs(tools):
     assert res.exit_code != 0 and "CI job" in res.output
 
 
+def test_a_ci_job_is_told_from_its_matrix_siblings(monkeypatch):
+    for name in ("CI_JOB_ID", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB", "RUNNER_NAME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("RUNNER_NAME", "one")   # alone it is no job
+    assert kube.ci_job() == ""
+    monkeypatch.setenv("GITHUB_RUN_ID", "7")
+    one = kube.ci_job()
+    monkeypatch.setenv("RUNNER_NAME", "two")
+    assert one != kube.ci_job()
+
+
 def test_a_second_signal_during_the_removal_keeps_the_lock(tools, monkeypatch):
     """The next run would start next to what is left, and nothing would know about it any more."""
     run = _start(tools, "k._left.add('OPA')\nk.helm('install', 'ldbench')\n"

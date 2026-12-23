@@ -27,7 +27,8 @@ _HARMLESS = re.compile(r"(?:names?|types?|path|file|dir|enabled|_env|ref|mode)$|
                        r"^image_?pull_?secrets$|^secretMounts$", re.IGNORECASE)
 _COMMANDS = ("deploy", "teardown", "verify_teardown", "restart")   # of a cluster section: shell
 _ORACLE = re.compile(r"(:thin:)[^\s\"'<>]*@")   # jdbc:oracle:thin:user/password@host
-_USERINFO = re.compile(r"(://)[^/\s\"'<>]*@")
+# a password can hold a `/` as it is; `host:8080/...@` is no login. The length keeps a long text without `@` linear
+_USERINFO = re.compile(r"(://)(?:[^/\s\"'<>]*|[^/:\s\"'<>]*:(?!\d+/)[^\s\"'<>]{0,300})@")
 _PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*-----|\Z)", re.DOTALL)
 _SCHEME = re.compile(r"\b(bearer|basic)(\s+)(?=[\w.~+/-]*[\d=._+/])[\w.~+/=-]{6,}", re.IGNORECASE)
 # possessive (`++`): the text can be long, and nothing here may read it more than once
@@ -37,6 +38,15 @@ _VALUE = re.compile(r"\"(?:[^\"\\\n]|\\.)*+\"?|'[^'\n]*+'?|(\\++[\"']).*?(?:\1|$
                     r"(?:[^&;\s\"']|[\"'](?![\s,;)\]}]|$))++", re.MULTILINE)
 _HEADER = re.compile(r"[^\"'\n]++")
 _LINE = re.compile(r"([ \t]*+(?:- +)?(?:export +|#+ *)?[\"']?)([\w.-]++)([\"']?[ \t]*+[=:][ \t]*+)(.*)")
+
+
+class _Loader(yaml.SafeLoader):
+    """YAML without aliases: a short text with nested ones stands for a tree that takes minutes to go through."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.YAMLError("aliases are not read here")
+        return super().compose_node(parent, index)
 
 
 def is_secret(name: str, value: Any = "x") -> bool:
@@ -112,7 +122,7 @@ def mask_text(text: str) -> str:
             tree = json.loads(text)
             masked = mask_tree(tree)
             return text if masked == tree else json.dumps(masked, indent=2 if "\n" in text else None)
-        if "\n" in text and len(text) < 200_000 and isinstance(tree := yaml.safe_load(text), (dict, list)) \
+        if "\n" in text and len(text) < 200_000 and isinstance(tree := yaml.load(text, _Loader), (dict, list)) \
                 and (masked := mask_tree(tree)) != tree:
             return yaml.safe_dump(masked, sort_keys=False)
     except (ValueError, yaml.YAMLError, RecursionError):   # none of them: line by line
@@ -171,7 +181,7 @@ def mask_command(text: str) -> str:
 def mask_manifests(text: str) -> str:
     """YAML a deploy script applied, without its comments. Of a file that is no YAML, a hash and the kinds in it."""
     try:
-        docs = list(yaml.safe_load_all(text))
+        docs = list(yaml.load_all(text, _Loader))
         if all(d is None or isinstance(d, (dict, list)) for d in docs):
             return yaml.safe_dump_all(mask_tree(docs), sort_keys=False)
     except (ValueError, yaml.YAMLError, RecursionError):

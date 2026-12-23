@@ -974,9 +974,12 @@ def interrupt_all() -> None:
 
 
 def ci_job() -> str:
-    """The CI job this process belongs to; empty outside CI."""
+    """The CI job this process belongs to; empty outside CI. The jobs of a matrix differ only in their runner."""
     env = os.environ.get
-    return env("CI_JOB_ID") or "/".join(filter(None, map(env, ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"))))
+    if not env("CI_JOB_ID") and not env("GITHUB_RUN_ID"):
+        return ""
+    return env("CI_JOB_ID") or "/".join(env(k, "") for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB",
+                                                             "RUNNER_NAME"))
 
 
 def _process_start(pid: int) -> str:
