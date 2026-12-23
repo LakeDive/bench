@@ -137,6 +137,16 @@ def test_an_internal_ca_is_added_to_the_usual_ones(monkeypatch, tmp_path):
     assert used == [images._verify()]   # requests itself would take REQUESTS_CA_BUNDLE alone
 
 
+@pytest.mark.parametrize(("size", "volumes"), [("50Gi", 200), ("500Gi", 550), ("2Ti", 2098)])
+def test_the_whole_storage_volume_can_be_filled(monkeypatch, size, volumes):
+    objects = _kube(monkeypatch).stack_manifests(("a", "s"), size, None)
+    [pod] = [o["spec"]["template"]["spec"] for o in objects
+             if o["kind"] == "Deployment" and o["metadata"]["name"] == "storage"]
+    assert f"-volume.max={volumes}" in pod["containers"][0]["args"]
+    [disk] = [o for o in objects if o["metadata"]["name"] == "ldbench-storage"]
+    assert disk["spec"]["resources"]["requests"]["storage"] == size
+
+
 def test_quota_is_checked_before_installing(monkeypatch):
     monkeypatch.delenv("LDBENCH_KUBECONFIG", raising=False)
     k = _kube(monkeypatch, namespace="bench")

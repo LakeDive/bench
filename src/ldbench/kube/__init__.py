@@ -36,6 +36,7 @@ import atexit
 import copy
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -96,7 +97,7 @@ def merge(base: dict, extra: dict | None) -> dict:
 
 
 _UNITS = {"": 1, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "Ki": 2**10, "Mi": 2**20, "Gi": 2**30,
-          "Ti": 2**40}
+          "Ti": 2**40, "P": 1e15, "Pi": 2**50}
 
 
 def quantity(q: str) -> float:
@@ -464,9 +465,12 @@ class Kube:
                     "spec": {"selector": {"app.kubernetes.io/name": name},
                              "ports": [{"name": "http", "port": port, "targetPort": port}]}}
 
+        # SeaweedFS stops at -volume.max volumes of 1 GiB: enough for the whole disk, plus volumes that are not full yet
+        volumes = max(200, math.ceil(quantity(storage_size) / 2**30) + 50)
         storage = {"name": "seaweedfs", "image": stack.SEAWEEDFS_IMAGE,
                    "args": ["server", "-dir=/data", "-ip=$(POD_IP)", "-ip.bind=0.0.0.0", "-s3", "-s3.port=8333",
-                            "-s3.config=/etc/seaweedfs/s3.json", "-volume.max=200", "-master.volumeSizeLimitMB=1024"],
+                            "-s3.config=/etc/seaweedfs/s3.json", f"-volume.max={volumes}",
+                            "-master.volumeSizeLimitMB=1024"],
                    "env": [{"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}}],
                    "ports": [{"containerPort": 8333}], "readinessProbe": {"tcpSocket": {"port": 8333}},
                    "resources": {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
