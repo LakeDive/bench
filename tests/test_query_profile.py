@@ -5,6 +5,7 @@ import copy
 import gzip
 import json
 import re
+import shutil
 import time
 from pathlib import Path
 
@@ -585,6 +586,55 @@ def test_names_with_other_characters_are_left_out_of_keys():
 
 
 # ---------------------------------------------------------------- the site
+def test_the_site_adds_the_counted_requests(tmp_path):
+    folder = tmp_path / "run" / "profiles" / "base" / "default" / "queries"
+    get = {"op": "GET", "purpose": "data", "count": 3, "bytes": 90, "ms": {"p50": 1.0, "p95": 2.0}, "retries": None,
+           "throttled": 0}
+    counted = {
+        "q01": {"storage": {"source": "proxy", "requests": [get]}, "first_execution": {"source": "proxy", "requests": []}},
+        "q02": {"storage": {"source": "proxy", "requests": []}},   # measured, and there was none
+        "q03": {"error": "x"}, "q04": {"storage": {"source": "proxy", "requests": [{**get, "op": "<b>"}]}}, "q05": None,
+        "q06": {"storage": None}}
+    queries = [*counted, "q07"]
+    for q in queries:
+        queryprofile.write(folder / f"{q}.json.gz", _trino())
+    prof = {"base/default": {"dir": "profiles/base/default", "query_profiles": {
+        "queries": {q: {"file": f"queries/{q}.json.gz"} for q in queries}}}}
+
+    def storage(section) -> dict:
+        shutil.rmtree(tmp_path / "out", ignore_errors=True)
+        (tmp_path / "out").mkdir()
+        site._write_profile_assets(tmp_path / "run", {"profile": prof, "storage_requests": section}, tmp_path / "out")
+        docs = {p.stem: json.loads(p.read_text()) for p in (tmp_path / "out" / "profiles").rglob("*.json")}
+        assert all({**d, "storage": None, "not_reported": _trino()["not_reported"]} == _trino() for d in docs.values())
+        assert all(("storage" in d["not_reported"]) is (d["storage"] is None) for d in docs.values())
+        return {q: d["storage"] for q, d in docs.items()}
+
+    none = dict.fromkeys(queries)
+    assert storage({"configurations": {"base/default": {"queries": counted}}}) == {
+        **none, "q01": counted["q01"]["storage"], "q02": counted["q02"]["storage"]}
+    for other in (None, [], {"configurations": {"other/default": {"queries": counted}}},
+                  {"configurations": {"base/default": {"error": "x"}}}):
+        assert storage(other) == none
+
+
+@pytest.mark.parametrize(("index", "count", "shown"), [(1, 1, 4040), (1, 2, 4000), (2, 2, 40), (1, 3, None)])
+def test_the_site_adds_the_requests_of_the_profiled_statement(index, count, shown):
+    """TPC-DS q14 has two statements and the profile is of one of them."""
+    def section(n):
+        return {"source": "proxy", "requests": [{"op": "GET", "purpose": "data", "count": n, "bytes": n, "ms": {
+            "p50": 1.0, "p95": 2.0}, "retries": None, "throttled": 0}]}
+
+    def added(q14):
+        doc = {**_trino(), "statement": {"index": index, "count": count}}
+        out = site._with_requests(doc, {"configurations": {"base": {"queries": {"q14": q14}}}}, "base", "q14")
+        assert ("storage" in out["not_reported"]) is (out["storage"] is None)
+        return out["storage"] and out["storage"]["requests"][0]["count"]
+    whole = {"storage": section(4040)}
+    assert added({**whole, "statements": [section(4000), section(40)]}) == shown
+    assert added(whole) == (4040 if count == 1 else None)     # only the sum is known
+
+
 def test_the_site_gets_checked_profiles_only(tmp_path):
     run, out = tmp_path / "run", tmp_path / "out"
     folder = run / "profiles" / "base" / "default" / "queries"

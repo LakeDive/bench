@@ -19,6 +19,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from ...stack import mask_secrets
 from ...util import home, log, run
 
 ASYNC_PROFILER_VERSION = os.environ.get("LDBENCH_ASYNC_PROFILER_VERSION", "4.6")
@@ -128,7 +129,7 @@ class JmxCounters:
                                 add("s3_" + re.sub(r"[^a-z0-9]+", "_", c.removesuffix(".totalcount")), v)
             except Exception as e:  # noqa: BLE001 - a missing bean or column only loses that counter
                 if len(self.errors) < 10:
-                    self.errors.append(f"{table}: {str(e)[:200]}")
+                    self.errors.append(f"{table}: {mask_secrets(str(e))[:200]}")
         return out
 
     @staticmethod
@@ -245,7 +246,7 @@ def _run_queries(sessions, queries, counters, record: bool) -> dict[str, dict]:
                 session.execute(stmt, fetch=False)
                 infos.append(getattr(session, "last_info", {}) or {})
         except Exception as e:  # noqa: BLE001
-            error = str(e)[:500]
+            error = mask_secrets(str(e))[:500]
         if not record:
             continue
         wall = (time.perf_counter() - t0) * 1000
@@ -277,12 +278,12 @@ def profile_cluster(containers: list[str], queries, sessions, dest: Path) -> dic
             res["jmx_tables"] = counters.tables
         except Exception as e:  # noqa: BLE001
             counters = None
-            res["errors"].append(f"jmx: {str(e)[:300]}")
+            res["errors"].append(f"jmx: {mask_secrets(str(e))[:300]}")
         _run_queries(sessions, queries, None, record=False)
         try:
             profiler = AsyncProfiler(containers) if containers else None
         except Exception as e:  # noqa: BLE001
-            res["errors"].append(f"async-profiler: {str(e)[:300]}")
+            res["errors"].append(f"async-profiler: {mask_secrets(str(e))[:300]}")
         files: list[Path] = []
         for mode in ("cpu", "alloc"):
             started = False
@@ -291,7 +292,7 @@ def profile_cluster(containers: list[str], queries, sessions, dest: Path) -> dic
                     res[f"{mode}_event"] = profiler.start(mode)
                     started = True
                 except Exception as e:  # noqa: BLE001
-                    res["errors"].append(f"async-profiler {mode}: {str(e)[:300]}")
+                    res["errors"].append(f"async-profiler {mode}: {mask_secrets(str(e))[:300]}")
             t0 = time.perf_counter()
             recorded = _run_queries(sessions, queries, counters, record=mode == "cpu")
             res[f"{mode}_pass_seconds"] = round(time.perf_counter() - t0, 1)

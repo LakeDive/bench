@@ -11,7 +11,7 @@ import yaml
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
-from ...stack import STACK
+from ... import stack as _stack
 
 PROFILES = Path(__file__).with_name("profiles.yaml")
 
@@ -21,9 +21,15 @@ def load_profiles() -> dict:
 
 
 def placeholders() -> dict[str, str]:
+    STACK = _stack.STACK   # read at render time: a cluster profile can choose the stack (stack.configure)
+    own_keys = STACK.engine_access_key is None
     return {
-        "s3_endpoint": STACK.s3_endpoint_internal, "s3_access_key": STACK.access_key,
-        "s3_secret_key": STACK.secret_key, "s3_region": STACK.region,
+        "s3_endpoint": _stack.engine_s3_endpoint(),
+        "s3_access_key": STACK.access_key if own_keys else STACK.engine_access_key,
+        "s3_secret_key": STACK.secret_key if own_keys else STACK.engine_secret_key,
+        "s3_region": STACK.region, "s3_region_without_endpoint": "" if STACK.s3_endpoint_internal else STACK.region,
+        "s3_path_style": str(STACK.path_style).lower(),
+        "s3_tls": str(not STACK.s3_endpoint_internal.startswith("http://")).lower(),
         "catalog_uri": STACK.catalog_uri_internal, "warehouse": STACK.warehouse,
         "raw_bucket": STACK.raw_bucket,
     }
@@ -53,8 +59,11 @@ def profile_properties(section: dict, version: int | None) -> tuple[dict[str, An
 
 
 def _fill(props: dict[str, Any]) -> dict[str, str]:
+    """Placeholders filled in. A property whose placeholder is empty is left out: without an endpoint Trino uses AWS
+    S3, without keys the AWS credential chain."""
     ph = placeholders()
-    return {k: str(v).format(**ph) for k, v in props.items()}
+    out = {k: (str(v), str(v).format(**ph)) for k, v in props.items()}
+    return {k: filled for k, (v, filled) in out.items() if filled or not v}
 
 
 def render_catalogs(version: int | None, catalogs: list[str], overrides: dict[str, dict] | None

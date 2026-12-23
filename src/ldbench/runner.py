@@ -12,9 +12,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import __version__, benchmarks, dataset, machine, progress, runconfig, stack, validate
+from . import __version__, benchmarks, command_cluster, dataset, machine, progress, runconfig, stack, validate
 from .engines import get as get_engine
 from .engines.base import Engine, ResolvedTarget, RunningEngine
+from .masking import mask_text, mask_tree
 from .plans import plan_record
 from .runconfig import RunConfig, TargetSpec, Variant, access_family, access_settings, merged_overrides
 from .stack import mask_secrets
@@ -90,17 +91,22 @@ class QueryRecord:
 # Errors that only mean "the cluster is still settling" (seen right after startup on some
 # versions); the statement is retried and the attempt is not measured.
 TRANSIENT_ERRORS = ("NO_NODES_AVAILABLE",)
+TRANSIENT_ATTEMPTS, TRANSIENT_PAUSE = 6, 5
+
+
+def is_transient(e: Exception) -> bool:
+    return any(t in str(e) for t in TRANSIENT_ERRORS)
 
 
 def _execute_statement(session, stmt: str):
-    for attempt in range(6):
+    for attempt in range(TRANSIENT_ATTEMPTS):
         try:
             return session.execute(stmt)
         except Exception as e:
-            if attempt == 5 or not any(t in str(e) for t in TRANSIENT_ERRORS):
+            if attempt == TRANSIENT_ATTEMPTS - 1 or not is_transient(e):
                 raise
-            log.info("transient error (%s), retrying", str(e)[:120])
-            time.sleep(5)
+            log.info("transient error (%s), retrying", mask_secrets(str(e))[:120])
+            time.sleep(TRANSIENT_PAUSE)
 
 
 RETURNS_ROWS = re.compile(r"^\s*(with|select|\()", re.IGNORECASE)
@@ -132,7 +138,10 @@ def _capture_plan(engine: Engine, session, q: benchmarks.Query) -> dict | None:
 
 
 def _dataset_summary(manifest: dict) -> dict:
-    return dict(manifest)  # includes SHOW CREATE TABLE per table, so the applied layout is visible
+    out = dict(manifest)  # includes SHOW CREATE TABLE per table, so the applied layout is visible
+    if stack.STACK.shared and "stack" in out:   # older manifests name the local stack's images whatever they ran on
+        out["stack"] = stack.describe()
+    return out
 
 
 # ---------------------------------------------------------------- one configuration (shared by every run kind)
@@ -203,6 +212,7 @@ class Configuration:
         self.props = props
         self.access_mode = access_mode
         self.record = record
+        self.storage_proxy = None   # storageproxy.Proxy while one runs
         self.telemetry: list[dict] = []
         self.telemetry_info: dict = {}
         self.sampler = None
@@ -252,11 +262,22 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
                        schema: str | None, access_mode: str | None, layout: str | None = None,
                        monitoring: bool = False, label: str | None = None,
                        telemetry: dict | None = None, extra_session: dict | None = None,
-                       cluster_profile: dict | None = None):
+                       cluster_profile: dict | None = None, storage_proxy: dict | None = None):
     """Start a fresh cluster with the configuration's settings (benchmark < target < variant), yield it, stop it.
     `telemetry` ({interval: 5s}) samples the cluster in the background while the block runs. It and `monitoring`
     (the profile pass) add the catalogs the engine needs for it (Trino: jmx) on clusters ldbench starts.
-    `cluster_profile` ({annotations, base}) records what the cluster shows about itself plus what the user provided."""
+    `cluster_profile` ({annotations, base}) records what the cluster shows about itself plus what the user provided.
+    `storage_proxy` ({delay, round, count}) puts the storage proxy between the engine and the storage."""
+    if storage_proxy:
+        from . import storageproxy
+
+        with (storageproxy.running(storage_proxy.get("delay"), storage_proxy.get("round", 0),
+                                   storage_proxy.get("count", False)) as proxy,
+              open_configuration(config_id, t, v, target, bench, cluster, resources, timeout, schema, access_mode,
+                                 layout, monitoring, label, telemetry, extra_session, cluster_profile) as conf):
+            conf.storage_proxy = proxy
+            yield conf
+        return
     ov = merged_overrides(t, v, bench.engine_overrides(t.engine))
     engine = get_engine(t.engine)
     catalogs = ("iceberg", *(getattr(engine, "monitoring_catalogs", ()) if telemetry or monitoring else ()))
@@ -283,12 +304,12 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
             "id": config_id, "target": t.name, "variant": v.name, "layout": layout, "engine": t.engine,
             "target_spec": t.source, "version": version, "version_number": version_number,
             "image": target.image, "source": target.source,
-            "variant_description": v.description, "overrides": ov.as_dict(),
+            "variant_description": v.description, "overrides": mask_tree(ov.as_dict()),
             "session": props, "access_control": access_mode,
             "effective_config": effective_config,
         }
         if not_applied:
-            record["overrides_not_applied"] = not_applied
+            record["overrides_not_applied"] = mask_tree(not_applied)
         if bench.overrides and not bench.engine_overrides(t.engine):
             record["benchmark_settings_not_applied"] = bench.overrides
         conf = Configuration(config_id, engine, running, schema, props, access_mode, record, limit_s=limit_s)
@@ -356,6 +377,14 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
                 rec.rows = [[validate.exact_cell(c) for c in r] for r in rows[:ENGINE_ROWS_COMPARED]]
 
 
+def _keep_restarts(record: dict, earlier: dict | None) -> None:
+    """Every round starts the engine again and replaces the configuration's record: keep the restarts of the rounds
+    before. The engine goes on adding to the same list."""
+    before = ((earlier or {}).get("effective_config") or {}).get("restarts")
+    if before:
+        record["effective_config"].setdefault("restarts", [])[:0] = before
+
+
 def compare_engines(engine: str, rec: QueryRecord, reference: dict[str, tuple[str, QueryRecord]]) -> None:
     """Compare the first correct result of a query with that of the first other engine that answered it (kept in
     `reference`), cell by cell. Results of one engine are compared by fingerprint only."""
@@ -388,6 +417,7 @@ def prepare(cfg: RunConfig) -> tuple[benchmarks.Benchmark, dict[str, ResolvedTar
         if not manifests[lay]:
             raise RuntimeError(f"dataset {ds.key} is not built; run `ldbench dataset build --benchmark "
                                f"{bench.name} --sf {cfg.scale_factor} --layout {ds.layout}` first")
+        dataset.check_shared(ds, manifests[lay], bench)
     stack.ensure_up()
     return bench, resolved, manifests
 
@@ -424,10 +454,25 @@ def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
                    f"({cl.get('workers', '?')}w/{cl.get('nodes', '?')}n)")
         return {"display": display, "fingerprint": stable_hash(["external", env, cl.get("url"), cl.get("nodes")], 12),
                 "profile": cfg.raw.get("profile") or f"external-{env}", "external": True}
-    return machine.describe(topology={
+    return machine.describe(storage=storage_settings(cfg), topology={
         "profile": cfg.raw.get("profile"),
-        "cluster": {k: v for k, v in cfg.cluster.items() if k not in ("deploy", "teardown", "url", "password")},
-        "resources": cfg.resources})
+        "cluster": mask_tree({k: v for k, v in cfg.cluster.items()
+                              if k not in (*command_cluster.SETTINGS, "url", "password")}),
+        "resources": cfg.resources, **({"stack": stack.describe()} if stack.STACK.shared else {})})
+
+
+def storage_settings(cfg: RunConfig) -> dict | None:
+    """The simulated storage delay of a run as its result records it; None without one."""
+    if not cfg.storage_delay:
+        return None
+    from .storageproxy import described
+
+    return described(cfg.storage_delay)
+
+
+def proxy_settings(cfg: RunConfig, rnd: int = 0) -> dict | None:
+    """open_configuration's `storage_proxy` for a measured run: only a simulated delay needs the proxy there."""
+    return {"delay": cfg.storage_delay, "round": rnd} if cfg.storage_delay else None
 
 
 def _planned_queries(cfg: RunConfig, bench: benchmarks.Benchmark, t: TargetSpec, v: Variant) -> list[str]:
@@ -477,15 +522,17 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                                             cfg.timeout, manifest["schema"], mode, layout=lay,
                                             telemetry=telemetry_cfg,
                                             cluster_profile={"annotations": cfg.raw.get("annotations")}
-                                            if telemetry_cfg else None)
+                                            if telemetry_cfg else None,
+                                            storage_proxy=proxy_settings(cfg, rnd))
                 conf = opened.__enter__()
             except Exception as e:  # noqa: BLE001
-                error = mask_secrets(str(e))
+                error = mask_text(mask_secrets(str(e)))
                 log.error("could not start %s: %s", config_id, error)
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
                                                       "layout": lay, "start_error": error[:2000]})
                 prog.advance(left)
                 continue
+            _keep_restarts(conf.record, configurations.get(config_id))
             configurations[config_id] = conf.record
             try:
                 for qid in cfg.queries:
@@ -536,33 +583,59 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         "dataset": _dataset_summary(manifests[cfg.layouts[0]]),
         "datasets": {lay: _dataset_summary(m) for lay, m in manifests.items()},
         "settings": {"warmup": cfg.warmup, "repetitions": cfg.repetitions, "rounds": cfg.rounds,
-                     "timeout": cfg.timeout, "resources": cfg.resources, "cluster": cfg.cluster,
+                     "timeout": cfg.timeout, "resources": cfg.resources, "cluster": mask_tree(cfg.cluster),
                      "queries": cfg.queries, "match": cfg.raw.get("match")},
-        "run_config": cfg.raw,
+        "run_config": mask_tree(cfg.raw),
         # commits of each target on top of the baseline, resolved when the request was validated
         "manifest": cfg.raw.get("manifest"),
         "configurations": list(configurations.values()),
         "queries": [r.as_dict() for r in records.values()],
     }
+    if cfg.storage_delay:
+        from . import storageproxy
+
+        results["settings"]["storage"] = {**storage_settings(cfg), "proxy": storageproxy.IMAGE}
     if telemetry:
         results["telemetry"] = telemetry
     if cfg.raw.get("annotations"):
-        results["annotations"] = cfg.raw["annotations"]
+        results["annotations"] = mask_tree(cfg.raw["annotations"])
+    # What follows is untimed and on fresh clusters, so the timings above are unaffected. They are written already,
+    # because an engine can hang while it is looked at.
     out = output_dir / run_id / "result.json"
-    results = mask_secrets(results)
-    write_json(out, {**results, "profile_pending": True} if cfg.profile_mode else results)
-    if cfg.profile_mode:
-        # after every measurement, on fresh clusters, so the timings above are unaffected; they are written already,
-        # because an engine can hang while it is profiled. The second write takes `profile_pending` away.
-        from .profiling import run_profile_pass, write_markdown
+    if cfg.storage_requests:   # never timed through a proxy that only counts
+        from .storageproxy import run_count_pass
 
+        pending = {"storage_requests_pending": True, **({"profile_pending": True} if cfg.profile_mode else {})}
+        write_json(out, mask_secrets({**results, **pending}))   # not in the last write
+        prog.phase("profiling", "storage requests")
+        results["storage_requests"] = run_count_pass(cfg, bench, resolved, manifests)
+    if cfg.profile_mode:
+        from .profiling import run_profile_pass
+
+        write_json(out, mask_secrets({**results, "profile_pending": True}))   # not in the last write
         prog.phase("profiling")
-        results["profile"] = mask_secrets(run_profile_pass(cfg, bench, resolved, manifests, out.parent))
-        results["duration_seconds"] = round(time.time() - started, 1)
-        write_json(out, results)
+        results["profile"] = run_profile_pass(cfg, bench, resolved, manifests, out.parent)
+    results["duration_seconds"] = round(time.time() - started, 1)
+    out, results = write_result(output_dir, results)
+    if cfg.profile_mode:
+        from .profiling import write_markdown
+
         try:
             log.info("profile summary written to %s", write_markdown(results, out.parent))
         except Exception:  # noqa: BLE001 - profiling never fails the run
             log.error("profile summary failed:\n%s", traceback.format_exc())
-    log.info("results written to %s", out)
     return out
+
+
+def write_result(output_dir: Path, results: dict) -> tuple[Path, dict]:
+    """The end of every kind of run (benchmark, load, replay): tear down what is left, record it, and write the
+    result without the storage's keys and, of a shared one, its addresses. Returns its path and what was written."""
+    out = output_dir / results["run_id"] / "result.json"
+    write_json(out, mask_secrets(results))   # first, in case this process is killed during a long teardown
+    deployments = command_cluster.finish()
+    if deployments:
+        results = {**results, "deployments": deployments}
+    results = mask_secrets(results)
+    write_json(out, results)
+    log.info("results written to %s", out)
+    return out, results

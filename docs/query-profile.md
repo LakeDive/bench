@@ -22,6 +22,7 @@ timed runs have. The timed numbers do not change. Files:
   `{"format": ..., "queries": {"q01": {"file": "queries/q01.json.gz", "bytes": 5120}}}`, or `{"error": ...}` for a query
   without one. `file` is relative to the configuration's `dir`. Until profiling is done, `result.json` has
   `"profile_pending": true` instead. `ldbench publish` then warns and publishes the measurements without profiles.
+  In the same way `"storage_requests_pending": true` says that the requests were to be counted and are not there yet.
 
 ## Reading it
 
@@ -70,7 +71,7 @@ and 484. A unit of work is a driver.
 | `scan.io` cache fields | Since 484. Its two caches count differently, and the metrics do not say which one it was. In-memory cache (by default on the coordinator, only for files up to 8 MB): `cache_read_bytes` includes what was just loaded, and `read_ms` does not include the loading. `storage_bytes` is null when the two would give different numbers, and `cache_read_bytes` when Trino counted more than the input, e.g. after a `LIMIT`. A scan that reads through a cold Alluxio cache therefore often has no `storage_bytes`; use `cache_loaded_bytes`. In a table that mixes Avro with Parquet or ORC files, `storage_bytes` can be a few percent off, and wrong with a warm Alluxio cache, because Trino reports no cache numbers for Avro. Bytes of Iceberg delete files are not counted. |
 | `scan.files`, `manifests`, `delete_files`, `planning_ms` | Iceberg's scan report, since 476. |
 | `timeline` | Since 481, in steps of at least a second. Not useful for shorter queries. |
-| `storage`, `scan.row_groups` | Not reported. |
+| `storage`, `scan.row_groups` | Not reported. The storage proxy can count the requests. |
 | `extra.trino` | `states_ms`: the query states as Trino reports them. `dynamic_filters`: how many there were, how many were completed, and how long collecting them took (`collection_ms`). |
 
 ## Another engine
@@ -81,7 +82,9 @@ engine's profiling on and returns the part of the document the engine knows. `qu
 `ldbench engines check <name>` tests it.
 
 Requests to the storage can be counted from outside the engine. `queryprofile.add_storage(document, section)` puts such a
-section into a profile.
+section into a profile. The site does it when a run has both profiles and requests counted by the
+[storage proxy](how-to.md#storage-requests-and-simulated-latency). For a query with several statements it takes those of
+the profiled one; when the run only has their sum, `storage` stays null.
 
 ## Fields
 

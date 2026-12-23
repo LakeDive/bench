@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import html
 import json
+import statistics
 from pathlib import Path
 from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from .. import benchmarks, stats, validate
+from .. import benchmarks, command_cluster, stats, storageproxy, validate
 from .. import manifest as feature_manifest
 from ..plans import query_plan_hash
 from ..util import read_json
@@ -32,15 +33,24 @@ def load_results(paths: list[Path]) -> dict:
     merged["name"] = " + ".join(r["name"] for r in results)
     merged["run_id"] = "+".join(r["run_id"] for r in results)
     merged["configurations"], merged["queries"] = [], []
+    counted = {}
     for r in results:
         prefix = r["run_id"].split("-")[0] + ":"
         for c in r["configurations"]:
-            merged["configurations"].append({**c, "id": prefix + c["id"], "run_id": r["run_id"]})
+            merged["configurations"].append({**c, "id": prefix + c["id"], "run_id": r["run_id"],
+                                             "storage": (r.get("settings") or {}).get("storage")})
+        for cid, conf in ((r.get("storage_requests") or {}).get("configurations") or {}).items():
+            counted[prefix + cid] = {**conf, "simulated_delay": r["storage_requests"].get("simulated_delay")}
         for q in r["queries"]:
             merged["queries"].append({**q, "config_id": prefix + q["config_id"]})
     merged["comparable"] = len({r["machine"]["fingerprint"] for r in results}) == 1 and len(
         {(r["benchmark"]["name"], r["benchmark"]["scale_factor"], r["benchmark"]["layout"]) for r in results}) == 1
     merged["machines"] = [r["machine"] for r in results]
+    merged["settings"] = {k: v for k, v in results[0]["settings"].items() if k != "storage"}   # per configuration
+    stopped = {r["run_id"]: bool(r.get("storage_requests_pending")) for r in results
+               if not (r.get("storage_requests") or {}).get("configurations")}
+    merged.pop("storage_requests_pending", None)   # of the first run only
+    merged["storage_requests"] = {"configurations": counted, "not_counted": stopped}
     return merged
 
 
@@ -53,6 +63,46 @@ def _measured(q: dict, metric: str) -> list[float]:
         if v is not None:
             out.append(v)
     return out
+
+
+def cold_and_warm(result: dict, configs: list[dict]) -> dict:
+    """Median wall time of each query's first execution on a fresh engine (one per round) and of the measured ones
+    after it: {"queries": {query: {config id: {"cold_ms", "warm_ms"}}}, "totals": {config id: ...}} over the queries
+    that have both everywhere. `summary` is not touched: without warmups it includes the first execution. An existing
+    cluster is not fresh, so its configurations are left out."""
+    ids = [c["id"] for c in configs
+           if ((c.get("effective_config") or {}).get("cluster") or {}).get("type") not in (None, "external")]
+    queries: dict[str, dict] = {}
+    for q in result["queries"]:
+        done = [e for e in q.get("executions") or [] if e.get("ok") and q["config_id"] in ids]
+        cold = [e["wall_ms"] for e in done if e.get("rep") == 0]
+        warm = [e["wall_ms"] for e in done if e.get("rep") and not e.get("warmup")]
+        if cold and warm and min(warm) > 0 and q["status"] == "ok":
+            queries.setdefault(q["query"], {})[q["config_id"]] = {"cold_ms": statistics.median(cold),
+                                                                  "warm_ms": statistics.median(warm)}
+    common = [cells for cells in queries.values() if len(cells) == len(ids)]
+    totals = {cid: {k: sum(cells[cid][k] for cells in common) for k in ("cold_ms", "warm_ms")}
+              for cid in ids} if common else {}
+    return {"queries": queries, "totals": totals, "common_queries": len(common)}
+
+
+def _cold_markdown(cw: dict) -> list[str]:
+    if not cw["totals"]:
+        return []
+    ids = list(cw["totals"])
+
+    def times(c: dict | None) -> str:
+        return f"{fmt_ms(c['cold_ms'])} / {fmt_ms(c['warm_ms'])} ({c['cold_ms'] / c['warm_ms']:.1f}x)" if c else "–"
+
+    return ["<details><summary>First execution vs warm (wall time)</summary>", "",
+            ("The first execution of each query on a freshly started engine (median over rounds) / the measured "
+             "executions after it. Its plan was read just before in the first round, and earlier queries may have "
+             "filled caches for the same tables, so this is not a cold start of the engine."), "",
+            "| query | " + " | ".join(ids) + " |", "|---|" + "---|" * len(ids),
+            f"| **total ({cw['common_queries']} common queries)** | "
+            + " | ".join(times(cw["totals"][i]) for i in ids) + " |",
+            *(f"| {q} | " + " | ".join(times(cells.get(i)) for i in ids) + " |" for q, cells in cw["queries"].items()),
+            "", "</details>", ""]
 
 
 def _median(q: dict | None, metric: str) -> float | None:
@@ -271,19 +321,28 @@ def _label(c: dict) -> str:
     return c["id"] + (f" ({c['version']})" if c.get("version") else "")
 
 
+def _machines(result: dict) -> str:
+    """The machine of a run; of a merged report every different one."""
+    machines = result.get("machines") or [result["machine"]]
+    return "; ".join(dict.fromkeys(str(m.get("display")) for m in machines))
+
+
 def markdown(result: dict, a: dict) -> str:
     b = result["benchmark"]
     lines = [f"## ldbench: {result['name']}", "",
              (f"{b['title']} SF{b['scale_factor']}, layout `{b['layout']}`, "
              f"{result['settings']['repetitions']} measured runs per query "
              f"({result['settings']['warmup']} warmup, {result['settings']['rounds']} round(s)). "
-             f"Machine: {result['machine']['display']}."), ""]
+             f"Machine: {_machines(result)}."), ""]
     about = (result.get("run_config") or {}).get("description")
     if about and about != result["name"]:
         lines[1:1] = ["", f"Testing: {' '.join(about.split())[:500]}"]
+    for notice in storageproxy.simulated_notices(result):
+        lines += [f"> **{notice}**", ""]
     if not result.get("comparable", True):
         lines += [("> **Warning:** these results come from different machines or datasets; "
                   "timings are not comparable."), ""]
+    lines += command_cluster.notes(result)
     lines += [("| configuration | target | total (common queries) | vs baseline (geomean) | CPU "
                "| CPU vs baseline (geomean) | ok | errors | wrong results | validated |"),
               "|---|---|---|---|---|---|---|---|---|---|"]
@@ -315,6 +374,7 @@ def markdown(result: dict, a: dict) -> str:
                        f"{t['to']} by {t['by']}: {names}{f' and {more} more' if more > 0 else ''}"), ""]
         if c.get("not_supported"):
             lines += [f"> **{c['id']}**: the engine {c['engine']} does not support {', '.join(c['not_supported'])}", ""]
+    lines += [x for cid, text in restart_notes(a["configs"]) for x in (f"> **{cid}**: {text}", "")]
     features = feature_manifest.markdown(result.get("manifest"))
     if features:
         lines += [features]
@@ -369,6 +429,8 @@ def markdown(result: dict, a: dict) -> str:
             if any(v is not None for v in vals):
                 lines.append(f"| {r['query']} | " + " | ".join("–" if v is None else f"{v:,.0f}" for v in vals) + " |")
         lines += ["", "</details>", ""]
+    lines += _cold_markdown(cold_and_warm(result, a["configs"]))
+    lines += storageproxy.markdown(result)
     differ = [r["query"] for r in a["queries"] if r["results_differ"]]
     if differ:
         lines += [f"**Result sets differ between configurations:** {', '.join(differ)}", ""]
@@ -399,10 +461,23 @@ def _env() -> Environment:
     return env
 
 
+def restart_notes(configs: list[dict]) -> list[tuple[str, str]]:
+    """(configuration, text) for engines that ended during the run and were started again."""
+    out = []
+    for c in configs:
+        why = (c.get("effective_config") or {}).get("restarts") or []
+        if why:
+            reasons = "; ".join(f"{w} ({n}x)" if (n := why.count(w)) > 1 else w for w in dict.fromkeys(why))
+            times = "once" if len(why) == 1 else f"{len(why)} times"
+            out.append((c["id"], f"the engine ended {times} during the run and started again with cold caches: {reasons}"))
+    return out
+
+
 def html_report(result: dict, a: dict, root: str | None = None, repo: str | None = None) -> str:
     data = payload(result, a)
     return _env().get_template("run.html").render(
         r=result, a=a, root=root, repo=repo, page="run", markdown=markdown(result, a),
+        restarts=restart_notes(a["configs"]),
         data_json=json.dumps(data, separators=(",", ":"), default=str).replace("</", "<\\/"))
 
 
@@ -510,8 +585,9 @@ def payload(result: dict, a: dict) -> dict:
         "meta": {"name": result["name"], "run_id": result["run_id"], "benchmark": b["title"],
                  "benchmark_id": b["name"], "scale_factor": b["scale_factor"], "layout": b["layout"],
                  "started_at": result["started_at"], "duration_seconds": result.get("duration_seconds"),
-                 "machine": result["machine"].get("display"), "fingerprint": result["machine"].get("fingerprint"),
+                 "machine": _machines(result), "fingerprint": result["machine"].get("fingerprint"),
                  "settings": result.get("settings"), "comparable": result.get("comparable", True),
+                 "simulated": storageproxy.simulated_notices(result),
                  "description": (result.get("run_config") or {}).get("description"),
                  "request": (result.get("run_config") or {}).get("request"),
                  "kind": (result.get("run_config") or {}).get("kind", "manual"),

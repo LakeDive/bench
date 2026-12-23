@@ -24,6 +24,8 @@ export interface Env {
   TOKEN_SECRET: string;
   /** Live progress of running benchmarks: the D1 database on Cloudflare, a SQLite file that server.mjs opens on-prem. */
   PROGRESS_DB?: unknown;
+  /** Set by siteMcp: the results are not public. */
+  PRIVATE_SITE?: boolean;
   /** On-prem GitLab: the `iss` of its CI OIDC tokens when GitLab's external URL differs from GITLAB_URL. */
   GITLAB_OIDC_ISSUER?: string;
 }
@@ -286,8 +288,11 @@ function err(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
 }
 
+/** Where the site's data comes from: the public address, or the files next to the Worker of a private site (siteMcp). */
+let siteFetch = (url: string): Promise<Response> => fetch(url);
+
 async function fetchSiteJson<T>(siteUrl: string, path: string): Promise<{ data?: T; status: number }> {
-  const res = await fetch(`${siteUrl}${path}`);
+  const res = await siteFetch(`${siteUrl}${path}`);
   if (!res.ok) return { status: res.status };
   const ct = (res.headers.get("content-type") || "").toLowerCase();
   if (ct && !ct.includes("json")) return { status: 404 };
@@ -2022,7 +2027,7 @@ async function handleToolCall(
       configurations: configSummaries,
       config_diff: data.config_diff || [],
       ...(queryRows ? { queries: queryRows } : {}),
-      visibility: isUnlisted ? "unlisted" : "public",
+      visibility: isUnlisted ? "unlisted" : env.PRIVATE_SITE ? "private" : "public",
       report_url: `${siteUrl}${basePath}`,
     });
   }
@@ -3408,6 +3413,74 @@ function authorizationServerMetadata(origin: string): Record<string, unknown> {
   };
 }
 
+function initializeResult(params?: Record<string, unknown>) {
+  const asked = String(params?.protocolVersion || "");
+  return {
+    protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(asked) ? asked : SUPPORTED_PROTOCOL_VERSIONS[0],
+    capabilities: { tools: {} },
+    serverInfo: { name: "lakedive-mcp", version: "0.3.0" },
+  };
+}
+
+// --- The MCP server of a private site (src/ldbench/templates/private-site/worker.mjs) ---
+
+/** What it offers: tools that only read the site's own files. A new tool is not offered until it is named here. */
+const SITE_TOOLS = new Set([
+  "list_benchmarks",
+  "get_benchmark_details",
+  "get_query_details",
+  "search_queries_catalog",
+  "list_published_runs",
+  "list_community_prs",
+  "get_run_summary",
+  "compare_configs",
+  "compare_load_runs",
+  "get_query_plan_diff",
+  "get_run_profiling",
+  "explore_query_changes",
+]);
+
+/**
+ * Answers one MCP request from the files in env.ASSETS. The caller has checked the login of this request already; there
+ * is no sign-in, no GitHub token and no secret here. Not used by the public Worker or the on-prem server.
+ */
+export async function siteMcp(request: Request, env: { ASSETS: { fetch(url: string): Promise<Response> } }): Promise<Response> {
+  if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+  const { origin, host } = new URL(request.url);
+  const rpc = (await request.json().catch(() => null)) as { id?: unknown; method?: unknown; params?: Record<string, unknown> } | null;
+  if (typeof rpc?.method !== "string") {
+    return apiJson({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 400);
+  }
+  if (rpc.id === undefined || rpc.method.startsWith("notifications/")) return new Response(null, { status: 202 });
+  const result = (r: unknown) => apiJson({ jsonrpc: "2.0", id: rpc.id, result: r });
+  const error = (code: number, message: string) => apiJson({ jsonrpc: "2.0", id: rpc.id, error: { code, message } });
+
+  if (rpc.method === "initialize") return result(initializeResult(rpc.params));
+  if (rpc.method === "ping") return result({});
+  if (rpc.method === "tools/list") {
+    return result({
+      tools: TOOLS.filter((t) => SITE_TOOLS.has(t.name)).map((t) => ({
+        ...t,
+        // the texts are written for the public server, where an agent can also open requests
+        description: t.description.replaceAll("bench.lakedive.org", host)
+          .replaceAll("open_benchmark_issue", "the site's request page")
+          .replaceAll("wait with get_my_benchmark_request", "wait until they are on the site"),
+      })),
+    });
+  }
+  if (rpc.method !== "tools/call") return error(-32601, "Method not found");
+  const name = String(rpc.params?.name || "");
+  if (!SITE_TOOLS.has(name)) return error(-32602, "Unknown tool");
+  siteFetch = (url) => env.ASSETS.fetch(url);
+  try {
+    const args = (rpc.params?.arguments as Record<string, unknown>) || {};
+    return result(await handleToolCall(name, args, { BENCH_SITE_URL: origin, TOKEN_SECRET: "", PRIVATE_SITE: true }, null));
+  } catch (e) {
+    console.error(JSON.stringify({ event: "mcp_tool_exception", tool: name, error: String(e) }));
+    return error(-32603, "The tool failed");
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -3732,21 +3805,7 @@ export default {
         return done(new Response(null, { status: 202, headers: CORS_HEADERS }), "ok");
       }
 
-      if (rpc.method === "initialize") {
-        const asked = String(rpc.params?.protocolVersion || "");
-        return done(
-          json({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            result: {
-              protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(asked) ? asked : SUPPORTED_PROTOCOL_VERSIONS[0],
-              capabilities: { tools: {} },
-              serverInfo: { name: "lakedive-mcp", version: "0.3.0" },
-            },
-          }),
-          "ok",
-        );
-      }
+      if (rpc.method === "initialize") return done(json({ jsonrpc: "2.0", id: rpc.id, result: initializeResult(rpc.params) }), "ok");
       if (rpc.method === "ping") return done(json({ jsonrpc: "2.0", id: rpc.id, result: {} }), "ok");
       if (rpc.method === "tools/list") {
         return done(json({ jsonrpc: "2.0", id: rpc.id, result: { tools: TOOLS } }), "ok");
