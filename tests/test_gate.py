@@ -249,7 +249,7 @@ def answers(base, change, sql="SELECT 1", **stored):
 def test_other_values_without_a_limit_are_a_wrong_result(base, change):
     code, reasons = answers(base, change)
     assert code == 1 and "other values" in reasons[0]
-    for cut in ("SELECT x FROM t ORDER BY y LIMIT 10", "SELECT 1 fetch first 10 rows only"):
+    for cut in ("SELECT x FROM t ORDER BY y LIMIT 1", "SELECT 1 fetch first 10 rows only"):
         code, reasons = answers(base, change, cut)
         assert code == 0 and "check the query" in reasons[0]
     assert answers(base, change, None)[0] == 2     # cannot say whether a LIMIT explains it
@@ -267,6 +267,17 @@ def test_other_values_without_a_limit_are_a_wrong_result(base, change):
 ])
 def test_the_same_values(base, change):
     assert answers(base, change) == (0, [])
+
+
+@pytest.mark.parametrize(("sql", "code"), [
+    ("SELECT x FROM t LIMIT 3", 1), ("SELECT x FROM t\nLIMIT 3 ; -- LIMIT 1", 1),          # two rows: nothing was cut
+    ("SELECT x FROM t LIMIT 2", 0), ("SELECT x FROM t LIMIT 1", 0),                       # it may have been
+    ("SELECT x FROM (SELECT * FROM t LIMIT 3)", 0), ("SELECT x FROM (SELECT * FROM t LIMIT 3) LIMIT 3", 0),
+    ("SELECT x FROM t LIMIT 3; SELECT x FROM t", 0), ("SELECT x FROM t OFFSET 1 LIMIT 3", 0),
+    ("SELECT x FROM t FETCH FIRST 3 ROWS ONLY", 0),
+])
+def test_a_limit_that_was_not_reached_explains_nothing(sql, code):
+    assert answers([["a"], ["b"]], [["a"], ["c"]], sql)[0] == code
 
 
 def test_a_large_integer_against_a_rounded_float_cannot_be_told():
@@ -414,6 +425,7 @@ def test_other_refusals_exit_with_2(tmp_path):
 
 
 # ---------------------------------------------------------------- --confirm
+DESCRIBE = machine.describe
 SOURCES = {"base": "483", "change": "github:acme/trino@fix"}
 
 
@@ -583,6 +595,18 @@ def test_confirm_refuses_an_unsafe_rerun(rerun, change):
     assert "not possible" in gate.text(g)
 
 
+def test_confirm_of_a_run_with_a_profile(rerun, monkeypatch):
+    """The profile is part of the machine fingerprint (every run of a request has one)."""
+    monkeypatch.setattr(machine, "describe", DESCRIBE)
+    first = copy.deepcopy(rerun.first)
+    first["run_config"].update(profile="gh-standard", resources={"memory": "10g"})
+    first["machine"] = runner.describe_machine(runconfig.from_dict({**first["run_config"], "queries": "all", "match": None}))
+    assert rerun(rerun.first, first)["exit_code"] == 1 and rerun.calls[0].raw["profile"] == "gh-standard"
+    monkeypatch.setattr(machine, "_cpu_model", lambda: "another CPU")
+    g = rerun(rerun.first, first)
+    assert g["exit_code"] == 2 and "another kind of machine" in g["confirm"]["error"] and len(rerun.calls) == 1
+
+
 def test_confirm_refuses_another_build(rerun, monkeypatch):
     monkeypatch.setattr(FakeEngine, "moved", "base")
     g = rerun(RuntimeError("must not run"))
@@ -665,6 +689,7 @@ def test_confirm_without_containers_takes_reviewed_variants(rerun, monkeypatch):
     {"resources": {"memory": "1g\n-XX:OnOutOfMemoryError=x"}}, {"resources": {"memory": "1g", "pids": 1}},
     {"resources": {"cpus": "--privileged"}}, {"cluster": {"type": "docker", "deploy": "x"}},
     {"benchmark": "../../../tmp/x"}, {"engine": "acme"}, {"timeout": "1\nx"}, {"repetitions": 10**9}, {"rounds": "2"},
+    *({"profile": p} for p in ("../x", "a/b", "a.yaml", "-x", "a\nb", "", "x" * 65, ["a"], {"name": "a"})),
     {"storage_delay": "5ms"}, {"targets": "x"}, {"access_control": "../x"},
     {"variants": [{"name": "default", "catalog": {"iceberg": {"x": "{s3_secret_key}"}}}]},
     {"variants": [{"name": "default", "init": "x"}]}, {"variants": [{"name": "a\n::error::b"}]}])

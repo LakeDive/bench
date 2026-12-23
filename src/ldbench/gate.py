@@ -2,8 +2,9 @@
 
 Every other target of the run is compared with the baseline target in the same variant and layout. A query fails a
 check when its median grew by more than the limit, by at least the minimum absolute change, and the bootstrap
-interval of the ratio (stats.ratio_ci) excludes "no change". Wrong results and new errors always fail. Whatever
-could not be compared is listed; it never counts as a pass.
+interval of the ratio (stats.ratio_ci) excludes "no change". Wrong results and new errors always fail. What could not
+be compared is listed. Data that is missing makes the verdict "can't tell"; a query that fails on both sides, or only on
+the baseline, does so only when most queries could not be judged.
 """
 
 from __future__ import annotations
@@ -257,8 +258,13 @@ _CUTS_ROWS = re.compile(r"\blimit\s+(?!all\b)|\boffset\s+\S|\bfetch\s+(?:first|n
 
 
 def _cuts_rows(q: dict) -> bool:
-    """Whether the query has a LIMIT, where ties may give other rows."""
-    return bool(_CUTS_ROWS.search(_NOT_SQL.sub(" ", q["sql"])))
+    """Whether a LIMIT may have cut the result, so that ties give other rows. A single LIMIT at the end of the query
+    cut nothing when there are fewer rows."""
+    sql = _NOT_SQL.sub(" ", q["sql"])
+    final = re.search(r"\blimit\s+(\d+)[\s;]*$", sql, re.IGNORECASE)
+    if final and len(_CUTS_ROWS.findall(sql)) == 1 and q["result"]["rows"] < int(final.group(1)):
+        return False
+    return bool(_CUTS_ROWS.search(sql))
 
 
 def compare(check: Check, base: Sequence[float], change: Sequence[float]) -> dict:
@@ -443,12 +449,14 @@ def _to_confirm(gate: dict) -> list[dict]:
 
 # A result file may come from someone else, so nothing in its run config is trusted: every setting is known, has the
 # expected form, and cannot name a command, or a file or program of this machine. Other settings refuse the re-run.
-_NOT_REPEATED = {"name", "kind", "description", "queries", "match", "profile", "preset", "profile_mode", "manifest", "request",
+_NOT_REPEATED = {"name", "kind", "description", "queries", "match", "preset", "profile_mode", "manifest", "request",
                  "annotations"}     # do not change what is measured
 _OVERRIDES = {"catalog", "config", "session", "jvm", "resource_groups"}
 _TARGET_KEYS = {"name", "source", "label", "engine", "cluster", *_OVERRIDES}
 _VARIANT_KEYS = {"name", "description", "access_control", *_OVERRIDES}
 _REPEATED = {
+    # only a label, but part of the machine fingerprint: never looked up, and no path
+    "profile": lambda v: v is None or (isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", v)),
     "engine": lambda v: v == "trino",       # whose builds _check_builds can compare
     "benchmark": lambda v: v in benchmarks.available(),
     "scale_factor": lambda v: re.fullmatch(r"\d{1,6}(\.\d{1,6})?", str(v)),
