@@ -6,6 +6,7 @@ import datetime as dt
 import functools
 import hashlib
 import hmac
+import http.server
 import json
 import os
 import re
@@ -609,17 +610,45 @@ def test_delays_follow_the_profile_and_the_seed(storage):
                 r = session.get(url, headers=signed("GET", url, {"range": f"bytes={i}-{i}"}), timeout=30)
                 assert r.status_code == 206
             assert len(call(proxy, "GET", "/test/slow").content) == 16 << 20
-            assert call(proxy, "PUT", "/test/slow-upload", body=bytes(16 << 20)).status_code == 200
             rs = proxy.requests()
         ms = [(r["end"] - r["start"]) / 1000 for r in rs]
-        return ms[:-2], ms[-2:]   # one byte each, so the time to the first byte; the two transfers
+        return ms[:-1], ms[-1]   # one byte each, so the time to the first byte; the large transfer
 
-    one, transfers = first_bytes(0)
+    one, transfer = first_bytes(0)
     again, _ = first_bytes(0)
     other, _ = first_bytes(1)
     # medians: a busy machine makes single requests late
     assert statistics.median(abs(a - b) for a, b in zip(one, again)) < 3      # same seed, same delays
     assert statistics.median(abs(a - b) for a, b in zip(one, other)) > 5
     assert 11 <= min(one) and 25 <= sorted(one)[60] <= 42                     # the profile's minimum and its median, 32
-    for ms in transfers:                                                      # down and up, 16 MiB at 50 MiB/s: 320 ms
-        assert 320 <= ms <= 620                                               # plus the first byte
+    assert 320 <= transfer <= 620                                             # 16 MiB at 50 MiB/s, plus the first byte
+
+
+class _Discard(http.server.BaseHTTPRequestHandler):
+    """A storage that takes uploads as fast as they come: SeaweedFS itself can be slower than the limit."""
+
+    def do_PUT(self):
+        left = int(self.headers["Content-Length"])
+        while left:
+            left -= len(self.rfile.read(min(left, 1 << 20)))
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@live
+def test_uploads_have_the_bandwidth_of_the_profile(storage):
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Discard) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        times = {}
+        for delay in (None, "s3-standard"):
+            with sp.running(delay, count=True, storage=f"127.0.0.1:{server.server_port}") as proxy:
+                assert requests.put(proxy.endpoint + "/b/k", data=bytes(16 << 20), timeout=30).status_code == 200
+                [r] = proxy.requests()
+                assert sp.payload_bytes(r) == 16 << 20
+                times[delay] = (r["end"] - r["start"]) / 1000
+        server.shutdown()
+    assert times[None] < 320 <= times["s3-standard"] <= 620
