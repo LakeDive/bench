@@ -373,13 +373,14 @@ def markdown(result: dict, a: dict) -> str:
     differ = [r["query"] for r in a["queries"] if r["results_differ"]]
     if differ:
         lines += [f"**Result sets differ between configurations:** {', '.join(differ)}", ""]
-        lines += [f"- {r['query']}, {html.escape(d, quote=False)[:300]}" for r in a["queries"] for d in r.get("difference", [])]
+        lines += [f"- {r['query']}, {html.escape(d[:300], quote=False)}" for r in a["queries"] for d in r.get("difference", [])]
         lines += [""] if lines[-1] else []
     if _several_engines(a):
         lines += [f"Results of different engines are compared cell by cell: {validate.ENGINE_RULES}.", ""]
     unknown = [f"{r['query']} ({html.escape(d, quote=False)})" for r in a["queries"] for d in r.get("not_compared", [])]
     if unknown:
-        lines += [f"**Results of different engines not compared:** {'; '.join(unknown[:MAX_LISTED])}", ""]
+        more = f"; and {len(unknown) - MAX_LISTED} more" if len(unknown) > MAX_LISTED else ""
+        lines += [f"**Results of different engines not compared:** {'; '.join(unknown[:MAX_LISTED])}{more}", ""]
     if a["config_diff"]:
         lines += ["<details><summary>Settings that differ between configurations</summary>", "",
                   "| setting | " + " | ".join(c["id"] for c in a["configs"]) + " |",

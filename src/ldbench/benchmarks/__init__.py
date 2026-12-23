@@ -96,22 +96,60 @@ def column_types(benchmark: str) -> dict[str, dict[str, str]]:
     return {t: dict(cols) for t, cols in tables.items()}
 
 
-def _refuse_integer_division(tree: exp.Expression, dialect: str, benchmark: str | None) -> None:
-    """In Trino `/` of two integers truncates; in many other dialects it does not. SQLGlot would add a cast that rounds.
-    Where Trino itself has an override for that (TPC-DS answers assume exact division), truncating is wrong too, so
-    only a person can say what the engine should run."""
-    if sqlglot.Dialect.get_or_raise(dialect).TYPED_DIVISION or not tree.find(exp.Div):
+def _refuse_other_functions(tree: exp.Expression) -> None:
+    """Functions that SQLGlot passes on by name although other engines (checked: DuckDB) answer something else."""
+    for f in tree.find_all(exp.RegexpReplace, exp.RegexpExtract, exp.SplitPart, exp.DateDiff, exp.Substring):
+        new, start = f.args.get("replacement"), f.args.get("start")
+        if isinstance(f, exp.RegexpReplace):
+            if new is None or isinstance(new, exp.Literal) and not re.search(r"[$\\]", new.name):
+                continue
+            why = "the replacement of regexp_replace may refer to a group (`$1`), which dialects write differently"
+        elif isinstance(f, exp.RegexpExtract):
+            why = "regexp_extract without a match is NULL in Trino, elsewhere an empty text"
+        elif isinstance(f, exp.SplitPart):
+            why = "split_part after the last part is NULL in Trino, elsewhere an empty text"
+        elif isinstance(f, exp.DateDiff):
+            why = "date_diff counts complete units in Trino, elsewhere the boundaries between two dates"
+        elif isinstance(start, exp.Literal) and re.fullmatch(r"0*[1-9]\d*", start.name):
+            continue
+        else:
+            why = "substr that may start at 0 or before the text is empty in Trino, elsewhere not"
+        raise TranslationError(why)
+
+
+def _refuse_by_type(tree: exp.Expression, dialect: str, benchmark: str | None) -> None:
+    """Operations that depend on the types of their operands:
+
+    - `/` of two integers truncates in Trino, in many other dialects not. SQLGlot would add a cast that rounds. Where
+      Trino itself has an override for that (TPC-DS answers assume exact division), truncating is wrong too, so only a
+      person can say what the engine should run.
+    - A cast of a DOUBLE to an integer rounds half up in Trino, in DuckDB half to even. A DECIMAL is rounded alike,
+      so its casts are translated. What is left is TPC-DS q54, cast(revenue / 50 as int): DuckDB divides DECIMALs as
+      DOUBLE, so a revenue of 125.00 gives 2 instead of 3. Only quotients of exactly n.5 differ.
+    - A difference of two dates is an interval in Trino, elsewhere a number of days."""
+    if not any(isinstance(n, (exp.Div, exp.Sub)) or _to_integer(n) for n in tree.walk()):
         return
     schema = column_types(benchmark) if benchmark else {}
     typed = annotate_types(qualify(tree.copy(), schema=schema, dialect=CANONICAL_DIALECT,
                                    validate_qualify_columns=False), schema=schema, dialect=CANONICAL_DIALECT)
-    for d in typed.find_all(exp.Div):
-        sides = [side.type.this if side.type else None for side in (d.this, d.expression)]
-        if any(t in exp.DataType.NUMERIC_TYPES and t not in exp.DataType.INTEGER_TYPES for t in sides):
-            continue
-        known = all(t in exp.DataType.INTEGER_TYPES for t in sides)
-        raise TranslationError(f"`{d.sql(CANONICAL_DIALECT)[:100]}` {'divides' if known else 'may divide'} integers, "
-                               "which truncates in Trino")
+    fractions = exp.DataType.NUMERIC_TYPES - exp.DataType.INTEGER_TYPES
+    for n in typed.walk():
+        sides = [side.type.this if side.type else None for side in (n.this, n.args.get("expression"))
+                 if isinstance(side, exp.Expression)]
+        text = f"`{n.sql(CANONICAL_DIALECT)[:100]}`"
+        if isinstance(n, exp.Div) and not sqlglot.Dialect.get_or_raise(dialect).TYPED_DIVISION \
+                and not any(t in fractions for t in sides):
+            known = all(t in exp.DataType.INTEGER_TYPES for t in sides)
+            raise TranslationError(f"{text} {'divides' if known else 'may divide'} integers, which truncates in Trino")
+        # any DOUBLE in it, because SQLGlot takes DECIMAL * DOUBLE for a DECIMAL
+        if _to_integer(n) and any(x.type and x.type.this in exp.DataType.FLOAT_TYPES for x in n.this.walk()):
+            raise TranslationError(f"{text} makes a DOUBLE an integer, which rounds half up in Trino")
+        if isinstance(n, exp.Sub) and all(t in exp.DataType.TEMPORAL_TYPES for t in sides):
+            raise TranslationError(f"{text} is an interval in Trino, elsewhere a number of days")
+
+
+def _to_integer(n: exp.Expression) -> bool:
+    return isinstance(n, exp.Cast) and n.to.this in exp.DataType.INTEGER_TYPES
 
 
 @cache
@@ -119,9 +157,9 @@ def translate(sql: str, dialect: str, benchmark: str | None = None) -> str:
     """Canonical SQL (read as Trino SQL) in another SQLGlot dialect; `benchmark` gives the types of its columns.
 
     Refuses (TranslationError, "write an override") what is known to change a query: statements and functions
-    SQLGlot does not know, what it cannot express in the dialect, integer division (_refuse_integer_division) and
-    `$1` or `\\` in a regexp_replace replacement. Other differences between engines are not seen here, e.g. the scale
-    of a DECIMAL division or the syntax of regular expressions; comparing the results is what finds them."""
+    SQLGlot does not know, what it cannot express in the dialect, and what _refuse_other_functions and _refuse_by_type
+    list. Other differences between engines are not seen here, e.g. the scale of a DECIMAL division or the syntax of
+    regular expressions; comparing the results is what finds them."""
     out = []
     for stmt in _split_statements(sql):
         try:
@@ -130,12 +168,8 @@ def translate(sql: str, dialect: str, benchmark: str | None = None) -> str:
                 raise TranslationError(f"SQLGlot does not parse `{stmt.split()[0]}` statements")
             if unknown := sorted({f.name.lower() for f in tree.find_all(exp.Anonymous)}):
                 raise TranslationError(f"SQLGlot does not know the function {', '.join(unknown)}")
-            for r in tree.find_all(exp.RegexpReplace):
-                new = r.args.get("replacement")
-                if new is not None and (not isinstance(new, exp.Literal) or re.search(r"[$\\]", new.name)):
-                    raise TranslationError("the replacement of regexp_replace may refer to a group (`$1`), which "
-                                           "dialects write differently")
-            _refuse_integer_division(tree, dialect, benchmark)
+            _refuse_other_functions(tree)
+            _refuse_by_type(tree, dialect, benchmark)
             out.append(tree.sql(dialect=dialect, pretty=True, unsupported_level=sqlglot.ErrorLevel.RAISE))
         except (sqlglot.errors.SqlglotError, ValueError) as e:
             raise TranslationError(f"cannot translate to {dialect}, write an override: {str(e)[:500]}") from e
