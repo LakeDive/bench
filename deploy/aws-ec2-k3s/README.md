@@ -1,9 +1,9 @@
 # Example: temporary Trino servers on AWS (EC2 with k3s)
 
 **Not run on AWS yet.** The scripts pass shellcheck, and their logic is tested against a fake `aws` command
-(`tests/test_aws_example.py`). Launching, finding and terminating servers was also tried once with the real AWS CLI
-(version 1) against a local simulator of EC2; k3s, Systems Manager and Trino on such servers were never tried. Read them, and try them with small servers first. They are a starting point for your
-own profile, not a supported product.
+(`tests/test_aws_example.py`). An earlier version also launched, found and terminated servers with the real AWS CLI
+(version 1) in a local simulator of EC2; k3s, Systems Manager and Trino on such servers were never tried. Read them,
+and try them with small servers first. They are a starting point for your own profile, not a supported product.
 
 For every run they launch one coordinator and `workers` worker servers, install k3s, start Trino with the
 configuration ldbench rendered, and terminate the servers at the end. ldbench runs the scripts as a
