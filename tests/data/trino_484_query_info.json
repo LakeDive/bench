@@ -1,0 +1,871 @@
+{
+ "queryId": "20261223_093511_00048_mi6hr",
+ "state": "FINISHED",
+ "self": "http://127.0.0.1:18080/v1/query/20261223_093511_00048_mi6hr",
+ "query": "SELECT c_mktsegment, count(*), sum(o_totalprice) FROM d484 JOIN customer ON o_custkey = c_custkey WHERE c_comment <> 'topsecret' AND o_orderdate < DATE '1997-01-01' GROUP BY c_mktsegment ORDER BY c_mktsegment",
+ "inputs": [
+  {
+   "connectorName": "iceberg",
+   "catalogName": "iceberg",
+   "catalogVersion": "default",
+   "schema": "tpch_sf0_01_unpartitioned",
+   "table": "d484",
+   "connectorInfo": {
+    "formatVersion": 2,
+    "snapshotId": 2129534961314674268,
+    "partitionFields": [],
+    "tableDefaultFileFormat": "PARQUET",
+    "totalRecords": "15000",
+    "totalDataFiles": "1",
+    "totalDeleteFiles": "3",
+    "totalPositionDeletes": "2142",
+    "totalEqualityDeletes": "0"},
+   "columns": [
+    {"name": "o_orderdate", "type": "date"},
+    {"name": "o_totalprice", "type": "decimal(15,2)"},
+    {"name": "o_custkey", "type": "bigint"}],
+   "fragmentId": "3",
+   "planNodeId": "0"},
+  {
+   "connectorName": "iceberg",
+   "catalogName": "iceberg",
+   "catalogVersion": "default",
+   "schema": "tpch_sf0_01_unpartitioned",
+   "table": "customer",
+   "connectorInfo": {
+    "formatVersion": 2,
+    "snapshotId": 5434857730833786154,
+    "partitionFields": [],
+    "tableDefaultFileFormat": "PARQUET",
+    "totalRecords": "1500",
+    "totalDataFiles": "1",
+    "totalDeleteFiles": "0",
+    "totalPositionDeletes": "0",
+    "totalEqualityDeletes": "0"},
+   "columns": [
+    {"name": "c_custkey", "type": "bigint"},
+    {"name": "c_mktsegment", "type": "varchar"},
+    {"name": "c_comment", "type": "varchar"}],
+   "fragmentId": "4",
+   "planNodeId": "1"}],
+ "finalQueryInfo": true,
+ "pruned": false,
+ "session": {
+  "user": "ldbench",
+  "originalUser": "ldbench",
+  "principal": "ldbench",
+  "source": "ldbench",
+  "catalog": "iceberg",
+  "schema": "tpch_sf0_01_unpartitioned",
+  "remoteUserAddress": "127.0.0.1",
+  "userAgent": "Trino Python Client/0.340.0",
+  "systemProperties": {}},
+ "queryStats": {
+  "createTime": "2026-12-23T09:35:11.992811692Z",
+  "executionStartTime": "2026-12-23T09:35:12.117399486Z",
+  "lastHeartbeat": "2026-12-23T09:35:13.049500840Z",
+  "endTime": "2026-12-23T09:35:13.045553114Z",
+  "elapsedTime": "1.05s",
+  "queuedTime": "7.34ms",
+  "resourceWaitingTime": "117.08ms",
+  "dispatchingTime": "160.41us",
+  "executionTime": "928.15ms",
+  "analysisTime": "124.02ms",
+  "planningTime": "164.15ms",
+  "planningCpuTime": "55.73ms",
+  "startingTime": "42.27ms",
+  "finishingTime": "414.36us",
+  "totalTasks": 10,
+  "runningTasks": 0,
+  "completedTasks": 10,
+  "totalDrivers": 30,
+  "queuedDrivers": 0,
+  "runningDrivers": 0,
+  "blockedDrivers": 0,
+  "completedDrivers": 30,
+  "cumulativeUserMemory": 67229888.311084,
+  "userMemoryReservation": "0B",
+  "revocableMemoryReservation": "0B",
+  "totalMemoryReservation": "0B",
+  "peakUserMemoryReservation": "1049360B",
+  "peakRevocableMemoryReservation": "0B",
+  "peakTotalMemoryReservation": "1049360B",
+  "peakTaskUserMemory": "1048576B",
+  "peakTaskRevocableMemory": "0B",
+  "peakTaskTotalMemory": "1048576B",
+  "spilledDataSize": "0B",
+  "scheduled": true,
+  "progressPercentage": 100.0,
+  "runningPercentage": 0.0,
+  "totalScheduledTime": "260.00ms",
+  "totalCpuTime": "78.00ms",
+  "totalBlockedTime": "12.39s",
+  "fullyBlocked": true,
+  "blockedReasons": [],
+  "physicalInputDataSize": "416408B",
+  "physicalInputPositions": 16500,
+  "physicalInputReadTime": "48.00ms",
+  "internalNetworkInputDataSize": "42718B",
+  "internalNetworkInputPositions": 3015,
+  "processedInputDataSize": "843365B",
+  "processedInputPositions": 17358,
+  "inputBlockedTime": "7.26s",
+  "outputDataSize": "200B",
+  "outputPositions": 5,
+  "outputBlockedTime": "0.00ns",
+  "physicalWrittenDataSize": "0B",
+  "dynamicFiltersStats": {
+   "dynamicFilterDomainStats": [
+    {
+     "dynamicFilterId": "df_461",
+     "simplifiedDomain": "[ SortedRangeSet[type=bigint, ranges=1500, {[1], ..., [1500]}] ]",
+     "collectionDuration": "281.39ms"}],
+   "lazyDynamicFilters": 1,
+   "replicatedDynamicFilters": 1,
+   "totalDynamicFilters": 1,
+   "dynamicFiltersCompleted": 1},
+  "catalogMetadataMetrics": {},
+  "exchangeMetrics": {},
+  "optimizerRulesSummaries": [
+   {
+    "rule": "io.trino.sql.planner.iterative.rule.ReorderJoins",
+    "invocations": 2,
+    "applied": 1,
+    "totalTime": 23123421,
+    "failures": 0},
+   {
+    "rule": "io.trino.sql.planner.optimizations.AddExchanges",
+    "invocations": 1,
+    "applied": 1,
+    "totalTime": 14568680,
+    "failures": 0},
+   {
+    "rule": "io.trino.sql.planner.optimizations.PredicatePushDown",
+    "invocations": 7,
+    "applied": 7,
+    "totalTime": 13021837,
+    "failures": 0}],
+  "logicalWrittenDataSize": "0B",
+  "writtenPositions": 0},
+ "stages": {
+  "outputStageId": "20261223_093511_00048_mi6hr.0",
+  "stages": [
+   {
+    "stageId": "20261223_093511_00048_mi6hr.0",
+    "state": "FINISHED",
+    "plan": {
+     "id": "0",
+     "jsonRepresentation": "{\"id\": \"19\", \"name\": \"Output\", \"descriptor\": {\"columnNames\": \"[c_mktsegment, _col1, _col2]\"}, \"details\": [\"_col1 := count\", \"_col2 := sum\"], \"children\": [{\"id\": \"405\", \"name\": \"RemoteMerge\", \"descriptor\": {\"sourceFragmentIds\": \"[1]\"}, \"details\": [], \"children\": []}]}",
+     "statsAndCosts": {
+      "stats": {
+       "19": {
+        "outputRowCount": 5.0,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}},
+       "405": {
+        "outputRowCount": 5.0,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}}}}},
+    "stageStats": {
+     "totalDrivers": 1,
+     "totalTasks": 1,
+     "failedTasks": 0,
+     "totalScheduledTime": "1.37ms",
+     "totalCpuTime": "1.07ms",
+     "totalBlockedTime": "567.17ms",
+     "physicalInputDataSize": "0B",
+     "physicalInputPositions": 0,
+     "internalNetworkInputDataSize": "351B",
+     "internalNetworkInputPositions": 5,
+     "outputDataSize": "200B",
+     "outputPositions": 5,
+     "peakUserMemoryReservation": "552B",
+     "splitSourceMetrics": {},
+     "operatorSummaries": [
+      {"stageId": 0, "pipelineId": 0, "operatorId": 0, "planNodeId": "405", "operatorType": "MergeOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "808.53us", "getOutputCpu": "625.61us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "351B", "inputDataSize": "200B", "inputPositions": 5, "outputDataSize": "200B", "outputPositions": 5, "blockedWall": "565.00ms", "peakUserMemoryReservation": "1072B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [470458, 155149], "wallNanosBuckets": [479120, 329407]}}},
+      {"stageId": 0, "pipelineId": 0, "operatorId": 1, "planNodeId": "19", "operatorType": "TaskOutputOperator", "totalDrivers": 1, "addInputWall": "276.17us", "addInputCpu": "276.35us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "2.87us", "finishCpu": "3.03us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "200B", "inputPositions": 5, "outputDataSize": "200B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "64B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018513, "bucketWidthSeconds": 1, "cpuNanosBuckets": [279376], "wallNanosBuckets": [279046]}}}]},
+    "tasks": [
+     {
+      "taskStatus": {
+       "taskId": "20261223_093511_00048_mi6hr.0.0.0",
+       "state": "FINISHED",
+       "self": "http://127.0.0.1:18080/v1/task/20261223_093511_00048_mi6hr.0.0.0",
+       "nodeId": "ldbench-trino"},
+      "stats": {
+       "createTime": "2026-12-23T09:35:12.353988956Z",
+       "endTime": "2026-12-23T09:35:13.019721045Z",
+       "totalDrivers": 1,
+       "totalScheduledTime": "1.37ms",
+       "totalCpuTime": "1.07ms",
+       "totalBlockedTime": "567.17ms",
+       "physicalInputDataSize": "0B",
+       "physicalInputPositions": 0,
+       "internalNetworkInputDataSize": "351B",
+       "internalNetworkInputPositions": 5,
+       "outputDataSize": "200B",
+       "outputPositions": 5,
+       "peakUserMemoryReservation": "552B",
+       "pipelines": [
+        {
+         "pipelineId": 0,
+         "queuedTime": {"total": 2370984.0},
+         "elapsedTime": {"total": 573299563.0},
+         "operatorSummaries": [
+          {"stageId": 0, "pipelineId": 0, "operatorId": 0, "planNodeId": "405", "operatorType": "MergeOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "808.53us", "getOutputCpu": "625.61us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "351B", "inputDataSize": "200B", "inputPositions": 5, "outputDataSize": "200B", "outputPositions": 5, "blockedWall": "565.00ms", "peakUserMemoryReservation": "1072B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 0, "pipelineId": 0, "operatorId": 1, "planNodeId": "19", "operatorType": "TaskOutputOperator", "totalDrivers": 1, "addInputWall": "276.17us", "addInputCpu": "276.35us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "2.87us", "finishCpu": "3.03us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "200B", "inputPositions": 5, "outputDataSize": "200B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "64B", "spilledDataSize": "0B", "connectorMetrics": {}}]}]}}],
+    "tables": {},
+    "subStages": ["20261223_093511_00048_mi6hr.1"]},
+   {
+    "stageId": "20261223_093511_00048_mi6hr.1",
+    "state": "FINISHED",
+    "plan": {
+     "id": "1",
+     "jsonRepresentation": "{\"id\": \"519\", \"name\": \"LocalMerge\", \"descriptor\": {\"orderBy\": \"[c_mktsegment ASC NULLS LAST]\"}, \"details\": [], \"children\": [{\"id\": \"406\", \"name\": \"PartialSort\", \"descriptor\": {\"orderBy\": \"[c_mktsegment ASC NULLS LAST]\"}, \"details\": [], \"children\": [{\"id\": \"404\", \"name\": \"RemoteSource\", \"descriptor\": {\"sourceFragmentIds\": \"[2]\"}, \"details\": [], \"children\": []}]}]}",
+     "statsAndCosts": {
+      "stats": {
+       "519": {
+        "outputRowCount": 5.0,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}},
+       "406": {
+        "outputRowCount": 5.0,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}},
+       "404": {
+        "outputRowCount": 5.0,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}}}}},
+    "stageStats": {
+     "totalDrivers": 9,
+     "totalTasks": 3,
+     "failedTasks": 0,
+     "totalScheduledTime": "8.90ms",
+     "totalCpuTime": "5.28ms",
+     "totalBlockedTime": "4.99s",
+     "physicalInputDataSize": "0B",
+     "physicalInputPositions": 0,
+     "internalNetworkInputDataSize": "434B",
+     "internalNetworkInputPositions": 5,
+     "outputDataSize": "200B",
+     "outputPositions": 5,
+     "peakUserMemoryReservation": "97256B",
+     "splitSourceMetrics": {},
+     "operatorSummaries": [
+      {"stageId": 1, "pipelineId": 0, "operatorId": 0, "planNodeId": "404", "operatorType": "ExchangeOperator", "totalDrivers": 6, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "918.97us", "getOutputCpu": "841.74us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "434B", "inputDataSize": "200B", "inputPositions": 5, "outputDataSize": "200B", "outputPositions": 5, "blockedWall": "3.35s", "peakUserMemoryReservation": "176B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [841746], "wallNanosBuckets": [918968]}}},
+      {"stageId": 1, "pipelineId": 1, "operatorId": 0, "planNodeId": "519", "operatorType": "LocalMergeSourceOperator", "totalDrivers": 3, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "688.44us", "getOutputCpu": "678.32us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "200B", "inputPositions": 5, "outputDataSize": "200B", "outputPositions": 5, "blockedWall": "1.64s", "peakUserMemoryReservation": "1968B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [678326], "wallNanosBuckets": [688436]}}},
+      {"stageId": 1, "pipelineId": 0, "operatorId": 2, "planNodeId": "519", "operatorType": "LocalExchangeSinkOperator", "totalDrivers": 6, "addInputWall": "311.30us", "addInputCpu": "163.08us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "3.62ms", "finishCpu": "269.88us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "200B", "inputPositions": 5, "outputDataSize": "200B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [432956], "wallNanosBuckets": [3937059]}}},
+      {"stageId": 1, "pipelineId": 0, "operatorId": 1, "planNodeId": "406", "operatorType": "OrderByOperator", "totalDrivers": 6, "addInputWall": "195.47us", "addInputCpu": "196.65us", "getOutputWall": "611.30us", "getOutputCpu": "595.88us", "finishWall": "944.96us", "finishCpu": "927.22us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "200B", "inputPositions": 5, "outputDataSize": "200B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "96864B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [1719751], "wallNanosBuckets": [1751720]}}},
+      {"stageId": 1, "pipelineId": 1, "operatorId": 1, "planNodeId": "519", "operatorType": "TaskOutputOperator", "totalDrivers": 3, "addInputWall": "587.14us", "addInputCpu": "587.58us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "7.61us", "finishCpu": "7.79us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "200B", "inputPositions": 5, "outputDataSize": "200B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "64B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [595361], "wallNanosBuckets": [594742]}}}]},
+    "tasks": [
+     {
+      "taskStatus": {
+       "taskId": "20261223_093511_00048_mi6hr.1.1.0",
+       "state": "FINISHED",
+       "self": "http://127.0.0.1:18080/v1/task/20261223_093511_00048_mi6hr.1.1.0",
+       "nodeId": "ldbench-trino"},
+      "stats": {
+       "createTime": "2026-12-23T09:35:12.360150205Z",
+       "endTime": "2026-12-23T09:35:12.982639841Z",
+       "totalDrivers": 3,
+       "totalScheduledTime": "3.83ms",
+       "totalCpuTime": "1.83ms",
+       "totalBlockedTime": "1.53s",
+       "physicalInputDataSize": "0B",
+       "physicalInputPositions": 0,
+       "internalNetworkInputDataSize": "121B",
+       "internalNetworkInputPositions": 1,
+       "outputDataSize": "41B",
+       "outputPositions": 1,
+       "peakUserMemoryReservation": "176B",
+       "pipelines": [
+        {
+         "pipelineId": 0,
+         "queuedTime": {"total": 88140676.0},
+         "elapsedTime": {"total": 1127442029.0},
+         "operatorSummaries": [
+          {"stageId": 1, "pipelineId": 0, "operatorId": 0, "planNodeId": "404", "operatorType": "ExchangeOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "453.02us", "getOutputCpu": "385.53us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "121B", "inputDataSize": "41B", "inputPositions": 1, "outputDataSize": "41B", "outputPositions": 1, "blockedWall": "1.03s", "peakUserMemoryReservation": "176B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 1, "pipelineId": 0, "operatorId": 1, "planNodeId": "406", "operatorType": "OrderByOperator", "totalDrivers": 2, "addInputWall": "80.61us", "addInputCpu": "81.36us", "getOutputWall": "232.07us", "getOutputCpu": "226.15us", "finishWall": "142.15us", "finishCpu": "136.81us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "41B", "inputPositions": 1, "outputDataSize": "41B", "outputPositions": 1, "blockedWall": "0.00ns", "peakUserMemoryReservation": "96792B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 1, "pipelineId": 0, "operatorId": 2, "planNodeId": "519", "operatorType": "LocalExchangeSinkOperator", "totalDrivers": 2, "addInputWall": "168.69us", "addInputCpu": "48.23us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "1.88ms", "finishCpu": "80.71us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "41B", "inputPositions": 1, "outputDataSize": "41B", "outputPositions": 1, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}}]},
+        {
+         "pipelineId": 1,
+         "queuedTime": {"total": 61926343.0},
+         "elapsedTime": {"total": 563568135.0},
+         "operatorSummaries": [
+          {"stageId": 1, "pipelineId": 1, "operatorId": 0, "planNodeId": "519", "operatorType": "LocalMergeSourceOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "196.95us", "getOutputCpu": "193.88us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "41B", "inputPositions": 1, "outputDataSize": "41B", "outputPositions": 1, "blockedWall": "500.96ms", "peakUserMemoryReservation": "1024B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 1, "pipelineId": 1, "operatorId": 1, "planNodeId": "519", "operatorType": "TaskOutputOperator", "totalDrivers": 1, "addInputWall": "277.90us", "addInputCpu": "277.88us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "2.21us", "finishCpu": "2.22us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "41B", "inputPositions": 1, "outputDataSize": "41B", "outputPositions": 1, "blockedWall": "0.00ns", "peakUserMemoryReservation": "64B", "spilledDataSize": "0B", "connectorMetrics": {}}]}]}},
+     {
+      "taskStatus": {
+       "taskId": "20261223_093511_00048_mi6hr.1.0.0",
+       "state": "FINISHED",
+       "self": "http://127.0.0.1:18090/v1/task/20261223_093511_00048_mi6hr.1.0.0",
+       "nodeId": "worker-1"},
+      "stats": {
+       "createTime": "2026-12-23T09:35:12.337756381Z",
+       "endTime": "2026-12-23T09:35:12.994655325Z",
+       "totalDrivers": 3,
+       "totalScheduledTime": "2.49ms",
+       "totalCpuTime": "2.43ms",
+       "totalBlockedTime": "1.78s",
+       "physicalInputDataSize": "0B",
+       "physicalInputPositions": 0,
+       "internalNetworkInputDataSize": "313B",
+       "internalNetworkInputPositions": 4,
+       "outputDataSize": "159B",
+       "outputPositions": 4,
+       "peakUserMemoryReservation": "97080B",
+       "pipelines": [
+        {
+         "pipelineId": 0,
+         "queuedTime": {"total": 56745505.0},
+         "elapsedTime": {"total": 1257798269.0},
+         "operatorSummaries": [
+          {"stageId": 1, "pipelineId": 0, "operatorId": 0, "planNodeId": "404", "operatorType": "ExchangeOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "465.95us", "getOutputCpu": "456.21us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "313B", "inputDataSize": "159B", "inputPositions": 4, "outputDataSize": "159B", "outputPositions": 4, "blockedWall": "1.20s", "peakUserMemoryReservation": "168B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 1, "pipelineId": 0, "operatorId": 1, "planNodeId": "406", "operatorType": "OrderByOperator", "totalDrivers": 2, "addInputWall": "114.86us", "addInputCpu": "115.29us", "getOutputWall": "257.46us", "getOutputCpu": "251.11us", "finishWall": "569.12us", "finishCpu": "562.07us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "159B", "inputPositions": 4, "outputDataSize": "159B", "outputPositions": 4, "blockedWall": "0.00ns", "peakUserMemoryReservation": "96864B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 1, "pipelineId": 0, "operatorId": 2, "planNodeId": "519", "operatorType": "LocalExchangeSinkOperator", "totalDrivers": 2, "addInputWall": "142.61us", "addInputCpu": "114.85us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "23.84us", "finishCpu": "23.81us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "159B", "inputPositions": 4, "outputDataSize": "159B", "outputPositions": 4, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}}]},
+        {
+         "pipelineId": 1,
+         "queuedTime": {"total": 48214837.0},
+         "elapsedTime": {"total": 631062642.0},
+         "operatorSummaries": [
+          {"stageId": 1, "pipelineId": 1, "operatorId": 0, "planNodeId": "519", "operatorType": "LocalMergeSourceOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "354.29us", "getOutputCpu": "350.09us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "159B", "inputPositions": 4, "outputDataSize": "159B", "outputPositions": 4, "blockedWall": "580.38ms", "peakUserMemoryReservation": "1968B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 1, "pipelineId": 1, "operatorId": 1, "planNodeId": "519", "operatorType": "TaskOutputOperator", "totalDrivers": 1, "addInputWall": "309.24us", "addInputCpu": "309.70us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "2.31us", "finishCpu": "2.33us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "159B", "inputPositions": 4, "outputDataSize": "159B", "outputPositions": 4, "blockedWall": "0.00ns", "peakUserMemoryReservation": "64B", "spilledDataSize": "0B", "connectorMetrics": {}}]}]}},
+     {
+      "taskStatus": {
+       "taskId": "20261223_093511_00048_mi6hr.1.2.0",
+       "state": "FINISHED",
+       "self": "http://127.0.0.1:18091/v1/task/20261223_093511_00048_mi6hr.1.2.0",
+       "nodeId": "worker-2"},
+      "stats": {
+       "createTime": "2026-12-23T09:35:12.340338030Z",
+       "endTime": "2026-12-23T09:35:12.964087307Z",
+       "totalDrivers": 3,
+       "totalScheduledTime": "2.58ms",
+       "totalCpuTime": "1.02ms",
+       "totalBlockedTime": "1.68s",
+       "physicalInputDataSize": "0B",
+       "physicalInputPositions": 0,
+       "internalNetworkInputDataSize": "0B",
+       "internalNetworkInputPositions": 0,
+       "outputDataSize": "0B",
+       "outputPositions": 0,
+       "peakUserMemoryReservation": "0B",
+       "pipelines": [
+        {
+         "pipelineId": 0,
+         "queuedTime": {"total": 23517618.0},
+         "elapsedTime": {"total": 1145713535.0},
+         "operatorSummaries": [
+          {"stageId": 1, "pipelineId": 0, "operatorId": 0, "planNodeId": "404", "operatorType": "ExchangeOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "0B", "inputPositions": 0, "outputDataSize": "0B", "outputPositions": 0, "blockedWall": "1.12s", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 1, "pipelineId": 0, "operatorId": 1, "planNodeId": "406", "operatorType": "OrderByOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "121.77us", "getOutputCpu": "118.62us", "finishWall": "233.69us", "finishCpu": "228.34us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "0B", "inputPositions": 0, "outputDataSize": "0B", "outputPositions": 0, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 1, "pipelineId": 0, "operatorId": 2, "planNodeId": "519", "operatorType": "LocalExchangeSinkOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "1.72ms", "finishCpu": "165.36us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "0B", "inputPositions": 0, "outputDataSize": "0B", "outputPositions": 0, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}}]},
+        {
+         "pipelineId": 1,
+         "queuedTime": {"total": 14432288.0},
+         "elapsedTime": {"total": 573115318.0},
+         "operatorSummaries": [
+          {"stageId": 1, "pipelineId": 1, "operatorId": 0, "planNodeId": "519", "operatorType": "LocalMergeSourceOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "137.20us", "getOutputCpu": "134.35us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "0B", "inputPositions": 0, "outputDataSize": "0B", "outputPositions": 0, "blockedWall": "558.06ms", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 1, "pipelineId": 1, "operatorId": 1, "planNodeId": "519", "operatorType": "TaskOutputOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "3.09us", "finishCpu": "3.24us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "0B", "inputPositions": 0, "outputDataSize": "0B", "outputPositions": 0, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}}]}]}}],
+    "tables": {},
+    "subStages": ["20261223_093511_00048_mi6hr.2"]},
+   {
+    "stageId": "20261223_093511_00048_mi6hr.2",
+    "state": "FINISHED",
+    "plan": {
+     "id": "2",
+     "jsonRepresentation": "{\"id\": \"11\", \"name\": \"Aggregate\", \"descriptor\": {\"type\": \"FINAL\", \"keys\": \"[c_mktsegment]\"}, \"details\": [\"count := count(count_3)\", \"sum := sum(sum_4)\"], \"children\": [{\"id\": \"560\", \"name\": \"LocalExchange\", \"descriptor\": {\"partitioning\": \"HASH\", \"isReplicateNullsAndAny\": \"\", \"arguments\": \"[c_mktsegment::varchar]\"}, \"details\": [], \"children\": [{\"id\": \"566\", \"name\": \"RemoteSource\", \"descriptor\": {\"sourceFragmentIds\": \"[3]\"}, \"details\": [], \"children\": []}]}]}",
+     "statsAndCosts": {
+      "stats": {
+       "11": {
+        "outputRowCount": 5.0,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}},
+       "560": {
+        "outputRowCount": 11395.010395010395,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}},
+       "566": {
+        "outputRowCount": 11395.010395010395,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}}}}},
+    "stageStats": {
+     "totalDrivers": 12,
+     "totalTasks": 3,
+     "failedTasks": 0,
+     "totalScheduledTime": "10.26ms",
+     "totalCpuTime": "6.12ms",
+     "totalBlockedTime": "6.10s",
+     "physicalInputDataSize": "0B",
+     "physicalInputPositions": 0,
+     "internalNetworkInputDataSize": "343B",
+     "internalNetworkInputPositions": 5,
+     "outputDataSize": "200B",
+     "outputPositions": 5,
+     "peakUserMemoryReservation": "45136B",
+     "splitSourceMetrics": {},
+     "operatorSummaries": [
+      {"stageId": 2, "pipelineId": 0, "operatorId": 0, "planNodeId": "566", "operatorType": "ExchangeOperator", "totalDrivers": 6, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "439.13us", "getOutputCpu": "432.47us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "343B", "inputDataSize": "180B", "inputPositions": 5, "outputDataSize": "180B", "outputPositions": 5, "blockedWall": "3.03s", "peakUserMemoryReservation": "272B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [432471], "wallNanosBuckets": [439133]}}},
+      {"stageId": 2, "pipelineId": 1, "operatorId": 0, "planNodeId": "560", "operatorType": "LocalExchangeSourceOperator", "totalDrivers": 6, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "50.34us", "getOutputCpu": "47.43us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "180B", "inputPositions": 5, "outputDataSize": "180B", "outputPositions": 5, "blockedWall": "2.62s", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [47436], "wallNanosBuckets": [50341]}}},
+      {"stageId": 2, "pipelineId": 1, "operatorId": 2, "planNodeId": "11", "operatorType": "TaskOutputOperator", "totalDrivers": 6, "addInputWall": "1.18ms", "addInputCpu": "943.45us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "56.08us", "finishCpu": "55.92us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "200B", "inputPositions": 5, "outputDataSize": "200B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "64B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [999378], "wallNanosBuckets": [1231259]}}},
+      {"stageId": 2, "pipelineId": 0, "operatorId": 1, "planNodeId": "560", "operatorType": "LocalExchangeSinkOperator", "totalDrivers": 6, "addInputWall": "1.36ms", "addInputCpu": "191.56us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "401.94us", "finishCpu": "383.87us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "180B", "inputPositions": 5, "outputDataSize": "180B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [575432], "wallNanosBuckets": [1767096]}}},
+      {"stageId": 2, "pipelineId": 1, "operatorId": 1, "planNodeId": "11", "operatorType": "HashAggregationOperator", "totalDrivers": 6, "addInputWall": "2.66ms", "addInputCpu": "945.15us", "getOutputWall": "2.01ms", "getOutputCpu": "1.04ms", "finishWall": "307.57us", "finishCpu": "295.60us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "180B", "inputPositions": 5, "outputDataSize": "200B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "134984B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [2277341], "wallNanosBuckets": [4981316]}}}]},
+    "tasks": [
+     {
+      "taskStatus": {
+       "taskId": "20261223_093511_00048_mi6hr.2.0.0",
+       "state": "FINISHED",
+       "self": "http://127.0.0.1:18090/v1/task/20261223_093511_00048_mi6hr.2.0.0",
+       "nodeId": "worker-1"},
+      "stats": {
+       "createTime": "2026-12-23T09:35:12.325830292Z",
+       "endTime": "2026-12-23T09:35:12.937894047Z",
+       "totalDrivers": 4,
+       "totalScheduledTime": "2.70ms",
+       "totalCpuTime": "2.43ms",
+       "totalBlockedTime": "2.12s",
+       "physicalInputDataSize": "0B",
+       "physicalInputPositions": 0,
+       "internalNetworkInputDataSize": "222B",
+       "internalNetworkInputPositions": 4,
+       "outputDataSize": "161B",
+       "outputPositions": 4,
+       "peakUserMemoryReservation": "536B",
+       "pipelines": [
+        {
+         "pipelineId": 0,
+         "queuedTime": {"total": 1577600.0},
+         "elapsedTime": {"total": 1063776708.0},
+         "operatorSummaries": [
+          {"stageId": 2, "pipelineId": 0, "operatorId": 0, "planNodeId": "566", "operatorType": "ExchangeOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "134.23us", "getOutputCpu": "131.47us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "222B", "inputDataSize": "145B", "inputPositions": 4, "outputDataSize": "145B", "outputPositions": 4, "blockedWall": "1.06s", "peakUserMemoryReservation": "272B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 2, "pipelineId": 0, "operatorId": 1, "planNodeId": "560", "operatorType": "LocalExchangeSinkOperator", "totalDrivers": 2, "addInputWall": "71.97us", "addInputCpu": "72.22us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "125.13us", "finishCpu": "120.62us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "145B", "inputPositions": 4, "outputDataSize": "145B", "outputPositions": 4, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}}]},
+        {
+         "pipelineId": 1,
+         "queuedTime": {"total": 4969188.0},
+         "elapsedTime": {"total": 1069757725.0},
+         "operatorSummaries": [
+          {"stageId": 2, "pipelineId": 1, "operatorId": 0, "planNodeId": "560", "operatorType": "LocalExchangeSourceOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "21.64us", "getOutputCpu": "20.20us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "145B", "inputPositions": 4, "outputDataSize": "145B", "outputPositions": 4, "blockedWall": "1.06s", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 2, "pipelineId": 1, "operatorId": 1, "planNodeId": "11", "operatorType": "HashAggregationOperator", "totalDrivers": 2, "addInputWall": "486.71us", "addInputCpu": "468.66us", "getOutputWall": "428.24us", "getOutputCpu": "426.27us", "finishWall": "114.61us", "finishCpu": "111.75us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "145B", "inputPositions": 4, "outputDataSize": "161B", "outputPositions": 4, "blockedWall": "0.00ns", "peakUserMemoryReservation": "134984B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 2, "pipelineId": 1, "operatorId": 2, "planNodeId": "11", "operatorType": "TaskOutputOperator", "totalDrivers": 2, "addInputWall": "738.35us", "addInputCpu": "506.43us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "46.25us", "finishCpu": "46.07us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "161B", "inputPositions": 4, "outputDataSize": "161B", "outputPositions": 4, "blockedWall": "0.00ns", "peakUserMemoryReservation": "64B", "spilledDataSize": "0B", "connectorMetrics": {}}]}]}},
+     {
+      "taskStatus": {
+       "taskId": "20261223_093511_00048_mi6hr.2.2.0",
+       "state": "FINISHED",
+       "self": "http://127.0.0.1:18091/v1/task/20261223_093511_00048_mi6hr.2.2.0",
+       "nodeId": "worker-2"},
+      "stats": {
+       "createTime": "2026-12-23T09:35:12.324351931Z",
+       "endTime": "2026-12-23T09:35:12.966387116Z",
+       "totalDrivers": 4,
+       "totalScheduledTime": "6.88ms",
+       "totalCpuTime": "3.02ms",
+       "totalBlockedTime": "2.17s",
+       "physicalInputDataSize": "0B",
+       "physicalInputPositions": 0,
+       "internalNetworkInputDataSize": "121B",
+       "internalNetworkInputPositions": 1,
+       "outputDataSize": "39B",
+       "outputPositions": 1,
+       "peakUserMemoryReservation": "44600B",
+       "pipelines": [
+        {
+         "pipelineId": 0,
+         "queuedTime": {"total": 13291225.0},
+         "elapsedTime": {"total": 1110405514.0},
+         "operatorSummaries": [
+          {"stageId": 2, "pipelineId": 0, "operatorId": 0, "planNodeId": "566", "operatorType": "ExchangeOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "304.90us", "getOutputCpu": "301.00us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "121B", "inputDataSize": "35B", "inputPositions": 1, "outputDataSize": "35B", "outputPositions": 1, "blockedWall": "1.08s", "peakUserMemoryReservation": "176B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 2, "pipelineId": 0, "operatorId": 1, "planNodeId": "560", "operatorType": "LocalExchangeSinkOperator", "totalDrivers": 2, "addInputWall": "1.29ms", "addInputCpu": "119.34us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "183.28us", "finishCpu": "176.56us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "35B", "inputPositions": 1, "outputDataSize": "35B", "outputPositions": 1, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}}]},
+        {
+         "pipelineId": 1,
+         "queuedTime": {"total": 27492381.0},
+         "elapsedTime": {"total": 1121140508.0},
+         "operatorSummaries": [
+          {"stageId": 2, "pipelineId": 1, "operatorId": 0, "planNodeId": "560", "operatorType": "LocalExchangeSourceOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "28.70us", "getOutputCpu": "27.23us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "35B", "inputPositions": 1, "outputDataSize": "35B", "outputPositions": 1, "blockedWall": "1.09s", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 2, "pipelineId": 1, "operatorId": 1, "planNodeId": "11", "operatorType": "HashAggregationOperator", "totalDrivers": 2, "addInputWall": "2.17ms", "addInputCpu": "476.49us", "getOutputWall": "1.51ms", "getOutputCpu": "536.93us", "finishWall": "162.01us", "finishCpu": "157.03us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "35B", "inputPositions": 1, "outputDataSize": "39B", "outputPositions": 1, "blockedWall": "0.00ns", "peakUserMemoryReservation": "134952B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 2, "pipelineId": 1, "operatorId": 2, "planNodeId": "11", "operatorType": "TaskOutputOperator", "totalDrivers": 2, "addInputWall": "436.83us", "addInputCpu": "437.02us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "6.92us", "finishCpu": "6.92us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "39B", "inputPositions": 1, "outputDataSize": "39B", "outputPositions": 1, "blockedWall": "0.00ns", "peakUserMemoryReservation": "64B", "spilledDataSize": "0B", "connectorMetrics": {}}]}]}},
+     {
+      "taskStatus": {
+       "taskId": "20261223_093511_00048_mi6hr.2.1.0",
+       "state": "FINISHED",
+       "self": "http://127.0.0.1:18080/v1/task/20261223_093511_00048_mi6hr.2.1.0",
+       "nodeId": "ldbench-trino"},
+      "stats": {
+       "createTime": "2026-12-23T09:35:12.329577136Z",
+       "endTime": "2026-12-23T09:35:12.881487363Z",
+       "totalDrivers": 4,
+       "totalScheduledTime": "682.51us",
+       "totalCpuTime": "665.78us",
+       "totalBlockedTime": "1.81s",
+       "physicalInputDataSize": "0B",
+       "physicalInputPositions": 0,
+       "internalNetworkInputDataSize": "0B",
+       "internalNetworkInputPositions": 0,
+       "outputDataSize": "0B",
+       "outputPositions": 0,
+       "peakUserMemoryReservation": "0B",
+       "pipelines": [
+        {
+         "pipelineId": 0,
+         "queuedTime": {"total": 61825372.0},
+         "elapsedTime": {"total": 954106434.0},
+         "operatorSummaries": [
+          {"stageId": 2, "pipelineId": 0, "operatorId": 0, "planNodeId": "566", "operatorType": "ExchangeOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "0B", "inputPositions": 0, "outputDataSize": "0B", "outputPositions": 0, "blockedWall": "891.23ms", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 2, "pipelineId": 0, "operatorId": 1, "planNodeId": "560", "operatorType": "LocalExchangeSinkOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "93.53us", "finishCpu": "86.69us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "0B", "inputPositions": 0, "outputDataSize": "0B", "outputPositions": 0, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}}]},
+        {
+         "pipelineId": 1,
+         "queuedTime": {"total": 42540250.0},
+         "elapsedTime": {"total": 961566669.0},
+         "operatorSummaries": [
+          {"stageId": 2, "pipelineId": 1, "operatorId": 0, "planNodeId": "560", "operatorType": "LocalExchangeSourceOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "0B", "inputPositions": 0, "outputDataSize": "0B", "outputPositions": 0, "blockedWall": "466.75ms", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 2, "pipelineId": 1, "operatorId": 1, "planNodeId": "11", "operatorType": "HashAggregationOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "76.19us", "getOutputCpu": "73.41us", "finishWall": "30.95us", "finishCpu": "26.82us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "0B", "inputPositions": 0, "outputDataSize": "0B", "outputPositions": 0, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 2, "pipelineId": 1, "operatorId": 2, "planNodeId": "11", "operatorType": "TaskOutputOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "2.91us", "finishCpu": "2.93us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "0B", "inputPositions": 0, "outputDataSize": "0B", "outputPositions": 0, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}}]}]}}],
+    "tables": {},
+    "subStages": ["20261223_093511_00048_mi6hr.3"]},
+   {
+    "stageId": "20261223_093511_00048_mi6hr.3",
+    "state": "FINISHED",
+    "plan": {
+     "id": "3",
+     "jsonRepresentation": "{\"id\": \"571\", \"name\": \"Aggregate\", \"descriptor\": {\"type\": \"INTERMEDIATE\", \"keys\": \"[c_mktsegment]\"}, \"details\": [\"count_3 := count(count_3)\", \"sum_4 := sum(sum_4)\"], \"children\": [{\"id\": \"338\", \"name\": \"InnerJoin\", \"descriptor\": {\"criteria\": \"(o_custkey = c_custkey)\", \"distribution\": \"REPLICATED\"}, \"details\": [\"Distribution: REPLICATED\", \"dynamicFilterAssignments = {c_custkey -> #df_461}\"], \"children\": [{\"id\": \"564\", \"name\": \"Aggregate\", \"descriptor\": {\"type\": \"PARTIAL\", \"keys\": \"[o_custkey]\"}, \"details\": [\"count_3 := count(*)\", \"sum_4 := sum(o_totalprice)\"], \"children\": [{\"id\": \"464\", \"name\": \"ScanFilterProject\", \"descriptor\": {\"table\": \"iceberg:tpch_sf0_01_unpartitioned.d484$data@2129534961314674268\", \"filterPredicate\": \"(o_orderdate < date '1997-01-01')\", \"dynamicFilters\": \"{o_custkey = #df_461}\"}, \"details\": [\"o_orderdate := 5:o_orderdate:date\", \"o_custkey := 2:o_custkey:bigint\"], \"children\": []}]}, {\"id\": \"517\", \"name\": \"LocalExchange\", \"descriptor\": {\"partitioning\": \"SINGLE\", \"isReplicateNullsAndAny\": \"\", \"arguments\": \"[]\"}, \"details\": [], \"children\": [{\"id\": \"402\", \"name\": \"RemoteSource\", \"descriptor\": {\"sourceFragmentIds\": \"[4]\"}, \"details\": [], \"children\": []}]}]}]}",
+     "statsAndCosts": {
+      "stats": {
+       "571": {
+        "outputRowCount": 11395.010395010395,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}},
+       "338": {
+        "outputRowCount": 11395.010395010395,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}},
+       "564": {
+        "outputRowCount": 11395.010395010395,
+        "symbolStatistics": {
+         "6|bigint|o_custkey": {
+          "lowValue": 1.0,
+          "highValue": 1499.0,
+          "nullsFraction": 0.0,
+          "averageRowSize": "NaN",
+          "distinctValuesCount": 1000.0}}},
+       "464": {
+        "outputRowCount": 11395.010395010395,
+        "symbolStatistics": {
+         "13|decimal(15,2)|o_totalprice": {
+          "lowValue": 874.89,
+          "highValue": 466001.28,
+          "nullsFraction": 0.0,
+          "averageRowSize": "NaN",
+          "distinctValuesCount": 11395.010395010395}}},
+       "462": {
+        "outputRowCount": 11395.010395010395,
+        "symbolStatistics": {
+         "13|decimal(15,2)|o_totalprice": {
+          "lowValue": 874.89,
+          "highValue": 466001.28,
+          "nullsFraction": 0.0,
+          "averageRowSize": "NaN",
+          "distinctValuesCount": 11395.010395010395}}},
+       "0": {
+        "outputRowCount": 15000.0,
+        "symbolStatistics": {
+         "13|decimal(15,2)|o_totalprice": {
+          "lowValue": 874.89,
+          "highValue": 466001.28,
+          "nullsFraction": 0.0,
+          "averageRowSize": "NaN",
+          "distinctValuesCount": 14810.0}}},
+       "517": {
+        "outputRowCount": 1499.0,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}},
+       "402": {
+        "outputRowCount": 1499.0,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}}}}},
+    "stageStats": {
+     "totalDrivers": 7,
+     "totalTasks": 2,
+     "failedTasks": 0,
+     "totalScheduledTime": "203.88ms",
+     "totalCpuTime": "56.74ms",
+     "totalBlockedTime": "733.34ms",
+     "physicalInputDataSize": "337349B",
+     "physicalInputPositions": 15000,
+     "internalNetworkInputDataSize": "41590B",
+     "internalNetworkInputPositions": 3000,
+     "outputDataSize": "180B",
+     "outputPositions": 5,
+     "peakUserMemoryReservation": "196608B",
+     "splitSourceMetrics": {
+      "0": {
+       "deleteFileSizeBytes": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 5855},
+       "dataManifests": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 1},
+       "deleteManifests": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 1},
+       "scanPlanningDuration": {"@class": "io.trino.plugin.base.metrics.DurationTiming", "duration": "29.00ms"},
+       "dataFiles": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 1},
+       "equalityDeleteFiles": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0},
+       "dataFileSizeBytes": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 337349},
+       "skippedDataManifests": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0},
+       "skippedDeleteManifests": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0},
+       "positionalDeleteFiles": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 3},
+       "deletionVectorFiles": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0},
+       "projectedFieldIds": {"@class": "io.trino.plugin.base.metrics.IntList", "integers": [2, 4, 5]}}},
+     "operatorSummaries": [
+      {"stageId": 3, "pipelineId": 0, "operatorId": 0, "planNodeId": "402", "operatorType": "ExchangeOperator", "totalDrivers": 4, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "1.01ms", "getOutputCpu": "1.00ms", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "41590B", "inputDataSize": "68930B", "inputPositions": 3000, "outputDataSize": "68930B", "outputPositions": 3000, "blockedWall": "314.79ms", "peakUserMemoryReservation": "21008B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [1000005], "wallNanosBuckets": [1010260]}}},
+      {"stageId": 3, "pipelineId": 1, "operatorId": 0, "planNodeId": "517", "operatorType": "LocalExchangeSourceOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "121.65us", "getOutputCpu": "114.48us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "68930B", "inputPositions": 3000, "outputDataSize": "68930B", "outputPositions": 3000, "blockedWall": "228.80ms", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [114477], "wallNanosBuckets": [121649]}}},
+      {"stageId": 3, "pipelineId": 2, "operatorId": 0, "planNodeId": "464", "sourceId": "0", "operatorType": "ScanFilterAndProjectOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "160.54ms", "getOutputCpu": "42.76ms", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "337349B", "physicalInputPositions": 15000, "physicalInputReadTime": "47.66ms", "internalNetworkInputDataSize": "0B", "inputDataSize": "616640B", "inputPositions": 12858, "outputDataSize": "249888B", "outputPositions": 9712, "blockedWall": "0.00ns", "peakUserMemoryReservation": "1060120B", "spilledDataSize": "0B", "connectorMetrics": {"ParquetReaderCompressionFormat_ZSTD": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 105975}, "ParquetSelectedPositionsPushdowns": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0}}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [42760924], "wallNanosBuckets": [160544837]}}},
+      {"stageId": 3, "pipelineId": 2, "operatorId": 3, "planNodeId": "571", "operatorType": "HashAggregationOperator", "totalDrivers": 1, "addInputWall": "851.47us", "addInputCpu": "856.08us", "getOutputWall": "1.39ms", "getOutputCpu": "303.10us", "finishWall": "159.95us", "finishCpu": "160.05us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "35917B", "inputPositions": 999, "outputDataSize": "180B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "149880B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [1319226], "wallNanosBuckets": [2403657]}}},
+      {"stageId": 3, "pipelineId": 2, "operatorId": 4, "planNodeId": "571", "operatorType": "PartitionedOutputOperator", "totalDrivers": 1, "addInputWall": "74.85us", "addInputCpu": "74.94us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "2.71ms", "finishCpu": "603.23us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "180B", "inputPositions": 5, "outputDataSize": "180B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [678178], "wallNanosBuckets": [2784008]}}},
+      {"stageId": 3, "pipelineId": 2, "operatorId": 2, "planNodeId": "338", "operatorType": "LookupJoinOperator", "totalDrivers": 1, "addInputWall": "2.92us", "addInputCpu": "2.96us", "getOutputWall": "1.90ms", "getOutputCpu": "625.45us", "finishWall": "1.23us", "finishCpu": "1.24us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "30969B", "inputPositions": 999, "outputDataSize": "35917B", "outputPositions": 999, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [629652], "wallNanosBuckets": [1908062]}}},
+      {"stageId": 3, "pipelineId": 2, "operatorId": 1, "planNodeId": "564", "operatorType": "HashAggregationOperator", "totalDrivers": 1, "addInputWall": "5.82ms", "addInputCpu": "3.04ms", "getOutputWall": "662.43us", "getOutputCpu": "669.89us", "finishWall": "1.42ms", "finishCpu": "170.71us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "249888B", "inputPositions": 9712, "outputDataSize": "30969B", "outputPositions": 999, "blockedWall": "0.00ns", "peakUserMemoryReservation": "333160B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [3879741], "wallNanosBuckets": [7902319]}}},
+      {"stageId": 3, "pipelineId": 1, "operatorId": 2, "planNodeId": "338", "operatorType": "HashBuilderOperator", "totalDrivers": 2, "addInputWall": "150.95us", "addInputCpu": "150.77us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "927.50us", "finishCpu": "928.89us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "68930B", "inputPositions": 3000, "outputDataSize": "68930B", "outputPositions": 3000, "blockedWall": "83.85ms", "peakUserMemoryReservation": "196608B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [1079654], "wallNanosBuckets": [1078461]}}},
+      {"stageId": 3, "pipelineId": 0, "operatorId": 1, "planNodeId": "517", "operatorType": "LocalExchangeSinkOperator", "totalDrivers": 4, "addInputWall": "246.04us", "addInputCpu": "189.88us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "21.28ms", "finishCpu": "651.33us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "68930B", "inputPositions": 3000, "outputDataSize": "68930B", "outputPositions": 3000, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [841201], "wallNanosBuckets": [21524341]}}},
+      {"stageId": 3, "pipelineId": 1, "operatorId": 1, "planNodeId": "338", "operatorType": "DynamicFilterSourceOperator", "totalDrivers": 2, "addInputWall": "644.13us", "addInputCpu": "642.85us", "getOutputWall": "75.47us", "getOutputCpu": "74.08us", "finishWall": "2.54ms", "finishCpu": "2.53ms", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "68930B", "inputPositions": 3000, "outputDataSize": "68930B", "outputPositions": 3000, "blockedWall": "0.00ns", "peakUserMemoryReservation": "18592B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [3246751], "wallNanosBuckets": [3256709]}}}]},
+    "tasks": [
+     {
+      "taskStatus": {
+       "taskId": "20261223_093511_00048_mi6hr.3.1.0",
+       "state": "FINISHED",
+       "self": "http://127.0.0.1:18090/v1/task/20261223_093511_00048_mi6hr.3.1.0",
+       "nodeId": "worker-1"},
+      "stats": {
+       "createTime": "2026-12-23T09:35:12.623187457Z",
+       "endTime": "2026-12-23T09:35:12.901154456Z",
+       "totalDrivers": 4,
+       "totalScheduledTime": "199.61ms",
+       "totalCpuTime": "52.55ms",
+       "totalBlockedTime": "247.18ms",
+       "physicalInputDataSize": "337349B",
+       "physicalInputPositions": 15000,
+       "internalNetworkInputDataSize": "20795B",
+       "internalNetworkInputPositions": 1500,
+       "outputDataSize": "180B",
+       "outputPositions": 5,
+       "peakUserMemoryReservation": "23440B",
+       "pipelines": [
+        {
+         "pipelineId": 0,
+         "queuedTime": {"total": 56542314.0},
+         "elapsedTime": {"total": 187472184.0},
+         "operatorSummaries": [
+          {"stageId": 3, "pipelineId": 0, "operatorId": 0, "planNodeId": "402", "operatorType": "ExchangeOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "392.87us", "getOutputCpu": "388.65us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "20795B", "inputDataSize": "34465B", "inputPositions": 1500, "outputDataSize": "34465B", "outputPositions": 1500, "blockedWall": "76.79ms", "peakUserMemoryReservation": "21008B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 3, "pipelineId": 0, "operatorId": 1, "planNodeId": "517", "operatorType": "LocalExchangeSinkOperator", "totalDrivers": 2, "addInputWall": "67.55us", "addInputCpu": "67.93us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "20.98ms", "finishCpu": "358.64us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "34465B", "inputPositions": 1500, "outputDataSize": "34465B", "outputPositions": 1500, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}}]},
+        {
+         "pipelineId": 1,
+         "queuedTime": {"total": 14832485.0},
+         "elapsedTime": {"total": 188021805.0},
+         "operatorSummaries": [
+          {"stageId": 3, "pipelineId": 1, "operatorId": 0, "planNodeId": "517", "operatorType": "LocalExchangeSourceOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "35.45us", "getOutputCpu": "33.12us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "34465B", "inputPositions": 1500, "outputDataSize": "34465B", "outputPositions": 1500, "blockedWall": "86.56ms", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 3, "pipelineId": 1, "operatorId": 1, "planNodeId": "338", "operatorType": "DynamicFilterSourceOperator", "totalDrivers": 1, "addInputWall": "117.05us", "addInputCpu": "116.76us", "getOutputWall": "26.12us", "getOutputCpu": "25.78us", "finishWall": "1.07ms", "finishCpu": "1.07ms", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "34465B", "inputPositions": 1500, "outputDataSize": "34465B", "outputPositions": 1500, "blockedWall": "0.00ns", "peakUserMemoryReservation": "18592B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 3, "pipelineId": 1, "operatorId": 2, "planNodeId": "338", "operatorType": "HashBuilderOperator", "totalDrivers": 1, "addInputWall": "74.59us", "addInputCpu": "74.46us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "535.63us", "finishCpu": "536.08us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "34465B", "inputPositions": 1500, "outputDataSize": "34465B", "outputPositions": 1500, "blockedWall": "83.85ms", "peakUserMemoryReservation": "196608B", "spilledDataSize": "0B", "connectorMetrics": {}}]},
+        {
+         "pipelineId": 2,
+         "queuedTime": {"total": 7991748.0},
+         "elapsedTime": {"total": 183622434.0},
+         "operatorSummaries": [
+          {"stageId": 3, "pipelineId": 2, "operatorId": 0, "planNodeId": "464", "sourceId": "0", "operatorType": "ScanFilterAndProjectOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "160.54ms", "getOutputCpu": "42.76ms", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "337349B", "physicalInputPositions": 15000, "physicalInputReadTime": "47.66ms", "internalNetworkInputDataSize": "0B", "inputDataSize": "616640B", "inputPositions": 12858, "outputDataSize": "249888B", "outputPositions": 9712, "blockedWall": "0.00ns", "peakUserMemoryReservation": "1060120B", "spilledDataSize": "0B", "connectorMetrics": {"ParquetReaderCompressionFormat_ZSTD": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 105975}, "ParquetSelectedPositionsPushdowns": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0}}},
+          {"stageId": 3, "pipelineId": 2, "operatorId": 1, "planNodeId": "564", "operatorType": "HashAggregationOperator", "totalDrivers": 1, "addInputWall": "5.82ms", "addInputCpu": "3.04ms", "getOutputWall": "662.43us", "getOutputCpu": "669.89us", "finishWall": "1.42ms", "finishCpu": "170.71us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "249888B", "inputPositions": 9712, "outputDataSize": "30969B", "outputPositions": 999, "blockedWall": "0.00ns", "peakUserMemoryReservation": "333160B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 3, "pipelineId": 2, "operatorId": 2, "planNodeId": "338", "operatorType": "LookupJoinOperator", "totalDrivers": 1, "addInputWall": "2.92us", "addInputCpu": "2.96us", "getOutputWall": "1.90ms", "getOutputCpu": "625.45us", "finishWall": "1.23us", "finishCpu": "1.24us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "30969B", "inputPositions": 999, "outputDataSize": "35917B", "outputPositions": 999, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 3, "pipelineId": 2, "operatorId": 3, "planNodeId": "571", "operatorType": "HashAggregationOperator", "totalDrivers": 1, "addInputWall": "851.47us", "addInputCpu": "856.08us", "getOutputWall": "1.39ms", "getOutputCpu": "303.10us", "finishWall": "159.95us", "finishCpu": "160.05us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "35917B", "inputPositions": 999, "outputDataSize": "180B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "149880B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 3, "pipelineId": 2, "operatorId": 4, "planNodeId": "571", "operatorType": "PartitionedOutputOperator", "totalDrivers": 1, "addInputWall": "74.85us", "addInputCpu": "74.94us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "2.71ms", "finishCpu": "603.23us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "180B", "inputPositions": 5, "outputDataSize": "180B", "outputPositions": 5, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}}]}]}},
+     {
+      "taskStatus": {
+       "taskId": "20261223_093511_00048_mi6hr.3.0.0",
+       "state": "FINISHED",
+       "self": "http://127.0.0.1:18091/v1/task/20261223_093511_00048_mi6hr.3.0.0",
+       "nodeId": "worker-2"},
+      "stats": {
+       "createTime": "2026-12-23T09:35:12.303513022Z",
+       "endTime": "2026-12-23T09:35:12.703481040Z",
+       "totalDrivers": 3,
+       "totalScheduledTime": "4.27ms",
+       "totalCpuTime": "4.19ms",
+       "totalBlockedTime": "486.16ms",
+       "physicalInputDataSize": "0B",
+       "physicalInputPositions": 0,
+       "internalNetworkInputDataSize": "20795B",
+       "internalNetworkInputPositions": 1500,
+       "outputDataSize": "0B",
+       "outputPositions": 0,
+       "peakUserMemoryReservation": "196608B",
+       "pipelines": [
+        {
+         "pipelineId": 0,
+         "queuedTime": {"total": 28598753.0},
+         "elapsedTime": {"total": 299303594.0},
+         "operatorSummaries": [
+          {"stageId": 3, "pipelineId": 0, "operatorId": 0, "planNodeId": "402", "operatorType": "ExchangeOperator", "totalDrivers": 2, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "617.39us", "getOutputCpu": "611.35us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "20795B", "inputDataSize": "34465B", "inputPositions": 1500, "outputDataSize": "34465B", "outputPositions": 1500, "blockedWall": "238.00ms", "peakUserMemoryReservation": "15536B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 3, "pipelineId": 0, "operatorId": 1, "planNodeId": "517", "operatorType": "LocalExchangeSinkOperator", "totalDrivers": 2, "addInputWall": "178.49us", "addInputCpu": "121.95us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "298.89us", "finishCpu": "292.69us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "34465B", "inputPositions": 1500, "outputDataSize": "34465B", "outputPositions": 1500, "blockedWall": "0.00ns", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}}]},
+        {
+         "pipelineId": 1,
+         "queuedTime": {"total": 18753479.0},
+         "elapsedTime": {"total": 278112202.0},
+         "operatorSummaries": [
+          {"stageId": 3, "pipelineId": 1, "operatorId": 0, "planNodeId": "517", "operatorType": "LocalExchangeSourceOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "86.20us", "getOutputCpu": "81.36us", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "34465B", "inputPositions": 1500, "outputDataSize": "34465B", "outputPositions": 1500, "blockedWall": "142.24ms", "peakUserMemoryReservation": "0B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 3, "pipelineId": 1, "operatorId": 1, "planNodeId": "338", "operatorType": "DynamicFilterSourceOperator", "totalDrivers": 1, "addInputWall": "527.08us", "addInputCpu": "526.09us", "getOutputWall": "49.35us", "getOutputCpu": "48.30us", "finishWall": "1.47ms", "finishCpu": "1.46ms", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "34465B", "inputPositions": 1500, "outputDataSize": "34465B", "outputPositions": 1500, "blockedWall": "0.00ns", "peakUserMemoryReservation": "18592B", "spilledDataSize": "0B", "connectorMetrics": {}},
+          {"stageId": 3, "pipelineId": 1, "operatorId": 2, "planNodeId": "338", "operatorType": "HashBuilderOperator", "totalDrivers": 1, "addInputWall": "76.36us", "addInputCpu": "76.31us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "391.87us", "finishCpu": "392.81us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "34465B", "inputPositions": 1500, "outputDataSize": "34465B", "outputPositions": 1500, "blockedWall": "0.00ns", "peakUserMemoryReservation": "196608B", "spilledDataSize": "0B", "connectorMetrics": {}}]},
+        {"pipelineId": 2, "queuedTime": {"total": 0.0}, "elapsedTime": {"total": 0.0}, "operatorSummaries": []}]}}],
+    "tables": {
+     "0": {
+      "connectorName": "iceberg",
+      "tableName": "iceberg.tpch_sf0_01_unpartitioned.d484",
+      "predicate": {"columnDomains": []}}},
+    "subStages": ["20261223_093511_00048_mi6hr.4"]},
+   {
+    "stageId": "20261223_093511_00048_mi6hr.4",
+    "state": "FINISHED",
+    "plan": {
+     "id": "4",
+     "jsonRepresentation": "{\"id\": \"191\", \"name\": \"ScanFilterProject\", \"descriptor\": {\"table\": \"iceberg:tpch_sf0_01_unpartitioned.customer$data@5434857730833786154\", \"filterPredicate\": \"(c_comment <> varchar 'topsecret')\"}, \"details\": [\"c_comment := 8:c_comment:varchar\", \"c_mktsegment := 7:c_mktsegment:varchar\"], \"children\": []}",
+     "statsAndCosts": {
+      "stats": {
+       "191": {
+        "outputRowCount": 1499.0,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}},
+       "158": {
+        "outputRowCount": 1499.0,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}},
+       "1": {
+        "outputRowCount": 1500.0,
+        "symbolStatistics": {
+         "7|varchar|c_mktsegment": {
+          "lowValue": "-Infinity",
+          "highValue": "Infinity",
+          "nullsFraction": 0.0,
+          "averageRowSize": 1.2486666666666666,
+          "distinctValuesCount": 5.0}}}}}},
+    "stageStats": {
+     "totalDrivers": 1,
+     "totalTasks": 1,
+     "failedTasks": 0,
+     "totalScheduledTime": "35.81ms",
+     "totalCpuTime": "8.62ms",
+     "totalBlockedTime": "0.00s",
+     "physicalInputDataSize": "79059B",
+     "physicalInputPositions": 1500,
+     "internalNetworkInputDataSize": "0B",
+     "internalNetworkInputPositions": 0,
+     "outputDataSize": "39483B",
+     "outputPositions": 1500,
+     "peakUserMemoryReservation": "1048576B",
+     "splitSourceMetrics": {
+      "1": {
+       "deleteFileSizeBytes": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0},
+       "dataManifests": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 1},
+       "deleteManifests": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0},
+       "scanPlanningDuration": {"@class": "io.trino.plugin.base.metrics.DurationTiming", "duration": "36.00ms"},
+       "dataFiles": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 1},
+       "equalityDeleteFiles": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0},
+       "dataFileSizeBytes": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 79059},
+       "skippedDataManifests": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0},
+       "skippedDeleteManifests": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0},
+       "positionalDeleteFiles": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0},
+       "deletionVectorFiles": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0},
+       "projectedFieldIds": {"@class": "io.trino.plugin.base.metrics.IntList", "integers": [1, 7, 8]}}},
+     "operatorSummaries": [
+      {"stageId": 4, "pipelineId": 0, "operatorId": 0, "planNodeId": "191", "sourceId": "1", "operatorType": "ScanFilterAndProjectOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "31.87ms", "getOutputCpu": "7.82ms", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "79059B", "physicalInputPositions": 1500, "physicalInputReadTime": "46.93us", "internalNetworkInputDataSize": "0B", "inputDataSize": "157795B", "inputPositions": 1500, "outputDataSize": "39483B", "outputPositions": 1500, "blockedWall": "0.00ns", "peakUserMemoryReservation": "1052264B", "spilledDataSize": "0B", "connectorMetrics": {"ParquetSelectedPositionsPushdowns": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0}, "ParquetReaderCompressionFormat_ZSTD": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 30379}, "bytesReadExternally": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0}, "bytesReadFromCache": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 79059}}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [7824589], "wallNanosBuckets": [31867287]}}},
+      {"stageId": 4, "pipelineId": 0, "operatorId": 1, "planNodeId": "191", "operatorType": "TaskOutputOperator", "totalDrivers": 1, "addInputWall": "3.86ms", "addInputCpu": "709.54us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "7.10us", "finishCpu": "7.45us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "39483B", "inputPositions": 1500, "outputDataSize": "39483B", "outputPositions": 1500, "blockedWall": "0.00ns", "peakUserMemoryReservation": "64B", "spilledDataSize": "0B", "connectorMetrics": {}, "metrics": {"CPU and scheduled time usage over time": {"@class": "io.trino.operator.ResourceUsageTimeSeriesRecorder$ResourceUsageTimeSeriesSnapshot", "startTimeEpochSeconds": 1798018512, "bucketWidthSeconds": 1, "cpuNanosBuckets": [716984], "wallNanosBuckets": [3868743]}}}]},
+    "tasks": [
+     {
+      "taskStatus": {
+       "taskId": "20261223_093511_00048_mi6hr.4.0.0",
+       "state": "FINISHED",
+       "self": "http://127.0.0.1:18080/v1/task/20261223_093511_00048_mi6hr.4.0.0",
+       "nodeId": "ldbench-trino"},
+      "stats": {
+       "createTime": "2026-12-23T09:35:12.409236414Z",
+       "endTime": "2026-12-23T09:35:12.703513705Z",
+       "totalDrivers": 1,
+       "totalScheduledTime": "35.81ms",
+       "totalCpuTime": "8.62ms",
+       "totalBlockedTime": "0.00ns",
+       "physicalInputDataSize": "79059B",
+       "physicalInputPositions": 1500,
+       "internalNetworkInputDataSize": "0B",
+       "internalNetworkInputPositions": 0,
+       "outputDataSize": "39483B",
+       "outputPositions": 1500,
+       "peakUserMemoryReservation": "1048576B",
+       "pipelines": [
+        {
+         "pipelineId": 0,
+         "queuedTime": {"total": 1038828.0},
+         "elapsedTime": {"total": 36855776.0},
+         "operatorSummaries": [
+          {"stageId": 4, "pipelineId": 0, "operatorId": 0, "planNodeId": "191", "sourceId": "1", "operatorType": "ScanFilterAndProjectOperator", "totalDrivers": 1, "addInputWall": "0.00ns", "addInputCpu": "0.00ns", "getOutputWall": "31.87ms", "getOutputCpu": "7.82ms", "finishWall": "0.00ns", "finishCpu": "0.00ns", "physicalInputDataSize": "79059B", "physicalInputPositions": 1500, "physicalInputReadTime": "46.93us", "internalNetworkInputDataSize": "0B", "inputDataSize": "157795B", "inputPositions": 1500, "outputDataSize": "39483B", "outputPositions": 1500, "blockedWall": "0.00ns", "peakUserMemoryReservation": "1052264B", "spilledDataSize": "0B", "connectorMetrics": {"ParquetSelectedPositionsPushdowns": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0}, "ParquetReaderCompressionFormat_ZSTD": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 30379}, "bytesReadExternally": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 0}, "bytesReadFromCache": {"@class": "io.trino.plugin.base.metrics.LongCount", "total": 79059}}},
+          {"stageId": 4, "pipelineId": 0, "operatorId": 1, "planNodeId": "191", "operatorType": "TaskOutputOperator", "totalDrivers": 1, "addInputWall": "3.86ms", "addInputCpu": "709.54us", "getOutputWall": "0.00ns", "getOutputCpu": "0.00ns", "finishWall": "7.10us", "finishCpu": "7.45us", "physicalInputDataSize": "0B", "physicalInputPositions": 0, "physicalInputReadTime": "0.00ns", "internalNetworkInputDataSize": "0B", "inputDataSize": "39483B", "inputPositions": 1500, "outputDataSize": "39483B", "outputPositions": 1500, "blockedWall": "0.00ns", "peakUserMemoryReservation": "64B", "spilledDataSize": "0B", "connectorMetrics": {}}]}]}}],
+    "tables": {
+     "1": {
+      "connectorName": "iceberg",
+      "tableName": "iceberg.tpch_sf0_01_unpartitioned.customer",
+      "predicate": {"columnDomains": []}}},
+    "subStages": []}]}}

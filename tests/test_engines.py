@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from ldbench import benchmarks, engines, report, runconfig, runner, stack, validate
+from ldbench import benchmarks, engines, queryprofile, report, runconfig, runner, stack, validate
 from ldbench import request as rq
 from ldbench.cli import main
 from ldbench.engines import conformance
@@ -220,7 +220,7 @@ def _check(monkeypatch, *args):
 def test_the_check_passes_for_an_engine_that_keeps_its_promises(acme, monkeypatch):
     out, errors = _check(monkeypatch, "acme")
     assert out.exit_code == 0 and not errors, out.output
-    assert "ok  cancel" in out.output and "ok  stop" in out.output
+    assert "ok  query profile" in out.output and "ok  cancel" in out.output and "ok  stop" in out.output
 
 
 @pytest.mark.parametrize(("spec", "failing", "message"), [
@@ -232,6 +232,9 @@ def test_the_check_passes_for_an_engine_that_keeps_its_promises(acme, monkeypatc
     ("broken-slow", "cancel", "returned [(0,)] before it was cancelled"),
     ("broken-stop", "stop", "still answers"),
     ("broken-secret", "effective config", "secret key"),
+    ("broken-profile", "query profile", "wall_ms must be number"),
+    ("broken-profile-rows", "query profile", "rows_out is 7"),
+    ("broken-profile-secret", "query profile", "secret key"),
 ])
 def test_the_check_finds_a_broken_promise(acme, monkeypatch, spec, failing, message):
     out, errors = _check(monkeypatch, "acme", "-t", spec)
@@ -240,7 +243,8 @@ def test_the_check_finds_a_broken_promise(acme, monkeypatch, spec, failing, mess
 
 
 @pytest.mark.parametrize(("capabilities", "message"), [
-    ({"telepathy"}, "unknown capabilities"), ({"external"}, "no prepare_external"), ({"telemetry"}, "no sampler")])
+    ({"telepathy"}, "unknown capabilities"), ({"external"}, "no prepare_external"), ({"telemetry"}, "no sampler"),
+    ({"explain"}, "no attribute 'explain'")])
 def test_the_check_finds_a_capability_without_its_hook(acme, monkeypatch, capabilities, message):
     monkeypatch.setattr(type(acme), "capabilities", frozenset(capabilities))
     out, errors = _check(monkeypatch, "acme")
@@ -263,6 +267,10 @@ class _Trino:
         self.log.setdefault("sql", []).append(sql)
         return StatementResult([("a", 0.125)], ["name", "value"], "q", 2.0,
                                {"total_cpu_ms": 5.0, "physical_input_bytes": 10.0})
+
+    def query_profile(self, sql):
+        self.log.setdefault("profiled", []).append(sql)
+        raise RuntimeError("s3://bucket/secret is not readable")
 
     def explain(self, sql):
         return "Trino version: 484\n- InnerJoin[x] distribution = REPLICATED sum_12"
@@ -345,6 +353,51 @@ def test_a_plugin_runs_next_to_trino(two_engines):
     agreement = theirs["result"]["agreement"]
     assert (agreement["status"], agreement["with"]) == ("match", "base/default")
     assert not any(r["results_differ"] for r in analysis["queries"]) and "Result sets differ" not in summary
+
+
+def test_the_profile_pass_keeps_one_document_per_query(two_engines, acme, tmp_path, monkeypatch):
+    started = []
+    real = type(acme).start
+    monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: started.append(real(self, *a, **kw)) or started[-1])
+    # q01 is a view, two queries (the second one is slower) and the end of the view
+    monkeypatch.setattr(benchmarks, "translate", lambda sql, dialect: sql if "l_quantity < 24" in sql else
+                        "CREATE VIEW v AS SELECT 1;\nSELECT 1;\nWITH slow AS (SELECT 1) SELECT 2;\nDROP VIEW v;")
+    module = sys.modules["acme_engine"]
+    profile = module.Session.query_profile
+    monkeypatch.setattr(module.Session, "query_profile", lambda self, sql: {
+        **profile(self, sql), "wall_ms": 9.0 if "slow" in sql else 1.0, "query_id": sql.split()[0]})
+    res, _, summary, seen = two_engines(profile_mode=True, warmup=1)
+    index = res["profile"]["acme/default"]["query_profiles"]
+    assert index["format"] == queryprofile.FORMAT and set(index["queries"]) == {"q01", "q06"}
+    folder = next((tmp_path / "out").glob("*/result.json")).parent / res["profile"]["acme/default"]["dir"]
+    docs = {q: queryprofile.read(folder / e["file"]) for q, e in index["queries"].items()}
+    assert docs["q01"]["engine"] == {"name": "acme", "version": "1.2.3"} and docs["q01"]["query_id"] == "WITH"
+    assert docs["q01"]["statement"] == {"index": 3, "count": 4} and docs["q06"]["statement"] == {"index": 1, "count": 1}
+    assert index["queries"]["q01"]["bytes"] == (folder / "queries" / "q01.json.gz").stat().st_size
+    # after the timed runs, on a cluster of its own, with the warmups of the timed runs
+    assert len(started) == 2
+    assert [s.split()[0].upper() for s in started[1].statements] == ["CREATE", "SELECT", "WITH", "DROP"] * 2 + ["SELECT"] * 2
+    # an engine's message can hold anything, so only its kind is published
+    theirs = res["profile"]["base/default"]
+    assert theirs["query_profiles"]["queries"]["q06"] == {"error": "RuntimeError"} and theirs["errors"] == []
+    assert "s3://bucket" not in json.dumps(res) + summary and len(seen["profiled"]) == 2 and "queries" in theirs
+
+
+def test_a_failed_cpu_profile_does_not_cost_the_query_profiles(two_engines, monkeypatch):
+    def cpu_profile(self, queries, sessions, dest):
+        raise RuntimeError("no profiler here")
+
+    monkeypatch.setattr(_Trino, "cpu_profile", cpu_profile)
+    res, *_ = two_engines(profile_mode=True)
+    got = res["profile"]["base/default"]
+    assert got["errors"] == ["the CPU profile failed: RuntimeError"] and set(got["query_profiles"]["queries"]) == {"q01", "q06"}
+
+
+def test_the_core_limits_a_profiled_query_of_an_engine_without_a_timeout_setting(two_engines, monkeypatch):
+    monkeypatch.setattr(benchmarks, "translate", lambda sql, dialect: "sleep" if "l_quantity < 24" in sql else sql)
+    res, *_ = two_engines(timeout="200ms", profile_mode=True)
+    got = res["profile"]["acme/default"]["query_profiles"]["queries"]
+    assert got["q06"] == {"error": "TimeoutError"} and "file" in got["q01"]
 
 
 def test_a_different_answer_of_another_engine_is_reported(two_engines, acme, monkeypatch):

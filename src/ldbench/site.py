@@ -17,6 +17,7 @@ hardware), benchmark, scale factor and layout, and only the default variant.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -25,9 +26,9 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import benchmarks, profiles, replay, report, tags
+from . import benchmarks, profiles, queryprofile, replay, report, tags
 from .plans import query_plan_hash
-from .util import read_json, result_file, strip_generated_footer
+from .util import log, read_json, result_file, strip_generated_footer
 
 _SAFE_SEGMENT = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -451,14 +452,43 @@ def _write_profile_assets(src_run_dir: Path, r: dict, out_run_dir: Path) -> None
     prof = r.get("profile")
     if not prof:
         return
-    (out_run_dir / "profile.json").write_text(json.dumps(prof, separators=(",", ":")))
     src_prof = src_run_dir / "profiles"
+    prof = _write_query_profiles(src_prof, prof, out_run_dir / "profiles")
+    (out_run_dir / "profile.json").write_text(json.dumps(prof, separators=(",", ":")))
     if src_prof.is_dir():
         for html_file in src_prof.rglob("*.html"):
             rel = html_file.relative_to(src_prof)
             dst = out_run_dir / "profiles" / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(html_file, dst)
+
+
+def _write_query_profiles(src_prof: Path, prof: dict, out_prof: Path) -> dict:
+    """Every query profile of the run as plain JSON, so that a page loads the one it shows. The files come out of runs of
+    code nobody reviewed: only valid documents are copied, and the returned `profile` section names no others."""
+    prof = copy.deepcopy(prof)
+    for config in prof.values() if isinstance(prof, dict) else ():
+        index = config.get("query_profiles") if isinstance(config, dict) else None
+        if not isinstance(index, dict) or not isinstance(index.get("queries"), dict):
+            continue
+        for qid, entry in index["queries"].items():
+            if not isinstance(entry, dict) or "file" not in entry:
+                continue
+            try:
+                src = (src_prof.parent / str(config.get("dir")) / str(entry["file"])).resolve()
+                rel = src.relative_to(src_prof.resolve())   # ValueError: outside of the run
+                if not rel.name.endswith(".json.gz"):       # never served as anything but JSON
+                    raise ValueError(f"{rel} is not a .json.gz file")
+                doc = queryprofile.read(src)
+            except (ValueError, OSError) as e:
+                log.warning("query profile %s: %s", qid, e)
+                index["queries"][qid] = {"error": "not a valid query profile"}
+                continue
+            dst = out_prof / rel.with_suffix("")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(json.dumps(doc, separators=(",", ":")))
+            index["queries"][qid] = {**entry, "file": str(entry["file"]).removesuffix(".gz"), "bytes": dst.stat().st_size}
+    return prof
 
 
 def _write_lazy_plans(r: dict, run_dir: Path) -> None:

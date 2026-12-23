@@ -2,10 +2,13 @@
 unaffected, recording where the time and memory go.
 
 Per configuration a fresh cluster runs every query again under the engine's profiler (its `cpu_profile` hook; for
-Trino engines/trino/profiler.py). An engine without the capability is recorded as not supported.
+Trino engines/trino/profiler.py). After that, every query runs once more with the engine's `query_profile` hook, which
+returns where the time of this execution went (queryprofile.py). An engine without a capability is recorded as not
+supported.
 
-Output: results/<run>/profiles/<configuration>/{cpu,alloc}.collapsed (merged over nodes) and
-flame graphs (one per node), a `profile` section in result.json and results/<run>/profile.md.
+Output: results/<run>/profiles/<configuration>/{cpu,alloc}.collapsed (merged over nodes),
+flame graphs (one per node) and queries/<query>.json.gz (query profiles), a `profile` section in result.json and
+results/<run>/profile.md.
 A failure of any part is recorded and never fails the run.
 """
 
@@ -16,7 +19,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from . import benchmarks
+from . import benchmarks, queryprofile
 from .engines import get as get_engine
 from .runconfig import RunConfig, access_family
 from .util import log
@@ -44,7 +47,56 @@ def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label:
             queries.append(q)
     with open_configuration(label, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources, cfg.timeout,
                             manifest["schema"], access, monitoring=True, label=label) as conf:
-        return conf.running.cpu_profile(queries, conf.session, dest)
+        if conf.supports("cpu_profile"):
+            try:
+                out = conf.running.cpu_profile(queries, conf.session, dest)
+            except Exception as e:  # noqa: BLE001 - the query profiles do not need it
+                log.error("CPU profile of %s failed:\n%s", label, traceback.format_exc())
+                out = {"errors": [f"the CPU profile failed: {type(e).__name__}"]}
+        else:
+            out = {"errors": [], "not_supported": f"engine {t.engine} has no profiler"}
+        if conf.supports("query_profile"):
+            out["query_profiles"] = _query_profiles(conf, queries, cfg.warmup, dest / "queries")
+        return out
+
+
+def _query_profiles(conf, queries: list[benchmarks.Query], warmup: int, dest: Path) -> dict:
+    """Profile one execution of every query, after the same number of warmups as the measured runs. The documents are
+    files, because a page needs one of them at a time; result.json only says where they are."""
+    out: dict[str, dict] = {}
+    for q in queries:
+        try:
+            file = dest / (_dirname(q.id).replace("/", "_") + ".json.gz")
+            size = queryprofile.write(file, _query_profile(conf, q, warmup))
+            out[q.id] = {"file": f"queries/{file.name}", "bytes": size}
+        except queryprofile.InvalidProfile as e:
+            out[q.id] = {"error": str(e)}
+            log.warning("query profile of %s on %s: %s", q.id, conf.id, e)
+        except Exception as e:  # noqa: BLE001 - a query without a profile is not a failed run
+            # published: an engine's own message can contain values of the data or storage locations
+            reason = getattr(e, "error_name", None)
+            out[q.id] = {"error": type(e).__name__ + (f": {reason}" if isinstance(reason, str) else "")}
+            log.warning("no query profile of %s on %s: %s", q.id, conf.id, out[q.id]["error"])
+    return {"format": queryprofile.FORMAT, "queries": out}
+
+
+def _query_profile(conf, q: benchmarks.Query, warmup: int) -> dict:
+    """The profile of the query's statement that returns rows, of the slowest one when there are several."""
+    from .runner import RETURNS_ROWS
+
+    session = conf.session(q.user)
+    for _ in range(warmup):
+        for statement in q.statements:
+            session.execute(statement, fetch=False)
+    wanted = [i for i, s in enumerate(q.statements) if RETURNS_ROWS.match(s)] or range(len(q.statements))
+    parts = []
+    for i, statement in enumerate(q.statements):
+        if i in wanted:
+            part = session.query_profile(statement)
+            parts.append(queryprofile.finish(part, conf.engine.name, i + 1, len(q.statements)))
+        else:
+            session.execute(statement, fetch=False)
+    return max(parts, key=lambda doc: doc["wall_ms"])
 
 
 def run_profile_pass(cfg: RunConfig, bench: benchmarks.Benchmark, resolved: dict, manifests: dict,
@@ -54,7 +106,7 @@ def run_profile_pass(cfg: RunConfig, bench: benchmarks.Benchmark, resolved: dict
     multi_layout = len(cfg.layouts) > 1
     for (t, v), lay in ((tv, lay) for tv in cfg.configurations() for lay in cfg.layouts):
         config_id = f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "")
-        if "cpu_profile" not in get_engine(t.engine).capabilities:
+        if not {"cpu_profile", "query_profile"} & get_engine(t.engine).capabilities:
             out[config_id] = {"errors": [], "not_supported": f"engine {t.engine} has no profiler"}
             continue
         dest = run_dir / "profiles" / _dirname(config_id)

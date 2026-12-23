@@ -1,0 +1,340 @@
+# JSON Schema of ldbench.query_profile/v1 (queryprofile.py checks it, docs/query-profile.md is made from the
+# descriptions with scripts/make_docs.py). Every property is required: what an engine does not report is null.
+# `x-null` says when null has another meaning than "not reported"; such a field is never listed in not_reported.
+$schema: http://json-schema.org/draft-07/schema#
+title: ldbench.query_profile/v1
+type: object
+additionalProperties: false
+required: [format, engine, query_id, statement, wall_ms, engine_ms, phases_ms, planning, time, rows_out,
+           memory, spilled_bytes, io, storage, workers, stages, operators, exchanges, timeline, cut, not_reported, extra]
+properties:
+  format: {const: ldbench.query_profile/v1, description: "Name and version of this format. A change that breaks readers gets a new version."}
+  engine:
+    description: "What ran the statement."
+    type: object
+    additionalProperties: false
+    required: [name, version]
+    properties:
+      name: {type: string, maxLength: 100, description: "Engine name of the run config, e.g. `trino`."}
+      version: {$ref: "#/definitions/text", description: "Version the engine reports."}
+  query_id: {$ref: "#/definitions/text", description: "The engine's own id of this execution."}
+  statement:
+    description: "Which statement of the query this is. A benchmark query can have several (`CREATE VIEW`, `SELECT`, `DROP VIEW`); the profile is of the `SELECT` that took the longest."
+    type: object
+    additionalProperties: false
+    required: [index, count]
+    properties:
+      index: {type: integer, minimum: 1, description: "Position in the query file, from 1."}
+      count: {type: integer, minimum: 1, description: "Statements in the query file."}
+  wall_ms: {type: number, minimum: 0, description: "**Wall time** the client measured, from sending the statement until the last row was read."}
+  engine_ms: {$ref: "#/definitions/ms", description: "**Wall time** the engine measured, from accepting the statement until it was done."}
+  phases_ms:
+    description: "**Wall time**, split into phases that follow each other. They add up to `wall_ms`."
+    type: object
+    additionalProperties: false
+    required: [queued, analysis, planning, starting, running, finishing, client, unaccounted]
+    properties:
+      queued: {$ref: "#/definitions/ms", description: "Accepted, but neither analyzed nor planned yet: waiting in a queue, for a slot or for workers."}
+      analysis: {$ref: "#/definitions/ms", description: "Parsing and resolving names and types."}
+      planning: {$ref: "#/definitions/ms", description: "Making and optimizing the plan. Includes analysis when `analysis` is null and the engine has only one number."}
+      starting: {$ref: "#/definitions/ms", description: "Scheduling the first tasks. Part of `running` when null."}
+      running: {$ref: "#/definitions/ms", description: "Tasks run. Rows can already go to the client."}
+      finishing: {$ref: "#/definitions/ms", description: "After the last task, e.g. committing a write."}
+      client: {$ref: "#/definitions/ms", description: "`wall_ms - engine_ms`: outside the engine, before it accepted the statement and after it was done."}
+      unaccounted: {type: number, description: "`wall_ms` minus all phases above. Also holds phases that are null. Slightly negative when the engine rounds its numbers."}
+  planning:
+    description: "Inside the planning phase."
+    type: object
+    additionalProperties: false
+    required: [cpu_ms, steps]
+    properties:
+      cpu_ms: {$ref: "#/definitions/ms", description: "**CPU time** of planning."}
+      steps:
+        type: ["array", "null"]
+        maxItems: 100
+        description: "Optimizer rules or steps the engine names, the slowest first. Engines report only some, and steps can contain each other: never add them up."
+        items:
+          type: object
+          additionalProperties: false
+          required: [name, ms, calls]
+          properties:
+            name: {type: string, maxLength: 200, description: "Name of the rule or step."}
+            ms: {$ref: "#/definitions/ms", description: "**Wall time** over all calls."}
+            calls: {$ref: "#/definitions/count", description: "How often it ran."}
+  time:
+    description: "Work of the whole statement: the sum of `stages[].time`."
+    $ref: "#/definitions/time"
+  rows_out: {$ref: "#/definitions/count", description: "Rows returned to the client."}
+  memory:
+    description: "Peak memory of the statement over all workers at one moment."
+    type: object
+    additionalProperties: false
+    required: [peak_user_bytes, peak_total_bytes]
+    properties:
+      peak_user_bytes: {$ref: "#/definitions/bytes", description: "What the operators asked for (hash tables, sort buffers)."}
+      peak_total_bytes: {$ref: "#/definitions/bytes", description: "Including the engine's own buffers."}
+  spilled_bytes: {$ref: "#/definitions/bytes", description: "Written to local disk because memory was short."}
+  io:
+    description: "Table data read and written, as the engine counts it."
+    $ref: "#/definitions/io"
+  storage:
+    description: "Requests to the object storage. Null: nobody counted them."
+    type: ["object", "null"]
+    additionalProperties: false
+    required: [source, requests]
+    properties:
+      source: {enum: [engine, proxy], description: "Who counted: `engine` (this execution) or `proxy` (the storage proxy, in another execution of the same query after the same warmups, so its numbers can differ from `io`)."}
+      requests:
+        type: array
+        maxItems: 100
+        description: "One entry per operation and purpose. Empty: measured, and there was none."
+        items:
+          type: object
+          additionalProperties: false
+          required: [op, purpose, count, bytes, ms, retries, throttled]
+          properties:
+            op: {enum: [GET, HEAD, LIST, PUT, POST, DELETE], description: "S3 operation: the HTTP method, with `LIST` for a listing."}
+            purpose: {enum: [table_metadata, manifest, footer, index, data, delete_file, write, other], description: "What it was for: `table_metadata` (Iceberg metadata JSON), `manifest` (manifests and manifest lists), `footer` (of data files), `index` (column, offset and bloom filter indexes), `data`, `delete_file` (delete files and deletion vectors), `write` (every request that changes something) or `other`. What the one who counts cannot tell apart is `data` or `other`."}
+            count: {type: integer, minimum: 0, description: "Requests, including retries."}
+            bytes: {$ref: "#/definitions/bytes", description: "Bytes of the bodies, in the direction of the operation."}
+            ms:
+              description: "Duration of one request, from sending it to the last byte."
+              type: object
+              additionalProperties: false
+              required: [p50, p95]
+              properties:
+                p50: {$ref: "#/definitions/ms", description: "Median."}
+                p95: {$ref: "#/definitions/ms", description: "95th percentile."}
+            retries: {$ref: "#/definitions/count", description: "Requests that repeated an earlier one that failed."}
+            throttled: {$ref: "#/definitions/count", description: "Answers that told the engine to slow down (429, 503)."}
+  workers:
+    type: ["array", "null"]
+    maxItems: 1000
+    description: "Totals per worker, over all tasks. Names are made up in every profile (`w1`, `w2`, ...), because real ones are host names; `w1` of two profiles need not be the same machine."
+    items:
+      type: object
+      additionalProperties: false
+      required: [id, tasks, time, input_bytes, exchange_bytes_in]
+      properties:
+        id: {$ref: "#/definitions/worker", description: "Name in this profile."}
+        tasks: {$ref: "#/definitions/count", description: "Tasks it ran."}
+        time: {$ref: "#/definitions/time", description: "Work of its tasks."}
+        input_bytes: {$ref: "#/definitions/bytes", description: "Table data its tasks read, from storage or a cache."}
+        exchange_bytes_in: {$ref: "#/definitions/bytes", description: "Received from other tasks, also from its own."}
+  stages:
+    type: array
+    maxItems: 300
+    description: "Parts of the plan that run as a unit, with data exchanged between them. An engine without stages has one. Empty when nothing was executed (e.g. `DROP TABLE`)."
+    items: {$ref: "#/definitions/stage"}
+  operators:
+    type: ["array", "null"]
+    maxItems: 3000
+    description: "Operators of all stages, as a flat list that forms one tree per stage through `parent`."
+    items: {$ref: "#/definitions/operator"}
+  exchanges:
+    type: ["array", "null"]
+    maxItems: 2000
+    description: "Data sent between stages, per receiving worker and, where known, sending worker. Each byte is in one entry."
+    items:
+      type: object
+      additionalProperties: false
+      required: [from_stages, to_stage, from_worker, to_worker, rows, wire_bytes, raw_bytes]
+      properties:
+        from_stages: {type: array, minItems: 1, maxItems: 1000, items: {$ref: "#/definitions/id"}, description: "Sending stage; several when the engine only counts them together (`UNION ALL`)."}
+        to_stage: {$ref: "#/definitions/id", description: "Receiving stage."}
+        from_worker: {description: "Sending worker.", oneOf: [{type: "null"}, {$ref: "#/definitions/worker"}]}
+        to_worker: {description: "Receiving worker. The same as `from_worker`: the data stayed on that machine.", oneOf: [{type: "null"}, {$ref: "#/definitions/worker"}]}
+        rows: {$ref: "#/definitions/count", description: "Rows received. Data sent to every worker counts for each of them."}
+        wire_bytes: {$ref: "#/definitions/bytes", description: "Bytes received, serialized and possibly compressed."}
+        raw_bytes: {$ref: "#/definitions/bytes", description: "The same data in the receiver's memory."}
+  timeline:
+    description: "Work over time, for engines that record it."
+    type: ["object", "null"]
+    additionalProperties: false
+    required: [start_ms, bucket_ms, buckets, series]
+    properties:
+      start_ms: {type: number, description: "Start of the first bucket, from when the engine accepted the statement. Can be negative: buckets start at round times."}
+      bucket_ms: {type: number, exclusiveMinimum: 0, description: "Length of a bucket."}
+      buckets: {type: integer, minimum: 1, maximum: 1000, description: "Number of buckets."}
+      series:
+        type: array
+        maxItems: 1000
+        description: "One entry per stage. Sums over all workers."
+        items:
+          type: object
+          additionalProperties: false
+          required: [stage, cpu_ms, scheduled_ms]
+          properties:
+            stage: {$ref: "#/definitions/id", description: "Stage."}
+            cpu_ms: {$ref: "#/definitions/values", description: "**CPU time** used in each bucket."}
+            scheduled_ms: {$ref: "#/definitions/values", description: "**Scheduled time** in each bucket; includes the CPU time."}
+  cut:
+    type: array
+    maxItems: 20
+    description: "What was left out because of the size limits. Empty: nothing. Totals were made before cutting."
+    items:
+      type: object
+      additionalProperties: false
+      required: [what, kept, total]
+      properties:
+        what: {type: string, maxLength: 50, description: "The list, e.g. `operators` or `stages[].task_list`."}
+        kept: {type: integer, minimum: 0, description: "Entries in this document."}
+        total: {type: integer, minimum: 1, description: "Entries the engine reported."}
+  not_reported: {type: array, maxItems: 500, items: {type: string, maxLength: 200}, description: "Fields that are null everywhere in this profile because the engine does not report them, e.g. `operators[].time.cpu_ms`. A field inside a null object is not listed, only the object."}
+  extra:
+    type: object
+    description: "What one engine has and the format does not, under the engine's name: `extra.trino.…`. Readers that know the engine may show it; nothing may depend on it."
+    maxProperties: 1
+    additionalProperties: {type: object}
+
+definitions:
+  text: {type: ["string", "null"], maxLength: 300}
+  ms: {type: ["number", "null"], minimum: 0}
+  count: {type: ["integer", "null"], minimum: 0}
+  bytes: {type: ["integer", "null"], minimum: 0}
+  id: {type: string, pattern: "^[A-Za-z0-9._:-]{1,64}$"}
+  worker: {type: string, pattern: "^w[0-9]{1,5}$"}
+  values: {type: ["array", "null"], maxItems: 1000, items: {type: number, minimum: 0}}
+  time:
+    type: object
+    description: "Time of parallel **units** (what an engine schedules on a thread: a driver, a task, a thread), summed. Many units run at once, so it can be far more than wall time, and must never be compared with or added to it. `total_ms = queued_ms + scheduled_ms + blocked_ms + unaccounted_ms`; `cpu_ms` is a part of `scheduled_ms`."
+    additionalProperties: false
+    required: [units, total_ms, queued_ms, scheduled_ms, cpu_ms, blocked_ms, unaccounted_ms]
+    properties:
+      units: {$ref: "#/definitions/count", description: "How many units ran, one after another or at once."}
+      total_ms: {$ref: "#/definitions/ms", description: "Lifetime of the units, from created to finished."}
+      queued_ms: {$ref: "#/definitions/ms", description: "Created, not started yet."}
+      scheduled_ms: {$ref: "#/definitions/ms", description: "**Scheduled time**: on a thread. The part that is not CPU time was spent waiting on the thread: a read that blocks it, garbage collection, or more threads than cores."}
+      cpu_ms: {$ref: "#/definitions/ms", description: "**CPU time**. Part of `scheduled_ms`."}
+      blocked_ms: {$ref: "#/definitions/ms", description: "**Blocked time**: not on a thread, waiting for data, memory or another operator."}
+      unaccounted_ms: {type: ["number", "null"], x-null: "`total_ms` is null", description: "`total_ms` minus queued, scheduled and blocked: ready to run but without a thread, and what the engine does not measure. Slightly negative when the engine rounds. Null when `total_ms` is."}
+  io:
+    type: object
+    additionalProperties: false
+    required: [input_bytes, input_rows, read_ms, cache_read_bytes, cache_loaded_bytes, storage_bytes, written_bytes, written_rows]
+    properties:
+      input_bytes: {$ref: "#/definitions/bytes", description: "Bytes of table data read, from storage or from the file system cache, as they are in the files (compressed)."}
+      input_rows: {$ref: "#/definitions/count", description: "Rows read, before filters that the reader does not apply."}
+      read_ms: {$ref: "#/definitions/ms", description: "Time in read calls, summed over units. Part of the scheduled time of the scans; overlaps with their CPU time."}
+      cache_read_bytes: {$ref: "#/definitions/bytes", description: "Part of `input_bytes` that the file system cache delivered. With some caches this includes what the cache had just loaded for the read, so it must not be added to `cache_loaded_bytes`."}
+      cache_loaded_bytes: {$ref: "#/definitions/bytes", description: "Read from storage to fill the cache. Can be more than was needed, because caches load whole files or pages."}
+      storage_bytes: {$ref: "#/definitions/bytes", description: "Bytes that came from storage for this statement. Null when the engine's numbers do not tell cache and storage apart."}
+      written_bytes: {$ref: "#/definitions/bytes", description: "Bytes of table data written."}
+      written_rows: {$ref: "#/definitions/count", description: "Rows written."}
+  stage:
+    type: object
+    additionalProperties: false
+    required: [id, inputs, tasks, failed_tasks, start_ms, end_ms, time, rows_in, rows_out, bytes_out, input_bytes, peak_memory_bytes, spilled_bytes, task_list]
+    properties:
+      id: {$ref: "#/definitions/id", description: "Id in this profile; the engine's own where it has one."}
+      inputs: {type: array, maxItems: 1000, items: {$ref: "#/definitions/id"}, description: "Stages whose output it reads. They can be missing from `stages` when `cut` says so."}
+      tasks: {$ref: "#/definitions/count", description: "Tasks it ran as, usually one per worker."}
+      failed_tasks: {$ref: "#/definitions/count", description: "Tasks that failed and were repeated or ended the query."}
+      start_ms: {$ref: "#/definitions/ms", description: "First task created, from when the engine accepted the statement. Uses the workers' clocks."}
+      end_ms: {$ref: "#/definitions/ms", description: "Last task ended, on the same scale. Stages overlap: never add up their durations."}
+      time: {$ref: "#/definitions/time", description: "Work of its tasks."}
+      rows_in: {$ref: "#/definitions/count", description: "Rows it read from tables and received from other stages."}
+      rows_out: {$ref: "#/definitions/count", description: "Rows it produced."}
+      bytes_out: {$ref: "#/definitions/bytes", description: "Bytes it produced, once, also when they are sent to several workers."}
+      input_bytes: {$ref: "#/definitions/bytes", description: "Table data it read, from storage or a cache."}
+      peak_memory_bytes: {$ref: "#/definitions/bytes", description: "Peak user memory of its tasks together."}
+      spilled_bytes: {$ref: "#/definitions/bytes", description: "Spilled to local disk."}
+      task_list:
+        type: ["array", "null"]
+        maxItems: 50
+        description: "Its tasks, those with the most scheduled time first. Compare them to see skew."
+        items:
+          type: object
+          additionalProperties: false
+          required: [worker, start_ms, end_ms, time, rows_in, rows_out, input_bytes, exchange_bytes_in, peak_memory_bytes, spilled_bytes]
+          properties:
+            worker: {$ref: "#/definitions/worker", description: "Where it ran."}
+            start_ms: {$ref: "#/definitions/ms", description: "Created, on the scale of the stage's `start_ms`."}
+            end_ms: {$ref: "#/definitions/ms", description: "Ended."}
+            time: {$ref: "#/definitions/time", description: "Work of the task."}
+            rows_in: {$ref: "#/definitions/count", description: "Rows it read and received."}
+            rows_out: {$ref: "#/definitions/count", description: "Rows it produced."}
+            input_bytes: {$ref: "#/definitions/bytes", description: "Table data it read, from storage or a cache."}
+            exchange_bytes_in: {$ref: "#/definitions/bytes", description: "Received from other tasks (wire bytes)."}
+            peak_memory_bytes: {$ref: "#/definitions/bytes", description: "Peak user memory."}
+            spilled_bytes: {$ref: "#/definitions/bytes", description: "Spilled to local disk."}
+  operator:
+    type: object
+    additionalProperties: false
+    required: [id, stage, parent, from_stages, name, kind, plan_node, units, time, rows_in, rows_out, estimated_rows_out, bytes_in, bytes_out, peak_memory_bytes, spilled_bytes, join, keys, scan]
+    properties:
+      id: {$ref: "#/definitions/id", description: "Id in this profile, unique over all stages."}
+      stage: {$ref: "#/definitions/id", description: "Stage it runs in."}
+      parent: {description: "Operator that takes its output, in the same stage.", x-null: "the top operator of its stage, or the engine does not say", oneOf: [{type: "null"}, {$ref: "#/definitions/id"}]}
+      from_stages: {type: ["array", "null"], maxItems: 1000, items: {$ref: "#/definitions/id"}, description: "Stages it receives data from.", x-null: "it does not read an exchange between stages"}
+      name: {type: string, minLength: 1, maxLength: 100, description: "The engine's name of the operator."}
+      kind: {enum: [scan, filter_project, join, join_build, aggregation, sort, top_n, window, limit, exchange_receive, exchange_send, local_exchange, write, output, other], description: "What it does, in words all engines share. `join` is the probe side when `join_build` is an operator of its own; `local_exchange` moves data between threads of one task; `output` hands the result to the client."}
+      plan_node: {$ref: "#/definitions/text", description: "Id of the plan node in the engine's plan text. Several operators can belong to one node."}
+      units: {$ref: "#/definitions/count", description: "Units that ran it."}
+      time:
+        description: "Its share of the stage's time. Two operators of one unit can be blocked at the same moment, so blocked times must not be added up over operators."
+        type: object
+        additionalProperties: false
+        required: [scheduled_ms, cpu_ms, blocked_ms, blocked_on, tasks]
+        properties:
+          scheduled_ms: {$ref: "#/definitions/ms", description: "**Scheduled time** in this operator, summed over units. Adds up over operators to about the stage's; the rest is overhead between operators."}
+          cpu_ms: {$ref: "#/definitions/ms", description: "**CPU time**, part of `scheduled_ms`."}
+          blocked_ms: {$ref: "#/definitions/ms", description: "**Blocked time** while this operator could not continue."}
+          blocked_on: {enum: [exchange, local_exchange, join_build, scan_input, output, null], description: "What an operator of this kind waits for: data of another `exchange` stage, of another thread of the task (`local_exchange`), a hash table (`join_build`), a piece of a table to read or an asynchronous read (`scan_input`), or a reader of its `output`. The time can include waiting for memory.", x-null: "it was not blocked, or the cause is not known"}
+          tasks:
+            description: "Scheduled time per task, to see skew."
+            type: ["object", "null"]
+            additionalProperties: false
+            required: [count, min_ms, median_ms, max_ms, max_worker]
+            properties:
+              count: {type: integer, minimum: 1, description: "Tasks that ran it."}
+              min_ms: {type: number, minimum: 0, description: "The fastest task."}
+              median_ms: {type: number, minimum: 0, description: "The median task."}
+              max_ms: {type: number, minimum: 0, description: "The slowest task."}
+              max_worker: {$ref: "#/definitions/worker", description: "Where the slowest one ran."}
+      rows_in: {$ref: "#/definitions/count", description: "Rows it got."}
+      rows_out: {$ref: "#/definitions/count", description: "Rows it produced."}
+      estimated_rows_out: {$ref: "#/definitions/count", description: "Rows the optimizer expected of the plan node. On the operator that produces the node's rows only.", x-null: "no estimate, or another operator of the node has it"}
+      bytes_in: {$ref: "#/definitions/bytes", description: "Bytes it got, in memory."}
+      bytes_out: {$ref: "#/definitions/bytes", description: "Bytes it produced, in memory."}
+      peak_memory_bytes: {$ref: "#/definitions/bytes", description: "Largest peak of one unit. Peaks of units need not be at the same moment."}
+      spilled_bytes: {$ref: "#/definitions/bytes", description: "Spilled to local disk."}
+      join:
+        description: "Type and distribution of a join."
+        x-null: "no join"
+        type: ["object", "null"]
+        additionalProperties: false
+        required: [type, distribution]
+        properties:
+          type: {enum: [inner, left, right, full, semi, cross, other, null], description: "Join type."}
+          distribution: {enum: [partitioned, broadcast, null], description: "`partitioned`: both sides are split by key. `broadcast`: every worker gets the whole build side."}
+      keys: {type: ["array", "null"], maxItems: 20, items: {type: string, maxLength: 100}, description: "Columns it joins, groups, sorts or partitions by: names only, never expressions or values.", x-null: "none, or not known"}
+      scan:
+        description: "What a table scan read."
+        x-null: "no scan"
+        type: ["object", "null"]
+        additionalProperties: false
+        required: [table, io, planning_ms, manifests, files, row_groups, delete_files]
+        properties:
+          table: {$ref: "#/definitions/text", description: "Table name without catalog and schema."}
+          io: {$ref: "#/definitions/io", description: "Its part of the statement's `io`."}
+          planning_ms: {$ref: "#/definitions/ms", description: "**Wall time** of listing the files to read. Runs next to other work."}
+          manifests: {$ref: "#/definitions/pruning", description: "Iceberg data manifests."}
+          files: {$ref: "#/definitions/pruning", description: "Data files."}
+          row_groups: {$ref: "#/definitions/pruning", description: "Row groups of the files that were read."}
+          delete_files:
+            description: "Iceberg delete files that applied."
+            type: object
+            additionalProperties: false
+            required: [position, equality, deletion_vector]
+            properties:
+              position: {$ref: "#/definitions/count", description: "Position delete files."}
+              equality: {$ref: "#/definitions/count", description: "Equality delete files."}
+              deletion_vector: {$ref: "#/definitions/count", description: "Deletion vectors."}
+  pruning:
+    type: object
+    additionalProperties: false
+    required: [total, read]
+    properties:
+      total: {$ref: "#/definitions/count", description: "In the snapshot that was read."}
+      read: {$ref: "#/definitions/count", description: "Not skipped."}

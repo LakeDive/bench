@@ -330,7 +330,8 @@ page and in Compare, on the hosted site and on an on-prem deployment. Details:
   (`LDBENCH_IMAGE_CACHE` locally; a failed pull just builds, a failed push never fails a run).
 - **Profile mode** (optional): after the measurements, one profiled pass per configuration with
   operator summaries, GC / allocation / S3 counters and async-profiler CPU and allocation flame
-  graphs, summarized in `profile.md` ([how-to](docs/how-to.md#profiling-a-change-profile-mode)).
+  graphs, summarized in `profile.md` ([how-to](docs/how-to.md#profiling-a-change-profile-mode)), and a
+  [query profile](docs/query-profile.md) of every query.
 - Measurement itself stays isolated: one fresh cluster per configuration, the same warmup and
   repetitions for every target, and alternating rounds.
 
@@ -400,6 +401,7 @@ src/ldbench/
   hiergen.py loggen.py    generated data of the hierarchy and logistics benchmarks (numpy, seeded)
   tags.py jmh.py          query tags (from the SQL), JMH comparisons
   runner.py validate.py   execution, metrics, plans, answer validation
+  queryprofile.py         where the time of a query went, one format for every engine (docs/query-profile.md)
   request.py              request parsing and validation (issues, forms)
   stats.py report/ site.py  statistics, reports, results site
 scripts/                  query generation from the official tools, overrides, docs

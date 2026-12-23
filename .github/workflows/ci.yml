@@ -15,7 +15,7 @@ jobs:
       - run: uv run ruff check src scripts tests
       - run: uv run pytest -q
       - name: Benchmark docs are up to date
-        run: uv run python scripts/make_docs.py && git diff --exit-code docs/benchmarks.md
+        run: uv run python scripts/make_docs.py && git diff --exit-code docs/benchmarks.md docs/query-profile.md
       - name: CLI loads and benchmark definitions parse
         run: |
           uv run ldbench --help

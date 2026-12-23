@@ -13,7 +13,7 @@ from typing import Any
 
 import sqlglot
 
-from .. import validate
+from .. import queryprofile, validate
 from ..benchmarks import CANONICAL_DIALECT, translate
 from ..stack import STACK
 from .base import CAPABILITIES, Engine
@@ -78,6 +78,8 @@ def check(engine: Engine, spec: str, cluster: dict | None = None, resources: dic
             run("cancel", lambda: _cancel(session, sql))
             if "explain" in engine.capabilities:
                 run("explain", lambda: _expect((session.explain(sql(THREE_ROWS)) or "").strip(), "no plan text"))
+            if "query_profile" in engine.capabilities:
+                run("query profile", lambda: _query_profile(session, engine, sql(THREE_ROWS)))
             for owner, hook in (CAPABILITIES[c] for c in sorted(engine.capabilities & set(CAPABILITIES))):
                 if owner == "running":
                     run(hook, lambda hook=hook: _expect(callable(getattr(running, hook, None)),
@@ -162,6 +164,13 @@ def _cancel(session, sql: Callable[[str], str]) -> None:
     _expect(outcome == ["raised"], f"the cancelled query {outcome[0]} instead of raising "
                                    f"({time.monotonic() - started:.1f} s after cancel())")
     _usable(session, sql, "a cancelled query")
+
+
+def _query_profile(session, engine: Engine, statement: str) -> None:
+    doc = queryprofile.finish(session.query_profile(statement), engine.name)
+    _expect(doc["wall_ms"] > 0, f"wall_ms is {doc['wall_ms']!r}")
+    _expect(doc["rows_out"] in (None, 3), f"rows_out is {doc['rows_out']!r} for a query that returns 3 rows")
+    _expect(STACK.secret_key not in json.dumps(doc), "the profile contains the storage secret key; it is published")
 
 
 def _stop(running, external: bool) -> None:

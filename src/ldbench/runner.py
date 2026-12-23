@@ -101,6 +101,9 @@ def _execute_statement(session, stmt: str):
             time.sleep(5)
 
 
+RETURNS_ROWS = re.compile(r"^\s*(with|select|\()", re.IGNORECASE)
+
+
 def _execute_query(session, q: benchmarks.Query) -> tuple[float, dict, list[list[tuple]], list[str]]:
     wall, stats, result_sets, ids = 0.0, [], [], []
     for stmt in q.statements:
@@ -109,7 +112,7 @@ def _execute_query(session, q: benchmarks.Query) -> tuple[float, dict, list[list
         stats.append(r.engine_stats)
         if r.query_id:
             ids.append(r.query_id)
-        if r.columns and re.match(r"^\s*(with|select|\()", stmt, re.IGNORECASE):
+        if r.columns and RETURNS_ROWS.match(stmt):
             result_sets.append(r.rows or [])
     return wall, _sum_stats(stats), result_sets, ids
 
@@ -117,7 +120,7 @@ def _execute_query(session, q: benchmarks.Query) -> tuple[float, dict, list[list
 def _capture_plan(engine: Engine, session, q: benchmarks.Query) -> dict | None:
     texts = []
     for stmt in q.statements:
-        if re.match(r"^\s*(with|select|\()", stmt, re.IGNORECASE):
+        if RETURNS_ROWS.match(stmt):
             texts.append(session.explain(stmt) or "")
         else:
             session.execute(stmt, fetch=False)  # e.g. CREATE VIEW in TPC-H Q15
@@ -141,6 +144,12 @@ class _TimeLimit:
         return getattr(self._session, name)
 
     def execute(self, sql: str, fetch: bool = True):
+        return self._limited(self._session.execute, sql, fetch)
+
+    def query_profile(self, sql: str) -> dict:
+        return self._limited(self._session.query_profile, sql)
+
+    def _limited(self, run, *args):
         lock, state = threading.Lock(), {"done": False, "cancelled": False}
 
         def cancel() -> None:
@@ -153,7 +162,7 @@ class _TimeLimit:
         timer.daemon = True
         timer.start()
         try:
-            return self._session.execute(sql, fetch)
+            return run(*args)
         except Exception as e:
             if state["cancelled"]:
                 raise TimeoutError(f"cancelled: the query ran longer than {self._limit_s:g} s") from e

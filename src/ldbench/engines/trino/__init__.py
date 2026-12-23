@@ -299,6 +299,22 @@ class TrinoSession:
         rows = cur.fetchall()
         return rows[0][0] if rows else None
 
+    def query_profile(self, sql: str) -> dict:
+        """Run the statement and return where its time went, from the query info Trino keeps of every query."""
+        from .queryprofile import query_profile
+
+        r = self.execute(sql, fetch=False)
+        info = self.last_info
+        for _ in range(20):   # the last task reports can arrive after the last row
+            if info.get("finalQueryInfo"):
+                break
+            time.sleep(0.25)
+            info = self._query_info(r.query_id)
+        if not info.get("finalQueryInfo") or info.get("pruned"):
+            raise RuntimeError("the cluster did not return the complete query info")
+        node = requests.get(f"{self.base_url}/v1/info", timeout=30, verify=self.verify).json()
+        return query_profile(info, r.wall_ms, (node.get("nodeVersion") or {}).get("version"))
+
     def close(self) -> None:
         self.conn.close()
 
@@ -455,7 +471,8 @@ class TrinoEngine:
 
     name = "trino"
     sql_dialect = "trino"
-    capabilities = frozenset({"explain", "telemetry", "cluster_profile", "cpu_profile", "access_control", "external"})
+    capabilities = frozenset({"explain", "telemetry", "cluster_profile", "cpu_profile", "query_profile",
+                              "access_control", "external"})
     monitoring_catalogs = ("jmx",)
     normalize_plan = staticmethod(plans.normalize_plan)
     plan_joins = staticmethod(plans.plan_joins)

@@ -146,6 +146,10 @@ flame graphs (`cpu.html`, `alloc.html`, one per node); and a `profile` section i
 run, the MCP tool `get_run_profiling` (`run_id` or `share_token`) returns the top operators, JMX
 deltas and flame graph links. A profiling failure is listed in `profile.md` and never fails the run.
 
+At the end every query runs once more, after its usual warmups, and leaves a
+[query profile](query-profile.md): phases, stages, operators, workers, cache and storage in one format for every
+engine, in `results/<run>/profiles/<configuration>/queries/<query>.json.gz`.
+
 ## Benchmarking access control (OPA)
 
 Use the `logistics` benchmark (or any other one) with **Access control** `opa` or `opa-batched`, or with the

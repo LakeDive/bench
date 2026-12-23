@@ -19,6 +19,7 @@ from typing import Any, Protocol
 # capability -> (the object that has the hook, the hook)
 CAPABILITIES: dict[str, tuple[str, str]] = {
     "explain": ("session", "explain"),                  # plan text of a query, for plan changes
+    "query_profile": ("session", "query_profile"),      # profile mode: where the time of one execution went
     "telemetry": ("running", "sampler"),                # the cluster's state while a run goes on
     "cluster_profile": ("running", "cluster_profile"),  # what the cluster shows about its settings
     "cpu_profile": ("running", "cpu_profile"),          # profile mode: an extra, untimed pass
@@ -72,6 +73,11 @@ class EngineSession(Protocol):
 
     # Optional:
     #   explain(sql) -> str | None                      ("explain") the plan as text, without running the query
+    #   query_profile(sql) -> dict                      ("query_profile") run the statement with whatever profiling
+    #                                                   the engine needs switched on (and off again), and return what
+    #                                                   it reports in the format of ldbench/queryprofile.py. Leave
+    #                                                   out what it does not report. Published: no SQL, values of the
+    #                                                   data, host names, users or storage locations.
 
 
 class RunningEngine(Protocol):
