@@ -45,6 +45,21 @@ def test_publish_replaces_an_uncompressed_copy_and_keeps_the_share_token(tmp_pat
     assert (data["share_token"], data["visibility"]) == (token, "unlisted")
 
 
+def test_a_run_stopped_while_it_was_profiled_is_published_without_profiles(tmp_path, caplog):
+    run_dir, r = _run(tmp_path)
+    (run_dir / "profiles").mkdir()
+    (run_dir / "profiles" / "half.json.gz").write_bytes(b"x")
+    (run_dir / "result.json").write_text(json.dumps({**r, "profile_pending": True}))
+    dest, _ = publishing.publish_run(run_dir, tmp_path / "repo", unlisted=False)
+    assert read_json(dest / "result.json.gz") == {**r, "profile_pending": True}
+    assert not (dest / "profiles").exists() and "was not profiled to the end" in caplog.text
+    caplog.clear()
+    (run_dir / "result.json").write_text(json.dumps(r))   # the run went on
+    dest, _ = publishing.publish_run(run_dir, tmp_path / "repo", unlisted=False)
+    assert (dest / "profiles" / "half.json.gz").exists() and "profile_pending" not in read_json(dest / "result.json.gz")
+    assert not caplog.text
+
+
 def test_publish_refuses_files_over_githubs_limit(tmp_path, monkeypatch):
     run_dir, _ = _run(tmp_path)
     monkeypatch.setattr(publishing, "MAX_FILE_BYTES", 10)

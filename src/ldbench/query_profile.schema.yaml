@@ -1,7 +1,8 @@
 # JSON Schema of ldbench.query_profile/v1 (queryprofile.py checks it, docs/query-profile.md is made from the
 # descriptions with scripts/make_docs.py). Every property is required: what an engine does not report is null.
 # `x-null` says when null has another meaning than "not reported"; such a field is never listed in not_reported.
-# `x-drop`: text that breaks the `pattern` is left out by finish(), because it comes from the user's tables.
+# When a text breaks its `pattern`, finish() leaves it out if it has `x-drop` (null, or not in the list). With `x-keep` it
+# keeps what this expression matches at the start, because everything after it can be an argument or an address.
 # Published profiles are checked again whenever the site is built, so v1 may only grow: new fields that can be null (read()
 # adds them to older documents) and new values of an `enum`. Anything stricter needs a new version.
 # In a `pattern`, `$` is only the end (fastjsonschema replaces every one of them); the character is `\x24`.
@@ -20,8 +21,8 @@ properties:
     required: [name, version]
     properties:
       name: {type: string, maxLength: 100, description: "Engine name of the run config, e.g. `trino`."}
-      version: {$ref: "#/definitions/label", description: "Version the engine reports."}
-  query_id: {$ref: "#/definitions/label", description: "The engine's own id of this execution."}
+      version: {$ref: "#/definitions/label", x-keep: "[0-9]+(\\.[0-9]+){0,2}(?![.0-9])", description: "Version the engine reports. Only its number when it has other characters than letters, digits, space and `._+-()`, null without one."}
+  query_id: {$ref: "#/definitions/label", x-drop: true, description: "The engine's own id of this execution. Null when it has other characters than letters, digits, space and `._+-()`."}
   statement:
     description: "Which statement of the query this is. A benchmark query can have several (`CREATE VIEW`, `SELECT`, `DROP VIEW`); the profile is of the `SELECT` that took the longest."
     type: object
@@ -63,7 +64,7 @@ properties:
           additionalProperties: false
           required: [name, ms, calls]
           properties:
-            name: {type: string, pattern: "^[A-Za-z][A-Za-z0-9_ \\x24()-]*$", maxLength: 200, description: "Name of the rule or step."}
+            name: {type: string, pattern: "^[A-Za-z][A-Za-z0-9_ \\x24()-]*$", x-keep: "[A-Za-z][A-Za-z0-9_]*", maxLength: 200, description: "Name of the rule or step."}
             ms: {$ref: "#/definitions/ms", description: "**Wall time** over all calls."}
             calls: {$ref: "#/definitions/count", description: "How often it ran."}
   time:
@@ -281,7 +282,7 @@ definitions:
       stage: {$ref: "#/definitions/id", description: "Stage it runs in."}
       parent: {description: "Operator that takes its output, in the same stage.", x-null: "its output leaves the stage, or the engine does not say", oneOf: [{type: "null"}, {$ref: "#/definitions/id"}]}
       from_stages: {type: ["array", "null"], maxItems: 1000, items: {$ref: "#/definitions/id"}, description: "Stages it receives data from.", x-null: "it does not read an exchange between stages"}
-      name: {type: string, pattern: "^[A-Za-z][A-Za-z0-9_ \\x24()-]*$", maxLength: 100, description: "The engine's name of the operator, without its arguments."}
+      name: {type: string, pattern: "^[A-Za-z][A-Za-z0-9_ \\x24()-]*$", x-keep: "[A-Za-z][A-Za-z0-9_]*", maxLength: 100, description: "The engine's name of the operator, without its arguments. Only the first word when it has other characters than letters, digits, space and `_$()-`."}
       kind: {enum: [scan, filter_project, join, join_build, aggregation, sort, top_n, window, limit, exchange_receive, exchange_send, local_exchange, write, output, other], description: "What it does, in words all engines share. `join` is the probe side when `join_build` is an operator of its own; `local_exchange` moves data between threads of one task; `output` hands the result to the client."}
       plan_node: {type: ["string", "null"], pattern: "^[A-Za-z0-9_-]{1,64}$", description: "Id of the plan node in the engine's plan text. Several operators can belong to one node."}
       units: {$ref: "#/definitions/count", description: "Units that ran it."}
