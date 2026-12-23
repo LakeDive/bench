@@ -70,7 +70,9 @@ class EngineSession(Protocol):
         statement raises, and the session stays usable."""
 
     def cancel(self) -> None:
-        """Stop the running statement, called from another thread; does nothing when none runs."""
+        """Stop the running statement, called from another thread; does nothing when none runs, also not to the next
+        statement. For a query over the time limit it is called again and again until execute() is back, so it may
+        come several times, or before the engine knows the statement. It must not wait for the statement to end."""
 
     def close(self) -> None: ...
 

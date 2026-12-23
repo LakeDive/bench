@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from decimal import Decimal
 from pathlib import Path
 
@@ -395,6 +396,67 @@ def test_the_core_cancels_a_query_of_an_engine_without_a_timeout_setting(two_eng
     q = {(r["config_id"], r["query"]): r for r in res["queries"]}
     assert q["acme/default", "q06"]["error"] == "cancelled: the query ran longer than 0.2 s"
     assert q["acme/default", "q01"]["status"] == "ok"
+
+
+class _Slow:
+    """A session whose statement ends when cancel() worked, or by itself after `seconds`."""
+
+    def __init__(self, cancel=lambda n: True, seconds=5.0):
+        self.works, self.seconds, self.calls, self.event = cancel, seconds, 0, threading.Event()
+
+    def execute(self, sql, fetch=True):
+        if self.event.wait(self.seconds):
+            raise RuntimeError("interrupted")
+        return "rows"
+
+    def cancel(self):
+        self.calls += 1
+        if self.works(self.calls):
+            self.event.set()
+
+
+def _refuse_twice(n: int) -> bool:
+    if n < 3:
+        raise ConnectionError("cancel request failed")
+    return True
+
+
+@pytest.mark.parametrize("cancel", [_refuse_twice, lambda n: n == 3])   # it fails; it comes too early
+def test_cancel_is_repeated_until_the_query_is_back(monkeypatch, cancel):
+    monkeypatch.setattr(runner, "CANCEL_AGAIN_S", 0.01)
+    session = _Slow(cancel)
+    with pytest.raises(TimeoutError, match="longer than 0.05 s"):
+        runner._TimeLimit(session, 0.05).execute("x")
+    assert session.calls == 3
+
+
+def test_a_query_over_the_limit_is_a_timeout_even_with_rows(monkeypatch):
+    monkeypatch.setattr(runner, "CANCEL_AGAIN_S", 0.01)
+    with pytest.raises(TimeoutError):
+        runner._TimeLimit(_Slow(lambda n: False, seconds=0.2), 0.05).execute("x")
+    assert runner._TimeLimit(_Slow(seconds=0.01), 5).execute("x") == "rows"
+
+
+def test_an_error_before_the_limit_stays_what_it_is():
+    session = _Slow()
+    session.event.set()
+    with pytest.raises(RuntimeError, match="interrupted"):
+        runner._TimeLimit(session, 5).execute("x")
+
+
+def test_a_late_watcher_does_not_cancel_the_next_statement(monkeypatch):
+    class Late(threading.Event):
+        def wait(self, timeout=None):   # the limit passes at the moment the statement ends
+            super().wait(5)
+            return False
+
+    session, threads = _Slow(seconds=0.01), []
+    real = threading.Thread
+    monkeypatch.setattr(runner.threading, "Event", Late)
+    monkeypatch.setattr(runner.threading, "Thread", lambda **kw: threads.append(real(**kw)) or threads[-1])
+    assert runner._TimeLimit(session, 5).execute("x") == "rows"
+    threads[0].join(2)
+    assert session.calls == 0 and not threads[0].is_alive()
 
 
 # ---------------------------------------------------------------- comparing results

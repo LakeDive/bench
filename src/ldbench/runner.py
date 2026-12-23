@@ -23,6 +23,7 @@ from .util import PACKAGE_DIR, log, run, sha256_text, stable_hash, write_json
 
 RESULTS_SCHEMA_VERSION = 1
 RESULT_ROWS_KEPT = 1000
+CANCEL_AGAIN_S = 0.5
 ENGINE_ROWS_COMPARED = 200_000   # rows of one query kept in memory to compare engines cell by cell
 
 
@@ -132,7 +133,9 @@ def _dataset_summary(manifest: dict) -> dict:
 
 # ---------------------------------------------------------------- one configuration (shared by every run kind)
 class _TimeLimit:
-    """A session of an engine without a setting for the query timeout: the core cancels its statements."""
+    """A session of an engine without a setting for the query timeout: the core cancels its statements. cancel()
+    may fail or come before the engine knows the statement, so it is repeated until execute() is back. A statement
+    that took longer than the limit is a timeout, also when it returned rows."""
 
     def __init__(self, session, limit_s: float):
         self._session, self._limit_s = session, limit_s
@@ -141,27 +144,38 @@ class _TimeLimit:
         return getattr(self._session, name)
 
     def execute(self, sql: str, fetch: bool = True):
-        lock, state = threading.Lock(), {"done": False, "cancelled": False}
+        lock, done, started = threading.Lock(), threading.Event(), time.monotonic()
 
-        def cancel() -> None:
-            with lock:   # never reaches the statement after this one
-                if not state["done"]:
-                    state["cancelled"] = True
-                    self._session.cancel()
+        def watch() -> None:
+            wait_s, attempt = self._limit_s, 0
+            while not done.wait(wait_s):
+                with lock:   # never reaches the statement after this one
+                    if done.is_set():
+                        return
+                    try:
+                        self._session.cancel()
+                    except Exception as e:  # noqa: BLE001 - tried again
+                        log.warning("cancel of a query over the time limit failed: %s", str(e)[:300])
+                attempt += 1
+                wait_s = min(CANCEL_AGAIN_S * attempt, 10)
+                if attempt % 10 == 0:
+                    log.warning("a query still runs after %d calls of cancel()", attempt)
 
-        timer = threading.Timer(self._limit_s, cancel)
-        timer.daemon = True
-        timer.start()
+        threading.Thread(target=watch, daemon=True).start()
+        result = error = None
         try:
-            return self._session.execute(sql, fetch)
-        except Exception as e:
-            if state["cancelled"]:
-                raise TimeoutError(f"cancelled: the query ran longer than {self._limit_s:g} s") from e
-            raise
+            result = self._session.execute(sql, fetch)
+        except Exception as e:  # noqa: BLE001 - raised below
+            error = e
         finally:
-            timer.cancel()
+            took = time.monotonic() - started
             with lock:
-                state["done"] = True
+                done.set()
+        if took > self._limit_s:
+            raise TimeoutError(f"cancelled: the query ran longer than {self._limit_s:g} s") from error
+        if error:
+            raise error
+        return result
 
 
 class Configuration:
