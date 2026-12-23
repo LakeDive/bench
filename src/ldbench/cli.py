@@ -1221,6 +1221,50 @@ def private_site_cmd(out: Path, results_dir: Path | None, site_dir: Path | None)
     click.echo(f"{count} files ready in {out}")
 
 
+@main.command("publish-private-site")
+@click.argument("run_dirs", nargs=-1, metavar="[RUN_DIR]...",
+                type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--results-repo", default=None, metavar="URL|FOLDER",
+              help="Where the results are kept: a private repository (its `results` branch) or a folder. Required.")
+@click.option("--results-repo-is-private", "said_private", is_flag=True,
+              help="Needed for a repository that is not on github.com or gitlab.com, where ldbench can ask.")
+@click.option("--site-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None,
+              help="Web app built before, from the same version [default: build it from this checkout].")
+@click.option("--mcp", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
+              help="MCP server built before (index.js), from the same version [default: build it from this checkout].")
+@click.option("--replace-site", is_flag=True,
+              help="Replace what is deployed even if it shows other results, or runs that the results no longer have.")
+@click.option("--dry-run", is_flag=True, help="Build everything, but push, deploy and check nothing.")
+@click.option("--check-only", is_flag=True, help="Only check that the site refuses without a login.")
+def publish_private_site_cmd(run_dirs, results_repo, said_private, site_dir, mcp, replace_site, dry_run,
+                             check_only) -> None:
+    """Add runs to private results and publish them as a login-protected site from this computer, without GitHub
+    Actions. Without RUN_DIR it publishes the results as they are.
+
+    Settings come from the environment: CLOUDFLARE_ACCOUNT_ID, LAKEDIVE_SITE_NAME, LAKEDIVE_SITE_DOMAIN,
+    LAKEDIVE_ACCESS_TEAM and LAKEDIVE_ACCESS_AUD; CLOUDFLARE_API_TOKEN, GITHUB_TOKEN and GITLAB_TOKEN are optional.
+    Guide: docs/install.md, "Without GitHub Actions".
+
+    Exit codes: 0 published and closed to everybody without a login, 1 stopped or failed (the message says OPEN if the
+    site answered without a login), 2 wrong command line, 3 deployed but not verified.
+    """
+    from . import private_publish
+
+    if check_only and (run_dirs or results_repo or dry_run or replace_site):
+        raise click.UsageError("--check-only takes no runs and no other options")
+    if not check_only and not results_repo:
+        raise click.UsageError("--results-repo is required: a private repository or a folder")
+    try:
+        code = private_publish.check_only(os.environ) if check_only else private_publish.publish(
+            run_dirs, results_repo, said_private=said_private, site_dir=site_dir, mcp=mcp, replace_site=replace_site,
+            dry_run=dry_run)
+    except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as e:
+        raise click.ClickException(str(e)) from None
+    if code == 0 and not dry_run:
+        click.echo(f"https://{os.environ['LAKEDIVE_SITE_DOMAIN'].strip()} refuses everybody without a login")
+    sys.exit(code)
+
+
 @main.command("setup")
 @click.option("--gitlab-url", envvar="GITLAB_URL", required=True, help="GitLab base URL, e.g. https://gitlab.internal.")
 @click.option("--project", envvar="GITLAB_PROJECT", required=True,
