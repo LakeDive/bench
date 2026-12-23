@@ -1,18 +1,13 @@
-"""The process that runs DuckDB (started by __init__.py as `python -I -S worker.py <directory with the package>`).
+"""What runs in the DuckDB process: the part of DuckDB in engines/_worker.py, which loads this file. It imports only the
+standard library and the packages of the build.
 
-It reads one JSON request per line from stdin and answers each with one JSON line, except `cancel`. It imports only
-the standard library and the DuckDB of that directory, never ldbench. It ends when stdin closes, so it never
-outlives the harness."""
+All sessions share one database: the CPUs, the memory, the caches and the connection to the catalog. Each has a cursor
+with its own search path and profile, and a schema of its own for the views that a query creates."""
 
 from __future__ import annotations
 
-import datetime as dt
-import decimal
 import json
-import os
-import queue
-import sys
-import threading
+import re
 import time
 
 # Statistics that mean the same as a Trino statistic get its name; {name: (factor, metrics that are added up)}.
@@ -28,6 +23,14 @@ METRICS_2 = {"analysis_ms": (1000, ["planner.total_time"]),
              "planning_ms": (1000, ["optimizer.total_time", "physical_planner.total_time"]),
              "spilled_bytes": (1, ["system.total_bytes_spilled"]),
              "peak_buffer_memory_bytes": (1, ["system.peak_buffer_memory"])}
+WHOLE_PROCESS = ("peak_buffer_memory_bytes",)   # and process_cpu_ms: they count what other sessions do, too
+# They change what all sessions share, or could: the settings are locked, but not those of the profile.
+REFUSED = {"SET", "VARIABLE_SET", "PRAGMA", "ATTACH", "DETACH", "LOAD"}
+# A view that goes to the schema of the session, because its name has no other one.
+OWN_VIEW = re.compile(r'(\s|--[^\n]*\n|/\*.*?\*/)*CREATE\s+(OR\s+REPLACE\s+)?(TEMP(ORARY)?\s+)?VIEW\s+(\w+|"[^"]+")\s*(\(|AS\b)',
+                      re.IGNORECASE | re.DOTALL)
+FIRST_ROWS = 2000
+BATCH_ROWS = 10_000
 
 
 def quote(value) -> str:
@@ -38,48 +41,14 @@ def identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def encode(cell, kind=None):
-    """A value as JSON; {type: text or items} where JSON has no such type (decoded in __init__.py). `kind`: the DuckDB
-    type, which tells a struct from a map (both are a dict)."""
-    if cell is None or isinstance(cell, (bool, int, float, str)):
-        return cell
-    if isinstance(cell, decimal.Decimal):
-        return {"decimal": str(cell)}
-    for name, cls in (("datetime", dt.datetime), ("date", dt.date), ("time", dt.time)):   # a datetime is a date too
-        if isinstance(cell, cls):
-            return {name: cell.isoformat()}
-    if isinstance(cell, dt.timedelta):
-        return {"interval": [cell.days, cell.seconds, cell.microseconds]}
-    if isinstance(cell, bytes):
-        return {"bytes": cell.hex()}
-    name = getattr(kind, "id", None)
-    parts = [t for _, t in kind.children] if name in ("list", "array", "struct", "map") else []
-    if name in ("list", "array"):
-        return {"list": [encode(c, parts[0]) for c in cell]}
-    if name == "map":
-        return {"map": [[encode(k, parts[0]), encode(v, parts[1])] for k, v in cell.items()]}
-    if name in ("struct", "tuple"):
-        cells = list(cell.values() if isinstance(cell, dict) else cell)
-        return {"row": [encode(c, t) for c, t in zip(cells, parts or [None] * len(cells))]}
-    return str(cell)
-
-
 class Worker:
-    def __init__(self) -> None:
-        self.db = self.con = None
+    def __init__(self, sessions) -> None:
+        self.sessions = sessions
+        self.db = None
         self.metrics: dict = {}
         self.secret: str | None = None
-        self.running: int | None = None     # id of the request that runs
-        self.cancelled: int | None = None
-        self.lock = threading.Lock()
 
     def start(self, m: dict) -> dict:
-        """The limits come first: DuckDB's threads inherit the CPUs of this one."""
-        if m.get("cpus"):
-            for thread in os.listdir("/proc/self/task"):
-                os.sched_setaffinity(int(thread), m["cpus"])
-        with open("/proc/self/oom_score_adj", "w") as f:   # a machine out of memory ends DuckDB, not the harness
-            f.write("1000")
         import duckdb
 
         # nothing is loaded that start() does not name, and nothing in the user's home directory is read
@@ -107,10 +76,15 @@ class Worker:
                 "WHERE loaded AND install_mode <> 'STATICALLY_LINKED' ORDER BY 1").fetchall()),
             "settings": {r[0]: r[1] for r in self.db.execute(
                 "SELECT name, value FROM duckdb_settings() ORDER BY 1").fetchall() if r[0] in (m.get("report") or [])}}
+        self.db.execute("SELECT 1").to_arrow_reader().read_all()   # loads pyarrow, which takes a moment
         # from here on no statement reads a local file or loads an extension, and none can turn that back. It is no
-        # sandbox: CREATE SECRET (and ATTACH in 1.5) still reach another address, and COPY writes to the bucket.
+        # sandbox: CREATE SECRET still reaches another address, and COPY writes to the bucket.
         self.db.execute(f"SET allowed_directories = [{', '.join(map(quote, m.get('allowed') or []))}]")
         self.db.execute("SET enable_external_access = false")
+        # each session sets its profile later; a name that this version does not have is an error
+        profile = "tracked_metrics" if self.metrics is METRICS_2 else "custom_profiling_settings"
+        self.db.execute(f"SET allowed_configs = ['enable_profiling', '{profile}']")
+        self.db.execute("SET lock_configuration = true")   # e.g. http_proxy
         return info
 
     def _attach(self, uri: str, s3_endpoint: str, access_key: str, secret_key: str, region: str,
@@ -128,10 +102,18 @@ class Worker:
         self.db.execute(f"ATTACH '' AS iceberg (TYPE iceberg, ENDPOINT {quote(uri)}, AUTHORIZATION_TYPE 'none', "
                         "ACCESS_DELEGATION_MODE 'none', READ_ONLY)")
 
-    def open(self, m: dict) -> dict:
-        self.con = self.db.cursor()
-        # views that a query creates go to the empty in-memory database; the tables come from the read-only catalog
-        path = "memory.main" + (f",iceberg.{identifier(m['schema'])}" if m.get("schema") else "")
+    def open(self, m: dict) -> Session:
+        return Session(self, m["session"], m.get("schema"))
+
+
+class Session:
+    def __init__(self, worker: Worker, key: int, schema: str | None):
+        self.metrics, self.sessions = worker.metrics, worker.sessions
+        self.con = worker.db.cursor()
+        self.own = f"memory.session_{key}"
+        self.clean = True
+        self.con.execute(f"CREATE SCHEMA IF NOT EXISTS {self.own}")   # it exists when an open was cancelled
+        path = self.own + (f",iceberg.{identifier(schema)}" if schema else "")
         self.con.execute(f"SET search_path = {quote(path)}")
         self.con.execute("SET enable_profiling = 'no_output'")
         used = [x for _, names in self.metrics.values() for x in names]
@@ -140,24 +122,49 @@ class Worker:
         else:
             self.con.execute("SET custom_profiling_settings = "
                              + quote(json.dumps({x.upper(): "true" for x in used})))
-        self.db.execute("SET lock_configuration = true")   # e.g. http_proxy; so a process has one session
-        return {}
+
+    def close(self) -> dict:
+        self.con.execute(f"DROP SCHEMA {self.own} CASCADE")
+        self.con.close()
+        return {"clean": self.clean}
+
+    def interrupt(self) -> None:
+        self.con.interrupt()
+
+    def _check(self, sql: str) -> None:
+        for statement in self.con.extract_statements(sql):
+            kind = statement.type.name
+            if kind in REFUSED:
+                raise RuntimeError(f"statements of the type {kind} are not allowed: all sessions share the settings, "
+                                   "the extensions and the databases")
+            if kind not in ("SELECT", "EXPLAIN", "DROP") and not OWN_VIEW.match(statement.query):
+                self.clean = False
 
     def execute(self, m: dict) -> dict:
+        self._check(m["sql"])
+        alone = self.sessions.alone()
         cpu, started = time.process_time(), time.perf_counter()
         cur = self.con.execute(m["sql"])
-        if m["fetch"]:
-            rows = cur.fetchall()
-            count = len(rows)
-        else:
-            rows, count = None, 0
-            while batch := cur.fetchmany(10_000):
-                count += len(batch)
+        rows = cur.fetchall() if m["fetch"] else None
+        count = len(rows) if m["fetch"] else self._count(cur)
         wall, cpu = time.perf_counter() - started, time.process_time() - cpu
         columns = cur.description or []
-        return {"wall_ms": wall * 1000, "columns": [c[0] for c in columns], "row_count": count,
-                "rows": rows and [[encode(v, c[1]) for v, c in zip(r, columns)] for r in rows],
-                "stats": {**self._stats(), "process_cpu_ms": cpu * 1000}}
+        stats = {**self._stats(), "process_cpu_ms": cpu * 1000}
+        if alone is None or alone != self.sessions.alone():
+            stats = {k: v for k, v in stats.items() if k not in (*WHOLE_PROCESS, "process_cpu_ms")}
+        return {"wall_ms": wall * 1000, "columns": [c[0] for c in columns], "kinds": [c[1] for c in columns],
+                "row_count": count, "rows": rows, "stats": stats}
+
+    def _count(self, cur) -> int:
+        """Reads all rows as Arrow batches: Python values would hold Python's lock, and the sessions would wait for each
+        other. DuckDB 2 copies the rows for that and then has no statistics, so there a short result, as most are, is
+        read as Python values. (1.5 would lose rows between the two ways.)"""
+        count = 0
+        if self.metrics is METRICS_2:
+            count = len(cur.fetchmany(FIRST_ROWS))
+            if count < FIRST_ROWS:
+                return count
+        return count + sum(batch.num_rows for batch in cur.to_arrow_reader(BATCH_ROWS))
 
     def _stats(self) -> dict:
         """What DuckDB reports for the last statement; a metric it does not report is left out, never 0."""
@@ -178,53 +185,5 @@ class Worker:
         return out
 
     def explain(self, m: dict) -> dict:
+        self._check(m["sql"])
         return {"text": "\n".join(r[-1] for r in self.con.execute("EXPLAIN " + m["sql"]).fetchall())}
-
-    def interrupt(self, statement: int) -> None:
-        """An interrupt that arrives before the statement really runs is lost, so repeat it until it ended."""
-        while True:
-            with self.lock:   # never reaches the statement after this one
-                if self.running != statement:
-                    return
-                if self.con is not None:
-                    self.con.interrupt()
-            time.sleep(0.05)
-
-    def answer(self, m: dict) -> dict:
-        try:
-            out = {"ok": True, **getattr(self, m["op"])(m)}
-        except Exception as e:  # noqa: BLE001 - the error is the answer
-            out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-            if self.secret:
-                out["error"] = out["error"].replace(self.secret, "***")
-        with self.lock:
-            self.running = None
-        return {"ok": False, "error": "the statement was cancelled"} if self.cancelled == m["id"] else out
-
-
-def main() -> None:
-    sys.path.insert(0, sys.argv[1])
-    out = os.fdopen(os.dup(1), "w", encoding="utf-8")
-    os.dup2(2, 1)   # whatever a library prints goes to the log, not between the answers
-    worker, requests = Worker(), queue.SimpleQueue()
-
-    def serve() -> None:
-        while True:
-            out.write(json.dumps(worker.answer(requests.get())) + "\n")
-            out.flush()
-
-    threading.Thread(target=serve, daemon=True).start()
-    for line in sys.stdin:
-        m = json.loads(line)
-        if m["op"] == "cancel":
-            if worker.running == m["id"] != worker.cancelled:
-                worker.cancelled = m["id"]
-                threading.Thread(target=worker.interrupt, args=(m["id"],), daemon=True).start()
-        elif m["op"] in ("start", "open", "execute", "explain"):
-            worker.running = m["id"]
-            requests.put(m)
-    os._exit(0)   # also while a statement runs
-
-
-if __name__ == "__main__":
-    main()

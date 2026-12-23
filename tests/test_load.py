@@ -111,12 +111,10 @@ def _restarting(monkeypatch, run, when) -> list[str]:
 
 # ---------------------------------------------------------------- which engines
 def test_an_engine_without_concurrent_sessions_is_refused_by_name(acme, monkeypatch):
-    message = r"load tests run only with engines that have the capability concurrent_sessions, not with duckdb \(duckdb\)"
-    with pytest.raises(ValueError, match=message):
-        runconfig.from_dict(_config("trino", "duckdb"))
-    assert runconfig.from_dict(_config("trino", "acme"))
+    assert runconfig.from_dict(_config("trino", "acme", "duckdb"))
     monkeypatch.setattr(type(acme), "capabilities", frozenset({"query_profile"}))
-    with pytest.raises(ValueError, match=r"not with acme \(acme\)"):
+    message = r"load tests run only with engines that have the capability concurrent_sessions, not with acme \(acme\)"
+    with pytest.raises(ValueError, match=message):
         runconfig.from_dict(_config("trino", "acme"))
     without = _config("trino", "acme")
     del without["load"]
