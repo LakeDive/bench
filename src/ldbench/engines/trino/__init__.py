@@ -247,6 +247,19 @@ class Identity:
         return (self.user, self.source, self.client_tags, self.client_info, self.timezone, self.catalog, self.schema)
 
 
+# Trino's error names that are not a failure of the query itself (base.ERROR_KINDS)
+_ERROR_KINDS = {
+    "EXCEEDED_TIME_LIMIT": "timeout", "EXCEEDED_CPU_LIMIT": "timeout", "EXCEEDED_SCAN_LIMIT": "timeout",
+    "USER_CANCELED": "cancelled", "ADMINISTRATIVELY_KILLED": "cancelled",
+    "QUERY_QUEUE_FULL": "rejected", "QUERY_REJECTED": "rejected", "EXCEEDED_GLOBAL_MEMORY_LIMIT": "rejected",
+    "CLUSTER_OUT_OF_MEMORY": "rejected",
+}
+
+
+def error_kind(error_name: str | None) -> str | None:
+    return _ERROR_KINDS.get(error_name)
+
+
 class TrinoSession:
     def __init__(self, base_url: str, schema: str | None, session_properties: dict[str, Any], user: str = USER,
                  catalog: str | None = "iceberg", password: str | None = None, verify: bool | str = True,
@@ -287,28 +300,31 @@ class TrinoSession:
         except (requests.RequestException, ValueError):
             return {}
 
-    def execute(self, sql: str, fetch: bool = True, keep_rows: bool = True) -> StatementResult:
-        """`keep_rows=False` reads the result in batches and only counts the rows (load and replay: results can be
-        large and are not compared)."""
+    def execute(self, sql: str, fetch: bool = True) -> StatementResult:
+        """`fetch=False` reads the result in batches and only counts the rows."""
         cur = self.conn.cursor()
         self._cursor = cur
         t0 = time.perf_counter()
         try:
             cur.execute(sql)
-            if keep_rows:
+            if fetch:
                 rows = cur.fetchall()
                 count = len(rows)
             else:
                 rows, count = None, 0
                 while batch := cur.fetchmany(1000):
                     count += len(batch)
+        except Exception as e:
+            if kind := error_kind(getattr(e, "error_name", None)):
+                e.error_kind = kind
+            raise
         finally:
             self._cursor = None
         wall_ms = (time.perf_counter() - t0) * 1000
         columns = [d[0] for d in cur.description] if cur.description else None
         info = self._query_info(cur.query_id)
         self.last_info = info  # full query info of the last statement (profile pass, resource group)
-        return StatementResult(rows if fetch else None, columns, cur.query_id, wall_ms,
+        return StatementResult(rows, columns, cur.query_id, wall_ms,
                                extract_stats(info, self.version), count)
 
     def cancel(self) -> None:
@@ -514,7 +530,7 @@ class TrinoEngine:
 
     name = "trino"
     sql_dialect = "trino"
-    capabilities = frozenset({"explain", "telemetry", "cluster_profile", "cpu_profile", "query_profile",
+    capabilities = frozenset({"explain", "concurrent_sessions", "telemetry", "cluster_profile", "cpu_profile", "query_profile",
                               "access_control", "external", "kubernetes", "command", "storage_proxy"})
     monitoring_catalogs = ("jmx",)
     normalize_plan = staticmethod(plans.normalize_plan)

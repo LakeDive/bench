@@ -38,23 +38,6 @@ from ldbench.engines import conformance
 from ldbench.engines.base import ResolvedTarget, StatementResult
 from ldbench.engines.trino import TrinoEngine
 
-PLUGIN = Path(__file__).parent / "plugins" / "acme-engine"
-
-
-@pytest.fixture(scope="session")
-def site_packages(tmp_path_factory) -> Path:
-    out = tmp_path_factory.mktemp("plugin") / "site"
-    subprocess.run(["uv", "pip", "install", "--quiet", "--no-deps", "--target", str(out), str(PLUGIN)], check=True)
-    return out
-
-
-@pytest.fixture
-def acme(site_packages, monkeypatch):
-    monkeypatch.syspath_prepend(str(site_packages))
-    yield engines.get("acme")
-    for name in [n for n in sys.modules if n.startswith("acme_engine")]:
-        del sys.modules[name]
-
 
 # ---------------------------------------------------------------- discovery
 def test_installed_plugin_is_listed_and_problems_do_not_hide_it(site_packages):
@@ -240,7 +223,6 @@ def _cfg(**extra) -> dict:
 
 
 @pytest.mark.parametrize(("extra", "message"), [
-    ({"load": {"users": [1]}}, "load tests run only with the engine trino, not with acme"),
     ({"replay": {"from": "x"}}, "a replay runs only with the engine trino, not with acme"),
     ({"loaders": ["acme"]}, "datasets are written only with the engine trino, not with acme"),
     ({"access_control": "opa"}, "access control opa is supported for engines"),
@@ -293,7 +275,7 @@ def test_an_existing_cluster_needs_an_engine_that_supports_it(acme):
 def _check(monkeypatch, *args):
     monkeypatch.setattr(stack, "ensure_up", lambda: None)
     monkeypatch.setattr(conformance, "CANCEL_AFTER_S", 0.2)
-    monkeypatch.setattr(conformance, "CANCEL_WITHIN_S", 0.2)
+    monkeypatch.setattr(conformance, "CANCEL_WITHIN_S", 1)
     out = CliRunner().invoke(main, ["engines", "check", *args])
     return out, [ln for ln in out.output.splitlines() if ln.startswith("ERR")]
 
@@ -302,6 +284,20 @@ def test_the_check_passes_for_an_engine_that_keeps_its_promises(acme, monkeypatc
     out, errors = _check(monkeypatch, "acme")
     assert out.exit_code == 0 and not errors, out.output
     assert "ok  query profile" in out.output and "ok  cancel" in out.output and "ok  stop" in out.output
+    for check in ("concurrent sessions", "closing sessions", "time limit in every session",
+                  "cancel one of several sessions"):
+        assert f"ok  {check}" in out.output
+
+
+def test_the_check_accepts_an_engine_that_restarts_to_stop_a_query(acme, monkeypatch):
+    out, errors = _check(monkeypatch, "acme", "-t", "restarts-on-cancel")
+    assert out.exit_code == 0 and not errors, out.output
+
+
+def test_an_engine_without_concurrent_sessions_is_not_checked_for_them(acme, monkeypatch):
+    monkeypatch.setattr(type(acme), "capabilities", frozenset({"query_profile"}))
+    out, errors = _check(monkeypatch, "acme", "-t", "broken-queue")
+    assert out.exit_code == 0 and not errors and "sessions" not in out.output, out.output
 
 
 @pytest.mark.parametrize(("spec", "failing", "message"), [
@@ -317,6 +313,10 @@ def test_the_check_passes_for_an_engine_that_keeps_its_promises(acme, monkeypatc
     ("broken-profile", "query profile", "wall_ms must be number"),
     ("broken-profile-rows", "query profile", "rows_out is 7"),
     ("broken-profile-secret", "query profile", "secret key"),
+    ("broken-queue", "concurrent sessions", "a session did not answer"),
+    ("broken-count", "concurrent sessions", "row_count is 0"),
+    ("broken-close", "closing sessions", "not the same after its sessions were closed"),
+    ("broken-restart", "cancel one of several sessions", "failed without the error_kind engine_restarted"),
 ])
 def test_the_check_finds_a_broken_promise(acme, monkeypatch, spec, failing, message):
     out, errors = _check(monkeypatch, "acme", "-t", spec)

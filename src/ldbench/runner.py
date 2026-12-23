@@ -20,7 +20,7 @@ from .plans import plan_record
 from .runconfig import RunConfig, TargetSpec, Variant, access_family, access_settings, merged_overrides
 from .stack import mask_secrets
 from .stats import summarize
-from .telemetry import seconds
+from .telemetry import HarnessSampler, seconds
 from .util import PACKAGE_DIR, log, run, sha256_text, stable_hash, write_json
 
 RESULTS_SCHEMA_VERSION = 1
@@ -148,7 +148,7 @@ def _dataset_summary(manifest: dict) -> dict:
 class _TimeLimit:
     """A session of an engine without a setting for the query timeout: the core cancels its statements. cancel()
     may fail or come before the engine knows the statement, so it is repeated until execute() is back. A statement
-    that took longer than the limit is a timeout, also when it returned rows."""
+    that took longer than the limit is a timeout, also when it returned rows: a TimeoutError with `time_limit_s`."""
 
     def __init__(self, session, limit_s: float):
         self._session, self._limit_s = session, limit_s
@@ -191,7 +191,9 @@ class _TimeLimit:
             with lock:
                 done.set()
         if took > self._limit_s:
-            raise TimeoutError(f"cancelled: the query ran longer than {self._limit_s:g} s") from error
+            reached = TimeoutError(f"cancelled: the query ran longer than {self._limit_s:g} s")
+            reached.time_limit_s = self._limit_s
+            raise reached from error
         if error:
             raise error
         return result
@@ -216,7 +218,7 @@ class Configuration:
         self.telemetry: list[dict] = []
         self.telemetry_info: dict = {}
         self.sampler = None
-        self._sessions: dict = {}
+        self._sessions: dict = {}   # those of session()
         self._extra: list = []
         self._lock = threading.Lock()
 
@@ -231,19 +233,27 @@ class Configuration:
 
     def session(self, user: str | None = None):
         """The cached session of `user` (one per user: with access control the user selects row filters and
-        column masks). For one thread; concurrent drivers use new_session()."""
+        column masks). For one thread; concurrent drivers use open_session()."""
         if user not in self._sessions:
-            s = self.running.session(self.schema, self.props, user)
-            self._sessions[user] = _TimeLimit(s, self.limit_s) if self.limit_s else s
+            self._sessions[user] = self.open_session(user)
         return self._sessions[user]
 
-    def new_session(self, user: str | None = None, props: dict | None = None, **trino):
-        """A session of its own (closed with the configuration), e.g. one per virtual user. Load and replay only,
-        so `trino` are the arguments that only RunningTrino.session has (identity, impersonate, query_info)."""
-        s = self.running.session(self.schema, {**self.props, **(props or {})}, user, **trino)
+    def open_session(self, user: str | None = None, **trino):
+        """A session of its own that the caller closes, e.g. one per virtual user. `trino` are the arguments that
+        only RunningTrino.session has (identity, impersonate, query_info), for a replay."""
+        s = self.running.session(self.schema, self.props, user, **trino)
+        return _TimeLimit(s, self.limit_s) if self.limit_s else s
+
+    def new_session(self, user: str | None = None, **trino):
+        """open_session() that is closed with the configuration."""
+        s = self.open_session(user, **trino)
         with self._lock:
             self._extra.append(s)
         return s
+
+    def restarts(self) -> list[str]:
+        """Why the engine ended and was started again, so far (RunningEngine.effective_config)."""
+        return list((self.running.effective_config or {}).get("restarts") or [])
 
     def opa_request_count(self) -> int | None:
         return self.running.opa_request_count() if hasattr(self.running, "opa_request_count") else None
@@ -264,8 +274,8 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
                        telemetry: dict | None = None, extra_session: dict | None = None,
                        cluster_profile: dict | None = None, storage_proxy: dict | None = None):
     """Start a fresh cluster with the configuration's settings (benchmark < target < variant), yield it, stop it.
-    `telemetry` ({interval: 5s}) samples the cluster in the background while the block runs. It and `monitoring`
-    (the profile pass) add the catalogs the engine needs for it (Trino: jmx) on clusters ldbench starts.
+    `telemetry` ({interval: 5s}) samples the cluster in the background while the block runs; with `harness: true` an
+    engine without telemetry still gets samples of the harness itself. It and `monitoring` (the profile pass) add the catalogs the engine needs for it (Trino: jmx) on clusters ldbench starts.
     `cluster_profile` ({annotations, base}) records what the cluster shows about itself plus what the user provided.
     `storage_proxy` ({delay, round, count}) puts the storage proxy between the engine and the storage."""
     if storage_proxy:
@@ -319,8 +329,13 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
             record["cluster_profile"] = clusterprofile.build(running if conf.supports("cluster_profile") else None,
                                                              cluster_profile.get("annotations"),
                                                              cluster_profile.get("base"))
-        if telemetry and conf.supports("telemetry"):
-            sampler = running.sampler(telemetry.get("interval", "5s"))
+        if telemetry:
+            interval = telemetry.get("interval", "5s")
+            if conf.supports("telemetry"):
+                sampler = running.sampler(interval)
+            elif telemetry.get("harness"):
+                sampler = HarnessSampler(interval)
+        if sampler:
             sampler.start()
             conf.sampler = sampler
         yield conf

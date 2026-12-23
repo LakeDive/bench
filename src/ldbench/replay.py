@@ -624,8 +624,9 @@ def plan_markdown(p: dict) -> str:
         lines += ["Original cost by SQL group:", "", "| group | count | CPU | CPU share | p95 wall | template |",
                   "|---|---:|---:|---:|---:|---|"]
         for g in p["top_groups"]:
+            share = f"{g['cpu_share'] * 100:.0f}%" if "cpu_share" in g else "–"
             tpl = (g.get("template") or "")[:140].replace("|", "\\|")
-            lines.append(f"| `{g['group']}` | {g['count']} | {fmt_ms(g['cpu_ms'])} | {g['cpu_share'] * 100:.0f}% | "
+            lines.append(f"| `{g['group']}` | {g['count']} | {fmt_ms(g.get('cpu_ms'))} | {share} | "
                          f"{fmt_ms(g.get('wall_ms_p95'))} | `{tpl}` |")
     return "\n".join(lines) + "\n"
 

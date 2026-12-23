@@ -21,6 +21,7 @@ from typing import Any, Protocol
 CAPABILITIES: dict[str, tuple[str, str]] = {
     "explain": ("session", "explain"),                  # plan text of a query, for plan changes
     "query_profile": ("session", "query_profile"),      # profile mode: where the time of one execution went
+    "concurrent_sessions": ("running", "session"),      # load tests: several sessions that run at the same time
     "telemetry": ("running", "sampler"),                # the cluster's state while a run goes on
     "cluster_profile": ("running", "cluster_profile"),  # what the cluster shows about its settings
     "cpu_profile": ("running", "cpu_profile"),          # profile mode: an extra, untimed pass
@@ -30,6 +31,14 @@ CAPABILITIES: dict[str, tuple[str, str]] = {
     "command": ("engine", "start"),                     # start() deploys with a profile's scripts (command_cluster)
     "storage_proxy": ("engine", "start"),               # start() reads S3 at stack.engine_s3_endpoint()
 }
+
+# `error_kind` of an exception of execute(). Without one, the statement is counted as failed ("error").
+ERROR_KINDS = (
+    "timeout",            # a limit of the engine: time, CPU, data to scan
+    "cancelled",          # somebody stopped it
+    "rejected",           # the engine was too busy: a full queue, no memory left for it
+    "engine_restarted",   # the engine ended while the statement ran, and not because of the statement
+)
 
 # Targets that only need a download: resolved in parallel. Others may be built, one at a time.
 PULLED_SPEC = re.compile(r"(?:latest|(?:release:|trino:)?\d+|image:.+)")
@@ -74,8 +83,9 @@ class EngineSession(Protocol):
     """A connection. One thread uses it at a time, except for cancel()."""
 
     def execute(self, sql: str, fetch: bool = True) -> StatementResult:
-        """Run one statement and read its whole result; `fetch=False`: `rows` may be None. A failed or cancelled
-        statement raises, and the session stays usable."""
+        """Run one statement and read its whole result. `fetch=False`: the rows are only counted (`row_count`) and
+        `rows` may be None; do not keep them in memory. A failed or cancelled statement raises, and the session stays
+        usable. The exception may have an `error_kind` of ERROR_KINDS, which a load test counts by."""
 
     def cancel(self) -> None:
         """Stop the running statement, called from another thread; does nothing when none runs, also not to the next
@@ -108,7 +118,15 @@ class RunningEngine(Protocol):
     def session(self, schema: str | None, session_properties: dict[str, Any],
                 user: str | None = None) -> EngineSession:
         """A session whose unqualified table names are those of `schema` in the run's catalog (`iceberg` on the
-        shared stack). `user`: run as this user; only set with access control."""
+        shared stack). `user`: run as this user; only set with access control.
+
+        With "concurrent_sessions", sessions are opened and used in several threads at the same time, and:
+        * their statements run at the same time, not one after the other;
+        * closing or cancelling one does not change the results of the others. When the engine cannot stop a statement
+          without ending the others, those fail with the error_kind "engine_restarted";
+        * a restart is in effective_config["restarts"] before the statements it ended fail;
+        * what the engine warmed up (caches, compiled code, a running process) stays when sessions are closed, also
+          when all are: a load test closes them between its levels."""
 
     def stop(self) -> None:
         """Stop what start() started; the next configuration starts right after."""

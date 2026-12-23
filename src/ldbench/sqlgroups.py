@@ -66,18 +66,22 @@ def group_id(sql: str) -> str:
     return hashlib.sha256(template(sql).encode()).hexdigest()[:12]
 
 
+def sorted_by_cpu(groups: list[dict]) -> bool:
+    """Whether aggregate() sorts these groups by CPU. A group whose queries all failed has none and says nothing."""
+    return all("cpu_ms" in g for g in groups if g["errors"] < g["count"]) and any("cpu_ms" in g for g in groups)
+
+
 def aggregate(events: list[dict], key: str = "group", templates: dict[str, str] | None = None,
               top: int | None = None) -> list[dict]:
-    """Per-group cost of executed events (fields wall_ms, cpu_ms, peak_mem, input_bytes, spilled, status),
-    sorted by total CPU. With `orig_*` fields (replay), the same totals of the original executions are added."""
+    """Per-group cost of executed events (fields wall_ms, cpu_ms, peak_mem, input_bytes, spilled, status). A total that
+    no event of the group reports is absent. Sorted by total CPU when every group with a successful query has it, else
+    by total wall time. With `orig_*` fields (replay), the same totals of the original executions are added."""
     groups: dict[str, dict[str, Any]] = {}
     for e in events:
         if e.get("status") == "skipped":
             continue
         g = groups.setdefault(e.get(key) or "?", {"group": e.get(key) or "?", "count": 0, "errors": 0, "walls": [],
-                                                   "cpu_ms": 0.0, "input_bytes": 0.0, "spilled": 0.0,
-                                                   "peak_mem": 0.0, "orig_wall_ms": 0.0, "orig_cpu_ms": 0.0,
-                                                   "orig_count": 0, "queued_ms": 0.0})
+                                                   "orig_wall_ms": 0.0, "orig_cpu_ms": 0.0, "orig_count": 0})
         g["count"] += 1
         if e.get("status") != "ok":
             g["errors"] += 1
@@ -85,15 +89,15 @@ def aggregate(events: list[dict], key: str = "group", templates: dict[str, str] 
             g["walls"].append(e["wall_ms"])
         for f in ("cpu_ms", "input_bytes", "spilled", "queued_ms"):
             if isinstance(e.get(f), (int, float)):
-                g[f] += e[f]
+                g[f] = g.get(f, 0.0) + e[f]
         if isinstance(e.get("peak_mem"), (int, float)):
-            g["peak_mem"] = max(g["peak_mem"], e["peak_mem"])
+            g["peak_mem"] = max(g.get("peak_mem", 0.0), e["peak_mem"])
         if isinstance(e.get("orig_wall_ms"), (int, float)):
             g["orig_wall_ms"] += e["orig_wall_ms"]
             g["orig_count"] += 1
         if isinstance(e.get("orig_cpu_ms"), (int, float)):
             g["orig_cpu_ms"] += e["orig_cpu_ms"]
-    total_cpu = sum(g["cpu_ms"] for g in groups.values()) or 1.0
+    total_cpu = sum(g.get("cpu_ms", 0.0) for g in groups.values()) or 1.0
     total_orig_cpu = sum(g["orig_cpu_ms"] for g in groups.values()) or 1.0
     out = []
     for g in groups.values():
@@ -101,7 +105,8 @@ def aggregate(events: list[dict], key: str = "group", templates: dict[str, str] 
         g["wall_ms_total"] = round(sum(walls), 1)
         g["wall_ms_p50"] = stats.percentile(walls, 50)
         g["wall_ms_p95"] = stats.percentile(walls, 95)
-        g["cpu_share"] = round(g["cpu_ms"] / total_cpu, 4)
+        if "cpu_ms" in g:
+            g["cpu_share"] = round(g["cpu_ms"] / total_cpu, 4)
         if g["orig_count"]:
             g["orig_cpu_share"] = round(g["orig_cpu_ms"] / total_orig_cpu, 4)
         else:
@@ -111,5 +116,7 @@ def aggregate(events: list[dict], key: str = "group", templates: dict[str, str] 
             g["template"] = templates[g["group"]][:2000]
         out.append({k: (round(v, 1) if isinstance(v, float) and k not in ("cpu_share", "orig_cpu_share") else v)
                     for k, v in g.items()})
-    out.sort(key=lambda g: -g["cpu_ms"])
+    out.sort(key=lambda g: -g["wall_ms_total"])
+    if sorted_by_cpu(out):
+        out.sort(key=lambda g: -g.get("cpu_ms", 0.0))
     return out[:top] if top else out

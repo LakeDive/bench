@@ -32,7 +32,8 @@ from .telemetry import cache_hit_ratio
 RECENT_S = 60.0        # the "now" window for QPS and latency
 MAX_GROUPS = 12
 SERIES_POINTS = 40
-STATUSES = ("ok", "error", "timeout", "rejected", "cancelled", "not_started")
+STATUSES = ("ok", "error", "timeout", "rejected", "cancelled", "engine_restarted", "not_started")
+TOTALS = ("cpu_ms", "input_bytes", "input_rows", "cache_bytes", "storage_bytes")
 
 
 def _r(v: float | None, digits: int = 1) -> float | None:
@@ -58,9 +59,7 @@ class LiveStats:
         self.in_flight = 0
         self.status: dict[str, int] = {}
         self.recent: deque[dict] = deque()          # events that ended in the last RECENT_S
-        self.totals = {"cpu_ms": 0.0, "input_bytes": 0.0, "input_rows": 0.0, "cache_bytes": 0.0,
-                       "storage_bytes": 0.0}
-        self.cache_reported = False     # no hit ratio where nothing says anything about a cache
+        self.totals: dict[str, float] = {}     # TOTALS; one that no query reports is absent
         self.groups: dict[str, dict] = {}
         self.buckets: dict[int, dict] = {}
         self.lags: deque[float] = deque(maxlen=500)
@@ -96,11 +95,10 @@ class LiveStats:
             self.recent.append({"end": now, "wall": ev.get("wall_ms"), "queued": ev.get("queued_ms"), "status": st})
             if isinstance(ev.get("lag_ms"), (int, float)):
                 self.lags.append(ev["lag_ms"])
-            for k in self.totals:
+            for k in TOTALS:
                 v = ev.get(k)
                 if isinstance(v, (int, float)):
-                    self.totals[k] += v
-                    self.cache_reported |= k == "cache_bytes"
+                    self.totals[k] = self.totals.get(k, 0.0) + v
             g = ev.get("resource_group") or ev.get("orig_resource_group")
             if g and st != "not_started":
                 cur = self.groups.setdefault(str(g), {"finished": 0, "failed": 0, "queued": deque(maxlen=500)})
@@ -150,9 +148,8 @@ class LiveStats:
                 "wall_p95_ms": _r(stats.percentile(walls, 95)) if walls else None,
                 "queued_p95_ms": _r(stats.percentile(queued, 95)) if queued else None,
                 "lag_p95_ms": _r(stats.percentile(sorted(self.lags), 95)) if self.lags else None,
-                **{k: round(v) for k, v in self.totals.items()},
-                "cache_hit_ratio": cache_hit_ratio(self.totals["cache_bytes"] if self.cache_reported else None,
-                                                   self.totals["storage_bytes"]),
+                **{k: round(self.totals[k]) for k in TOTALS if k in self.totals},
+                "cache_hit_ratio": cache_hit_ratio(self.totals.get("cache_bytes"), self.totals.get("storage_bytes")),
             }
             sample = self._sample()
             cluster = self._cluster(sample, now)
@@ -168,8 +165,7 @@ class LiveStats:
         c = {"running": s.get("running"), "queued": s.get("queued"), "blocked": s.get("blocked"),
              "nodes": s.get("nodes"), "cpu_load": s.get("cpu_load"), "cpu_load_max": s.get("cpu_load_max"),
              "heap_frac": s.get("heap_used_max_frac"), "pool_frac": s.get("pool_reserved_max_frac"),
-             "memory_bytes": s.get("cluster_total_memory_bytes"), "running_splits": s.get("running_splits"),
-             "sample_age_seconds": int(max(0.0, now - s.get("ts", now)))}
+             "memory_bytes": s.get("cluster_total_memory_bytes"), "running_splits": s.get("running_splits")}
         base = self.base_sample or {}
         cached = _delta(s, base, "cache_read_bytes_total")
         external = _delta(s, base, "external_read_bytes_total")
@@ -177,7 +173,9 @@ class LiveStats:
         c["cache_hit_ratio"] = cache_hit_ratio(cached, external)
         c["memory_cache_hits"] = _delta(s, base, "memory_cache_hits_total")
         c["memory_cache_misses"] = _delta(s, base, "memory_cache_misses_total")
-        return {k: v for k, v in c.items() if v is not None}
+        c = {k: v for k, v in c.items() if v is not None}
+        # nothing for an engine without telemetry, whose samples only show the harness
+        return {**c, "sample_age_seconds": int(max(0.0, now - s.get("ts", now)))} if c else {}
 
     def _groups(self, s: dict | None) -> list[dict]:
         now_groups = (s or {}).get("groups") or {}

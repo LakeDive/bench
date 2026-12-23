@@ -14,11 +14,13 @@
     <div class="card"><b>Completed queries per minute</b><div class="chart" style="height:240px"><canvas id="c_done"></canvas></div></div>
     <div class="card"><b>p95 wall time (ms)</b><div class="chart" style="height:240px"><canvas id="c_p95"></canvas></div></div>
   </div>
+  <div id="groups">
   <h2>Resource groups <span class="hint">running and queued queries of one group over the level; one line per run</span></h2>
   <div class="controls">Group <select id="group"></select></div>
   <div class="grid g2">
     <div class="card"><b>Running in the group</b><div class="chart" style="height:240px"><canvas id="g_running"></canvas></div></div>
     <div class="card"><b>Queued in the group</b><div class="chart" style="height:240px"><canvas id="g_queued"></canvas></div></div>
+  </div>
   </div>
   <div class="row small" style="margin:8px 0">Downloads for agents and notebooks:
     <a href="load.json">load.json</a> · <a href="events.csv">events.csv</a> · <a href="telemetry.csv">telemetry.csv</a> ·
@@ -56,6 +58,7 @@ function groupsOf(level) {
 function fillGroups(level) {
   gsel.innerHTML = "";
   for (const g of groupsOf(level)) gsel.add(new Option(g, g));
+  document.getElementById("groups").hidden = !gsel.options.length;
   if (gsel.options.length) drawGroup(level, gsel.value);
 }
 function draw(level) {
@@ -68,11 +71,9 @@ function draw(level) {
       data: (src === "latency" ? tl.levels[level].latency : tl.levels[level].telemetry)
         .filter(p => pick(p) != null).map(p => ({x: p.t, y: pick(p)}))
     }));
-    if (charts[id]) charts[id].destroy();
-    charts[id] = new Chart(document.getElementById(id), {type: "line", data: {datasets}, options: {
-      animation: false, maintainAspectRatio: false, parsing: false,
-      scales: {x: {type: "linear", min: 0, title: {display: true, text: "s"}}, y: {beginAtZero: true}},
-      plugins: {legend: {position: "bottom", labels: {boxWidth: 10}}}}});
+    // an engine without telemetry has no such chart
+    document.getElementById(id).closest(".card").hidden = !datasets.some(d => d.data.length);
+    line(id, datasets);
   }
 }
 const sel = document.getElementById("level");

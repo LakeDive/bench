@@ -9,35 +9,43 @@
   a growing lag means the harness, not the cluster, was the limit (`max_in_flight`).
 
 Sessions are never shared between threads: each virtual user, and each replay identity per worker thread, gets
-its own. Results are read in batches and only counted.
+its own. Rows are only counted.
 
-Load mode (`run_load`): per configuration a fresh cluster (as for benchmark runs), a warmup pass of every
-selected query, then the user levels in increasing order. Every configuration gets the same seeded query
-sequences, so runs and configurations are comparable. Telemetry and the cluster profile are always recorded.
+Load mode (`run_load`) needs an engine with the capability `concurrent_sessions`: per configuration a fresh engine (as
+for benchmark runs), a warmup pass of every selected query, then the user levels in increasing order. Every
+configuration gets the same seeded query sequences, so runs and configurations are comparable (`job_lists`). Telemetry
+and the cluster profile are recorded for engines that have them.
+
+`wall_ms` of an event runs from the call until the last row is read, with every wait in the harness or in the engine,
+and without the time to fetch statistics afterwards. For an engine in this process the driver measures it itself.
 """
 
 from __future__ import annotations
 
+import itertools
 import random
 import re
 import threading
 import time
 import traceback
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 from . import benchmarks, live, progress, runconfig, sqlgroups, stats, tags, telemetry
+from .engines import need
+from .engines.base import ERROR_KINDS
 from .masking import mask_text, mask_tree
 from .stack import mask_secrets
 from .util import log, sha256_text, stable_hash
 
 READ_ONLY_STATEMENT = re.compile(r"^\s*(with|select|\(|values|table|show|describe|explain)\b", re.IGNORECASE)
-TIMEOUT_ERRORS = {"EXCEEDED_TIME_LIMIT", "EXCEEDED_CPU_LIMIT", "EXCEEDED_SCAN_LIMIT"}
-CANCEL_ERRORS = {"USER_CANCELED", "ADMINISTRATIVELY_KILLED"}
-REJECT_ERRORS = {"QUERY_QUEUE_FULL", "QUERY_REJECTED", "EXCEEDED_GLOBAL_MEMORY_LIMIT", "CLUSTER_OUT_OF_MEMORY"}
 MAX_EVENTS = 500_000
+WARMUP = "warmup"           # level name of events that are not kept
+CANCEL_FOR_S = 60           # how long a level waits for the queries that it cancelled
+CANCEL_AGAIN_S = 5
 
 
 @dataclass
@@ -58,34 +66,26 @@ def _short_error(e: Exception) -> tuple[str, str | None, str | None]:
     return mask_secrets(str(msg))[:300], name, etype
 
 
-def classify_error(name: str | None) -> str:
-    if name in TIMEOUT_ERRORS:
-        return "timeout"
-    if name in CANCEL_ERRORS:
-        return "cancelled"
-    if name in REJECT_ERRORS:
-        return "rejected"
-    return "error"
-
-
 class Driver:
-    def __init__(self, conf, impersonate: bool = False, max_in_flight: int = 256, query_info: bool = True,
-                 extra_tags: tuple[str, ...] = (), listener=None):
+    def __init__(self, conf, impersonate: bool = False, max_in_flight: int = 256, extra_tags: tuple[str, ...] = (),
+                 listener=None):
         """`listener`: told when a query starts (`started()`) and when its event is recorded (`finished(ev)`),
         e.g. `live.LiveStats` for the live view of a running replay."""
         self.conf = conf
         self.listener = listener
         self.impersonate = impersonate
         self.max_in_flight = max_in_flight
-        self.query_info = query_info
         self.extra_tags = extra_tags
         self.events: list[dict] = []
         self._lock = threading.Lock()
         self._local = threading.local()
         self._active: set = set()
+        self._cancelled: set = set()       # sessions that cancel_all() cancelled in this level
         self._sessions: list = []          # every session of the current level, closed when the level ends
         self._stop = threading.Event()     # set after the drain timeout: jobs that have not started are skipped
         self._in_flight = 0
+        self._started = 0                  # executions so far, to see whether one ran alone
+        self._in_process = (conf.running.effective_config or {}).get("client") == "in-process"
         if conf.sampler is not None:
             conf.sampler.in_flight = self.in_flight
 
@@ -104,8 +104,8 @@ class Driver:
             ident = replace(ident, client_tags=tuple(dict.fromkeys((*ident.client_tags, *self.extra_tags))))
         key = (job.user, ident.key() if ident is not None else None)
         if key not in cache:
-            cache[key] = self.conf.running.session(self.conf.schema, self.conf.props, job.user, identity=ident,
-                                                   impersonate=self.impersonate, query_info=self.query_info)
+            trino = {"identity": ident, "impersonate": self.impersonate} if ident is not None else {}
+            cache[key] = self.conf.open_session(job.user, **trino)
             with self._lock:
                 self._sessions.append(cache[key])
         return cache[key]
@@ -114,6 +114,7 @@ class Driver:
         """Close the level's sessions (worker threads are gone; their caches with them)."""
         with self._lock:
             sessions, self._sessions = self._sessions, []
+            self._cancelled.clear()
         for s in sessions:
             try:
                 s.close()
@@ -121,11 +122,24 @@ class Driver:
                 log.debug("session close: %s", e)
         self._stop.clear()
 
-    def execute(self, job: Job, level: str, scheduled: float | None = None) -> dict:
+    def _outcome(self, e: Exception, session, alone: bool, restarts: int) -> str:
+        """The status of a failed execution. `alone`: no other one ran at the same time; `restarts`: how often the
+        engine had been restarted when it began."""
+        if getattr(e, "time_limit_s", None):   # runner._TimeLimit
+            return "timeout"
+        if session in self._cancelled:
+            return "cancelled"
+        if not alone and len(self.conf.restarts()) > restarts:
+            return "engine_restarted"
+        kind = getattr(e, "error_kind", None)
+        return kind if kind in ERROR_KINDS else "error"
+
+    def execute(self, job: Job, level: str, scheduled: float | None = None, vu: int | None = None) -> dict:
+        """`vu`: the virtual user of a closed loop."""
         start = time.time()
         ev: dict[str, Any] = {"level": level, "key": job.key, "group": job.group, "user": job.user,
                               "sched": round(scheduled, 3) if scheduled is not None else None,
-                              "start": round(start, 3)}
+                              "start": round(start, 3), "vu": vu}
         if scheduled is not None:
             ev["lag_ms"] = round((start - scheduled) * 1000, 1)
         ev.update(job.meta)
@@ -140,17 +154,25 @@ class Driver:
             return ev
         with self._lock:
             self._in_flight += 1
-        self._tell("started")
+            self._started += 1
+            alone, started = self._in_flight == 1, self._started
+        if level != WARMUP:
+            self._tell("started")
+        restarts = len(self.conf.restarts())
         session = None
         try:
             session = self._session(job)
             with self._lock:
                 self._active.add(session)
-            wall, rows, qids, st, groups, tables = 0.0, 0, [], {}, None, {}
+            wall, engine_wall, rows, qids, st, groups, tables = 0.0, 0.0, 0, [], {}, None, {}
             for stmt in job.statements:
-                r = session.execute(stmt, keep_rows=False)
-                wall += r.wall_ms
-                rows += r.row_count or 0
+                called = time.perf_counter()
+                r = session.execute(stmt, fetch=False)
+                took = (time.perf_counter() - called) * 1000
+                wall += took if self._in_process else r.wall_ms
+                engine_wall += r.wall_ms
+                count = r.row_count if r.row_count is not None or r.rows is None else len(r.rows)
+                rows = None if rows is None or count is None else rows + count
                 if r.query_id:
                     qids.append(r.query_id)
                 for k, v in (r.engine_stats or {}).items():
@@ -161,6 +183,7 @@ class Driver:
                 rg = (getattr(session, "last_info", {}) or {}).get("resourceGroupId")
                 groups = ".".join(rg) if isinstance(rg, list) else groups
             ev.update({"status": "ok", "wall_ms": round(wall, 1), "rows": rows, "query_ids": qids,
+                       "engine_wall_ms": round(engine_wall, 1) if self._in_process else None,
                        "queued_ms": st.get("queued_ms"), "cpu_ms": st.get("total_cpu_ms"),
                        "peak_mem": st.get("peak_user_memory_reservation_bytes"),
                        "input_bytes": st.get("physical_input_bytes"), "spilled": st.get("spilled_bytes"),
@@ -177,7 +200,9 @@ class Driver:
                 ev["resource_group"] = groups
         except Exception as e:  # noqa: BLE001 - a failing query is an event, not a harness failure
             msg, name, etype = _short_error(e)
-            ev.update({"status": classify_error(name), "error": msg, "error_name": name, "error_type": etype,
+            with self._lock:
+                alone = alone and self._started == started
+            ev.update({"status": self._outcome(e, session, alone, restarts), "error": msg, "error_name": name, "error_type": etype,
                        "wall_ms": round((time.time() - start) * 1000, 1)})
             qid = getattr(e, "query_id", None)
             if qid:
@@ -192,7 +217,8 @@ class Driver:
         with self._lock:
             if len(self.events) < MAX_EVENTS:
                 self.events.append(ev)
-        self._tell("finished", ev)
+        if level != WARMUP:
+            self._tell("finished", ev)
         return ev
 
     def _tell(self, what: str, *args) -> None:
@@ -206,8 +232,12 @@ class Driver:
     def cancel_all(self) -> int:
         with self._lock:
             active = list(self._active)
+            self._cancelled.update(active)
         for s in active:
-            s.cancel()
+            try:
+                s.cancel()
+            except Exception as e:  # noqa: BLE001 - the others are cancelled all the same
+                log.warning("cancel failed: %s", mask_secrets(str(e))[:300])
         return len(active)
 
     # ------------------------------------------------------------ open loop (replay)
@@ -258,7 +288,7 @@ class Driver:
             time.sleep(ramp * i / n if n else 0)
             k = 0
             while time.time() < end and stream and not self._stop.is_set():
-                self.execute(stream[k % len(stream)], level, None)
+                self.execute(stream[k % len(stream)], level, vu=i)
                 k += 1
                 if think_time:
                     time.sleep(think_time)
@@ -272,9 +302,12 @@ class Driver:
         if any(t.is_alive() for t in threads):
             log.warning("level %s: queries still running after the drain timeout: cancelling", level)
             self._stop.set()
-            self.cancel_all()
-            for t in threads:
-                t.join(timeout=60)
+            deadline = time.time() + CANCEL_FOR_S
+            while any(t.is_alive() for t in threads) and time.time() < deadline:
+                self.cancel_all()   # again and again: one can come before the engine knows the statement
+                again = min(deadline, time.time() + CANCEL_AGAIN_S)
+                for t in threads:
+                    t.join(timeout=max(0.0, again - time.time()))
         self._end_level()
         return {"name": level, "users": n, "start": round(t0, 3), "measure_start": round(t0 + ramp, 3),
                 "end": round(time.time(), 3), "duration_s": duration, "ramp_s": ramp, "think_time_s": think_time}
@@ -384,6 +417,27 @@ def original_summary(events: list[dict], level: dict) -> dict:
     return {k: v for k, v in out.items() if v is not None}
 
 
+def between_queries(events: list[dict], think_time_s: float = 0.0) -> dict:
+    """What a virtual user waits between two queries besides its think time: the start of the next query minus the end
+    of the one before (`start` + `wall_ms`). Trino's statistics are fetched there, an engine in this process has
+    nothing to fetch. `between_ms` is the median, `between_share` the part of the users' busy time."""
+    users: dict[int, list[dict]] = {}
+    for e in events:
+        if e.get("vu") is not None and isinstance(e.get("wall_ms"), (int, float)):
+            users.setdefault(e["vu"], []).append(e)
+    gaps, walls = [], 0.0
+    for ev in users.values():
+        ev.sort(key=lambda e: e["start"])
+        for a, b in itertools.pairwise(ev):
+            gaps.append(max(0.0, (b["start"] - a["start"] - think_time_s) * 1000 - a["wall_ms"]))
+            walls += a["wall_ms"]
+    if not gaps:
+        return {}
+    busy = sum(gaps) + walls
+    return {"between_ms": round(stats.percentile(sorted(gaps), 50), 1),
+            "between_share": round(sum(gaps) / busy, 4) if busy else None}
+
+
 def summarize_level(events: list[dict], level: dict, samples: list[dict] | None = None) -> dict:
     """What one level did: throughput, latency percentiles, failures, harness lag, cluster peaks."""
     ev = [e for e in events if e.get("level") == level["name"]]
@@ -398,15 +452,16 @@ def summarize_level(events: list[dict], level: dict, samples: list[dict] | None 
     by_status: dict[str, int] = {}
     for e in measured:
         by_status[e.get("status", "?")] = by_status.get(e.get("status", "?"), 0) + 1
+    cpu = [e["cpu_ms"] for e in ok if isinstance(e.get("cpu_ms"), (int, float))]
     out = {
         "level": level["name"], "executions": len(measured), "ok": len(ok), "status": by_status,
         "success_rate": round(len(ok) / len(measured), 4) if measured else None,
         "qps": round(len(ok) / span, 4), "wall_ms": stats.latency([e["wall_ms"] for e in ok]),
         "queued_ms": stats.latency([e["queued_ms"] for e in ok if isinstance(e.get("queued_ms"), (int, float))]),
-        "cpu_ms_total": round(sum(e.get("cpu_ms") or 0 for e in ok), 1),
+        "cpu_ms_total": round(sum(cpu), 1) if cpu else None,
         "lag_ms": stats.latency([e["lag_ms"] for e in measured if isinstance(e.get("lag_ms"), (int, float))]),
         "started_qps": round(len([e for e in measured if e.get("status") != "not_started"]) / span, 4),
-        "span_s": round(span, 1),
+        "span_s": round(span, 1), **between_queries(measured, level.get("think_time_s") or 0.0),
     }
     # data read by the queries (every finished one): input, and the bytes Iceberg scans read from the file system
     # cache and from storage (Trino versions that report them)
@@ -424,7 +479,7 @@ def summarize_level(events: list[dict], level: dict, samples: list[dict] | None 
     out["phases"] = phases(ok) or None
     out["tables"] = table_breakdown(measured) or None
     out["original"] = original_summary(measured, level) or None
-    for k in ("users", "speed", "multiplier"):
+    for k in ("users", "speed", "multiplier", "disturbed"):
         if k in level:
             out[k] = level[k]
     if samples:
@@ -466,18 +521,55 @@ class LoadSpec:
                    max_in_flight=int(d.get("max_in_flight", 256)))
 
 
-def _load_jobs(bench: benchmarks.Benchmark, sf: str, qids: list[str], engine: str, access: str | None) -> list[Job]:
-    """Benchmark queries as jobs; multi-statement queries with DDL (e.g. TPC-H Q15's CREATE VIEW) are left out:
-    concurrent users would create the same view."""
-    out = []
+def _load_jobs(bench: benchmarks.Benchmark, sf: str, qids: list[str], engine: str,
+               access: str | None) -> tuple[list[Job], dict[str, str]]:
+    """The queries that a configuration can run as jobs, and why it leaves out the others."""
+    jobs, left_out = [], {}
     for qid in qids:
-        q = bench.query(qid, sf, engine)
+        try:
+            q = bench.query(qid, sf, engine)
+        except benchmarks.TranslationError as e:
+            left_out[qid] = str(e)
+            continue
         if q.requires and q.requires != runconfig.access_family(access):
-            continue
-        if not all(READ_ONLY_STATEMENT.match(s) for s in q.statements):
-            continue
-        out.append(Job(key=qid, statements=q.statements, group=qid, user=q.user))
-    return out
+            left_out[qid] = f"needs access control ({q.requires})"
+        elif not all(READ_ONLY_STATEMENT.match(s) for s in q.statements):
+            left_out[qid] = "has statements that change something (e.g. CREATE VIEW), which every user would repeat"
+        else:
+            jobs.append(Job(key=qid, statements=q.statements, group=qid, user=q.user))
+    return jobs, left_out
+
+
+def job_lists(cfg: runconfig.RunConfig) -> tuple[dict, list[dict], dict]:
+    """What the users of each configuration run: ({(target, variant): jobs}, what is left out, additions to the
+    workload id). ValueError for a load section or a mix that cannot run, before any engine starts.
+
+    With Trino alone every configuration has its own list. With another engine all of them share the queries that every
+    one can run, so that they do the same work. That list belongs to the workload id only when it is not the one a
+    Trino run with the same settings has, so runs of the same work are found together."""
+    spec, bench = LoadSpec.from_dict(cfg.raw.get("load") or {}), benchmarks.load(cfg.benchmark)
+
+    def with_mix(lists: dict) -> dict:
+        for js in lists.values():
+            user_streams(js, 1, spec.seed, spec.mix, bench.name, bench.subsets, length=1)
+        return lists
+
+    jobs, left_out = {}, []
+    for t, v in cfg.configurations():
+        config_id = f"{t.name}/{v.name}"
+        jobs[t.name, v.name], why = _load_jobs(bench, cfg.scale_factor, cfg.queries, t.engine, cfg.access_of(v))
+        left_out += [{"query": q, "configuration": config_id, "reason": reason} for q, reason in why.items()]
+    if {t.engine for t in cfg.targets} == {"trino"}:
+        return with_mix(jobs), left_out, {}
+    dropped = {x["query"] for x in left_out}
+    common = [q for q in cfg.queries if q not in dropped]
+    if not common:
+        raise ValueError("no query runs on every configuration of this load test: "
+                         + "; ".join(f"{x['query']} on {x['configuration']}: {x['reason']}" for x in left_out[:5]))
+    trino = [[j.key for j in _load_jobs(bench, cfg.scale_factor, cfg.queries, "trino", mode)[0]]
+             for mode in cfg.access_modes()]
+    return (with_mix({c: [j for j in js if j.key not in dropped] for c, js in jobs.items()}), left_out,
+            {} if all(ids == common for ids in trino) else {"common_queries": common})
 
 
 def user_streams(jobs: list[Job], users: int, seed: int, mix: dict[str, float], bench_name: str,
@@ -515,11 +607,41 @@ def user_streams(jobs: list[Job], users: int, seed: int, mix: dict[str, float], 
     return streams
 
 
+def _warm_up(driver: Driver, jobs: list[Job], passes: int, errors: dict[str, str]) -> str | None:
+    """Run every query `passes` times, one at a time: JIT, caches, metadata. A restart of the engine loses that, so the
+    queries before it run once more, without the one that caused it. After a second restart the engine is not warm:
+    returns why, for the next level."""
+    todo, warmed, crashed, disturbed = deque(j for _ in range(passes) for j in jobs), {}, set(), None
+    while todo:
+        job = todo.popleft()
+        if job.key in crashed:
+            continue
+        before = len(driver.conf.restarts())
+        ev = driver.execute(job, WARMUP)
+        if ev.get("status") != "ok":
+            errors[job.key] = ev.get("error")
+        restarts = driver.conf.restarts()[before:]
+        if not restarts:
+            warmed[job.key] = job
+            continue
+        if crashed:
+            disturbed = f"the engine restarted again during the warmup before this level: {'; '.join(restarts)}"
+        else:
+            todo.extendleft(j for k, j in reversed(warmed.items()) if k != job.key)
+        crashed.add(job.key)
+    driver._end_level()
+    return disturbed
+
+
 def run_load(cfg_dict: dict, output: Path) -> Path:
     from . import runner
 
     cfg = runconfig.from_dict(cfg_dict)
+    need("concurrent_sessions", "load tests run", {t.name: t.engine for t in cfg.targets})
     spec = LoadSpec.from_dict(cfg.raw.get("load") or {})
+    lists, left_out, also_in_id = job_lists(cfg)
+    for x in left_out:
+        log.warning("left out: %s, which %s cannot run: %s", x["query"], x["configuration"], x["reason"])
     bench, resolved, manifests = runner.prepare(cfg)
     started = time.time()
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started)) + "-" + stable_hash(cfg.raw, 6)
@@ -527,10 +649,7 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
     wid = workload_id("load", {"benchmark": bench.name, "sf": cfg.scale_factor, "layouts": cfg.layouts,
                                "queries": cfg.queries, "mix": spec.mix, "users": spec.users,
                                "duration": spec.duration, "ramp": spec.ramp, "think": spec.think_time,
-                               "seed": spec.seed})
-    for t, v in cfg.configurations():   # a mix that selects nothing fails before any cluster starts
-        user_streams(_load_jobs(bench, cfg.scale_factor, cfg.queries, t.engine, cfg.access_of(v)), 1, spec.seed,
-                     spec.mix, bench.name, bench.subsets, length=1)
+                               "seed": spec.seed, **also_in_id})
     configurations: dict[str, dict] = {}
     per_config: dict[str, dict] = {}
     multi_layout = len(cfg.layouts) > 1
@@ -544,9 +663,9 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
             mode = cfg.access_of(v)
             prog.at(round=rnd + 1, configuration=config_id, index=i + 1)
             levels_left = len(spec.users)
-            jobs = _load_jobs(bench, cfg.scale_factor, cfg.queries, t.engine, mode)
+            jobs = lists[t.name, v.name]
             if not jobs:
-                log.error("%s: no query can run under load (multi-statement DDL queries are left out)", config_id)
+                log.error("%s: no query can run under load (see what is left out above)", config_id)
                 prog.advance(levels_left)
                 continue
             log.info("load round %d/%d: %s, users %s, %s per level", rnd + 1, cfg.rounds, config_id, spec.users,
@@ -554,20 +673,15 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
             try:
                 with runner.open_configuration(config_id, t, v, resolved[t.name], bench, t.cluster or cfg.cluster,
                                                cfg.resources, cfg.timeout, manifests[lay]["schema"], mode, layout=lay,
-                                               telemetry=tele,
+                                               telemetry={**tele, "harness": True},
                                                cluster_profile={"annotations": cfg.raw.get("annotations")}) as conf:
+                    runner._keep_restarts(conf.record, configurations.get(config_id))
                     configurations[config_id] = conf.record
                     out = per_config.setdefault(config_id, {"levels": [], "events": [], "warmup_errors": {}})
                     live_stats = live.LiveStats(sampler=conf.sampler)   # progress counts levels here, not queries
                     driver = Driver(conf, max_in_flight=spec.max_in_flight, listener=live_stats)
                     try:
-                        for _ in range(spec.warmup):   # JIT, caches, metadata: not recorded
-                            for j in jobs:
-                                ev = driver.execute(j, "warmup")
-                                if ev.get("status") != "ok":
-                                    out["warmup_errors"][j.key] = ev.get("error")
-                        driver._end_level()
-                        driver.events = [e for e in driver.events if e["level"] != "warmup"]
+                        disturbed = _warm_up(driver, jobs, spec.warmup, out["warmup_errors"])
                         with live.Publisher(live_stats, prog):
                             for li, users in enumerate(spec.users):
                                 name = f"r{rnd}-u{users}" if cfg.rounds > 1 else f"u{users}"
@@ -575,14 +689,23 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                 log.info("  level %s: %d users", name, users)
                                 live_stats.level(name, 0, index=li + 1, levels=len(spec.users), users=users,
                                                  round=rnd + 1, expected_s=spec.ramp + spec.duration)
+                                restarts = len(conf.restarts())
                                 level = driver.run_closed(streams, name, spec.duration, spec.ramp, spec.think_time,
                                                           spec.drain_timeout)
                                 level["round"] = rnd
+                                if restarted := conf.restarts()[restarts:]:
+                                    disturbed = f"the engine restarted during this level: {'; '.join(restarted)}"
+                                if disturbed:
+                                    level["disturbed"] = mask_text(mask_secrets(disturbed))[:1000]
+                                    log.warning("  level %s: %s", name, level["disturbed"])
                                 out["levels"].append(level)
                                 levels_left -= 1
                                 prog.advance(1)
+                                disturbed = None
+                                if restarted and li + 1 < len(spec.users):
+                                    disturbed = _warm_up(driver, jobs, spec.warmup, out["warmup_errors"])
                     finally:   # finished levels keep their events when a later one fails
-                        out["events"] += driver.events
+                        out["events"] += [e for e in driver.events if e["level"] != WARMUP]
             except Exception:  # noqa: BLE001
                 error = mask_text(mask_secrets(traceback.format_exc()))
                 log.error("load of %s failed:\n%s", config_id, error)
@@ -609,7 +732,7 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                      "resources": cfg.resources, "cluster": mask_tree(cfg.cluster), "queries": cfg.queries},
         "run_config": {**mask_tree(cfg.raw), "kind": "load"},
         "workload_id": wid,
-        "load": {**spec.__dict__, "queries": [j for j in cfg.queries]},
+        "load": {**spec.__dict__, "queries": [j for j in cfg.queries], **({"left_out": left_out} if left_out else {})},
         "annotations": mask_tree(cfg.raw.get("annotations") or {}),
         "configurations": list(configurations.values()),
         "load_results": per_config,

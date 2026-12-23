@@ -298,8 +298,8 @@ def sanitize_live(data: Any) -> dict[str, Any] | None:
         out[k] = v if isinstance(v, str) and _ISO_ANY.match(v) else None
     st = data.get("status")
     if isinstance(st, dict):
-        out["status"] = {k: n for k in ("ok", "error", "timeout", "rejected", "cancelled", "not_started")
-                         if (n := _int(st.get(k), 0, _BIG)) is not None}
+        out["status"] = {k: n for k in ("ok", "error", "timeout", "rejected", "cancelled", "engine_restarted",
+                                        "not_started") if (n := _int(st.get(k), 0, _BIG)) is not None}
     cl = data.get("cluster")
     if isinstance(cl, dict):
         c = {k: _int(cl.get(k), 0, _BIG) for k in _CLUSTER_INTS}
@@ -437,14 +437,17 @@ def live_markdown(lv: dict[str, Any]) -> list[str]:
                f"queued p95 {_ms(lv.get('queued_p95_ms'))}")
     cluster = (f"{cl.get('running', '–')} running, {cl.get('queued', '–')} queued, CPU {_frac(cl.get('cpu_load'))}, "
                f"heap {_frac(cl.get('heap_frac'))}, memory pool {_frac(cl.get('pool_frac'))}")
-    data = f"{_bytes(lv.get('input_bytes'))} read, {lv.get('input_rows', 0):,} rows, CPU {_ms(lv.get('cpu_ms'))}"
+    read_rows = "–" if lv.get("input_rows") is None else f"{lv['input_rows']:,}"
+    data = f"{_bytes(lv.get('input_bytes'))} read, {read_rows} rows, CPU {_ms(lv.get('cpu_ms'))}"
     rows = [
         ("queries", queries + (f", {problems}" if problems else "")),
         ("throughput", f"{lv.get('qps', 0):g} queries/s now, {lv.get('qps_avg', 0):g} on average"),
         ("latency (last minute)", latency),
-        ("cluster", cluster),
-        ("data", data),
     ]
+    if any(cl.get(k) is not None for k in ("running", "queued", "cpu_load", "heap_frac", "pool_frac")):
+        rows.append(("cluster", cluster))
+    if any(lv.get(k) is not None for k in ("input_bytes", "input_rows", "cpu_ms")):
+        rows.append(("data", data))
     # all three from the queries, or all three from the cluster's counters
     hit, cached, storage = (lv.get(k) for k in ("cache_hit_ratio", "cache_bytes", "storage_bytes"))
     if hit is None:
