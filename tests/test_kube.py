@@ -179,6 +179,34 @@ def test_a_run_with_mixed_kubernetes_clusters_deploys_nothing(monkeypatch, tmp_p
     assert not prepared
 
 
+def test_a_run_whose_targets_all_name_a_kubernetes_cluster_needs_no_other(monkeypatch, tmp_path):
+    from ldbench import cli
+
+    monkeypatch.setattr(kube.shutil, "which", lambda t: f"/usr/bin/{t}")
+    monkeypatch.setattr(kube, "_sessions", {})
+    prepared, built = [], []
+    monkeypatch.setattr(kube, "prepare", prepared.append)
+    monkeypatch.setattr(cli, "get_engine", lambda name: type("E", (), {"resolve": staticmethod(lambda s: s)}))
+    monkeypatch.setattr(cli.dataset, "build_many", lambda *a, **kw: built.append(kw))
+
+    class Measuring(Exception):
+        pass
+
+    def measure(cfg, output):
+        raise Measuring
+
+    monkeypatch.setattr("ldbench.runner.run_benchmark", measure)
+    one, two = ({"type": "kubernetes", "namespace": "bench", "workers": n} for n in (1, 2))
+    run = {"benchmark": "tpch", "scale_factor": 1, "targets": [{"source": "484", "cluster": one},
+                                                               {"source": "483", "cluster": two}]}
+    with pytest.raises(Measuring):
+        cli._execute(run, tmp_path, True)
+    assert one in prepared and two in prepared and built == [{"cluster": one}]   # the loader runs there too
+    run["targets"].append({"source": "482"})   # this one is on docker
+    with pytest.raises(cli.click.ClickException, match="share one stack"):
+        cli._execute(run, tmp_path, True)
+
+
 def test_quota_is_checked_before_installing(monkeypatch):
     monkeypatch.delenv("LDBENCH_KUBECONFIG", raising=False)
     k = _kube(monkeypatch, namespace="bench")

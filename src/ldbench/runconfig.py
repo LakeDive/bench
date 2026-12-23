@@ -200,6 +200,14 @@ def select_queries(bench: benchmarks.Benchmark, sf: str, queries, match: str | N
     return selected
 
 
+def _default_cluster(targets: list[TargetSpec]) -> dict:
+    """Without a `cluster:` the run is on docker here, unless every target names its Kubernetes cluster: datasets are
+    then built on the first one, next to the namespace's storage."""
+    if all((t.cluster or {}).get("type") == "kubernetes" for t in targets):
+        return targets[0].cluster
+    return {"type": "docker", "workers": 0}
+
+
 def _no_password(cluster: dict | None, where: str) -> None:
     if isinstance(cluster, dict) and "password" in cluster:
         raise ValueError(f"{where}: give `password_env` (the environment variable that holds the password), never "
@@ -261,7 +269,7 @@ def from_dict(d: dict) -> RunConfig:
         queries=queries, warmup=int(d.get("warmup", 1)), repetitions=int(d.get("repetitions", 3)),
         rounds=int(d.get("rounds", 1)), timeout=str(d.get("timeout", "10m")),
         resources=d.get("resources") or {"memory": "10g"}, capture_plans=bool(d.get("capture_plans", True)),
-        cluster=d.get("cluster") or {"type": "docker", "workers": 0},
+        cluster=d.get("cluster") or _default_cluster(targets),
         targets=targets, variants=variants, layouts=layouts, profile_mode=bool(d.get("profile_mode")),
         access_control=access, raw=d,
     )
