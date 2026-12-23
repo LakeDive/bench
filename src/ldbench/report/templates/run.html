@@ -94,6 +94,7 @@ document.getElementById('machine').innerHTML = `Machine: ${esc(m.machine)} · cl
 if (m.description) document.getElementById('description').textContent = m.description;
 if (m.request && m.request.issue && m.request.repo) document.getElementById('description').innerHTML += ` · requested in <a href="https://github.com/${esc(m.request.repo)}/issues/${m.request.issue}">#${m.request.issue}</a>`;
 if (!m.comparable) document.getElementById('warnings').innerHTML = '<div class="banner">These results come from different machines or datasets. Timings are shown but are not comparable.</div>';
+if (m.simulated) document.getElementById('warnings').innerHTML += `<div class="banner">${esc(m.simulated)}</div>`;
 if (D.failed_configs.length) document.getElementById('warnings').innerHTML += D.failed_configs.map(f => `<div class="banner"><b>${esc(f.id)}</b> failed to start: <code>${esc((f.error || '').slice(0, 400))}</code></div>`).join('');
 
 // ---------- verdict (first non-baseline configuration)

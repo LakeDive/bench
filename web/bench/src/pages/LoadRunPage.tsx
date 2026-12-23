@@ -4,6 +4,7 @@ import { isLoadKind, LoadAnalysis, RawResult, RunSummary } from '../types';
 import { useJson } from '../utils';
 import { usePageTitle } from '../export';
 import { LoadView } from '../components/LoadView';
+import { SimulatedStorageNotice } from '../components/SimulatedStorageNotice';
 import { useLoadAnalyses } from './LoadComparePage';
 import { Badge, buttonClass, PageHeader } from '../ui/controls';
 import { ErrorState, SkeletonRows } from '../ui/states';
@@ -96,6 +97,7 @@ export function LoadRunPage({ res, basePath, unlisted }: { res: RawResult; baseP
           )}
         </div>
       </PageHeader>
+      <SimulatedStorageNotice res={res} />
       {loading || (workload && (runsLoading || (peerPaths.length > 0 && peersLoading))) ? (
         <div className="ld-card">
           <SkeletonRows rows={6} cols={6} />

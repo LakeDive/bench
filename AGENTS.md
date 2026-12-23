@@ -65,6 +65,8 @@ src/ldbench/
                          branch, the site as a Cloudflare Worker behind Access (templates/private-site/worker.mjs)
   sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
   stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack
+  storageproxy.py        optional HAProxy between engines and local storage (templates/storage-proxy*): S3 requests per
+                         query and purpose in an untimed pass, or simulated latency (profiles/storage/)
   images.py procs.py     process runtime: images unpacked without docker, run as processes (no-container hosts)
   colab.py               run a request on a Google Colab runtime (Colab CLI) and fetch the results
   engines/base.py        engine plugin protocol
@@ -72,7 +74,7 @@ src/ldbench/
                          config.py), engine start incl. OPA (__init__.py), profiler, opa/default.rego
   benchmarks/<name>/     benchmark.yaml, queries/{any,sfN}/, answers/, overrides/<engine>/, variants/,
                          descriptions.yaml, schema.yaml, opa/ (policy)
-  profiles/              clusters/*.yaml, presets.yaml, variants/*.yaml, access/*.yaml, load/*.yaml
+  profiles/              clusters/*.yaml, presets.yaml, variants/*.yaml, access/*.yaml, load/*.yaml, storage/*.yaml
 scripts/                 make_docs.py, make_generated_schemas.py, query generation, ClickBench import
 .github/workflows/       ci, benchmark (+ bench-job), issue-benchmark, issue-jmh, sweep, by-tag, jmh, release-watch,
                          site, source-build
@@ -91,6 +93,7 @@ uv run ldbench profiles check              # workflow and issue form choices mat
 uv run python scripts/make_docs.py           # regenerate docs/benchmarks.md after benchmark changes
 uv run python scripts/make_generated_schemas.py   # after changing hiergen.py / loggen.py tables
 uv run ldbench check-sql -b <benchmark> -t latest [--access-control opa-batched]
+LDBENCH_TEST_STORAGE_PROXY=1 uv run pytest -q tests/test_storage_proxy.py   # after storage proxy changes: real servers
 ```
 
 `tests/` holds a few unit tests (feature manifest, process runtime); most behavior has none. CI runs lint, the unit
@@ -167,7 +170,11 @@ its join count), `descriptions.yaml` (from the comments), `schema.yaml` (columns
   `max_users_by_benchmark`). Variants may set `resource_groups` (the JSON of the file-based manager; docker and
   process clusters only).
 
-After adding one, update the choices in `.github/workflows/benchmark.yml` and the issue form and run
+- `profiles/storage/<name>.yaml`: a delay profile of the storage proxy (`first_byte_ms` percentiles 0 to 100,
+  `bandwidth_mib_s` per request, `seed`, and `source`: where the numbers come from). Only run configs and
+  `--storage-delay` pick it; it is not a request choice.
+
+After adding one that requests can pick, update the choices in `.github/workflows/benchmark.yml` and the issue form and run
 `ldbench profiles check`.
 
 ### Settings precedence
@@ -196,6 +203,8 @@ access control and JMH are Trino-only.
 | a function or operator | `ldbench jmh BASE HEAD -m <module> -b <JMH regex>`; anyone: JMH issue form or MCP `open_jmh_issue` |
 | where time goes | `profile_mode: true` (flame graphs, operator summaries); issue form **Profile mode**; MCP `open_benchmark_issue(profile_mode=true)` then `get_run_profiling(share_token=...)` |
 | many releases | `ldbench sweep --every 10` |
+| S3 requests per query | `ldbench compare ... --storage-requests`: `storage_requests` in result.json, table in summary.md |
+| effect of slow object storage | `ldbench compare ... --storage-delay s3-standard`; the result is marked as simulated |
 | behavior under concurrent users | `ldbench load 484 -b tpcds --users 1,4,16`; issue form **Load test**; MCP `open_benchmark_issue(load_preset=...)` |
 | resource group tuning | `ldbench load ... --variants profiles/variants/resource-groups.yaml`; replay with `--resource-groups-file` |
 | a window of a cluster's queries | a request with **Replay audit table** on a profile with `replay:`; `ldbench replay plan` / `run --profile` |
@@ -234,6 +243,11 @@ small wall-time differences; a change counts only when its 95% interval excludes
   (precondition failed)" and the driver waits for a free one (Colab.new).
   mirror.gcr.io sometimes answers 429 for layers it does not have cached; images.py then fetches them from
   Docker Hub.
+- **HAProxy drops log lines** when several threads write to the same file at once. The counting proxy therefore runs one
+  thread, and `Proxy.requests()` compares the lines with HAProxy's own request counter: a mismatch is an error.
+- **A cached file needs no request.** Trino's default file system cache keeps small files in memory, so
+  `storage_requests` after a warmup can be empty; look at `first_execution`, or use a variant with the catalog property
+  `iceberg.metadata-cache.enabled: "false"` (removing `cache-manager.config-files` is not enough, checked with 484).
 - **Image pulls** can hang on slow networks; `LDBENCH_TRINO_BASE_IMAGE` makes source and JMH builds use an image
   that is already local (only its JDK is used).
 

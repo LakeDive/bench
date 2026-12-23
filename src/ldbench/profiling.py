@@ -75,11 +75,12 @@ def _profile_queries(sessions, bench, cfg: RunConfig, engine: str, counters, rec
 
 
 def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label: str, dest: Path) -> dict:
-    from .runner import open_configuration
+    from .runner import open_configuration, proxy_settings
 
     res: dict[str, Any] = {"errors": []}
     with open_configuration(label, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources, cfg.timeout,
-                            manifest["schema"], cfg.access_of(v), catalogs=("iceberg", "jmx"), label=label) as conf:
+                            manifest["schema"], cfg.access_of(v), catalogs=("iceberg", "jmx"), label=label,
+                            storage_proxy=proxy_settings(cfg)) as conf:
         _profile_with(conf, cfg, bench, t, v, res, dest)
     return res
 

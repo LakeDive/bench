@@ -10,6 +10,7 @@ Nobody types Trino properties, worker counts or memory into a request.
 | **settings variant** | `variants/<name>.yaml` | sets of Trino settings that every target runs with, compared side by side |
 | **access control** | `access/<name>.yaml` | how Trino checks access (`opa`, `opa-batched`) |
 | **load test** | `load/<name>.yaml` | concurrent users, duration per level |
+| **storage delay** | `storage/<name>.yaml` | latency and bandwidth of a [simulated object store](how-to.md#simulate-a-slower-object-store), with the source of the numbers; for run configs and `--storage-delay`, not for requests |
 
 Where the files live:
 

@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .. import attributes, clusterprofile, stats, telemetry
+from .. import attributes, clusterprofile, stats, storageproxy, telemetry
 from ..util import read_json, result_file
 from . import config_diff, fmt_bytes, fmt_ms
 
@@ -848,6 +848,8 @@ def markdown(results: list[dict]) -> str:
                      f"({rp.get('selected', '?')} queries after filters), identity `{rp.get('identity')}`, "
                      f"source `{rp.get('source_from', 'audit')}`, client tags `{rp.get('client_tags_from', 'audit')}`.")
     lines += ["", f"Workload `{r0.get('workload_id')}`. Machine: {r0['machine'].get('display')}.", ""]
+    for notice in sorted({storageproxy.simulated_notice(r) or "" for r in results} - {""}):
+        lines += [f"> **{notice}**", ""]
     wids = {r.get("workload_id") for r in results}
     if len(wids) > 1:
         lines += ["> **Warning:** these runs have different workloads; levels are not comparable.", ""]

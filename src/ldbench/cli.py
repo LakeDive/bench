@@ -361,7 +361,20 @@ _compare_options = [
     click.option("--name", default=None),
     click.option("--access-control", default="none", show_default=True,
                  help="Access control profile (profiles/access/: opa, opa-batched); runs the queries that need it."),
+    click.option("--storage-requests", is_flag=True,
+                 help="Also count S3 requests per query, in a separate untimed pass behind the storage proxy."),
+    click.option("--storage-delay", default=None,
+                 help="Simulate a slower object store in the whole run: a delay profile (profiles/storage/), e.g. "
+                      "s3-standard. The result is marked as simulated."),
 ]
+
+
+def _apply_compare_options(d: dict, kw: dict) -> dict:
+    d["access_control"] = kw["access_control"]
+    for key in ("storage_requests", "storage_delay"):   # only when asked for: run configs without them stay the same
+        if kw[key]:
+            d[key] = kw[key]
+    return d
 
 
 @main.command("compare")
@@ -372,7 +385,7 @@ def compare_cmd(targets, kind, output, queries, match, warmup, repetitions, roun
     """Compare targets, e.g. `ldbench compare 483 github:me/trino@my-branch`. The first is the baseline."""
     d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"],
                       kw["variants"], kw["name"] or " vs ".join(targets), kind, kw["workers"], kw["cluster_file"])
-    d["access_control"] = kw["access_control"]
+    _apply_compare_options(d, kw)
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 
@@ -394,7 +407,7 @@ def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rou
                       f"{min(versions)}..{max(versions)}", "sweep", kw["workers"], kw["cluster_file"])
     for t, v in zip(d["targets"], sorted(versions)):
         t["name"] = f"trino-{v}"
-    d["access_control"] = kw["access_control"]
+    _apply_compare_options(d, kw)
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 
@@ -476,7 +489,7 @@ def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, quer
     interval = kw.pop("telemetry_interval")
     d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"], kw["variants"],
                       kw["name"] or f"load {' vs '.join(targets)}", "load", kw["workers"], kw["cluster_file"])
-    d["access_control"] = kw["access_control"]
+    _apply_compare_options(d, kw)
     d["timeout"] = timeout
     d["telemetry"] = {"interval": interval}
     d["annotations"] = ann
@@ -1449,6 +1462,7 @@ def profiles_list() -> None:
     click.echo("variants: " + ", ".join(profiles.variants()))
     click.echo("access control: none, " + ", ".join(profiles.access_controls()))
     click.echo("load tests: " + ", ".join(profiles.load_presets()))
+    click.echo("storage delays (run configs and --storage-delay only): " + ", ".join(profiles.storage_delays()))
 
 
 @profiles_cmd.command("check")

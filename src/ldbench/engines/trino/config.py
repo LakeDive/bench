@@ -11,7 +11,7 @@ import yaml
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
-from ...stack import STACK
+from ...stack import STACK, engine_s3_endpoint
 
 PROFILES = Path(__file__).with_name("profiles.yaml")
 
@@ -22,7 +22,7 @@ def load_profiles() -> dict:
 
 def placeholders() -> dict[str, str]:
     return {
-        "s3_endpoint": STACK.s3_endpoint_internal, "s3_access_key": STACK.access_key,
+        "s3_endpoint": engine_s3_endpoint(), "s3_access_key": STACK.access_key,
         "s3_secret_key": STACK.secret_key, "s3_region": STACK.region,
         "catalog_uri": STACK.catalog_uri_internal, "warehouse": STACK.warehouse,
         "raw_bucket": STACK.raw_bucket,

@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import tarfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -73,6 +74,24 @@ def _from_env() -> StackInfo:
 
 STACK = _from_env()
 EXTERNAL = os.environ.get("LDBENCH_STACK") == "external"
+
+_s3_proxy: str | None = None
+
+
+def engine_s3_endpoint() -> str:
+    """Where engines reach S3: the storage, or the storage proxy while one runs (storageproxy.py)."""
+    return _s3_proxy or STACK.s3_endpoint_internal
+
+
+@contextmanager
+def s3_through(endpoint: str):
+    """Engines started inside the block use `endpoint` for S3. The catalog and the harness keep using the storage."""
+    global _s3_proxy
+    _s3_proxy = endpoint
+    try:
+        yield
+    finally:
+        _s3_proxy = None
 
 
 def stack_dir() -> Path:

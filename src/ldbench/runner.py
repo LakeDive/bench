@@ -151,6 +151,7 @@ class Configuration:
         self.props = props
         self.access_mode = access_mode
         self.record = record
+        self.storage_proxy = None   # storageproxy.Proxy while one runs
         self.telemetry: list[dict] = []
         self.telemetry_info: dict = {}
         self.sampler = None
@@ -191,11 +192,22 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
                        schema: str | None, access_mode: str | None, layout: str | None = None,
                        catalogs: tuple[str, ...] = ("iceberg",), label: str | None = None,
                        telemetry: dict | None = None, extra_session: dict | None = None,
-                       cluster_profile: dict | None = None):
+                       cluster_profile: dict | None = None, storage_proxy: dict | None = None):
     """Start a fresh cluster with the configuration's settings (benchmark < target < variant), yield it, stop it.
     `telemetry` ({interval: 5s}) samples the cluster in the background while the block runs (needs the jmx
     catalog for most metrics: it is added to `catalogs` on clusters ldbench starts). `cluster_profile`
-    ({annotations, base}) records what the cluster shows about itself plus what the user provided."""
+    ({annotations, base}) records what the cluster shows about itself plus what the user provided.
+    `storage_proxy` ({delay, round, count}) puts the storage proxy between the engine and the storage."""
+    if storage_proxy:
+        from . import storageproxy
+
+        with (storageproxy.running(storage_proxy.get("delay"), storage_proxy.get("round", 0),
+                                   storage_proxy.get("count", False)) as proxy,
+              open_configuration(config_id, t, v, target, bench, cluster, resources, timeout, schema, access_mode,
+                                 layout, catalogs, label, telemetry, extra_session, cluster_profile) as conf):
+            conf.storage_proxy = proxy
+            yield conf
+        return
     ov = merged_overrides(t, v, bench.overrides)
     engine = get_engine(t.engine)
     if telemetry and "jmx" not in catalogs:
@@ -354,10 +366,24 @@ def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
         display = f"External Trino {record.get('version')} {env} ({cl.get('workers', '?')}w/{cl.get('nodes', '?')}n)"
         return {"display": display, "fingerprint": stable_hash(["external", env, cl.get("url"), cl.get("nodes")], 12),
                 "profile": cfg.raw.get("profile") or f"external-{env}", "external": True}
-    return machine.describe(topology={
+    return machine.describe(storage=storage_settings(cfg), topology={
         "profile": cfg.raw.get("profile"),
         "cluster": {k: v for k, v in cfg.cluster.items() if k not in ("deploy", "teardown", "url", "password")},
         "resources": cfg.resources})
+
+
+def storage_settings(cfg: RunConfig) -> dict | None:
+    """The simulated storage delay of a run as its result records it; None without one."""
+    if not cfg.storage_delay:
+        return None
+    from .storageproxy import described
+
+    return described(cfg.storage_delay)
+
+
+def proxy_settings(cfg: RunConfig, rnd: int = 0) -> dict | None:
+    """open_configuration's `storage_proxy` for a measured run: only a simulated delay needs the proxy there."""
+    return {"delay": cfg.storage_delay, "round": rnd} if cfg.storage_delay else None
 
 
 def _planned_queries(cfg: RunConfig, bench: benchmarks.Benchmark, t: TargetSpec, v: Variant) -> list[str]:
@@ -405,7 +431,8 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                                             cfg.timeout, manifest["schema"], mode, layout=lay,
                                             telemetry=telemetry_cfg,
                                             cluster_profile={"annotations": cfg.raw.get("annotations")}
-                                            if telemetry_cfg else None)
+                                            if telemetry_cfg else None,
+                                            storage_proxy=proxy_settings(cfg, rnd))
                 conf = opened.__enter__()
             except Exception as e:  # noqa: BLE001
                 log.error("could not start %s: %s", config_id, e)
@@ -448,6 +475,14 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         prog.phase("profiling")
         profile = run_profile_pass(cfg, bench, resolved, manifests, output_dir / run_id)
 
+    storage_requests = None
+    if cfg.storage_requests:
+        # after every measurement too, so the timed runs never go through a proxy that only counts
+        from .storageproxy import run_count_pass
+
+        prog.phase("profiling", "storage requests")
+        storage_requests = run_count_pass(cfg, bench, resolved, manifests)
+
     results = {
         "schema_version": RESULTS_SCHEMA_VERSION,
         "run_id": run_id,
@@ -471,6 +506,10 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
     }
     if profile is not None:
         results["profile"] = profile
+    if cfg.storage_delay:
+        results["settings"]["storage"] = storage_settings(cfg)
+    if storage_requests is not None:
+        results["storage_requests"] = storage_requests
     if telemetry:
         results["telemetry"] = telemetry
     if cfg.raw.get("annotations"):

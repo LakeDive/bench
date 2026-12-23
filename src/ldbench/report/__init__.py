@@ -9,7 +9,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from .. import benchmarks, stats
+from .. import benchmarks, stats, storageproxy
 from .. import manifest as feature_manifest
 from ..plans import query_plan_hash
 from ..util import read_json
@@ -241,6 +241,9 @@ def markdown(result: dict, a: dict) -> str:
     about = (result.get("run_config") or {}).get("description")
     if about and about != result["name"]:
         lines[1:1] = ["", f"Testing: {' '.join(about.split())[:500]}"]
+    notice = storageproxy.simulated_notice(result)
+    if notice:
+        lines += [f"> **{notice}**", ""]
     if not result.get("comparable", True):
         lines += [("> **Warning:** these results come from different machines or datasets; "
                   "timings are not comparable."), ""]
@@ -317,6 +320,7 @@ def markdown(result: dict, a: dict) -> str:
             if any(v is not None for v in vals):
                 lines.append(f"| {r['query']} | " + " | ".join("–" if v is None else f"{v:,.0f}" for v in vals) + " |")
         lines += ["", "</details>", ""]
+    lines += storageproxy.markdown(result)
     differ = [r["query"] for r in a["queries"] if r["results_differ"]]
     if differ:
         lines += [f"**Result sets differ between configurations:** {', '.join(differ)}", ""]
@@ -445,6 +449,7 @@ def payload(result: dict, a: dict) -> dict:
                  "started_at": result["started_at"], "duration_seconds": result.get("duration_seconds"),
                  "machine": result["machine"].get("display"), "fingerprint": result["machine"].get("fingerprint"),
                  "settings": result.get("settings"), "comparable": result.get("comparable", True),
+                 "simulated": storageproxy.simulated_notice(result),
                  "description": (result.get("run_config") or {}).get("description"),
                  "request": (result.get("run_config") or {}).get("request"),
                  "kind": (result.get("run_config") or {}).get("kind", "manual"),
