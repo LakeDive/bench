@@ -1,6 +1,7 @@
 """Kubernetes cluster type (ldbench.kube): Helm values with ldbench's files, the credential, the chart, images."""
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -483,3 +484,42 @@ def test_images_get_the_tools_of_their_architecture(name):
     assert len(urls) == 2 and all("${TARGETARCH:-amd64}" in u for u in urls)
     comment = " ".join(re.findall(r"^#(.*)$", text, re.MULTILINE))
     assert re.findall(r"(\S+) (?:KUBECTL|HELM)_URL=", comment) == ["--build-arg"] * 2
+
+
+@pytest.mark.parametrize("name", ["Dockerfile", "Dockerfile.runner"])
+def test_images_refuse_other_tools_than_the_pinned_ones(name, tmp_path):
+    """The build step itself, with a download that answers with something else, and with the expected files."""
+    text = (Path(__file__).parent.parent / name).read_text()
+    args = dict(re.findall(r"^ARG (\w+)=(\S+)$", text, re.MULTILINE))
+    sums = {k: v for k, v in args.items() if "SHA256" in k}
+    assert len(set(sums.values())) == 4 and all(re.fullmatch(r"[0-9a-f]{64}", v) for v in sums.values())
+    [step] = [s for s in re.findall(r"^RUN ((?:.*\\\n)*.*)$", text, re.MULTILINE) if "KUBECTL_URL" in s]
+    for d in ("bin", "tmp", "local", "linux-x"):
+        (tmp_path / d).mkdir()
+    step = re.sub(r"/usr/local/bin|/tmp\b", lambda m: str(tmp_path / ("tmp" if m[0] == "/tmp" else "local")), step)
+    tool = tmp_path / "linux-x" / "helm"
+    tool.write_text("#!/bin/sh\necho tool\n")
+    tool.chmod(0o755)
+    subprocess.run(["tar", "-czf", "helm.tgz", "linux-x"], check=True, cwd=tmp_path)
+    (tmp_path / "bin" / "curl").write_text(   # curl -fsSL -o FILE URL
+        f'#!/bin/sh\ncase "$4" in *helm*) cp {tmp_path}/helm.tgz "$3" ;; *) cp {tool} "$3" ;; esac\n')
+    (tmp_path / "bin" / "curl").chmod(0o755)
+    path = f"{tmp_path / 'bin'}:{tmp_path / 'local'}:/usr/bin:/bin"
+    good = {"KUBECTL": hashlib.sha256(tool.read_bytes()).hexdigest(),
+            "HELM": hashlib.sha256((tmp_path / "helm.tgz").read_bytes()).hexdigest()}
+
+    def build(arch, **changed):
+        for f in (tmp_path / "local").iterdir():
+            f.unlink()
+        env = {"PATH": path, "KUBECTL_URL": "https://example.com/kubectl", "HELM_URL": "https://example.com/helm.tgz",
+               "TARGETARCH": arch, **sums, **changed}
+        r = subprocess.run(["sh", "-c", step], check=False, env=env, capture_output=True, text=True)
+        return r.returncode, sorted(f.name for f in (tmp_path / "local").iterdir())
+
+    for arch in ("amd64", "arm64"):
+        ok = {f"{tool}_SHA256_{arch.upper()}": s for tool, s in good.items()}
+        assert build(arch, **ok) == (0, ["helm", "kubectl"])
+        for one, value in ok.items():   # the other one is not what is pinned
+            code, installed = build(arch, **{one: value})
+            assert code != 0 and not installed
+    assert build("s390x")[0] != 0
