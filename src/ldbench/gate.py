@@ -557,7 +557,7 @@ def _check_source(name: str, source: str) -> None:
 def _check_settings(d: dict, what: str, keys: set[str], process: bool) -> None:
     """One target or variant. In the process runtime Trino runs on this machine without a container, where JVM options
     run commands and config and catalog properties name files and plugins: only the reviewed variants may set them."""
-    unknown = sorted(set(d) - keys)
+    unknown = sorted(k for k in set(d) - keys if not str(k).startswith("x-"))
     if unknown:
         raise GateError(f"{what} has settings a re-run does not know: {', '.join(unknown)}")
     if clean(d.get("name", "")) != str(d.get("name", "")):
@@ -578,7 +578,8 @@ def _checked_config(recorded) -> dict:
     """A copy of the recorded run config with nothing in it that could run a command here (GateError otherwise)."""
     if not isinstance(recorded, dict) or not recorded.get("targets"):
         raise GateError("the result does not contain its run config")
-    raw = {k: copy.deepcopy(v) for k, v in recorded.items() if k not in _NOT_REPEATED}
+    raw = {k: copy.deepcopy(v) for k, v in recorded.items()
+           if k not in _NOT_REPEATED and not str(k).startswith("x-")}
     unknown = sorted(set(raw) - set(_REPEATED))
     if unknown:
         raise GateError(f"the run config has settings a re-run does not know: {', '.join(unknown)}")

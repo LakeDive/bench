@@ -503,7 +503,8 @@ def audit_inputs(value: Any, version: str | None = None) -> list[dict]:
             "cache_bytes": _metric(m.get("bytesReadFromCache")),
             "storage_bytes": scan_storage_bytes(
                 {"physicalInputDataSize": _num(i.get("physicalInputBytes")),
-                 "connectorMetrics": {k: {"total": _metric(v)} for k, v in m.items()}}, version)}.items() if v is not None})
+                 "connectorMetrics": {k: {"total": _metric(v)} for k, v in m.items()}}, version)
+            if _num(i.get("physicalInputBytes")) is not None else _metric(m.get("bytesReadExternally"))}.items() if v is not None})
     return out
 
 
@@ -536,7 +537,7 @@ def _job(row: dict, sql: str, gid: str, spec: ReplaySpec) -> load.Job:
             "orig_planning_ms": _ms(row.get("planning_time"), spec.time_unit),
             "orig_exec_ms": _ms(row.get("execution_time"), spec.time_unit),
             "orig_rwait_ms": _ms(row.get("resource_waiting_time"), spec.time_unit)}
-    tables = audit_inputs(row.get("inputs"), row.get("server_version"))
+    tables = audit_inputs(row.get("inputs"), str(row.get("server_version") or ""))
     if tables:
         acc: dict = {}
         for t in tables:

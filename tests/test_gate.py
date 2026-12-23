@@ -829,3 +829,10 @@ def test_an_engine_without_a_successful_run_is_not_said_to_lack_a_metric():
     r["configurations"][1]["engine"] = "acme"
     g = judge(r)
     assert g["exit_code"] == 1 and "does not report it" not in gate.text(g)
+
+
+def test_free_keys_do_not_stop_a_re_run():
+    raw = {"targets": [{"name": "a", "source": "484", "x-note": 1}], "x-common": {}, "variants": [{"name": "v", "x-a": 1}]}
+    assert "x-common" not in gate._checked_config(raw)
+    with pytest.raises(gate.GateError, match="does not know: other"):
+        gate._checked_config({**raw, "other": 1})

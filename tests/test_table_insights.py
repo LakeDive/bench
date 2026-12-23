@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from ldbench import load, replay
+from ldbench import live, load, replay
 from ldbench.engines import trino
 from ldbench.engines.trino import extract_stats, scan_table_name, table_scans
 from ldbench.report import loadreport
@@ -179,3 +179,21 @@ def test_a_replay_counts_the_original_as_the_replayed_query(version, expected):
     row = [{"catalogName": "c", "schema": "s", "table": "t", "physicalInputBytes": 1000, "connectorMetrics": {
         "bytesReadFromCache": {"total": 200}, "bytesReadExternally": 100}}]
     assert replay.audit_inputs(json.dumps(row), version)[0]["storage_bytes"] == expected
+
+
+def test_an_original_without_its_input_size_has_no_storage_bytes():
+    row = [{"catalogName": "c", "schema": "s", "table": "t"}]
+    assert "storage_bytes" not in replay.audit_inputs(json.dumps(row), "484")[0]
+
+
+@pytest.mark.parametrize(("cached", "ratio"), [(None, None), (0, 0.0), (5000, 0.5)])
+def test_no_cache_hit_ratio_where_no_cache_is_reported(cached, ratio):
+    ev = {"level": "l", "key": "q", "user": "u", "status": "ok", "start": 1.0, "end": 2.0, "sched": 1.0, "wall_ms": 1000,
+          "input_bytes": 5000, "storage_bytes": 5000, "cache_bytes": cached}
+    lv = {"name": "l", "start": 0.0, "end": 10.0}
+    rows = loadreport.drilldown({"events": [ev]}, lv)["by_user"]
+    assert [(r.get("cache_hit_ratio"), "cached" in r) for r in rows] == [(ratio, False)]
+    now = live.LiveStats()
+    now.level("l", 1)
+    now.finished(ev)
+    assert now.snapshot().get("cache_hit_ratio") == ratio
