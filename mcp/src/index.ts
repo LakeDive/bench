@@ -229,8 +229,32 @@ interface RawQueryEntry {
   plan_hash?: string | null;
   has_plan?: boolean;
   sql?: string | null;
+  translated?: { from?: string; to?: string; by?: string } | null;
   error?: string | null;
   summary?: Record<string, { median?: number | null; min?: number | null; max?: number | null; cv?: number | null; n?: number | null }>;
+}
+
+/**
+ * The SQL of a query in a run. result.json has the text with the first configuration and with those that ran another one:
+ * an engine with another dialect runs a translation. `executed_sql` is the text of the baseline.
+ */
+function executedSql(data: RawResult, query: string, baseId: string): Record<string, unknown> {
+  const entries = (data.queries || []).filter((q) => q.query === query);
+  const first = entries.find((q) => q.sql)?.sql || null;
+  const texts = new Map<string, { config_ids: string[]; sql: string; translated?: RawQueryEntry["translated"] }>();
+  for (const q of entries) {
+    const sql = q.sql || first;
+    if (!sql) continue;
+    if (!texts.has(sql)) texts.set(sql, { config_ids: [], sql, ...(q.translated ? { translated: q.translated } : {}) });
+    texts.get(sql)!.config_ids.push(q.config_id);
+  }
+  const base = [...texts.values()].find((t) => t.config_ids.includes(baseId));
+  const others = [...texts.values()].filter((t) => t !== base);
+  return {
+    executed_sql: base?.sql || null,
+    ...(base?.translated ? { executed_sql_translated: base.translated } : {}),
+    ...(others.length ? { other_executed_sql: others } : {}),
+  };
 }
 
 interface RawResult {
@@ -276,6 +300,87 @@ function runBasePath(runId: unknown, shareToken: unknown): { path: string; label
   const id = safeSegment(runId);
   if (!id) return { error: "run_id or share_token is required" };
   return { path: `/runs/${encodeURIComponent(id)}`, label: `run ${id}` };
+}
+
+interface QueryProfiles {
+  queries?: Record<string, { file?: string; findings?: unknown[] | null; error?: string }>;
+}
+
+const profiledQueries = (p: QueryProfiles | undefined) =>
+  Object.entries(p?.queries || {})
+    .filter(([, q]) => q.file)
+    .map(([id]) => id)
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+/** The parts of the common query profile (docs/query-profile.md) that are read here. Null: the engine does not report it. */
+type ProfileRow = Record<string, unknown> & { time?: { scheduled_ms?: number | null; cpu_ms?: number | null } | null };
+interface QueryProfileDoc {
+  format: string;
+  stages?: Array<ProfileRow & { tasks?: number | null; task_list?: ProfileRow[] | null }>;
+  operators?: ProfileRow[] | null;
+  exchanges?: Array<{ from_stages: string[]; to_stage: string; wire_bytes: number | null }> | null;
+  workers?: unknown[] | null;
+  planning?: { cpu_ms?: number | null; steps?: unknown[] | null };
+  [field: string]: unknown;
+}
+
+/** Without null, empty lists and empty objects: `not_reported` has what the engine does not say. */
+function known(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(known);
+  if (!value || typeof value !== "object") return value;
+  const fields = Object.entries(value)
+    .map(([k, v]) => [k, known(v)] as const)
+    .filter(([, v]) => v != null && !(typeof v === "object" && !Object.keys(v as object).length));
+  return Object.fromEntries(fields);
+}
+
+const PROFILE_ROWS = 10;
+
+/** A query profile in a size an assistant can use: the most expensive parts, and how many there are. */
+function queryProfileView(p: QueryProfileDoc, findings: unknown[] | null | undefined, operators: number): Record<string, unknown> {
+  const cost = (r: ProfileRow) => r.time?.scheduled_ms ?? r.time?.cpu_ms ?? 0;
+  const top = <T extends ProfileRow>(rows: T[], n: number) => [...rows].sort((a, b) => cost(b) - cost(a)).slice(0, n);
+  const ops = p.operators || [];
+  const scans = ops.filter((o) => o.scan);
+  const traffic = new Map<string, { from_stages: string[]; to_stage: string; wire_bytes: number | null }>();
+  for (const e of p.exchanges || []) {
+    const key = JSON.stringify([e.from_stages, e.to_stage]);
+    const sum = traffic.get(key);
+    if (!sum) traffic.set(key, { from_stages: e.from_stages, to_stage: e.to_stage, wire_bytes: e.wire_bytes });
+    else sum.wire_bytes = sum.wire_bytes == null || e.wire_bytes == null ? null : sum.wire_bytes + e.wire_bytes;
+  }
+  const stageRow = ({ task_list: tasks, ...stage }: ProfileRow & { task_list?: ProfileRow[] | null }) => {
+    const slowest = top(tasks || [], 1)[0];
+    return { ...stage, ...(slowest && (tasks || []).length > 1 ? { slowest_task: { worker: slowest.worker, time: slowest.time, rows_in: slowest.rows_in } } : {}) };
+  };
+  return {
+    notes: [
+      "Only phases_ms are parts of the wall time. Every other time is summed over parallel units and can be far more than the wall time.",
+      "scheduled_ms contains cpu_ms. Never add up blocked_ms of operators, times of planning steps or of findings, or cache and storage bytes.",
+      "A missing field is not known, never zero: see not_reported.",
+    ],
+    findings: findings ?? "not available for this profile",
+    ...(known({
+      engine: p.engine,
+      statement: p.statement,
+      wall_ms: p.wall_ms,
+      phases_ms: p.phases_ms,
+      time: p.time,
+      rows_out: p.rows_out,
+      memory: p.memory,
+      spilled_bytes: p.spilled_bytes,
+      io: p.io,
+      storage: p.storage,
+      planning: { cpu_ms: p.planning?.cpu_ms, slowest_steps: (p.planning?.steps || []).slice(0, 5) },
+    }) as Record<string, unknown>),
+    counts: known({ stages: p.stages?.length, operators: p.operators?.length, scans: p.operators && scans.length, workers: p.workers?.length }),
+    top_operators: known(top(ops, operators).map(({ scan: _scan, bytes_in: _in, bytes_out: _out, ...o }) => o)),
+    top_scans: known(top(scans, PROFILE_ROWS).map((o) => ({ operator: o.id, rows_out: o.rows_out, ...(o.scan as object) }))),
+    top_stages: known(top(p.stages || [], PROFILE_ROWS).map(stageRow)),
+    top_traffic: known([...traffic.values()].sort((a, b) => (b.wire_bytes ?? 0) - (a.wire_bytes ?? 0)).slice(0, PROFILE_ROWS)),
+    cut: p.cut || [],
+    not_reported: p.not_reported || [],
+  };
 }
 
 function ok(data: unknown) {
@@ -752,7 +857,7 @@ const STATUS_HINT =
   "poll with get_my_benchmark_request until status is done_* or failed (while running it reports progress: percent " +
   "measured and a rough time left; polling every few minutes is enough), and keep working meanwhile.";
 
-// --- MCP Tools (16 tools) ---
+// --- MCP Tools (17 tools) ---
 
 const LOAD_SECTIONS = ["summary", "resource_groups", "compare", "experience", "sql_groups", "tables", "timeline", "queries", "profile"] as const;
 const LOAD_SECTIONS_TEXT =
@@ -950,13 +1055,29 @@ const TOOLS = [
   {
     name: "get_run_profiling",
     description:
-      "Fetch async-profiler CPU/allocation flame graph URLs, top Trino operators by CPU time, and JMX GC/storage counter deltas for a profiled run (where has_profile is true), published (run_id) or unlisted (share_token). Request profiling with open_benchmark_issue(profile_mode=true).",
+      "Fetch async-profiler CPU/allocation flame graph URLs, top Trino operators by CPU time, JMX GC/storage counter deltas, and which queries have a query profile (get_query_profile) for a profiled run (where has_profile is true), published (run_id) or unlisted (share_token). Request profiling with open_benchmark_issue(profile_mode=true).",
     inputSchema: {
       type: "object",
       properties: {
         run_id: { type: "string", description: "Run ID of a published run." },
         share_token: { type: "string", description: "Share token of an unlisted run (instead of run_id)." },
         config_id: { type: "string", description: "Optional configuration ID filter." },
+      },
+    },
+  },
+  {
+    name: "get_query_profile",
+    description:
+      "Where the time of one query went in a profiled run (get_run_profiling lists the queries): findings ranked by time with the numbers behind them, phases of the wall time, totals of the parallel work, the most expensive operators and stages, table scans with pruning and cache, requests to the object storage by purpose, traffic between stages, skew and memory. The same format for every engine; published (run_id) or unlisted (share_token) runs. One execution after the timed runs.",
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        run_id: { type: "string", description: "Run ID of a published run." },
+        share_token: { type: "string", description: "Share token of an unlisted run (instead of run_id)." },
+        query: { type: "string", description: "Query ID, e.g. q03." },
+        config_id: { type: "string", description: "Configuration ID (default: the first one with a profile of the query). Call once per configuration to compare." },
+        operators: { type: "integer", minimum: 1, maximum: 50, default: 15, description: "How many of the most expensive operators to return." },
       },
     },
   },
@@ -1906,13 +2027,11 @@ async function handleToolCall(
       args.baseline && configs.some((c) => c.id === args.baseline) ? String(args.baseline) : configs[0]?.id || "";
 
     const byCfg = new Map<string, Map<string, RawQueryEntry>>();
-    const sqlByQ = new Map<string, string>();
     const allQids = new Set<string>();
     for (const q of data.queries || []) {
       if (!byCfg.has(q.config_id)) byCfg.set(q.config_id, new Map());
       byCfg.get(q.config_id)!.set(q.query, q);
       allQids.add(q.query);
-      if (q.sql && !sqlByQ.has(q.query)) sqlByQ.set(q.query, q.sql);
     }
     const qids = [...allQids].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
     const baseMap = byCfg.get(baseId) || new Map<string, RawQueryEntry>();
@@ -2004,7 +2123,7 @@ async function handleToolCall(
           status_base: be?.status || "missing",
           status_target: te?.status || "missing",
           error: te?.error || be?.error || null,
-          ...(requestedQueries ? { executed_sql: sqlByQ.get(qid) || null } : {}),
+          ...(requestedQueries ? executedSql(data, qid, baseId) : {}),
         });
       }
     }
@@ -2225,6 +2344,7 @@ async function handleToolCall(
       dir?: string;
       files?: string[];
       errors?: string[];
+      query_profiles?: QueryProfiles;
       queries?: Record<string, { operators?: Array<{ operatorType?: string; operator?: string; cpu_ms?: number; blocked_ms?: number; input_bytes?: number }>; counters?: Record<string, number> }>;
     }>>(siteUrl, `${ref.path}/profile.json`);
     if (!res.data) return err(`No profiling data published for ${ref.label} (${res.status}); was it run with profile_mode?`);
@@ -2259,10 +2379,53 @@ async function handleToolCall(
             .sort((a, b) => b.cpu_ms - a.cpu_ms)
             .slice(0, 15),
           jmx_deltas: Object.fromEntries([...jmx.entries()].filter(([, v]) => v !== 0)),
+          query_profiles: profiledQueries(p.query_profiles),
           errors: p.errors || [],
         };
       });
     return ok({ run_id: runId, profiles: configs });
+  }
+
+  // --- get_query_profile ---
+  if (name === "get_query_profile") {
+    const ref = runBasePath(args.run_id, args.share_token);
+    if ("error" in ref) return err(ref.error);
+    const query = typeof args.query === "string" ? args.query.trim() : "";
+    if (!query) return err("query is required, e.g. q03");
+    const wanted = args.config_id == null || args.config_id === "" ? null : String(args.config_id);
+    const index = await fetchSiteJson<Record<string, { dir?: string; query_profiles?: QueryProfiles }>>(siteUrl, `${ref.path}/profile.json`);
+    if (!index.data) return err(`No profiling data published for ${ref.label} (${index.status}); was it run with profile_mode?`);
+    const configs = Object.keys(index.data);
+    if (wanted && !configs.includes(wanted)) return err(`Unknown config_id. Configurations of ${ref.label}: ${configs.join(", ")}`);
+    const profilesOf = (c: string) => index.data![c].query_profiles;
+    const available = configs.filter((c) => profiledQueries(profilesOf(c)).includes(query));
+    const configId = wanted || available[0];
+    if (!configId || !available.includes(configId)) {
+      const queries = [...new Set((wanted ? [wanted] : configs).flatMap((c) => profiledQueries(profilesOf(c))))];
+      return err(
+        queries.length
+          ? `No profile of this query${wanted ? ` for ${wanted}` : ""}. Queries with a profile: ${queries.slice(0, 120).join(", ")}`
+          : `${ref.label} has no query profiles${wanted ? ` for ${wanted}` : ""}`,
+      );
+    }
+    const entry = profilesOf(configId)!.queries![query];
+    const segments = `${index.data[configId].dir || ""}/${entry.file}`.split("/").filter(Boolean);
+    if (segments.some((s) => s === "." || s === "..")) return err("Invalid profile path");
+    const url = `${ref.path}/${segments.map(encodeURIComponent).join("/")}`;
+    const doc = await fetchSiteJson<QueryProfileDoc>(siteUrl, url);
+    if (!doc.data) return err(`Failed to fetch the query profile (${doc.status})`);
+    if (doc.data.format !== "ldbench.query_profile/v1") return err(`Unknown profile format: ${String(doc.data.format).slice(0, 60)}`);
+    const limit = Math.min(Math.max(Math.trunc(Number(args.operators)) || 15, 1), 50);
+    const page = `${siteUrl}${ref.path}/queries/${encodeURIComponent(query)}?c=${encodeURIComponent(configId)}`;
+    return ok({
+      run_id: ref.path.startsWith("/u/") ? "unlisted" : safeSegment(args.run_id),
+      query,
+      config_id: configId,
+      ...(available.length > 1 ? { other_configs: available.filter((c) => c !== configId) } : {}),
+      report_url: page,
+      profile_url: `${siteUrl}${url}`,
+      ...queryProfileView(doc.data, entry.findings, limit),
+    });
   }
 
   // --- 11. explore_query_changes ---

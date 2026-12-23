@@ -207,7 +207,7 @@ Datasets are always written by Trino. Load, replay, JMH and `check-sql` are Trin
 | access control cost | `-b logistics --variants src/ldbench/profiles/variants/access-control.yaml` |
 | recursive / many-join planning | `-b hierarchy` |
 | a function or operator | `ldbench jmh BASE HEAD -m <module> -b <JMH regex>`; anyone: JMH issue form or MCP `open_jmh_issue` |
-| where time goes | `profile_mode: true` (flame graphs, operator summaries); issue form **Profile mode**; MCP `open_benchmark_issue(profile_mode=true)` then `get_run_profiling(share_token=...)` |
+| where time goes | `profile_mode: true` (flame graphs, operator summaries); issue form **Profile mode**; MCP `open_benchmark_issue(profile_mode=true)` then `get_run_profiling(share_token=...)`, `get_query_profile(share_token=..., query=...)` |
 | many releases | `ldbench sweep --every 10` |
 | behavior under concurrent users | `ldbench load 484 -b tpcds --users 1,4,16`; issue form **Load test**; MCP `open_benchmark_issue(load_preset=...)` |
 | resource group tuning | `ldbench load ... --variants profiles/variants/resource-groups.yaml`; replay with `--resource-groups-file` |

@@ -2,7 +2,7 @@
 
 Stateless MCP server with **GitHub or GitLab OAuth (SSO) + PKCE**. Gives AI coding agents end-to-end access to LakeDive Bench so developers can research benchmarks & SQL queries, diagnose regressions & query plans, inspect their own unpublished runs, and submit new benchmark PR comparisons.
 
-## Available MCP Tools (16)
+## Available MCP Tools (17)
 
 ### Benchmarks, Queries & SQL Catalog
 - `list_benchmarks` — All benchmarks (`tpch`, `tpcds`, `clickbench`, `hierarchy`, `logistics`), plain-English intros, layouts, run counts, and all 24 SQL tags with meanings.
@@ -16,7 +16,8 @@ Stateless MCP server with **GitHub or GitLab OAuth (SSO) + PKCE**. Gives AI codi
 - `get_run_summary` — Config totals (wall, CPU, input bytes, peak memory), geomean deltas, `config_diff`, and optional per-query metrics & executed SQL.
 - `compare_configs` — Compare any two configurations (same-run or cross-run, published `run_a`/`run_b` or unlisted `share_token_a`/`share_token_b`) on any Trino metric with per-SQL-tag geomean breakdown, top improvements/regressions, and a shareable compare URL (published runs only).
 - `get_query_plan_diff` — Fetch & diff Trino `EXPLAIN` plans for any query across configurations (published or unlisted runs).
-- `get_run_profiling` — Async-profiler flame graph URLs, top Trino operators by CPU, and JMX GC/storage counter deltas, for a published (`run_id`) or unlisted (`share_token`) run that ran with profile mode.
+- `get_run_profiling` — Async-profiler flame graph URLs, top Trino operators by CPU, and JMX GC/storage counter deltas, for a published (`run_id`) or unlisted (`share_token`) run that ran with profile mode. Lists the queries that have a query profile.
+- `get_query_profile` — Where the time of one query went, in the [common format](../docs/query-profile.md) of every engine: findings with the numbers behind them, phases, the most expensive operators and stages, scans, storage requests and traffic (`run_id` or `share_token`, `query`, optional `config_id`).
 - `explore_query_changes` — Search all published per-query comparisons for largest speedups, regressions, and plan changes.
 
 ### Load Tests & Workload Replays
