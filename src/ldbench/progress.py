@@ -445,10 +445,11 @@ def live_markdown(lv: dict[str, Any]) -> list[str]:
         ("cluster", cluster),
         ("data", data),
     ]
-    hit = lv.get("cache_hit_ratio") if lv.get("cache_hit_ratio") is not None else cl.get("cache_hit_ratio")
+    # all three from the queries, or all three from the cluster's counters
+    hit, cached, storage = (lv.get(k) for k in ("cache_hit_ratio", "cache_bytes", "storage_bytes"))
+    if hit is None:
+        hit, cached, storage = (cl.get(k) for k in ("cache_hit_ratio", "cache_read_bytes", "external_read_bytes"))
     if hit is not None:
-        cached = lv.get("cache_bytes") or cl.get("cache_read_bytes")
-        storage = lv.get("storage_bytes") or cl.get("external_read_bytes")
         text = f"{_frac(hit)} of the bytes from the cache ({_bytes(cached)} cached, {_bytes(storage)} from storage)"
         rows.append(("cache", text))
     out = [head, "", "| | |", "|---|---|", *(f"| {k} | {v} |" for k, v in rows)]

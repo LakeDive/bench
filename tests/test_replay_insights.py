@@ -222,3 +222,12 @@ def test_experience_per_user_percentiles_series_and_original():
     oana = next(r for r in orig["by"]["user"] if r["name"] == "ana")
     assert oana["wall_ms"]["p95"] == 500.0 and "slowdown_vs_original" not in oana
     assert {r["name"] for r in orig["by"]["resource_group"]} == {"global.bi", "global.etl"}
+
+
+def test_live_markdown_takes_the_cache_numbers_from_one_place():
+    cluster = {"cache_hit_ratio": 0.9, "cache_read_bytes": 9000, "external_read_bytes": 1000}
+    md = "\n".join(progress.live_markdown({"level": "l", "storage_bytes": 5000, "cluster": cluster}))
+    assert "9.0 kB cached, 1.0 kB from storage" in md, md
+    md = "\n".join(progress.live_markdown({"level": "l", "cache_hit_ratio": 0.0, "cache_bytes": 0, "storage_bytes": 5000,
+                                           "cluster": cluster}))
+    assert "0 B cached, 5.0 kB from storage" in md, md

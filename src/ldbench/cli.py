@@ -399,6 +399,13 @@ class TeardownFailed(click.ClickException):
         self.run_dir = run_dir
 
 
+def _read_config(file: Path) -> dict:
+    d = yaml.safe_load(file.read_text())
+    if not isinstance(d, dict):
+        raise click.ClickException(f"{file} is not a run config: it has no settings")
+    return d
+
+
 def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     """Run a run config (benchmark, load or replay, on any cluster type); returns its result.json."""
     path = _run(cfg_dict, output, build_dataset)
@@ -532,7 +539,7 @@ def _apply(d: dict, queries, warmup, repetitions, rounds, match=None) -> dict:
 @run_options
 def run_cmd(config, output, queries, match, warmup, repetitions, rounds, build_dataset) -> None:
     """Run a benchmark described by a YAML run config (see configs/)."""
-    d = _apply(yaml.safe_load(config.read_text()), queries, warmup, repetitions, rounds, match)
+    d = _apply(_read_config(config), queries, warmup, repetitions, rounds, match)
     _execute(d, output, build_dataset)
 
 
@@ -774,7 +781,7 @@ def _replay_dict(kw: dict, description: str | None = None, labels=(), resource_g
         return rq.to_run_config(req)
     if not kw.get("config_file"):
         raise click.UsageError("give --profile (a cluster profile that can replay) or --config")
-    d = yaml.safe_load(kw["config_file"].read_text())
+    d = _read_config(kw["config_file"])
     rp = d.setdefault("replay", {})
     src = rp.setdefault("source", {})
     if kw.get("table"):

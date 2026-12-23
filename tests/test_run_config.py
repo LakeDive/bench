@@ -67,3 +67,11 @@ def test_the_external_command_names_a_typo_in_its_variants(tmp_path):
     file.write_text("variants: [{name: v, sesion: {a: b}}]")
     r = CliRunner().invoke(main, ["external", "--host", "http://localhost:1", "--catalog", "c", "--variants", str(file)])
     assert r.exit_code == 1 and "unknown setting 'sesion' in variant v" in r.output, r.output
+
+
+@pytest.mark.parametrize("text", ["", "- a", "text"])
+def test_a_file_without_settings_is_no_run_config(tmp_path, text):
+    file = tmp_path / "empty.yaml"
+    file.write_text(text)
+    r = CliRunner().invoke(main, ["run", str(file)])
+    assert r.exit_code == 1 and "is not a run config" in r.output, r.output
