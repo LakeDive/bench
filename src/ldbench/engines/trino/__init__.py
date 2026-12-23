@@ -18,6 +18,7 @@ import requests
 import trino
 
 from ... import images, kube, procs
+from ...masking import mask_manifests, mask_properties, mask_text
 from ...stack import NETWORK
 from ...util import StopWaiting, home, log, mirrored, run, runtime, wait_until
 from ..base import ResolvedTarget, StatementResult
@@ -31,7 +32,6 @@ USER = "ldbench"
 OPA_CONTAINER = "ldbench-opa"
 OPA_IMAGE = os.environ.get("LDBENCH_OPA_IMAGE") or mirrored("openpolicyagent/opa:1.5.1")
 DEFAULT_POLICY = Path(__file__).resolve().parent / "opa" / "default.rego"
-SECRET_KEYS = re.compile(r"(secret|password|access-key)", re.IGNORECASE)
 
 _DURATION_UNITS = {"ns": 1e-6, "us": 1e-3, "ms": 1.0, "s": 1e3, "m": 6e4, "h": 3.6e6, "d": 8.64e7}
 _SIZE_UNITS = {"B": 1, "kB": 1e3, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12, "PB": 1e15}
@@ -420,10 +420,6 @@ def opa_requests_in(metrics: str) -> int | None:
     return total if found else None
 
 
-def _mask(props: dict[str, str]) -> dict[str, str]:
-    return {k: ("***" if SECRET_KEYS.search(k) else v) for k, v in props.items()}
-
-
 def _worker_config(coordinator_cfg: dict[str, str]) -> dict[str, str]:
     props = {k: v for k, v in coordinator_cfg.items() if k not in ("node-scheduler.include-coordinator",)}
     props.update({"coordinator": "false", "http-server.http.port": "8080",
@@ -441,7 +437,8 @@ class TrinoEngine:
     * ``command``: your own infrastructure. ``deploy`` is a shell command that must bring up
       the given image with the rendered configuration (see the LDBENCH_* environment
       variables) and ``url`` is the coordinator URL; ``teardown`` runs at the end. Use it
-      with Helm, Terraform, Ansible, etc. (example: deploy/kubernetes/).
+      with Helm, Terraform, Ansible, etc.
+    * ``kubernetes``: one namespace of a Kubernetes cluster, deployed by ldbench itself (ldbench.kube).
     * ``external``: an already running cluster at ``url``. Nothing is deployed and no
       configuration can be applied; the reported version must match the target.
     """
@@ -714,21 +711,21 @@ class TrinoEngine:
             try:
                 etc = kube.image_etc(target.image)
                 jvm_text = (workdir / "jvm.config").read_text() if (workdir / "jvm.config").exists() else image_jvm
-                coordinator = {**etc, "config.properties": (workdir / "config.properties").read_text(),
-                               "jvm.config": jvm_text}
+                coordinator = {"config.properties": (workdir / "config.properties").read_text(), "jvm.config": jvm_text}
                 if access_props:
                     coordinator["access-control.properties"] = (workdir / "access-control.properties").read_text()
                 if groups:
                     coordinator["resource-groups.json"] = (workdir / "resource-groups.json").read_text()
                     coordinator["resource-groups.properties"] = (workdir / "resource-groups.properties").read_text()
-                worker = {**etc, "config.properties": (workdir / "worker-config.properties").read_text(),
-                          "jvm.config": jvm_text}
+                worker = {"config.properties": (workdir / "worker-config.properties").read_text(), "jvm.config": jvm_text}
                 catalog_files = {p.name: p.read_text() for p in sorted((workdir / "catalog").glob("*"))}
                 values = kube.trino_values(
                     image=target.image, workers=workers, resources=resources, coordinator_etc=coordinator,
-                    worker_etc=worker, catalogs=catalog_files, label=label, pull_secrets=k.pull_secrets,
+                    worker_etc=worker, etc=etc, catalogs=catalog_files, label=label, pull_secrets=k.pull_secrets,
                     security=k.security, extra=cluster.get("helm_values"))
-                deployment = kube.masked_values(values)
+                deployment = kube.recorded_values(values, {
+                    f"{kube.FULLNAME}-coordinator-etc": coordinator, f"{kube.FULLNAME}-worker-etc": worker,
+                    f"{kube.FULLNAME}-catalog": catalog_files})
                 (workdir / "deployment.json").write_text(json.dumps(deployment, indent=2))
                 base_url = k.deploy_trino(values)
             except BaseException:   # a cancelled job too: nothing it started stays in the namespace
@@ -771,9 +768,9 @@ class TrinoEngine:
             raise
         info = _cluster_info(base_url)
         effective = {
-            "config.properties": config_props,
-            "jvm.config": [ln for ln in image_jvm.splitlines() if ln.strip()] + jvm_extra,
-            "catalogs": {n: _mask(p) for n, p in catalog_props.items()},
+            "config.properties": mask_properties(config_props),   # the image's own settings are part of these
+            "jvm.config": [mask_text(ln) for ln in image_jvm.splitlines() if ln.strip()] + jvm_extra,
+            "catalogs": {n: mask_properties(p) for n, p in catalog_props.items()},
             "profiles_applied": applied,
             "resources": resources,
             "cluster": {"type": ctype, "workers": info["workers"], "nodes": info["nodes"],
@@ -783,15 +780,15 @@ class TrinoEngine:
         if groups:
             effective["resource-groups.json"] = groups
         if access_props:
-            effective["access-control.properties"] = access_props
+            effective["access-control.properties"] = mask_properties(access_props)
             effective["access_control"] = {"name": access_control["name"], "opa_image": OPA_IMAGE,
                                            "policy": Path(access_control.get("policy") or DEFAULT_POLICY).name}
         if ctype == "command":
-            effective["cluster"]["deploy"] = cluster["deploy"]
+            effective["cluster"]["deploy"] = mask_text(cluster["deploy"])
             deployed = workdir / "deployment.yaml"
             if deployed.exists():
                 # what the deploy script actually applied (e.g. Helm values: heap, resources)
-                effective["deployment"] = deployed.read_text()
+                effective["deployment"] = mask_manifests(deployed.read_text())
         if ctype == "kubernetes":
             k = kube.get(cluster)
             effective["cluster"].update({"namespace": k.namespace, "release": k.release, "access": k.access,

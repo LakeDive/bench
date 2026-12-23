@@ -15,6 +15,7 @@ from typing import Any
 from . import __version__, benchmarks, dataset, machine, progress, runconfig, stack, validate
 from .engines import get as get_engine
 from .engines.base import ResolvedTarget
+from .masking import mask_text, mask_tree
 from .plans import plan_hash
 from .runconfig import RunConfig, TargetSpec, Variant, access_family, access_settings, merged_overrides
 from .stats import summarize
@@ -217,12 +218,12 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
         "target_spec": t.source, "version": version,
         "version_number": target.version_number if target.version_number is not None else _version_number(version),
         "image": target.image, "source": target.source,
-        "variant_description": v.description, "overrides": ov.as_dict(),
+        "variant_description": v.description, "overrides": mask_tree(ov.as_dict()),
         "session": props, "access_control": access_mode,
         "effective_config": running.effective_config,
     }
     if not_applied:
-        record["overrides_not_applied"] = not_applied
+        record["overrides_not_applied"] = mask_tree(not_applied)
     conf = Configuration(config_id, running, schema, props, access_mode, record)
     sampler = None
     try:
@@ -356,7 +357,8 @@ def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
                 "profile": cfg.raw.get("profile") or f"external-{env}", "external": True}
     return machine.describe(topology={
         "profile": cfg.raw.get("profile"),
-        "cluster": {k: v for k, v in cfg.cluster.items() if k not in ("deploy", "teardown", "url", "password")},
+        "cluster": mask_tree({k: v for k, v in cfg.cluster.items()
+                              if k not in ("deploy", "teardown", "url", "password")}),
         "resources": cfg.resources})
 
 
@@ -410,7 +412,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
             except Exception as e:  # noqa: BLE001
                 log.error("could not start %s: %s", config_id, e)
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
-                                                      "layout": lay, "start_error": str(e)[:2000]})
+                                                      "layout": lay, "start_error": mask_text(str(e))[:2000]})
                 prog.advance(left)
                 continue
             configurations[config_id] = conf.record
@@ -461,9 +463,9 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         "dataset": _dataset_summary(manifests[cfg.layouts[0]]),
         "datasets": {lay: _dataset_summary(m) for lay, m in manifests.items()},
         "settings": {"warmup": cfg.warmup, "repetitions": cfg.repetitions, "rounds": cfg.rounds,
-                     "timeout": cfg.timeout, "resources": cfg.resources, "cluster": cfg.cluster,
+                     "timeout": cfg.timeout, "resources": cfg.resources, "cluster": mask_tree(cfg.cluster),
                      "queries": cfg.queries, "match": cfg.raw.get("match")},
-        "run_config": cfg.raw,
+        "run_config": mask_tree(cfg.raw),
         # commits of each target on top of the baseline, resolved when the request was validated
         "manifest": cfg.raw.get("manifest"),
         "configurations": list(configurations.values()),
@@ -474,7 +476,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
     if telemetry:
         results["telemetry"] = telemetry
     if cfg.raw.get("annotations"):
-        results["annotations"] = cfg.raw["annotations"]
+        results["annotations"] = mask_tree(cfg.raw["annotations"])
     out = output_dir / run_id / "result.json"
     write_json(out, results)
     if profile is not None:

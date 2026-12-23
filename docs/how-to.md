@@ -471,8 +471,9 @@ point for `--cluster` on the command line. What a run does:
    `src/ldbench/kube/charts/` (no chart repository needed). The pods run ldbench's rendered
    `config.properties`, worker config, `jvm.config`, catalogs, access control and resource groups as
    `/etc/trino`, the same files docker clusters mount, so benchmark and variant `config` / `jvm` /
-   `catalog` / `resource_groups` overrides apply. The catalogs, which hold the S3 keys, are a Secret;
-   `result.json` records the Helm values with secrets masked (`deployment`). Before installing, ldbench checks
+   `catalog` / `resource_groups` overrides apply. All of these are Secrets, together with the other files of the
+   image's `/etc/trino`. `result.json` records the Helm values (`deployment`) with secret settings masked and the
+   image's files by name only. Before installing, ldbench checks
    the namespace's quota and fails at once when the pods would not fit. The node of every pod is recorded
    (`effective_config.cluster.placement`); pin pods with `helm_values` (affinity) when placement matters.
 5. **Access control.** OPA runs as a Deployment in the namespace with the benchmark's policy, so access

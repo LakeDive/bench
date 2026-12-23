@@ -1,5 +1,6 @@
 """Kubernetes cluster type (ldbench.kube): Helm values with ldbench's files, the credential, the chart, images."""
 
+import base64
 import io
 import json
 import os
@@ -29,28 +30,40 @@ def test_quantities_and_image_refs():
     assert kube.label_value("t0-484/default") == "t0-484_default"
 
 
+def _files(manifest):
+    return {k: base64.b64decode(v) for k, v in manifest["data"].items()}
+
+
 def test_values_use_ldbench_files_and_hide_secrets():
     v = kube.trino_values(
         image="registry.internal/mirror/trinodb/trino:484", workers=2, resources={"memory": "5g", "cpus": 4},
-        coordinator_etc={"config.properties": "coordinator=true\n", "node.properties": "node.environment=x\n"},
+        coordinator_etc=(coordinator_etc := {"config.properties": "coordinator=true\n"}),
         worker_etc={"config.properties": "coordinator=false\n"},
-        catalogs={"iceberg.properties": "connector.name=iceberg\ns3.aws-secret-key=s3cret\n"},
+        # the image's own files: a password under a name that says nothing, and a file that is no text
+        etc={"config.properties": b"of the image", "event-listener.properties": b"x.url=jdbc:x?user=a&pin=s3cret",
+             "tls.jks": b"\xfe\xed\x00s3cret{{ x }}"},
+        catalogs=(catalogs := {"iceberg.properties": "connector.name=iceberg\ns3.aws-secret-key=s3cret\n"}),
         label="t0-484/default", pull_secrets=["regcred"], security={},
-        extra={"coordinator": {"nodeSelector": {"pool": "bench"}}})
+        extra={"coordinator": {"nodeSelector": {"pool": "bench"}}, "env": [{"name": "DB_PASSWORD", "value": "s3cret"}]})
     assert v["image"] == {"repository": "registry.internal/mirror/trinodb/trino", "tag": "484"}
     assert v["imagePullSecrets"] == [{"name": "regcred"}]
     assert v["securityContext"] == {}
     assert v["server"]["config"]["path"] == "/etc/trino-chart"   # the chart's own files are not read
     assert v["coordinator"]["resources"]["limits"] == {"memory": "5Gi", "cpu": "4"}
     assert v["coordinator"]["nodeSelector"] == {"pool": "bench"}   # helm_values merged, the rest kept
-    assert v["coordinator"]["configMounts"][0]["path"] == "/etc/trino"
-    coordinator, worker, catalogs = v["extraManifests"]
-    assert coordinator["data"]["config.properties"] == "coordinator=true\n"
-    assert worker["data"]["config.properties"] == "coordinator=false\n"
-    assert catalogs["kind"] == "Secret"
-    shown = kube.masked_values(v)
-    assert "s3cret" not in str(shown) and "s3.aws-secret-key=***" in str(shown)
-    assert "s3cret" in str(v)   # masking does not change what is deployed
+    assert [m["path"] for m in v["coordinator"]["secretMounts"]] == ["/etc/trino", "/etc/trino/catalog"]
+    assert {m["kind"] for m in v["extraManifests"]} == {"Secret"}
+    coordinator, worker, catalog = map(_files, v["extraManifests"])
+    assert coordinator["config.properties"] == b"coordinator=true\n"   # over the image's
+    assert worker["config.properties"] == b"coordinator=false\n"
+    assert coordinator["tls.jks"] == worker["tls.jks"] == b"\xfe\xed\x00s3cret{{ x }}"
+    assert b"s3cret" in catalog["iceberg.properties"]
+    shown = kube.recorded_values(v, {"ldbench-trino-coordinator-etc": coordinator_etc, "ldbench-trino-catalog": catalogs})
+    assert "s3cret" not in str(shown) and base64.b64encode(b"s3cret").decode()[:6] not in str(shown)
+    etc, _, catalog = (m["stringData"] for m in shown["extraManifests"])
+    assert etc == {"config.properties": "coordinator=true\n", "event-listener.properties": "***", "tls.jks": "***"}
+    assert catalog == {"iceberg.properties": "connector.name=iceberg\ns3.aws-secret-key=***\n"}
+    assert "data" in v["extraManifests"][0]   # recording does not change what is deployed
 
 
 def test_templates_are_refused():

@@ -34,6 +34,7 @@ containers with docker).
 from __future__ import annotations
 
 import atexit
+import base64
 import copy
 import json
 import logging
@@ -51,13 +52,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..masking import MASK, mask_text, mask_tree
 from ..util import log, run, runtime, wait_until
 
 CHART = Path(__file__).resolve().parent / "charts" / "trino-1.45.0.tgz"
 FULLNAME = "ldbench-trino"   # the coordinator service; ldbench's rendered discovery.uri is http://ldbench-trino:8080
 OPA = "ldbench-opa"
 LABELS = {"app.kubernetes.io/part-of": "ldbench"}
-SECRET_KEYS = re.compile(r"(secret|password|access-key)", re.IGNORECASE)
 DEFAULT_SECURITY = {"runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000}
 
 
@@ -82,12 +83,6 @@ def image_ref(image: str) -> dict:
     if not repo or "/" in tag:   # no tag (a registry port is not one)
         return {"repository": image, "tag": "latest"}
     return {"repository": repo, "tag": tag}
-
-
-def mask(text: str) -> str:
-    """Properties text with secret-looking values replaced (as ldbench masks catalogs in result.json)."""
-    return "\n".join(f"{ln.split('=', 1)[0]}=***" if "=" in ln and SECRET_KEYS.search(ln.split("=", 1)[0]) else ln
-                     for ln in text.splitlines()) + "\n"
 
 
 def merge(base: dict, extra: dict | None) -> dict:
@@ -121,6 +116,13 @@ def configmap(name: str, data: dict[str, str]) -> dict:
             "data": _no_template(data)}
 
 
+def files_secret(name: str, files: dict[str, str | bytes]) -> dict:
+    """Configuration files as a Secret, of any content: they can hold passwords, and base64 is no Helm template."""
+    data = {k: base64.b64encode(v.encode() if isinstance(v, str) else v).decode() for k, v in files.items()}
+    return {"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "metadata": {"name": name, "labels": LABELS},
+            "data": data}
+
+
 def secret(name: str, data: dict[str, str]) -> dict:
     return {"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "metadata": {"name": name, "labels": LABELS},
             "stringData": _no_template(data)}
@@ -132,30 +134,32 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def image_etc(image: str) -> dict[str, str]:
+def image_etc(image: str) -> dict[str, bytes]:
     """The files of the image's /etc/trino (node.properties, log.properties, cache-manager-*.properties, ...): the
-    chart's ConfigMap would hide them, so the pods get a copy next to ldbench's rendered files."""
+    mount of ldbench's rendered files would hide them, so the pods get a copy next to those. They can be anything
+    (a keystore, an event listener with a password), so they are deployed as a Secret and never recorded."""
     if runtime() == "process":
         from .. import images
 
         root = images.pull(image).path("/etc/trino")
-        return {p.name: p.read_text() for p in sorted(root.iterdir()) if p.is_file()}
+        return {p.name: p.read_bytes() for p in sorted(root.iterdir()) if p.is_file()}
     tmp = Path(tempfile.mkdtemp(prefix="ldbench-etc-"))
     cid = run(["docker", "create", image], capture=True).stdout.strip()
     try:
         run(["docker", "cp", "-q", f"{cid}:/etc/trino", str(tmp / "etc")], capture=True)
-        return {p.name: p.read_text() for p in sorted((tmp / "etc").iterdir()) if p.is_file()}
+        return {p.name: p.read_bytes() for p in sorted((tmp / "etc").iterdir()) if p.is_file()}
     finally:
         run(["docker", "rm", cid], capture=True, check=False)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def trino_values(*, image: str, workers: int, resources: dict, coordinator_etc: dict[str, str],
-                 worker_etc: dict[str, str], catalogs: dict[str, str], label: str, pull_secrets: list[str],
+                 worker_etc: dict[str, str], etc: dict[str, bytes], catalogs: dict[str, str], label: str, pull_secrets: list[str],
                  security: dict | None, extra: dict | None) -> dict:
     """Values of the official chart that make the pods run ldbench's files: the chart's own /etc/trino (its
     config.properties with query.max-memory=4GB, its -Xmx8G jvm.config) moves to /etc/trino-chart, which nothing
-    reads, and ldbench's ConfigMaps are mounted on /etc/trino; the catalogs (S3 keys) come from a Secret."""
+    reads, and Secrets with ldbench's files over those of the image (`etc`) are mounted on /etc/trino and its
+    catalog directory."""
     res: dict = {}
     if resources.get("memory"):
         res["memory"] = k8s_quantity(resources["memory"])
@@ -165,8 +169,8 @@ def trino_values(*, image: str, workers: int, resources: dict, coordinator_etc: 
 
     def role(name: str) -> dict:
         return {"resources": pod_res,
-                "configMounts": [{"name": "ldbench-etc", "configMap": f"{FULLNAME}-{name}-etc", "path": "/etc/trino"}],
-                "secretMounts": [{"name": "ldbench-catalog", "secretName": f"{FULLNAME}-catalog",
+                "secretMounts": [{"name": "ldbench-etc", "secretName": f"{FULLNAME}-{name}-etc", "path": "/etc/trino"},
+                                 {"name": "ldbench-catalog", "secretName": f"{FULLNAME}-catalog",
                                   "path": "/etc/trino/catalog"}],
                 "jvm": {"maxHeapSize": ""}}   # the chart's jvm.config is not used
 
@@ -178,9 +182,9 @@ def trino_values(*, image: str, workers: int, resources: dict, coordinator_etc: 
         "catalogs": {},
         "coordinator": role("coordinator"),
         "worker": role("worker"),
-        "extraManifests": [configmap(f"{FULLNAME}-coordinator-etc", coordinator_etc),
-                           configmap(f"{FULLNAME}-worker-etc", worker_etc),
-                           secret(f"{FULLNAME}-catalog", catalogs)],
+        "extraManifests": [files_secret(f"{FULLNAME}-coordinator-etc", {**etc, **coordinator_etc}),
+                           files_secret(f"{FULLNAME}-worker-etc", {**etc, **worker_etc}),
+                           files_secret(f"{FULLNAME}-catalog", catalogs)],
         "commonLabels": {**LABELS, "ldbench/label": label_value(label)},
     }
     if security is not None:
@@ -188,11 +192,15 @@ def trino_values(*, image: str, workers: int, resources: dict, coordinator_etc: 
     return merge(values, extra)
 
 
-def masked_values(values: dict) -> dict:
-    out = copy.deepcopy(values)
+def recorded_values(values: dict, rendered: dict[str, dict[str, str]]) -> dict:
+    """The Helm values for result.json, without secrets: `rendered` (Secret name -> file -> text) are the files
+    ldbench wrote, shown with secret settings masked; of any other file only the name is kept."""
+    out = mask_tree(values)
     for m in out.get("extraManifests") or []:
-        if m.get("kind") == "Secret":
-            m["stringData"] = {k: mask(v) for k, v in (m.get("stringData") or {}).items()}
+        if isinstance(m, dict) and m.get("kind") == "Secret":
+            texts = rendered.get((m.get("metadata") or {}).get("name") or "", {})
+            m["stringData"] = {k: mask_text(texts[k]) if k in texts else MASK
+                               for k in {**(m.pop("data", None) or {}), **(m.get("stringData") or {})}}
     return out
 
 
@@ -504,8 +512,6 @@ class Kube:
 
     def _stack_keys(self) -> tuple[str, str]:
         """The keys of an existing stack (its data stays readable), else new random ones."""
-        import base64
-
         r = self.kubectl("get", "secret", "ldbench-stack-keys", "-o", "json", check=False)
         if r.returncode == 0:
             data = json.loads(r.stdout).get("data") or {}
