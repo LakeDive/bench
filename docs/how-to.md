@@ -129,8 +129,14 @@ differences.
 
 ```bash
 uv run ldbench compare 484 github:me/trino@my-branch -b tpch --rounds 2 -n 5
-uv run ldbench gate results/<run_id> --markdown comment.md --json gate.json
+uv run ldbench gate results/<run_id> --confirm --markdown comment.md --json gate.json
 ```
+
+**In CI on shared runners** use `--rounds 2 -n 5`, and `gate --confirm` in the same job, because the re-run needs the
+same machine. Without `--confirm`, 7% of the runs of an unchanged build fail this way. `--confirm` can only lower that
+(it cut 16% to 1% for runs of one round), but takes extra time when something looks slower, and misses more small
+slowdowns (numbers below). The defaults of `compare`, 1 round of 3 runs, are too noisy for a gate: 23% of unchanged
+runs fail, and 44% of those with 90 or more queries. Without `--confirm` nothing is run.
 
 | exit code | meaning |
 |---|---|
@@ -139,12 +145,12 @@ uv run ldbench gate results/<run_id> --markdown comment.md --json gate.json
 | 2 | can't tell: something could not be compared, or the command could not do its job |
 
 Every other target is compared with the baseline (`--baseline NAME`, default: the first target) in the same variant
-and layout. To compare the variants of one target, give a configuration id such as `t0-484/default`. The baseline and the
-change must come from the same run; `ldbench report` shows runs of different days side by side. Load and replay runs
-are refused.
+and layout. To compare the variants of one target, give a configuration id such as `t0-484/default`. The baseline and
+the change must come from the same run; `ldbench report` shows runs of different days side by side. Load and replay
+runs are refused.
 
-A query fails a check when its median grew by more than the limit **and** by at least the minimum change **and** the 95%
-interval excludes "no change":
+A query fails a check when its median grew by more than the limit **and** by at least the minimum change **and** the
+95% interval excludes "no change":
 
 | check | limit | minimum change | metric in `result.json` |
 |---|---|---|---|
@@ -156,17 +162,18 @@ interval excludes "no change":
 - **Always a regression:** a wrong result, a query that fails only on the change, a changed engine that does not start
   and, without an official answer, another number of rows or other values than the baseline. A wrong result fails also
   when the baseline's is wrong, so a build that gets one query wrong always fails.
-- Values are compared in any order when both results were stored (up to 1,000 rows) and the query has no `LIMIT`. Whole
-  numbers must be equal, columns with fractions may differ by 0.01 or 1e-6 of their value. From 2^53 on, numbers that
-  the result keeps as floats are not exact and may differ by 1e-9 of their value.
-- **Can't tell:** fewer than 3 measured runs on a side, missing runs (an interrupted run), a query or a metric that only
-  one side or some of the runs have, values that are not numbers, a baseline that did not start, and a run where more than
-  half of the planned queries could not be judged.
-- **Listed, without changing the exit code:** queries that fail on both sides or only on the baseline (the first line of
-  the output counts what was not compared), increases over the limit that are within the noise or below the minimum
-  change, and queries that return as many rows as the baseline but other ones, when they have a `LIMIT` (ties can do that
-  on the same build) or the rows were not stored. Check these yourself. With a minimum of 100 ms, a query of 50 ms can
-  get twice as slow and still pass.
+- Values are compared in any order when both results were stored (up to 1,000 rows), unless the query has a `LIMIT`
+  that may have cut the result; a single one at the end that was not reached did not. Whole numbers must be equal,
+  columns with fractions may differ by 0.01 or 1e-6 of their value. From 2^53 on, numbers that the result keeps as
+  floats are not exact and may differ by 1e-9 of their value.
+- **Can't tell:** fewer than 3 measured runs on a side, missing runs (an interrupted run), a query or a metric that
+  only one side or some of the runs have, values that are not numbers, a baseline that did not start, and a run where
+  more than half of the planned queries could not be judged.
+- **Listed, without changing the exit code:** queries that fail on both sides or only on the baseline (the first line
+  of the output counts what was not compared), increases over the limit that are within the noise or below the minimum
+  change, and queries that return as many rows as the baseline but other ones, when a `LIMIT` may have cut them (ties
+  can do that on the same build) or the rows were not stored. Check these yourself. With a minimum of 100 ms, a query
+  of 50 ms can get twice as slow and still pass.
 - A metric that the run does not report is named as not checked. If you set a limit for it, the gate can't tell.
 
 **How often does it fail an unchanged build?** The defaults come from published runs on the free GitHub runners. No run
@@ -180,21 +187,33 @@ would have failed:
 | **20% (default)** | 23% | 16% | 7% | 1% |
 | 25% | 15% | 8% | 2% | 0% |
 
-The more queries, the more false alarms: at the default limits, 1 round of 5 failed 12% of the comparisons with fewer
-than 40 queries, 18% with 40 to 89 and 29% with 90 or more. With the defaults and 2 rounds, a 30% slowdown of a query of 0.5 s or longer was found in 98% of the cases, a 20% one in
-60%. On a quiet machine of your own you can lower the limits. Use at least two rounds: they alternate the targets. Bytes
-read almost never vary by 5%: 2 false alarms in 17,020 query comparisons of 3 runs, none with 5.
+The last column compares two of the four rounds and takes the other two as the re-run; another 1% ended as "can't tell"
+at the default limits. For 2 rounds of 5 no rounds were left, so that was not measured with `--confirm`.
+
+The more queries, the more false alarms. The same 53 configurations at the default limits, by number of queries:
+
+| queries (configurations) | 1 round of 3 runs | 1 round of 5 | 2 rounds of 5 |
+|---|---|---|---|
+| fewer than 40 (38) | 20% | 14% | 7% |
+| 40 to 89 (7) | 18% | 11% | 7% |
+| 90 or more (8) | 44% | 28% | 6% |
+
+With 2 rounds of 5, a 30% slowdown of a query of 0.5 s or longer was found in 98% of the cases, a 20% one in 60%. On a
+quiet machine of your own you can lower the limits. Use at least two rounds: they alternate the targets. Bytes read
+almost never vary by 5%: 1 false alarm in 7,556 query comparisons of 3 runs, none with 5.
 
 `--confirm` runs the queries that got slower (or read more) again, with the run config recorded in `result.json` and
-all its targets, and fails only on what is over the same limit again. If the increase is there again but within the noise,
-the result is "can't tell". Other findings of the re-run are listed; a wrong result or a new error in it fails too. The
-re-run is kept in `<run>/confirm/`. Wrong results and errors of the first run are not re-run: they fail at once.
+all its targets, and fails only on what is over the same limit again. If the increase is there again but within the
+noise, the result is "can't tell". Other findings of the re-run are listed; a wrong result or a new error in it fails
+too. The re-run is kept in `<run>/confirm/`. Wrong results and errors of the first run are not re-run: they fail at
+once.
 
-Fewer false alarms cost detection, because a slowdown has to show twice. For queries of 0.5 s or longer, 1 round of 5:
+Fewer false alarms cost detection, because a slowdown has to show twice. The same configurations, queries of 0.5 s or
+longer, 1 round of 5:
 
 | slowdown | found without `--confirm` | found with it | can't tell |
 |---|---|---|---|
-| 20% (at the limit) | 59% | 33% | 1% |
+| 20% (at the limit) | 58% | 33% | 4% |
 | 30% | 95% | 91% | 1% |
 | 50% | over 99% | over 99% | under 1% |
 
@@ -202,10 +221,10 @@ A re-run needs the same kind of machine, the datasets already built there, a clu
 targets that still are the builds that were measured (a branch may have moved). Otherwise the result is "can't tell".
 The run config in the file is not trusted: targets must have the forms that requests accept (a release, `image:`,
 `github:owner/repo@ref`, a pull request; no `git:` or `tarball:`), a branch is looked up before anything is built, and
-settings that `--confirm` does not know refuse the re-run. In the process runtime, where Trino runs without a container,
-so do `jvm`, `config` and `catalog` settings, unless they are one of the variants in `profiles/variants/`. The re-run
-still starts the images and builds named in the file, as `ldbench compare` would, so use it where you ran the benchmark,
-not on a file from someone else.
+settings that `--confirm` does not know refuse the re-run. In the process runtime, where Trino runs without a
+container, so do `jvm`, `config` and `catalog` settings, unless they are one of the variants in `profiles/variants/`.
+The re-run still starts the images and builds named in the file, as `ldbench compare` would, so use it where you ran
+the benchmark, not on a file from someone else.
 
 ## Profiling a change (profile mode)
 

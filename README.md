@@ -110,7 +110,7 @@ uv run ldbench compare 483 484 -q quick -n 3              # Trino release 483 (b
 uv run ldbench compare 483 484 -b tpcds --rounds 2        # same two Trino releases, full TPC-DS
 uv run ldbench compare 484 github:me/trino@my-branch -m 'avg\s*\('   # Trino 484 vs your branch, queries using avg()
 uv run ldbench compare 484 pr:12345 -b tpcds -q tag:window             # Trino 484 vs trinodb/trino PR 12345, window queries
-uv run ldbench gate results/<run_id>                                  # exit code: 0 pass, 1 regression, 2 can't tell
+uv run ldbench gate results/<run_id> --confirm                        # exit code: 0 pass, 1 regression, 2 can't tell
 uv run ldbench dataset build -b logistics --sf 1                      # access control benchmark
 uv run ldbench compare 484 -b logistics \
     --variants src/ldbench/profiles/variants/access-control.yaml      # no access control vs OPA vs batched OPA

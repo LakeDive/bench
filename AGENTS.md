@@ -188,7 +188,7 @@ access control and JMH are Trino-only.
 | goal | how |
 |---|---|
 | compare a change to its base | `ldbench compare pr-base:N pr:N -b tpcds` or an issue request |
-| pass or fail in CI | `ldbench gate results/<run_id>` after a `compare` with `--rounds 2` or more |
+| pass or fail in CI | `ldbench compare ... --rounds 2 -n 5`, then `ldbench gate results/<run_id> --confirm` on the same machine |
 | fast feedback | `-q quick` and preset `quick`; or a regex `-m 'avg\s*\('`; or tags `-q tag:window` |
 | one kind of query everywhere | `ldbench queries -b all -t point-lookup`; workflow `by-tag` |
 | data layout effects | `--layout date-partitioned` (several layouts in one request) |
