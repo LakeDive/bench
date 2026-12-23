@@ -735,6 +735,15 @@ def test_pairing_similar_rows_gives_up_instead_of_taking_minutes(monkeypatch):
     assert verdict["status"] == "not-compared" and "too many rows" in verdict["detail"]
 
 
+def test_results_of_older_versions_are_not_called_different_for_what_they_did_not_keep():
+    new = _result([(" leading", True, 1)], exact=True)
+    old = {**_result([]), "rows": 1, "data": [[validate.norm_cell(c) for c in (" leading", True, 1)]]}
+    verdict = validate.compare_results(new, old)
+    assert verdict["status"] == "not-compared" and "older ldbench versions" in verdict["detail"]
+    assert validate.compare_results(new, {**old, "data": [["leading", "true", 2.0]]})["status"] == "mismatch"
+    assert validate.compare_results(new, _result([("leading", True, 1)], exact=True))["status"] == "mismatch"
+
+
 def test_large_results_that_were_not_kept_are_not_called_equal():
     big, rounded = [(9007199254740993,)], [(9007199254740992,)]
     assert validate.fingerprint(big) == validate.fingerprint(rounded)   # published fingerprints stay as they are

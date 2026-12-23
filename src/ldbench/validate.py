@@ -317,6 +317,13 @@ def compare_results(result: dict, reference: dict, sql: str = "") -> dict:
     match that `detail` mentions, because ties in ORDER BY may permute rows. `sql`: the query, to say that a
     difference may come from its LIMIT."""
     verdict = _compare_results(result, reference)
+    if verdict["status"] == "mismatch" and not (result.get("exact") and reference.get("exact")):
+        # Results from before exact_cell keep stripped text and booleans as text (norm_cell).
+        as_before = [{**r, "data": [[str(c).lower() if isinstance(c, bool) else c.strip() if isinstance(c, str)
+                                     else c for c in row] for row in r.get("data") or []]} for r in (result, reference)]
+        if _compare_results(*as_before)["status"] == "match":
+            return {"status": "not-compared", "detail": "equal except for spaces around text or the type of a boolean, "
+                    "which results of older ldbench versions did not keep"}
     if verdict["status"] == "mismatch" and _LIMIT.search(re.sub(r"--[^\n]*", "", sql)):
         verdict["detail"] += " (the query has a LIMIT: rows that tie at its cut may differ between correct results)"
     return verdict
