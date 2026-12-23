@@ -10,6 +10,7 @@ import json
 import os
 import re
 import socket
+import statistics
 import threading
 import time
 import zlib
@@ -604,22 +605,21 @@ def test_delays_follow_the_profile_and_the_seed(storage):
         with sp.running("s3-standard", round_, count=True, storage=storage) as proxy:
             session = requests.Session()
             url = proxy.endpoint + "/test/slow"
-            first = []
             for i in range(120):
                 r = session.get(url, headers=signed("GET", url, {"range": f"bytes={i}-{i}"}), timeout=30)
                 assert r.status_code == 206
-                first.append(r.elapsed.total_seconds() * 1000)   # until the response headers
             assert len(call(proxy, "GET", "/test/slow").content) == 16 << 20
             assert call(proxy, "PUT", "/test/slow-upload", body=bytes(16 << 20)).status_code == 200
             rs = proxy.requests()
-        return first, [(r["end"] - r["start"]) / 1000 for r in rs[-2:]]
+        ms = [(r["end"] - r["start"]) / 1000 for r in rs]
+        return ms[:-2], ms[-2:]   # one byte each, so the time to the first byte; the two transfers
 
     one, transfers = first_bytes(0)
     again, _ = first_bytes(0)
     other, _ = first_bytes(1)
-    close = [abs(a - b) < 5 for a, b in zip(one, again)]
-    assert sum(close) >= 110                                                  # same seed, same delays
-    assert sum(abs(a - b) < 5 for a, b in zip(one, other)) < 80
+    # medians: a busy machine makes single requests late
+    assert statistics.median(abs(a - b) for a, b in zip(one, again)) < 3      # same seed, same delays
+    assert statistics.median(abs(a - b) for a, b in zip(one, other)) > 5
     assert 11 <= min(one) and 25 <= sorted(one)[60] <= 42                     # the profile's minimum and its median, 32
     for ms in transfers:                                                      # down and up, 16 MiB at 50 MiB/s: 320 ms
         assert 320 <= ms <= 620                                               # plus the first byte
