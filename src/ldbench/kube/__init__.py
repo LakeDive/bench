@@ -128,6 +128,11 @@ def secret(name: str, data: dict[str, str]) -> dict:
             "stringData": _no_template(data)}
 
 
+def _now() -> float:
+    """Seconds that also count while this machine sleeps (time.monotonic() stands still then on Linux)."""
+    return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -232,8 +237,11 @@ class Kube:
         self.stack_ready = False
         self.lock_timeout = float(cluster.get("lock_timeout", 4 * 3600))
         self._lock_owner: str | None = None
-        self._confirmed = 0.0   # time.monotonic() of the last heartbeat that was written
+        self._confirmed = 0.0   # _now() of the last heartbeat that was written
         self._lost: str | None = None   # why this run no longer owns the namespace
+        self.ending = False   # interrupt() was called: nothing new is deployed
+        self._children: dict[subprocess.Popen, bool] = {}   # running kubectl and helm -> does it deploy
+        self._record: Path | None = None   # what `ldbench request cleanup` needs if this run is killed
         self._heartbeat = threading.Event()   # set: no more heartbeats
 
     def _kubeconfig(self) -> None:
@@ -310,7 +318,7 @@ class Kube:
 
     # ----------------------------------------------------------------- one run at a time per namespace
     LOCK = "ldbench-lock"
-    STALE = 600     # seconds without a heartbeat after which a lock counts as left by a killed run
+    STALE = 600     # seconds without a change after which a waiting run counts a lock as left by a killed run
     BEAT = 60       # seconds between heartbeats
     GRACE = 60      # seconds a run that lost the namespace has to end
     GIVE_UP = 420   # a run that could not write a heartbeat for this long stops, before others see a stale lock
@@ -318,14 +326,15 @@ class Kube:
     def acquire(self) -> None:
         """Wait until no other run uses the namespace, then hold it (a ConfigMap with a heartbeat): runs share one
         release name, and every run removes what an earlier one left behind. Every change of an existing lock names
-        the version it was read at, so the API server lets only one of several waiting runs take it."""
+        the version it was read at, so the API server lets only one of several waiting runs take it. A lock is stale
+        when this run saw no change of it for STALE seconds of its own clock: the clocks of two machines can differ."""
         import uuid
 
         owner = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-        deadline = time.monotonic() + self.lock_timeout
-        waited = False
+        deadline = _now() + self.lock_timeout
+        seen, since = "", 0.0   # the lock's version and when this run first saw it
         while True:
-            started = time.monotonic()
+            started = _now()
             r = self.kubectl("create", "configmap", self.LOCK, f"--from-literal=owner={owner}",
                              f"--from-literal=heartbeat={int(time.time())}", check=False)
             if r.returncode == 0:
@@ -336,23 +345,25 @@ class Kube:
                 holder = data.get("owner")
                 if holder == owner:   # the answer to an earlier request got lost, the request did not
                     break
-                age = time.time() - float(data.get("heartbeat") or 0)
-                if age > self.STALE:
-                    if holder:   # a finished run leaves the lock without an owner
+                if (version := lock["metadata"]["resourceVersion"]) != seen:
+                    if not seen and holder:
+                        log.info("namespace %s is used by another run (%s); waiting", self.namespace, holder)
+                    seen, since = version, _now()
+                if not holder or _now() - since > self.STALE:   # a finished run leaves the lock without an owner
+                    if holder:
                         log.warning("namespace %s: taking over the lock of %s (no heartbeat for %.0f s)",
-                                    self.namespace, holder, age)
+                                    self.namespace, holder, _now() - since)
                     err = self._write_lock(lock, owner, int(time.time()))
                     if err is None:
                         break
                     if "Conflict" in err or "NotFound" in err:
                         continue   # another waiting run was faster: look again
                     raise RuntimeError(f"cannot lock namespace {self.namespace}: {err}")
-                if not waited:
-                    log.info("namespace %s is used by another run (%s); waiting", self.namespace, holder)
-                    waited = True
-            elif "NotFound" not in err:
-                raise RuntimeError(f"cannot lock namespace {self.namespace}: {(r.stderr or '').strip()}")
-            if time.monotonic() > deadline:
+            elif "NotFound" not in err or "AlreadyExists" not in (r.stderr or ""):
+                # it cannot be created: no permission, no such namespace, no connection
+                raise RuntimeError(f"cannot lock namespace {self.namespace}: "
+                                   f"{(r.stderr or '').strip() if 'NotFound' in err else err}")
+            if _now() > deadline:
                 raise RuntimeError(f"namespace {self.namespace} stayed in use for {self.lock_timeout:.0f} s")
             time.sleep(20)
         self._confirmed = started
@@ -377,7 +388,7 @@ class Kube:
     def _beat(self) -> None:
         wait = self.BEAT
         while not self._heartbeat.wait(wait):
-            started = time.monotonic()
+            started = _now()
             why = None
             try:
                 why = self._renew()
@@ -393,7 +404,7 @@ class Kube:
                 continue
             log.debug("namespace %s: no heartbeat (%s)", self.namespace, why)
             wait = min(5, self.BEAT)
-            if time.monotonic() - self._confirmed > self.GIVE_UP:
+            if _now() - self._confirmed > self.GIVE_UP:
                 self._lost = f"no heartbeat could be written for {self.GIVE_UP} s ({why[-300:]})"
                 self._stop_run()
                 return
@@ -414,7 +425,7 @@ class Kube:
         """Refuse to touch the namespace once it may belong to another run."""
         if self._lost:
             raise RuntimeError(f"this run no longer owns namespace {self.namespace}: {self._lost}")
-        if self._lock_owner and time.monotonic() - self._confirmed > self.STALE:   # e.g. this machine was suspended
+        if self._lock_owner and _now() - self._confirmed > self.STALE:   # e.g. this machine was suspended
             raise RuntimeError(f"this run may no longer own namespace {self.namespace}: its last heartbeat is more "
                                f"than {self.STALE} s old")
 
