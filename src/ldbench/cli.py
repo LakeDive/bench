@@ -1324,6 +1324,63 @@ def report_cmd(results, out_html, out_md, baseline, workload, same_as, results_d
     click.echo(f"wrote {out_html}" + (f" and {out_md}" if out_md else ""))
 
 
+def _gate_options(f):
+    from . import gate
+
+    for c in reversed(gate.CHECKS):
+        name = "slowdown" if c.key == "wall" else f"{c.key}-increase"
+        f = click.option(f"--min-{name}", f"min_{c.key}", default=None,
+                         help=f"Smaller absolute changes in {c.label} never fail.  [default: {c.fmt(c.min_change)}]")(f)
+        f = click.option(f"--max-{name}", f"max_{c.key}", default=None,
+                         help=f"Allowed increase in {c.label}.  [default: {c.max_increase:.0%}]")(f)
+    return f
+
+
+@main.command("gate")
+@click.argument("results", nargs=-1, required=True, type=click.Path(path_type=Path))
+@click.option("--baseline", default=None,
+              help="Target the others are compared with, in the same variant and layout (default: the first), or a "
+                   "configuration id to compare everything with, e.g. for variants of one target.")
+@_gate_options
+@click.option("--confirm", is_flag=True,
+              help="Run the slower queries again on this machine and fail only on what is slower again.")
+@click.option("--markdown", "out_md", type=click.Path(path_type=Path), default=None,
+              help="Also write a pull request comment.")
+@click.option("--json", "out_json", type=click.Path(path_type=Path), default=None, help="Also write every check as JSON.")
+@click.pass_context
+def gate_cmd(ctx, results, baseline, confirm, out_md, out_json, **kw) -> None:
+    """Fail when a run got slower or wrong: exit 0 pass, 1 regression, 2 can't tell.
+
+    RESULTS is the result.json (or run directory) of one benchmark run with the baseline and the change.
+    """
+    from . import gate
+    from .util import log, write_json
+
+    try:
+        if len(results) != 1:
+            raise gate.GateError("the baseline and the change must come from the same run; to look at runs of different "
+                                 "days side by side use `ldbench report`")
+        limits = {c.key: kw[f"max_{c.key}"] for c in gate.CHECKS}
+        minimums = {c.key: kw[f"min_{c.key}"] for c in gate.CHECKS}
+        checks = gate.checks_with(limits, minimums)
+        result = gate.load_result(results[0])
+        verdict = gate.evaluate(result, baseline, checks, required=[k for k, v in limits.items() if v is not None])
+        if confirm:
+            run_dir = results[0] if results[0].is_dir() else results[0].parent
+            verdict = gate.confirm(result, verdict, checks, run_dir / "confirm")
+        click.echo(gate.text(verdict, checks), nl=False)
+        if out_md:
+            out_md.parent.mkdir(parents=True, exist_ok=True)
+            out_md.write_text(gate.markdown(verdict, checks))
+        if out_json:
+            write_json(out_json, verdict)
+    except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001 - exit 1 means "regression", nothing else may use it
+        log.debug("gate failed", exc_info=True)
+        click.echo(f"gate: can't tell: {gate.clean(e) or type(e).__name__}", err=True)
+        ctx.exit(gate.UNKNOWN)
+    ctx.exit(verdict["exit_code"])
+
+
 @main.command("publish")
 @click.argument("run_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option("--results-repo", type=click.Path(file_okay=False, path_type=Path), required=True,

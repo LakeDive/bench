@@ -235,6 +235,10 @@ def _address(text: str) -> tuple[str, str]:
             "".join({"/": _SLASH, ":": _COLON}.get(c) or re.escape(c) for c in text))
 
 
+# what stands in a result where a shared stack was named
+PLACEHOLDER = re.compile(r"<(?:(?:storage|catalog) endpoint|(?:warehouse|raw) bucket|AWS resource)>")
+
+
 def _place_rules() -> list[_Rule]:
     out = []
     for label, urls in (("storage", (STACK.s3_endpoint_host, STACK.s3_endpoint_internal)),
