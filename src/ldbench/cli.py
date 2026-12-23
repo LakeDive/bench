@@ -330,6 +330,8 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
         from . import kube
 
         try:
+            for cl in sections:   # refuses clusters that cannot share a run, before anything is deployed
+                kube.get(cl)
             for cl in sections:
                 kube.prepare(cl)
         except ValueError as e:

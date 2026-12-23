@@ -147,6 +147,38 @@ def test_the_whole_storage_volume_can_be_filled(monkeypatch, size, volumes):
     assert disk["spec"]["resources"]["requests"]["storage"] == size
 
 
+def test_targets_of_a_run_share_the_settings_of_a_namespace(monkeypatch):
+    monkeypatch.setattr(kube.shutil, "which", lambda t: f"/usr/bin/{t}")
+    monkeypatch.setattr(kube, "_sessions", {})
+    one = {"type": "kubernetes", "namespace": "bench", "workers": 1}
+    k = kube.get(one)
+    assert kube.get({**one, "workers": 4, "helm_values": {"a": 1}, "loader": {"workers": 0}, "access": "port-forward",
+                     "stack": {"mode": "namespace", "storage_class": None}, "chart": None}) is k
+    for other in ({"chart": "/charts/trino"}, {"release": "b"}, {"stack": {"storage": "1Ti"}}, {"access": "service"},
+                  {"pod_security_context": "none"}, {"image_pull_secrets": ["regcred"]}, {"startup_timeout": 60}):
+        with pytest.raises(ValueError, match=f"differ in {next(iter(other))}"):
+            kube.get({**one, **other})
+    with pytest.raises(ValueError, match="different namespaces"):
+        kube.get({**one, "namespace": "other"})   # its Trino could not reach the tables in `bench`
+    kube._sessions.clear()
+    shared = {**one, "stack": {"mode": "external"}}
+    assert kube.get(shared) is not kube.get({**shared, "namespace": "other"})
+
+
+def test_a_run_with_mixed_kubernetes_clusters_deploys_nothing(monkeypatch, tmp_path):
+    from ldbench import cli
+
+    monkeypatch.setattr(kube.shutil, "which", lambda t: f"/usr/bin/{t}")
+    monkeypatch.setattr(kube, "_sessions", {})
+    prepared = []
+    monkeypatch.setattr(kube, "prepare", prepared.append)
+    one = {"type": "kubernetes", "namespace": "bench"}
+    with pytest.raises(cli.click.ClickException, match="differ in chart"):
+        cli._execute({"benchmark": "tpch", "scale_factor": 1, "cluster": one,
+                      "targets": ["484", {"source": "483", "cluster": {**one, "chart": "/other"}}]}, tmp_path, False)
+    assert not prepared
+
+
 def test_quota_is_checked_before_installing(monkeypatch):
     monkeypatch.delenv("LDBENCH_KUBECONFIG", raising=False)
     k = _kube(monkeypatch, namespace="bench")

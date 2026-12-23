@@ -25,6 +25,7 @@ A cluster section (in a cluster profile, reviewed like every other one):
 
 Every configuration gets a fresh Helm release with ldbench's rendered files (config.properties, worker config,
 jvm.config, catalogs, access control, resource groups) as the pods' /etc/trino, as docker clusters mount them.
+Targets with their own cluster section can differ in workers, helm_values and loader; the rest belongs to the namespace.
 Images come from wherever the target says (official, LDBENCH_IMAGE_REGISTRY mirror, `image:` targets, the image
 cache); the chart is vendored, so nothing needs the internet. Not supported here: profile mode (it attaches to
 containers with docker).
@@ -754,10 +755,39 @@ _sessions: dict[str, Kube] = {}
 _lock = threading.Lock()
 
 
+# settings of a namespace, with their defaults: the targets of a run share one release, stack and connection
+_SHARED = {"release": "ldbench", "access": "port-forward", "stack": {}, "image_pull_secrets": [],
+           "pod_security_context": "default", "chart": None, "startup_timeout": 900, "lock_timeout": 14400}
+
+
+def _refuse_mixed(a: dict, b: dict) -> None:
+    """Refuse what one run cannot do with two cluster sections, instead of ignoring one of them."""
+    def place(c: dict) -> tuple:
+        return c.get("namespace") or "ldbench", c.get("kubeconfig_env") or "LDBENCH_KUBECONFIG"
+
+    def stack_of(c: dict) -> dict:
+        spec = c.get("stack") or {}
+        spec = {"mode": spec} if isinstance(spec, str) else spec
+        return {"mode": "namespace", "storage": "50Gi", **{k: v for k, v in spec.items() if v is not None}}
+
+    if place(a) != place(b):
+        if {stack_of(a)["mode"], stack_of(b)["mode"]} != {"external"}:
+            raise ValueError("the kubernetes clusters of a run are in different namespaces, but each namespace has its "
+                             "own storage and catalog: use one namespace, or `stack: {mode: external}` in all of them")
+        return
+    differ = [k for k, default in _SHARED.items()
+              if (stack_of(a) != stack_of(b) if k == "stack" else (a.get(k) or default) != (b.get(k) or default))]
+    if differ:
+        raise ValueError(f"the kubernetes clusters of a run in namespace {place(a)[0]} differ in {', '.join(differ)}, "
+                         "which they share: only workers, helm_values and loader can differ")
+
+
 def get(cluster: dict) -> Kube:
     """The run's Kube for this cluster section (one per namespace and credential), closed when ldbench exits."""
-    key = json.dumps({k: cluster.get(k) for k in ("namespace", "kubeconfig_env", "access")}, sort_keys=True)
+    key = json.dumps([cluster.get("namespace") or "ldbench", cluster.get("kubeconfig_env") or "LDBENCH_KUBECONFIG"])
     with _lock:
+        for k in _sessions.values():
+            _refuse_mixed(k.cluster, cluster)
         if key not in _sessions:
             if not _sessions:
                 atexit.register(close_all)
