@@ -131,7 +131,10 @@ def test_nothing_stands_out():
       # rows once per task or worker: not comparable with an estimate
       _ops({**SEND, "kind": "exchange_receive", "rows_out": 10**7, "estimated_rows_out": 10}),
       _ops({**SEND, "kind": "aggregation", "rows_out": 4, "estimated_rows_out": 10**7})]),
-    ("estimate", _ops(_join((10**6, 0), estimated_rows_out=10**6)), "returned 0 (1,000,000x fewer). Filters added while", []),
+    ("estimate", _ops(_join((10**6, 0), estimated_rows_out=10**6)), "returned 0 (1,000,000x fewer). Filters added while",
+     # rows of an outer join without a partner can come from another operator
+     [_ops(_join((10**6, 0), estimated_rows_out=10**6, join={"type": t})) for t in ("left", "right", "full", "other", None)]
+     + [_ops(_join((10**6, 0), estimated_rows_out=10**6, join=None)), _ops(_join((10**6, 0)))]),
     ("low_selectivity", _ops(_scan(rows=FEW, files=(40, 40))),
      "The scan of orders read 2,000,000 rows and returned 100 (0.005%). It read 40 of 40 files.",
      [_ops(_scan(rows=(2 * 10**6, 10**5))), _ops(_scan(rows=(10**5, 1))), _ops(_scan(rows=(2 * 10**6, None))),
@@ -149,7 +152,7 @@ def test_nothing_stands_out():
         "1,840 requests read data from the storage, 40.0 kB each on average. Half of them took more than 12 ms."), [{"storage": None}, {"storage": _requests(count=20)}, {"storage": _requests(bytes=None)},
                                     {"storage": _requests(bytes=10**9)}, {"storage": _requests(purpose="footer")}]),
     ("storage_pushback", {"storage": _requests(throttled=3, retries=2, bytes=10**9)},
-     "3 requests were told to slow down and 2 requests repeated one", [{"storage": _requests(throttled=None, retries=None)}]),
+     "Requests to the object storage: 3 told to slow down, 2 repeated after a failure.", [{"storage": _requests(throttled=None, retries=None)}]),
     ("failed_tasks", _split(500, 500, failed_tasks=2), "2 tasks failed", [_split(500, 500, failed_tasks=None)]),
 ])
 def test_a_rule_speaks_and_is_silent(rule, speaks, text, silent):
@@ -161,6 +164,15 @@ def test_a_rule_speaks_and_is_silent(rule, speaks, text, silent):
 
 def _cache(size, stored) -> dict:
     return {"io": {"input_bytes": size, "cache_read_bytes": size, "cache_loaded_bytes": stored, "storage_bytes": stored}}
+
+
+def test_sending_the_result_is_a_phase_of_its_own():
+    doc = _doc(**_phases(running=690))
+    doc["phases_ms"] |= {"result": 300, "unaccounted": 0}
+    assert [f["text"] for f in findings(doc)] == [
+        "Sending the result to the client took 300 ms after the work was done (30% of the wall time)."]
+    doc["phases_ms"]["result"] = None
+    assert findings(doc) == []
 
 
 @pytest.mark.parametrize(("rule", "part", "just", "not_quite"), [

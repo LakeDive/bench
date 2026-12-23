@@ -15,7 +15,8 @@ from .report import fmt_bytes, fmt_ms
 
 # When a rule speaks. Shares are of the wall time for phases and of the statement's scheduled time for work.
 MIN_WALL_MS = 50              # a shorter phase is never worth a finding
-PHASE_SHARE = {"queued": 0.1, "planning": 0.25, "starting": 0.15, "finishing": 0.15, "client": 0.2, "unaccounted": 0.2}
+PHASE_SHARE = {"queued": 0.1, "planning": 0.25, "starting": 0.15, "result": 0.2, "finishing": 0.15, "client": 0.2,
+               "unaccounted": 0.2}
 MIN_WORK_SHARE = 0.05         # work below this is never worth a finding, however odd it is
 OPERATOR_SHARE = 0.4          # one operator
 EXCHANGE_SHARE = 0.2          # all operators that send or receive between stages
@@ -122,6 +123,7 @@ def _of(o: dict, *fields: str) -> dict[str, Any]:
 _PHASE_TEXT = {
     "queued": "The statement waited {ms} before it was analyzed and planned ({share} of the wall time).",
     "starting": "Scheduling the first tasks took {ms} ({share} of the wall time).",
+    "result": "Sending the result to the client took {ms} after the work was done ({share} of the wall time).",
     "finishing": "{ms} passed after the last task ({share} of the wall time).",
     "client": "{ms} passed outside the engine, before it accepted the statement or after it was done "
               "({share} of the wall time).",
@@ -132,7 +134,7 @@ _PHASE_TEXT = {
 def _phase(doc: dict) -> Iterator[dict]:
     phases, wall = doc["phases_ms"], doc["wall_ms"]
     for name, text in _PHASE_TEXT.items():
-        ms = phases[name]
+        ms = phases.get(name)
         if name == "unaccounted" and phases["running"] is None:
             continue   # the running phase is in there
         if wall and ms is not None and ms >= MIN_WALL_MS and ms / wall >= PHASE_SHARE[name]:
@@ -277,6 +279,8 @@ def _estimate(doc: dict) -> Iterator[dict]:
     # worker. Their rows then differ from the estimate although the optimizer was right.
     for o in _operators(doc, "scan", "join"):
         expected, got = o["estimated_rows_out"], o["rows_out"]
+        if o["kind"] == "join" and (o["join"] or {}).get("type") not in ("inner", "semi", "cross"):
+            continue   # another operator can return the rows of an outer join that found no partner
         if expected is None or got is None or max(expected, got) < MANY_ROWS:
             continue
         off = max(expected, got) / max(1, min(expected, got))
@@ -357,9 +361,9 @@ def _storage_pushback(doc: dict) -> Iterator[dict]:
     counts = {k: sum(r[k] or 0 for r in _requests(doc)) for k in ("throttled", "retries")}
     if not any(counts.values()):
         return
-    said = {"throttled": "{:,} requests were told to slow down", "retries": "{:,} requests repeated one that had failed"}
-    text = " and ".join(said[k].format(n) for k, n in counts.items() if n)
-    yield _finding(f"{text} (object storage).", {
+    said = {"throttled": "{:,} told to slow down", "retries": "{:,} repeated after a failure"}
+    text = ", ".join(said[k].format(n) for k, n in counts.items() if n)
+    yield _finding(f"Requests to the object storage: {text}.", {
         f"storage.requests[{r['op']} {r['purpose']}].{k}": r[k] for r in _requests(doc) for k in counts if r[k]})
 
 
