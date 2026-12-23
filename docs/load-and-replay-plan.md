@@ -34,6 +34,7 @@ the benchmark runs.
 ```yaml
 benchmark: tpcds                 # load only
 scale_factor: 10
+queries: quick                   # same selection as today: subsets, tag:x, ids, match
 targets: [...]                   # or cluster: {type: external, url: ..., password_env: TRINO_PASSWORD}
 variants: [...]                  # e.g. resource-group or memory settings under the same load
 telemetry: {interval: 5s}
@@ -48,7 +49,6 @@ annotations:                     # also CLI flags and the on-prem issue template
 load:
   users: [1, 4, 16, 32]          # levels, increasing, on the same fresh cluster
   duration: 5m                   # per level, after a ramp-up
-  queries: quick                 # same selection as today: subsets, tag:x, ids, match
   mix: {tag:point-lookup: 80, tag:aggregation: 20}   # optional weights
   think_time: 0s
   seed: 1                        # each user gets its own seeded query order

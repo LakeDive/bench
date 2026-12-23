@@ -36,6 +36,7 @@ Each target x variant pair is one "configuration" in the results.
 
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -243,7 +244,40 @@ def _storage_delay(d: dict, capabilities: dict[str, frozenset[str]]) -> str | No
     return delay
 
 
+_OVERRIDE_KEYS = {"catalog", "config", "session", "jvm", "resource_groups"}
+TARGET_KEYS = {"name", "source", "label", "engine", "cluster", *_OVERRIDE_KEYS}
+VARIANT_KEYS = {"name", "description", "access_control", *_OVERRIDE_KEYS}
+RUN_KEYS = {
+    "name", "description", "engine", "benchmark", "scale_factor", "layout", "layouts", "loaders", "queries", "match",
+    "warmup", "repetitions", "rounds", "timeout", "resources", "cluster", "targets", "variants", "access_control",
+    "capture_plans", "profile_mode", "storage_requests", "storage_delay", "telemetry", "load", "replay",
+    # labels and records: they do not change what is measured
+    "kind", "preset", "profile", "manifest", "request", "annotations"}
+
+
+def check_keys(d: dict, known: set[str], where: str) -> None:
+    """ValueError for a setting that nothing reads. Without it a typo such as `sesion:` would measure the defaults.
+    Keys that start with `x-` are free, e.g. for YAML anchors."""
+    if not isinstance(d, dict):
+        raise ValueError(f"{where} must be a mapping of settings, not {str(d)[:60]!r}")   # noqa: TRY004  callers report ValueError
+    for k in d:
+        if k not in known and not str(k).startswith("x-"):
+            near = difflib.get_close_matches(str(k), sorted(known), 1)
+            raise ValueError(f"unknown setting {str(k)[:60]!r} in {where}; "
+                             + (f"did you mean {near[0]!r}?" if near else f"known: {', '.join(sorted(known))}"))
+
+
+def check_variants(variants: list | None) -> None:
+    for v in variants or []:
+        check_keys(v, VARIANT_KEYS, f"variant {v.get('name')}" if isinstance(v, dict) else "a variant")
+
+
 def from_dict(d: dict) -> RunConfig:
+    check_keys(d, RUN_KEYS, "the run config")
+    for t in d.get("targets") or []:
+        if isinstance(t, dict):
+            check_keys(t, TARGET_KEYS, f"target {t.get('name') or t.get('source')}")
+    check_variants(d.get("variants"))
     login.check(d.get("cluster"), "cluster")
     for t in d.get("targets") or []:
         if isinstance(t, dict):

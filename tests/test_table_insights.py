@@ -2,8 +2,11 @@
 
 import json
 
-from ldbench import load, replay
-from ldbench.engines.trino import scan_table_name, table_scans
+import pytest
+
+from ldbench import live, load, replay
+from ldbench.engines import trino
+from ldbench.engines.trino import extract_stats, scan_table_name, table_scans
 from ldbench.report import loadreport
 
 
@@ -135,3 +138,62 @@ def test_replays_compare_against_the_original_window_first():
     other_window = [runs[0], {**runs[1], "replay_window": {"from": "c", "to": "d"}}]
     assert loadreport._compare_original(other_window) is None
     assert loadreport.original_entry({"levels": [level({"qps": 1})]}) is None
+
+
+def _with_tasks(*ops: dict) -> dict:
+    ops = [{**o, "pipelineId": 0, "operatorId": i} for i, o in enumerate(ops)]
+    return {"inputs": [{"catalogName": "c", "schema": "s", "table": "t", "columns": []}],
+            "stages": {"stages": [{"stageId": "q.1", "tasks": [{"stats": {"pipelines": [{"operatorSummaries": ops}]}}]}]},
+            "queryStats": {"operatorSummaries": ops}}
+
+
+@pytest.mark.parametrize(("version", "ops", "expected"), [
+    ("484", [("1000B", 100, 100)], 1000),                       # 900 B in files that the memory cache does not take
+    ("484", [("1000B", 100, 0)], 900),
+    ("484", [("1000B", 1000, 0)], 0),                           # all of it from the cache
+    ("484", [("1000B", 600, 400)], 400),                        # Alluxio: 400 B missed; never less than what was loaded
+    ("484", [("1000B", 100, 100), ("5000B", None, None)], 6000),   # a second scan, of large files only
+    ("484", [("5000B", None, None)], 5000),                     # large files only, or no cache at all
+    ("483", [("5000B", None, None)], None),
+    ("483", [("1000B", 100, 100)], 100),                        # these numbers do not prove more
+    (None, [("1000B", 100, 100)], 100),
+])
+def test_bytes_from_storage_include_files_the_memory_cache_does_not_take(version, ops, expected):
+    info = _with_tasks(*(_op(1, "4", size, 1, "1.00ms", cache, ext) for size, cache, ext in ops))
+    for o in info["queryStats"]["operatorSummaries"]:
+        o["connectorMetrics"]["ParquetReaderCompressionFormat_ZSTD"] = {"total": 1}
+    stats = extract_stats(info, version)
+    assert stats.get("scan_bytes_read_storage") == expected
+    assert stats["tables"][0].get("storage_bytes") == expected
+
+
+def test_an_odd_query_info_does_not_fail_the_query():
+    info = _with_tasks(_op(1, "4", "1000B", 1, "1.00ms", 100, 100))
+    info["stages"]["stages"] = [None, 5]
+    info["queryStats"]["operatorSummaries"][0]["connectorMetrics"]["bytesReadExternally"]["total"] = 7
+    assert trino._read_from_storage(info, "484") == {}
+
+
+@pytest.mark.parametrize(("version", "expected"), [("484", 900), ("483", 100), (None, 100)])
+def test_a_replay_counts_the_original_as_the_replayed_query(version, expected):
+    row = [{"catalogName": "c", "schema": "s", "table": "t", "physicalInputBytes": 1000, "connectorMetrics": {
+        "bytesReadFromCache": {"total": 200}, "bytesReadExternally": 100}}]
+    assert replay.audit_inputs(json.dumps(row), version)[0]["storage_bytes"] == expected
+
+
+def test_an_original_without_its_input_size_has_no_storage_bytes():
+    row = [{"catalogName": "c", "schema": "s", "table": "t"}]
+    assert "storage_bytes" not in replay.audit_inputs(json.dumps(row), "484")[0]
+
+
+@pytest.mark.parametrize(("cached", "ratio"), [(None, None), (0, 0.0), (5000, 0.5)])
+def test_no_cache_hit_ratio_where_no_cache_is_reported(cached, ratio):
+    ev = {"level": "l", "key": "q", "user": "u", "status": "ok", "start": 1.0, "end": 2.0, "sched": 1.0, "wall_ms": 1000,
+          "input_bytes": 5000, "storage_bytes": 5000, "cache_bytes": cached}
+    lv = {"name": "l", "start": 0.0, "end": 10.0}
+    rows = loadreport.drilldown({"events": [ev]}, lv)["by_user"]
+    assert [(r.get("cache_hit_ratio"), "cached" in r) for r in rows] == [(ratio, False)]
+    now = live.LiveStats()
+    now.level("l", 1)
+    now.finished(ev)
+    assert now.snapshot().get("cache_hit_ratio") == ratio

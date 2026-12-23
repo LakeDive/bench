@@ -792,3 +792,47 @@ def test_confirm_config_is_a_valid_run_config(rerun):
     cfg = gate.confirm_config(rerun.first, gate.evaluate(rerun.first))
     assert isinstance(cfg, runconfig.RunConfig) and cfg.raw["queries"] == ["q01"] and "match" not in cfg.raw
     assert rerun.first["run_config"]["queries"] == "all"   # the first result is not changed
+
+
+def test_a_metric_that_only_one_of_two_engines_reports_is_listed():
+    """DuckDB has no CPU time and bytes read as Trino defines them; the wall time still decides."""
+    def run(wall=FAST, engine="acme"):
+        r = result(query("base/default"), query("change/default", wall=wall, cpu=[None] * 6, read=None))
+        r["configurations"][1]["engine"] = engine
+        return r
+
+    g = judge(run())
+    assert (g["exit_code"], g["queries_compared"], g["queries_not_compared"]) == (0, 1, 0)
+    assert found(g, "note") == [(None, "change/default", "cpu"), (None, "change/default", "bytes")]
+    assert "CPU time not compared: acme does not report it" in gate.text(g)
+    assert judge(run(SLOW))["exit_code"] == 1
+    assert judge(run(), required=["cpu"])["exit_code"] == 2      # the caller set a limit for it
+    assert judge(run(engine="trino"))["exit_code"] == 2          # one engine: something is broken
+
+
+def test_metrics_of_a_third_target_do_not_matter_for_two_others():
+    def duck(cid):
+        return query(cid, cpu=[None] * 6, read=None)
+
+    r = result(duck("base/default"), duck("other/default"), query("trino/default"),
+               configs=("base/default", "other/default", "trino/default"))
+    for c, engine in zip(r["configurations"], ("duckdb", "acme", "trino"), strict=True):
+        c["engine"] = engine
+    assert judge(r)["exit_code"] == 0
+    assert judge(r, required=["cpu"])["exit_code"] == 2
+    r["configurations"][1]["engine"] = "duckdb"
+    assert judge(r)["exit_code"] == 0
+
+
+def test_an_engine_without_a_successful_run_is_not_said_to_lack_a_metric():
+    r = result(query("base/default"), query("change/default", wall=[], status="error"))
+    r["configurations"][1]["engine"] = "acme"
+    g = judge(r)
+    assert g["exit_code"] == 1 and "does not report it" not in gate.text(g)
+
+
+def test_free_keys_do_not_stop_a_re_run():
+    raw = {"targets": [{"name": "a", "source": "484", "x-note": 1}], "x-common": {}, "variants": [{"name": "v", "x-a": 1}]}
+    assert "x-common" not in gate._checked_config(raw)
+    with pytest.raises(gate.GateError, match="does not know: other"):
+        gate._checked_config({**raw, "other": 1})

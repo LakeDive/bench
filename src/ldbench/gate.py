@@ -382,6 +382,30 @@ def _compare_query(result: dict, base: dict, change: dict, bq: dict | None, cq: 
     return out
 
 
+def _shared_checks(result: dict, base: dict, change: dict, checks: Sequence[Check],
+                   reported: set[str]) -> tuple[list[Check], list[tuple[Check, str]]]:
+    """The checks two targets can be compared with, and those that one of their engines does not report in the whole run
+    (although another engine does), with the reason. An engine that reports a metric only for some of its targets or
+    queries is a fault, which _compare_query finds."""
+    def engine(c: dict) -> str:
+        return str(c.get("engine") or "trino")
+
+    def reports(name: str, stat: str) -> bool:
+        ids = {c["id"] for c in result["configurations"] if engine(c) == name}
+        return any(_measured(q, stat) for q in result["queries"] if q["config_id"] in ids)
+
+    names = list(dict.fromkeys((engine(base), engine(change))))
+    shared, missing = [], []
+    for c in checks:
+        # an engine without any successful run says nothing about what it reports
+        silent = [n for n in names if reports(n, "wall_ms") and not reports(n, c.stat)] if c.key in reported else []
+        if silent:
+            missing.append((c, f"{c.label} not compared: {' and '.join(clean(n)[:40] for n in silent)} does not report it"))
+        else:
+            shared.append(c)
+    return shared, missing
+
+
 def _counted(result: dict) -> bool:
     """Whether the run counted the storage requests of any query in a pass of its own."""
     pass_ = result.get("storage_requests")
@@ -427,9 +451,12 @@ def evaluate(result: dict, baseline: str | None = None, checks: Sequence[Check] 
             add([{"status": "regression", "reason": f"the engine did not start: {_error({'error': change['start_error']})}"}],
                 None)
             continue
+        shared, missing = _shared_checks(result, base, change, checks, reported)
+        for c, why in missing:
+            add([{"check": c.key, "status": "unknown" if c.key in required else "note", "reason": why}], None)
         for qid in queries:
             items = _compare_query(result, base, change, by.get((base["id"], qid)), by.get((change["id"], qid)), qid,
-                                   checks, reported)
+                                   shared, reported)
             measured = any(i.get("check") == "wall" and i["status"] != "unknown" for i in items)
             compared += measured
             if _runs(result, base, qid) and _runs(result, change, qid):
@@ -480,8 +507,6 @@ def _to_confirm(gate: dict) -> list[dict]:
 _NOT_REPEATED = {"name", "kind", "description", "queries", "match", "preset", "profile_mode", "storage_requests",
                  "manifest", "request", "annotations"}     # do not change what is measured
 _OVERRIDES = {"catalog", "config", "session", "jvm", "resource_groups"}
-_TARGET_KEYS = {"name", "source", "label", "engine", "cluster", *_OVERRIDES}
-_VARIANT_KEYS = {"name", "description", "access_control", *_OVERRIDES}
 _REPEATED = {
     # only a label, but part of the machine fingerprint: never looked up, and no path
     "profile": lambda v: v is None or (isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", v)),
@@ -532,7 +557,7 @@ def _check_source(name: str, source: str) -> None:
 def _check_settings(d: dict, what: str, keys: set[str], process: bool) -> None:
     """One target or variant. In the process runtime Trino runs on this machine without a container, where JVM options
     run commands and config and catalog properties name files and plugins: only the reviewed variants may set them."""
-    unknown = sorted(set(d) - keys)
+    unknown = sorted(k for k in set(d) - keys if not str(k).startswith("x-"))
     if unknown:
         raise GateError(f"{what} has settings a re-run does not know: {', '.join(unknown)}")
     if clean(d.get("name", "")) != str(d.get("name", "")):
@@ -553,7 +578,8 @@ def _checked_config(recorded) -> dict:
     """A copy of the recorded run config with nothing in it that could run a command here (GateError otherwise)."""
     if not isinstance(recorded, dict) or not recorded.get("targets"):
         raise GateError("the result does not contain its run config")
-    raw = {k: copy.deepcopy(v) for k, v in recorded.items() if k not in _NOT_REPEATED}
+    raw = {k: copy.deepcopy(v) for k, v in recorded.items()
+           if k not in _NOT_REPEATED and not str(k).startswith("x-")}
     unknown = sorted(set(raw) - set(_REPEATED))
     if unknown:
         raise GateError(f"the run config has settings a re-run does not know: {', '.join(unknown)}")
@@ -571,11 +597,11 @@ def _checked_config(recorded) -> dict:
     for t in raw["targets"]:
         name = str(t.get("name") or t.get("source"))[:80]
         _check_source(name, str(t.get("source")))
-        _check_settings(t, f"target {name}", _TARGET_KEYS, process)
+        _check_settings(t, f"target {name}", runconfig.TARGET_KEYS, process)
         if not _REPEATED["engine"](t.get("engine", "trino")) or not _local_cluster(t.get("cluster")):
             raise GateError(f"target {name}: the recorded engine or cluster cannot be used")
     for v in raw.get("variants") or []:
-        _check_settings(v, f"variant {str(v.get('name'))[:80]}", _VARIANT_KEYS, process)
+        _check_settings(v, f"variant {str(v.get('name'))[:80]}", runconfig.VARIANT_KEYS, process)
     return raw
 
 

@@ -60,6 +60,7 @@ class LiveStats:
         self.recent: deque[dict] = deque()          # events that ended in the last RECENT_S
         self.totals = {"cpu_ms": 0.0, "input_bytes": 0.0, "input_rows": 0.0, "cache_bytes": 0.0,
                        "storage_bytes": 0.0}
+        self.cache_reported = False     # no hit ratio where nothing says anything about a cache
         self.groups: dict[str, dict] = {}
         self.buckets: dict[int, dict] = {}
         self.lags: deque[float] = deque(maxlen=500)
@@ -99,6 +100,7 @@ class LiveStats:
                 v = ev.get(k)
                 if isinstance(v, (int, float)):
                     self.totals[k] += v
+                    self.cache_reported |= k == "cache_bytes"
             g = ev.get("resource_group") or ev.get("orig_resource_group")
             if g and st != "not_started":
                 cur = self.groups.setdefault(str(g), {"finished": 0, "failed": 0, "queued": deque(maxlen=500)})
@@ -149,7 +151,8 @@ class LiveStats:
                 "queued_p95_ms": _r(stats.percentile(queued, 95)) if queued else None,
                 "lag_p95_ms": _r(stats.percentile(sorted(self.lags), 95)) if self.lags else None,
                 **{k: round(v) for k, v in self.totals.items()},
-                "cache_hit_ratio": cache_hit_ratio(self.totals["cache_bytes"], self.totals["storage_bytes"]),
+                "cache_hit_ratio": cache_hit_ratio(self.totals["cache_bytes"] if self.cache_reported else None,
+                                                   self.totals["storage_bytes"]),
             }
             sample = self._sample()
             cluster = self._cluster(sample, now)

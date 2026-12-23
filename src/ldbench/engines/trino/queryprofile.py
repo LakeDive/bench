@@ -109,8 +109,7 @@ def query_profile(info: dict, wall_ms: float, version: str | None) -> dict:
     of the cluster."""
     qs = info.get("queryStats") or {}
     created = _epoch(qs.get("createTime"))
-    number = re.match(r"\d+", version or "")
-    cache_known = bool(number) and int(number.group()) >= CACHE_METRICS_SINCE
+    cache_known = _cache_known(version)
 
     raw_stages = _stages(info)
     nodes = sorted({_node(t) for s in raw_stages for t in s.get("tasks") or []})
@@ -424,6 +423,34 @@ def _cache(o: dict, cache_known: bool) -> tuple[int | None, int | None, int | No
     if cache_known and hit + load < size:   # Alluxio would have loaded at least what it did not have
         return hit, load, load + size - hit
     return hit, load, None
+
+
+def _cache_known(version: str | None) -> bool:
+    number = re.match(r"\d+", version or "")
+    return bool(number) and int(number.group()) >= CACHE_METRICS_SINCE
+
+
+def scan_storage_bytes(o: dict, version: str | None) -> int | None:
+    """Bytes a scan read from storage. The cache metrics leave out files that are too large for the memory cache, so these
+    are added where the numbers prove them; elsewhere it is what was loaded into the cache."""
+    _, loaded, storage = _cache(o, _cache_known(version))
+    return loaded if storage is None else storage
+
+
+def read_from_storage(info: dict, version: str | None) -> dict[tuple, int]:
+    """Bytes from storage per scan (stage, pipeline, operator)."""
+    out: dict[tuple, int] = {}
+    for stage in _stages(info):
+        for task in stage.get("tasks") or []:
+            for pipeline in (task.get("stats") or {}).get("pipelines") or []:
+                for o in pipeline.get("operatorSummaries") or []:
+                    if "Scan" not in str(o.get("operatorType")):
+                        continue
+                    read = scan_storage_bytes(o, version)
+                    if read is not None:
+                        key = (_id(stage), *_key(o))
+                        out[key] = out.get(key, 0) + read
+    return out
 
 
 def _scan(op: dict, stats: dict, plan: _Plan, parts: list[dict], cache_known: bool) -> dict:

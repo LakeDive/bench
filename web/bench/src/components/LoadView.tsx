@@ -1723,7 +1723,7 @@ function rollup(rows: TableRead[], by: Rollup): TableRead[] {
   return [...acc.values()]
     .map((r) => {
       const seen = (r.cache_bytes || 0) + (r.storage_bytes || 0);
-      return { ...r, share: total ? (r.bytes || 0) / total : undefined, cache_hit_ratio: seen ? (r.cache_bytes || 0) / seen : undefined };
+      return { ...r, share: total ? (r.bytes || 0) / total : undefined, cache_hit_ratio: seen && r.cache_bytes !== undefined ? r.cache_bytes / seen : undefined };
     })
     .sort((a, b) => (b.bytes || 0) - (a.bytes || 0));
 }

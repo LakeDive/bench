@@ -24,7 +24,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -452,6 +452,9 @@ class LoadSpec:
 
     @classmethod
     def from_dict(cls, d: dict) -> LoadSpec:
+        runconfig.check_keys(d, {f.name for f in fields(cls)} | {"preset"}, "the load section")
+        if d.get("preset") and "users" not in d:   # requests record the name next to the settings they take from it
+            raise ValueError("load.preset is only a label in a run config: write its settings (users, duration, ...)")
         users = d.get("users", [1, 4])
         users = [int(x) for x in (users if isinstance(users, list) else str(users).split(","))]
         if not users or any(u < 1 for u in users) or max(users) > 1000:

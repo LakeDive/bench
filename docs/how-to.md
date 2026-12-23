@@ -175,6 +175,8 @@ A query fails a check when its median grew by more than the limit **and** by at 
   can do that on the same build) or the rows were not stored. Check these yourself. With a minimum of 100 ms, a query
   of 50 ms can get twice as slow and still pass.
 - A metric that the run does not report is named as not checked. If you set a limit for it, the gate can't tell.
+- Two different engines are compared by the metrics that both report. DuckDB has no CPU time and bytes read as Trino
+  defines them, so these are listed as not compared, and the wall time and the results decide.
 
 **How often does it fail an unchanged build?** The defaults come from published runs on the free GitHub runners. No run
 measures the same build twice, so the rounds of one configuration, each on a fresh cluster, were compared with each
@@ -983,8 +985,9 @@ What to know before reading the numbers:
   ```
 
   Taking the cache manager out of Trino's `config` is not enough: 484 then keeps a cache with default settings. To
-  check a run, look at the executions in `result.json`. Trino with the cache has `scan_bytes_read_cache`; without it,
-  that and `scan_bytes_read_storage` are missing and `physical_input_bytes` is what it read from storage. DuckDB 1.5
+  check a run, look at the executions in `result.json`. Trino with the cache has `scan_bytes_read_cache`, at least for
+  tables with files up to 8 MB; without it that is missing. `scan_bytes_read_storage` counts all files since Trino 484;
+  up to 483, and in results of older ldbench versions, it leaves out those that no cache reported. DuckDB 1.5
   has the same `scan_bytes_read_storage` in every execution, not 0 after the first. DuckDB 2 does not say; its
   `settings` show the option, and it still keeps a few KB of metadata.
 - **Statistics.** Planning and analysis time come from DuckDB's profile, spilled bytes only from 2.0, bytes read from

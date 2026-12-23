@@ -186,6 +186,7 @@ def timeline(e: dict) -> dict:
             for k in ("input_bytes", "cache_bytes", "storage_bytes", "cpu_ms"):
                 if isinstance(ev.get(k), (int, float)):
                     b[k] += ev[k]
+            b["cached"] |= isinstance(ev.get("cache_bytes"), (int, float))
         lat = []
         for k, b in sorted(buckets.items()):
             if k < 0:
@@ -195,7 +196,7 @@ def timeline(e: dict) -> dict:
                    "failed": b["failed"], "queued_p95": _round(stats.percentile(sorted(b["queued"]), 95)),
                    "input_bps": round(b["input_bytes"] / size), "cache_bps": round(b["cache_bytes"] / size),
                    "storage_bps": round(b["storage_bytes"] / size), "cpu_cores": round(b["cpu_ms"] / 1000 / size, 3),
-                   "cache_hit": telemetry.cache_hit_ratio(b["cache_bytes"], b["storage_bytes"])}
+                   "cache_hit": telemetry.cache_hit_ratio(b["cache_bytes"] if b["cached"] else None, b["storage_bytes"])}
             lat.append({k2: v for k2, v in row.items() if v is not None})
         orig = _original_series(e, lv, size)
         waits = {g: [{"t": k * size, "queued_p95": _round(stats.percentile(sorted(v), 95)), "n": len(v)}
@@ -245,7 +246,7 @@ def _original_series(e: dict, lv: dict, size: int) -> list[dict]:
 
 def _bucket() -> dict:
     return {"started": 0, "finished": 0, "failed": 0, "walls": [], "queued": [], "input_bytes": 0.0,
-            "cache_bytes": 0.0, "storage_bytes": 0.0, "cpu_ms": 0.0}
+            "cache_bytes": 0.0, "storage_bytes": 0.0, "cpu_ms": 0.0, "cached": False}   # cached: any event reports a cache
 
 
 def _delta(s: dict, prev: dict, key: str) -> float | None:
@@ -285,7 +286,8 @@ def drilldown(e: dict, lv: dict) -> dict:
         for ev in evs:
             name = str(ev.get(field) or "–")
             r = rows.setdefault(name, {"name": name, "queries": 0, "failed": 0, "walls": [], "queued": [],
-                                       "cpu_ms": 0.0, "input_bytes": 0.0, "cache_bytes": 0.0, "storage_bytes": 0.0})
+                                       "cpu_ms": 0.0, "input_bytes": 0.0, "cache_bytes": 0.0, "storage_bytes": 0.0,
+                                       "cached": False})
             r["queries"] += 1
             if ev.get("status") != "ok":
                 r["failed"] += 1
@@ -295,12 +297,14 @@ def drilldown(e: dict, lv: dict) -> dict:
                 r["queued"].append(ev["queued_ms"])
             for k in ("cpu_ms", "input_bytes", "cache_bytes", "storage_bytes"):
                 r[k] += ev.get(k) or 0
+            r["cached"] |= ev.get("cache_bytes") is not None
         out = []
         for r in sorted(rows.values(), key=lambda r: (-r["cpu_ms"], -r["queries"]))[:20]:
             w, q = sorted(r.pop("walls")), sorted(r.pop("queued"))
             r.update({"wall_p50_ms": stats.percentile(w, 50), "wall_p95_ms": stats.percentile(w, 95),
                       "queued_p95_ms": stats.percentile(q, 95),
-                      "cache_hit_ratio": telemetry.cache_hit_ratio(r["cache_bytes"], r["storage_bytes"])})
+                      "cache_hit_ratio": telemetry.cache_hit_ratio(r["cache_bytes"] if r.pop("cached") else None,
+                                                                   r["storage_bytes"])})
             out.append({k: (round(v, 1) if isinstance(v, float) else v) for k, v in r.items() if v is not None})
         return out
 
