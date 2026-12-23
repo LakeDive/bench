@@ -14,10 +14,12 @@ Principles every change must keep:
 
 1. **Canonical queries are the source of truth.** Benchmark queries are the official generator output (TPC-H,
    TPC-DS, ClickBench) or, for ldbench's own benchmarks, the checked-in SQL files. An engine that cannot run a
-   query gets an override file with a `-- reason:` line; never edit canonical files to make an engine pass.
+   query gets an override file with a `-- reason:` line; never edit canonical files to make an engine pass. Trino
+   runs the files byte for byte; other dialects get them translated by SQLGlot at run time.
 2. **Requests only pick reviewed names.** Cluster profiles, presets, variants and access control profiles live in
    `src/ldbench/profiles/` and are added by pull request. Nobody passes Trino properties, worker counts or
-   shell text through a request.
+   shell text through a request. Requests run the engines in `request.ENGINES`; an installed engine plugin is
+   code of whoever runs ldbench and must never be reachable from a request.
 3. **Untrusted input never reaches a shell.** Workflow inputs and issue text go to Python through environment
    variables and are validated (`request.py`, `jmh.py`) before anything is built or run. In workflows, never
    interpolate `${{ inputs.* }}` into `run:` scripts; pass them through `env:`.
@@ -59,17 +61,24 @@ src/ldbench/
   hiergen.py loggen.py   data of the hierarchy and logistics benchmarks
   tags.py                query tags derived from the SQL (sqlglot) + manual tags from benchmark.yaml
   jmh.py                 JMH comparisons of two builds
+  masking.py             secrets out of recorded configuration (result.json is published)
   validate.py stats.py   answer checks, fingerprints, bootstrap ratios
+  gate.py                regression gate: one result.json -> exit 0 pass, 1 regression, 2 can't tell; --confirm re-run
   report/ site.py        Markdown + HTML reports (report/loadreport.py: load and replay, resource groups, load.json
                          and CSV exports), results site (load runs in data/runs.json, runs/<id>/load.json + CSV)
   publishing.py          publish a run into the results branch (listed or unlisted): GitHub workflow and GitLab bot
   private_site.py        private GitHub install: its workflows (templates/github-*.yml), publish to its own results
                          branch, the site as a Cloudflare Worker behind Access (templates/private-site/worker.mjs)
   sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
-  stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack
+  stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack (its
+                         credentials, what results may show of it)
+  kube/                  cluster type kubernetes: Helm release per configuration, namespace stack, OPA, port-forwards;
+                         charts/ holds the vendored Trino chart
+  command_cluster.py     cluster type command: deploy, restart and teardown scripts of a profile, signals, retries
   images.py procs.py     process runtime: images unpacked without docker, run as processes (no-container hosts)
   colab.py               run a request on a Google Colab runtime (Colab CLI) and fetch the results
-  engines/base.py        engine plugin protocol
+  engines/               engine interface (base.py), built-ins and entry-point plugins (__init__.py), the checks of
+                         `ldbench engines check` (conformance.py)
   engines/trino/         target resolution and source builds (target.py), version profiles (profiles.yaml,
                          config.py), engine start incl. OPA (__init__.py), profiler, opa/default.rego
   benchmarks/<name>/     benchmark.yaml, queries/{any,sfN}/, answers/, overrides/<engine>/, variants/,
@@ -78,6 +87,8 @@ src/ldbench/
 scripts/                 make_docs.py, make_generated_schemas.py, query generation, ClickBench import
 .github/workflows/       ci, benchmark (+ bench-job), issue-benchmark, issue-jmh, sweep, by-tag, jmh, release-watch,
                          site, source-build
+deploy/kubernetes/       access/ (grant.sh, rbac.yaml: the namespace service account), cluster.yaml (example)
+deploy/aws-ec2-k3s/      example scripts and profile template of a command cluster on AWS (not run on AWS yet)
 docs/                    how-to.md, install.md, upgrade.md, profiles.md, ai-agents.md, benchmarks.md (generated),
                          funding.md, research-and-plan.md; the site's /docs renders the ones listed in
                          web/bench/src/docs/pages.ts
@@ -181,15 +192,20 @@ configurations are listed in the summary.
 
 ### Engines
 
-An engine plugin implements `resolve(spec)` and `start(target, overrides, resources, access_control=...)`
-returning a running engine whose `session(schema, props, user)` executes SQL and reports stats. Only Trino exists;
-access control and JMH are Trino-only.
+`engines/base.py` is what the core calls: `resolve(spec)`, `start(...)` returning a running engine, and its
+`session(schema, props, user)`, which executes SQL and reports stats. Everything else is a capability with a hook
+(`CAPABILITIES`): the core checks the capability, never the engine's name, and records what is missing as
+`not_supported`. Trino is the only built-in engine; other packages add engines through the entry-point group
+`ldbench.engines` (example: `tests/plugins/acme-engine`). Unknown metrics stay out of the results, never 0.
+Datasets are always written by Trino. Load, replay, JMH and `check-sql` are Trino-only and refuse other engines
+(`engines.trino_only`). Changing the interface: update `conformance.py` and the fake engine with it.
 
 ## Using the benchmark system
 
 | goal | how |
 |---|---|
 | compare a change to its base | `ldbench compare pr-base:N pr:N -b tpcds` or an issue request |
+| pass or fail in CI | `ldbench compare ... --rounds 2 -n 5`, then `ldbench gate results/<run_id> --confirm` on the same machine |
 | fast feedback | `-q quick` and preset `quick`; or a regex `-m 'avg\s*\('`; or tags `-q tag:window` |
 | one kind of query everywhere | `ldbench queries -b all -t point-lookup`; workflow `by-tag` |
 | data layout effects | `--layout date-partitioned` (several layouts in one request) |
@@ -203,6 +219,9 @@ access control and JMH are Trino-only.
 | resource group tuning | `ldbench load ... --variants profiles/variants/resource-groups.yaml`; replay with `--resource-groups-file` |
 | a window of a cluster's queries | a request with **Replay audit table** on a profile with `replay:`; `ldbench replay plan` / `run --profile` |
 | runs of the same work side by side | site: Runs of this workload; `ldbench report --workload <id> [--label L]`; MCP `compare_configs` |
+| a Kubernetes namespace someone granted | `deploy/kubernetes/access/grant.sh` (admin), a profile with `cluster.type: kubernetes` or `--cluster deploy/kubernetes/cluster.yaml`; docs/how-to.md "Running on Kubernetes" |
+| servers that your own scripts start | a profile with `cluster.type: command`; docs/how-to.md "Servers that your own scripts start" |
+| on-prem / air-gapped | `ldbench images mirror`, `LDBENCH_IMAGE_REGISTRY`, `ldbench init-onprem --kubernetes-namespace`; docs/install.md |
 | raw data for your own analysis | `load.json` and `*.csv` next to `result.json` (`ldbench runs export`); MCP `get_run_summary` |
 
 Reading results: on shared runners trust CPU time, input bytes, plan changes and the CPU-change list more than
@@ -279,6 +298,34 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   `not_started` (Driver stop flag), running ones are cancelled; every scheduled job has an event.
 - **Concurrent DDL.** Benchmark queries that start with a `CREATE VIEW` (several statements) are left out of load
   tests: concurrent users would create the same view.
+- **Trino Helm chart and ldbench's files.** The chart mounts a ConfigMap on `/etc/trino`; subPath mounts of single
+  files over it fail in runc ("not a directory"). `kube.trino_values` moves the chart's files to `/etc/trino-chart`
+  and mounts a full `/etc/trino` (the image's files + ldbench's rendered ones) from a Secret. Each `secretMounts` entry
+  declares its own volume, so names must be unique. The chart always writes `query.max-memory` (4GB) and `-Xmx8G`; that is
+  why its files are not used.
+- **Kubernetes loader size.** The dataset loader sets `query.max-memory-per-node=5GB`; with Trino's 30% heap
+  headroom and the image's 80% heap it needs pods of about 9 GB or more (default 10g; `cluster.loader`).
+- **Quotas and Helm.** A ResourceQuota that refuses a pod does not fail `helm install --wait`: it waits out its
+  timeout. `Kube.check_quota` compares the release's pods with the quota first.
+- **Results are published.** Configuration goes into `result.json` only through `masking.py`, whose name rule is the
+  only one (`clusterprofile.py` uses it too). Files of an image are named there, never copied: their settings can have
+  any name. Shell commands and broken YAML become a hash with the names in them.
+- **The namespace lock.** Change `ldbench-lock` only with `Kube._write_lock` (it names the `resourceVersion` that was
+  read), and change the namespace only through `Kube.kubectl` / `Kube.helm`: they refuse once the run lost the lock.
+  A killed run leaves a note in `.ldbench/kube-runs/`; `ldbench request cleanup` works from it.
+  GitHub signals only a step's shell on cancel, so the shell must `exec` ldbench, and the clean-up step stops the run.
+- **Trino and temporary S3 keys.** No Trino version has a property for a session token. Engines on an external stack
+  get a long-lived pair or no keys at all (the SDK's default chain on their own machine); `stack._external_from_env`
+  decides. `s3.auth-type` / `s3.use-web-identity-token-credentials-provider` are not needed: the default chain
+  includes web identity.
+- **An external stack is someone else's** (`stack.STACK.shared`): never drop, rebuild or delete there without
+  `--force`, and pass results through `stack.mask_secrets` before writing them.
+- **Command clusters and signals.** Python raises a signal's exception in the main thread, between any two steps, so
+  the scripts and their bookkeeping run in threads (`command_cluster._in_thread`) and in sessions of their own (a
+  terminal's Ctrl-C goes to the whole foreground group). Keep it that way: otherwise a cancelled run can lose the
+  servers it just started.
+- **Stack chosen at run time.** A kubernetes profile picks the stack after import (`stack.configure`), so code must
+  read `stack.STACK` / `stack.EXTERNAL` when it runs, never `from .stack import STACK`.
 - **Parameters of the trino client.** `cursor.execute(sql, params)` binds `?` in text order; in a query that
   wraps a parameterized sub-query the outer conditions' parameters come first (replay.build_queries).
 

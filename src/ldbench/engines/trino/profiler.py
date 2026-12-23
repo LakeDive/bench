@@ -1,7 +1,12 @@
-"""Profile pass support for Trino: operator summaries, JMX counters and async-profiler.
+"""Profile pass of Trino: operator summaries, JMX counters and async-profiler.
 
 Used only by the optional profile pass (src/ldbench/profiling.py), which runs after the
-timed measurements on a freshly started cluster with an extra `jmx` catalog.
+timed measurements on a freshly started cluster with an extra `jmx` catalog. Every query runs three times:
+
+1. warmup, not recorded (JIT and caches, like the measured runs' warmup);
+2. with async-profiler in CPU mode, recording per query the operator summary (query info),
+   GC, allocation and S3 request deltas (JMX, summed over nodes), wall and CPU time;
+3. with async-profiler in allocation mode.
 """
 
 from __future__ import annotations
@@ -9,10 +14,12 @@ from __future__ import annotations
 import os
 import re
 import tarfile
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
 
+from ...stack import mask_secrets
 from ...util import home, log, run
 
 ASYNC_PROFILER_VERSION = os.environ.get("LDBENCH_ASYNC_PROFILER_VERSION", "4.6")
@@ -122,7 +129,7 @@ class JmxCounters:
                                 add("s3_" + re.sub(r"[^a-z0-9]+", "_", c.removesuffix(".totalcount")), v)
             except Exception as e:  # noqa: BLE001 - a missing bean or column only loses that counter
                 if len(self.errors) < 10:
-                    self.errors.append(f"{table}: {str(e)[:200]}")
+                    self.errors.append(f"{table}: {mask_secrets(str(e))[:200]}")
         return out
 
     @staticmethod
@@ -221,3 +228,82 @@ class AsyncProfiler:
     def close(self) -> None:
         for c in self.containers:
             run(["docker", "exec", "-u", "root", c, "rm", "-rf", REMOTE_DIR], capture=True, check=False)
+
+
+# ---------------------------------------------------------------- the pass
+def _run_queries(sessions, queries, counters, record: bool) -> dict[str, dict]:
+    """`sessions(user)`: the session that runs a query as `user` (None: the harness user)."""
+    from . import extract_stats
+
+    out: dict[str, dict] = {}
+    before = counters.snapshot() if counters and record else {}
+    for q in queries:
+        session = sessions(q.user)
+        t0 = time.perf_counter()
+        infos, error = [], None
+        try:
+            for stmt in q.statements:
+                session.execute(stmt, fetch=False)
+                infos.append(getattr(session, "last_info", {}) or {})
+        except Exception as e:  # noqa: BLE001
+            error = mask_secrets(str(e))[:500]
+        if not record:
+            continue
+        wall = (time.perf_counter() - t0) * 1000
+        rec: dict[str, Any] = {"wall_ms": round(wall, 1), "query_ids": [i.get("queryId") for i in infos]}
+        if error:
+            rec["error"] = error
+        stats = [extract_stats(i) for i in infos]
+        for k in ("total_cpu_ms", "total_blocked_ms", "physical_input_bytes", "peak_user_memory_reservation_bytes"):
+            vals = [s[k] for s in stats if isinstance(s.get(k), (int, float))]
+            if vals:
+                rec[k] = round(sum(vals), 1)
+        rec["operators"] = operator_summary(infos)
+        if counters:
+            after = counters.snapshot()
+            rec["counters"] = counters.delta(before, after)
+            before = after
+        out[q.id] = rec
+    return out
+
+
+def profile_cluster(containers: list[str], queries, sessions, dest: Path) -> dict[str, Any]:
+    """The `cpu_profile` hook: what a configuration adds to the `profile` section of result.json."""
+    res: dict[str, Any] = {"errors": []}
+    session = sessions(None)
+    profiler = None
+    try:
+        try:
+            counters = JmxCounters(session)
+            res["jmx_tables"] = counters.tables
+        except Exception as e:  # noqa: BLE001
+            counters = None
+            res["errors"].append(f"jmx: {mask_secrets(str(e))[:300]}")
+        _run_queries(sessions, queries, None, record=False)
+        try:
+            profiler = AsyncProfiler(containers) if containers else None
+        except Exception as e:  # noqa: BLE001
+            res["errors"].append(f"async-profiler: {mask_secrets(str(e))[:300]}")
+        files: list[Path] = []
+        for mode in ("cpu", "alloc"):
+            started = False
+            if profiler:
+                try:
+                    res[f"{mode}_event"] = profiler.start(mode)
+                    started = True
+                except Exception as e:  # noqa: BLE001
+                    res["errors"].append(f"async-profiler {mode}: {mask_secrets(str(e))[:300]}")
+            t0 = time.perf_counter()
+            recorded = _run_queries(sessions, queries, counters, record=mode == "cpu")
+            res[f"{mode}_pass_seconds"] = round(time.perf_counter() - t0, 1)
+            if mode == "cpu":
+                res["queries"] = recorded
+            if started:
+                files += profiler.stop(dest, mode)
+        if counters and counters.errors:
+            res["errors"] += counters.errors
+        res["files"] = [f.name for f in files]
+    finally:
+        if profiler:
+            profiler.close()
+    return res
