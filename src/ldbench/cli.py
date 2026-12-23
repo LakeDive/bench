@@ -88,8 +88,8 @@ def dataset_build(benchmark, sf, layout, loader, loader_memory, force, keep_raw,
     with command_cluster.guard([cluster]):
         m = dataset.build(benchmark, sf, layout, loader=loader, force=force, keep_raw=keep_raw,
                           resources={"memory": loader_memory}, cluster=cluster)
-    if any(d["teardown"]["status"] == "failed" for d in command_cluster.finish()):   # there is no result to say it
-        raise click.ClickException(f"{m['id']} is built, but the cluster teardown failed (see the log)")
+    if command_cluster.failed():
+        raise TeardownFailed(f"{m['id']} is built")
     click.echo(f"{m['id']}: {sum(t['rows'] for t in m['tables'].values()):,} rows")
 
 
@@ -318,17 +318,30 @@ def _cancellable(pool):
         raise
 
 
+class TeardownFailed(click.ClickException):
+    """The work is done and written, but servers of a command cluster may still run: a CI job must not be green."""
+    exit_code = 80
+
+    def __init__(self, done: str, run_dir: Path | None = None):
+        super().__init__(f"{done}, but the cluster teardown failed: servers may still be running (see the log)")
+        self.run_dir = run_dir
+
+
 def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     """Run a run config (benchmark, load or replay, on any cluster type); returns its result.json."""
-    try:
-        if cfg_dict.get("replay"):
-            from . import progress, replay
+    path = _run(cfg_dict, output, build_dataset)
+    if command_cluster.failed():
+        raise TeardownFailed(f"the results are in {path.parent}", path.parent)
+    return path
 
-            progress.get().phase("measuring", "replay")
-            path = replay.run_replay(cfg_dict, output)
-            _finish(path)
-            progress.get().finish()
-            return path
+
+def _run(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
+    is_replay = bool(cfg_dict.get("replay"))
+    try:
+        if is_replay:
+            from . import replay
+
+            cfg_dict = replay._config_dict(cfg_dict)
         cfg = runconfig.from_dict(cfg_dict)
         if cfg_dict.get("load"):   # check the load section before anything is pulled or built
             from . import load as load_mod
@@ -337,6 +350,9 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
         sections = [cfg.cluster or {"type": "docker"}, *(t.cluster for t in cfg.targets if t.cluster)]
         for cl in sections:
             command_cluster.check(cl)
+        if is_replay:
+            with command_cluster.guard(sections):
+                return _replay(cfg_dict, output)
     except ValueError as e:   # a config problem (run config, load, replay): a message, not a traceback
         raise click.ClickException(str(e)) from e
     kinds = {cl.get("type", "docker") for cl in sections}
@@ -355,6 +371,16 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
             raise click.ClickException(str(e)) from e
     with command_cluster.guard(sections):
         return _measure(cfg, cfg_dict, output, build_dataset)
+
+
+def _replay(cfg_dict: dict, output: Path) -> Path:
+    from . import progress, replay
+
+    progress.get().phase("measuring", "replay")
+    path = replay.run_replay(cfg_dict, output)
+    _finish(path)
+    progress.get().finish()
+    return path
 
 
 def _measure(cfg, cfg_dict: dict, output: Path, build_dataset: bool) -> Path:

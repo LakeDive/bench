@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import benchmarks, command_cluster, live, progress, runconfig, sqlgroups, stack, stats, tags, telemetry
+from . import benchmarks, live, progress, runconfig, sqlgroups, stats, tags, telemetry
 from .masking import mask_text, mask_tree
 from .util import log, sha256_text, stable_hash
 
@@ -513,7 +513,6 @@ def user_streams(jobs: list[Job], users: int, seed: int, mix: dict[str, float], 
 
 def run_load(cfg_dict: dict, output: Path) -> Path:
     from . import runner
-    from .util import write_json
 
     cfg = runconfig.from_dict(cfg_dict)
     spec = LoadSpec.from_dict(cfg.raw.get("load") or {})
@@ -591,7 +590,6 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
     for out in per_config.values():
         out["summary"] = [summarize_level(out["events"], lv, out.get("telemetry")) for lv in out["levels"]]
         out["groups"] = sqlgroups.aggregate(out["events"], key="group")
-    deployments = command_cluster.finish()
     results = {
         "schema_version": runner.RESULTS_SCHEMA_VERSION,
         "run_id": run_id,
@@ -613,9 +611,4 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
         "queries": [],
         "sql_sha256": {qid: sha256_text(bench.query(qid, cfg.scale_factor).sql)[:16] for qid in cfg.queries},
     }
-    if deployments:
-        results["deployments"] = deployments
-    out_path = output / run_id / "result.json"
-    write_json(out_path, stack.redact(results))
-    log.info("results written to %s", out_path)
-    return out_path
+    return runner.write_result(output, results)[0]

@@ -454,7 +454,6 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         prog.phase("profiling")
         profile = run_profile_pass(cfg, bench, resolved, manifests, output_dir / run_id)
 
-    deployments = command_cluster.finish()
     results = {
         "schema_version": RESULTS_SCHEMA_VERSION,
         "run_id": run_id,
@@ -478,15 +477,11 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
     }
     if profile is not None:
         results["profile"] = profile
-    if deployments:
-        results["deployments"] = deployments
     if telemetry:
         results["telemetry"] = telemetry
     if cfg.raw.get("annotations"):
         results["annotations"] = mask_tree(cfg.raw["annotations"])
-    results = stack.redact(results)
-    out = output_dir / run_id / "result.json"
-    write_json(out, results)
+    out, results = write_result(output_dir, results)
     if profile is not None:
         from .profiling import write_markdown
 
@@ -494,5 +489,18 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
             log.info("profile summary written to %s", write_markdown(results, out.parent))
         except Exception:  # noqa: BLE001 - profiling never fails the run
             log.error("profile summary failed:\n%s", traceback.format_exc())
-    log.info("results written to %s", out)
     return out
+
+
+def write_result(output_dir: Path, results: dict) -> tuple[Path, dict]:
+    """The end of every kind of run (benchmark, load, replay): tear down what is left, record it, and write the
+    result without the storage's addresses and keys. Returns its path and what was written."""
+    out = output_dir / results["run_id"] / "result.json"
+    write_json(out, stack.redact(results))   # first, in case this process is killed during a long teardown
+    deployments = command_cluster.finish()
+    if deployments:
+        results = {**results, "deployments": deployments}
+    results = stack.redact(results)
+    write_json(out, results)
+    log.info("results written to %s", out)
+    return out, results

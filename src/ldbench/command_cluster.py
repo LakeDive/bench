@@ -42,7 +42,8 @@ from .util import home, log, stable_hash
 # the scripts and their settings: not part of the machine class
 SETTINGS = ("deploy", "teardown", "verify_teardown", "restart", "teardown_attempts", "teardown_timeout",
             "max_lifetime")
-RETRY_PAUSE = 15.0   # seconds between two teardown attempts
+RETRY_PAUSE = 15.0   # seconds after the first failed teardown attempt; four times as long after each further one,
+MAX_PAUSE = 120.0    # up to this
 STOP_GRACE = 30.0    # seconds a deploy script gets to end after SIGTERM
 SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
 _RUN_ID = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")   # also a valid tag value and Kubernetes name
@@ -96,6 +97,7 @@ class Deployment:
         self._start_lock = threading.Lock()      # both are only taken in this module's threads, which no signal
         self._close_lock = threading.Lock()      # handler interrupts
         self._closing = False
+        self._second_round = False
         self._proc: subprocess.Popen | None = None
         self._deployed = False                   # a deploy script was started: there may be something to remove
 
@@ -162,6 +164,11 @@ class Deployment:
         if self.status is None:
             _in_thread(self._teardown)
 
+    def close_again(self) -> None:
+        """One more round for a teardown that failed: by the end of the run a cloud's outage may be over."""
+        if self.status == "failed":
+            _in_thread(self._teardown)
+
     def release(self) -> None:
         """The configuration is done. The deployment stays for the next one if it can be restarted and a guard
         will close it."""
@@ -170,7 +177,11 @@ class Deployment:
 
     def _teardown(self) -> None:
         with self._close_lock:
-            if self.status is None:
+            if self.status == "failed" and not self._second_round:
+                self._second_round = True
+                log.warning("trying the failed teardown of run %s once more", self.run_id)
+                self._teardown_once()
+            elif self.status is None:
                 self._teardown_once()
 
     def _teardown_once(self) -> None:
@@ -200,6 +211,8 @@ class Deployment:
         timeout = seconds(self.cluster.get("teardown_timeout"), 900)
         attempts = int(self.cluster.get("teardown_attempts", 3))
         for n in range(1, attempts + 1):
+            if self.attempts:
+                time.sleep(min(RETRY_PAUSE * 4 ** (len(self.attempts) - 1), MAX_PAUSE))
             log.info("cluster teardown (attempt %d of %d): %s", n, attempts, mask_text(command))
             code = self._script(command, timeout)
             checked = self._script(verify, timeout) if verify else None
@@ -210,8 +223,6 @@ class Deployment:
                 return
             log.error("cluster teardown attempt %d of %d failed: teardown %s%s", n, attempts, _outcome(code),
                       f", verify_teardown {_outcome(checked)}" if verify else "")
-            if n < attempts:
-                time.sleep(RETRY_PAUSE)
         self.status = "failed"
 
     def record(self) -> dict[str, Any]:
@@ -277,7 +288,13 @@ def finish() -> list[dict]:
     """Close what is left; the records of all deployments of this run."""
     for d in _deployments:
         d.close()
+        d.close_again()
     return [d.record() for d in _deployments if d._deployed]
+
+
+def failed() -> bool:
+    """Whether servers of this run may still be there."""
+    return any(d.status == "failed" for d in _deployments)
 
 
 def notes(result: dict) -> list[str]:

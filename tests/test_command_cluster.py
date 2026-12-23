@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 import pytest
 import yaml
@@ -130,6 +131,24 @@ def test_failed_teardown_is_reported_and_stops_further_deploys(place, caplog):
         cc.start(_cluster(), _env(), "b")
     assert _calls(place) == ["deploy"]
     assert d.run_id in cc.notes({"deployments": cc.finish()})[0]
+
+
+def test_a_failed_teardown_gets_another_round_at_the_end(place, monkeypatch):
+    pauses = []
+    monkeypatch.setattr(cc, "time", mock.Mock(wraps=time, sleep=pauses.append))
+    monkeypatch.setattr(cc, "RETRY_PAUSE", 15.0)
+    d = cc.start(_cluster(teardown="test -e over", verify_teardown=None, teardown_attempts=3), _env(), "a")
+    d.close()
+    assert d.status == "failed" and cc.failed() and pauses == [15, 60]
+    (place / "over").touch()   # the cloud's outage
+    [r] = cc.finish()
+    assert r["teardown"]["status"] == "ok" and len(r["teardown"]["attempts"]) == 4 and not cc.failed()
+    assert pauses == [15, 60, 120]
+
+
+def test_there_is_only_one_more_round(place):
+    cc.start(_cluster(teardown="exit 3", verify_teardown=None, teardown_attempts=2), _env(), "a").close()
+    assert len(cc.finish()[0]["teardown"]["attempts"]) == len(cc.finish()[0]["teardown"]["attempts"]) == 4
 
 
 def test_verify_finds_what_a_teardown_left(place):
