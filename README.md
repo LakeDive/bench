@@ -60,9 +60,10 @@ benchmark to flatter its change. Branch and pull request runs are listed on the
 - **Table format: Iceberg only.** Every benchmark reads Iceberg tables (Parquet, format v2)
   through an Iceberg REST catalog on S3-compatible storage. Hive, Delta Lake or other
   connectors are not implemented yet.
-- **Engine: Trino is the only built-in one.** The rest (data, queries, validation, reports) is shared. Other
-  engines can be installed next to ldbench as [plugins](#adding-an-engine-or-connector) for local runs; requests on
-  bench.lakedive.org run Trino only, and so do load tests, replays, JMH and `check-sql`.
+- **Engines: Trino, and DuckDB for local runs** ([how they compare](docs/how-to.md#trino-and-duckdb-in-one-run)).
+  The rest (data, queries, validation, reports) is shared. Other engines can be installed next to ldbench as
+  [plugins](#adding-an-engine-or-connector) for local runs; requests on bench.lakedive.org run Trino only, and so do
+  load tests, replays, JMH and `check-sql`.
 - **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two ldbench benchmarks:
   **hierarchy** (20 queries: `WITH RECURSIVE` over 30-level trees, 15 to 22 joins of every kind, CTEs
   read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (34 queries: Trino
@@ -402,6 +403,7 @@ src/ldbench/
                           opa/ (access control policy)
   engines/                engine interface (base.py), plugin lookup, `ldbench engines check` (conformance.py)
   engines/trino/          target resolution and builds, version profiles, engine plugin, OPA default policy
+  engines/duckdb/         DuckDB releases in a process of their own (worker.py)
   profiles/               cluster profiles, presets, variants, access control (reviewed choices for requests)
   stack.py dataset.py     shared storage and catalog, dataset build
   storageproxy.py         optional S3 proxy: requests per query, simulated latency
@@ -441,6 +443,8 @@ docs/                     the docs (also rendered at bench.lakedive.org/docs), b
    and stop), then a run config with `engine: <name>` on one of its `targets`.
 5. Add overrides only for queries that cannot be translated or need another form, each with a `-- reason:` line: in
    the directory the plugin names in `overrides_dir`, or `benchmarks/<b>/overrides/<name>/` for a built-in engine.
+   If the engine cannot answer a query correctly in any form, write a file with only comments and the line
+   `-- not supported: <why>`: the query is then reported as an error with that text and never runs.
 
 After changing benchmark definitions, regenerate `docs/benchmarks.md` with
 `uv run python scripts/make_docs.py` (and `scripts/make_generated_schemas.py` after changing a data generator).

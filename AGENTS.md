@@ -14,8 +14,9 @@ Principles every change must keep:
 
 1. **Canonical queries are the source of truth.** Benchmark queries are the official generator output (TPC-H,
    TPC-DS, ClickBench) or, for ldbench's own benchmarks, the checked-in SQL files. An engine that cannot run a
-   query gets an override file with a `-- reason:` line; never edit canonical files to make an engine pass. Trino
-   runs the files byte for byte; other dialects get them translated by SQLGlot at run time.
+   query gets an override file with a `-- reason:` line (or only `-- not supported: <why>`); never edit canonical
+   files to make an engine pass. Trino runs the files byte for byte; other dialects get them translated by SQLGlot
+   at run time.
 2. **Requests only pick reviewed names.** Cluster profiles, presets, variants and access control profiles live in
    `src/ldbench/profiles/` and are added by pull request. Nobody passes Trino properties, worker counts or
    shell text through a request. Requests run the engines in `request.ENGINES`; an installed engine plugin is
@@ -83,6 +84,7 @@ src/ldbench/
                          `ldbench engines check` (conformance.py)
   engines/trino/         target resolution and source builds (target.py), version profiles (profiles.yaml,
                          config.py), engine start incl. OPA (__init__.py), profiler, opa/default.rego
+  engines/duckdb/        installs, settings list, limits (__init__.py); the process that runs DuckDB (worker.py)
   benchmarks/<name>/     benchmark.yaml, queries/{any,sfN}/, answers/, overrides/<engine>/, variants/,
                          descriptions.yaml, schema.yaml, opa/ (policy)
   profiles/              clusters/*.yaml, presets.yaml, variants/*.yaml, access/*.yaml, load/*.yaml, storage/*.yaml
@@ -202,8 +204,9 @@ configurations are listed in the summary.
 `engines/base.py` is what the core calls: `resolve(spec)`, `start(...)` returning a running engine, and its
 `session(schema, props, user)`, which executes SQL and reports stats. Everything else is a capability with a hook
 (`CAPABILITIES`): the core checks the capability, never the engine's name, and records what is missing as
-`not_supported`. Trino is the only built-in engine; other packages add engines through the entry-point group
-`ldbench.engines` (example: `tests/plugins/acme-engine`). Unknown metrics stay out of the results, never 0.
+`not_supported`. Trino and DuckDB are built in, requests only run Trino (`request.ENGINES`); other packages add
+engines through the entry-point group `ldbench.engines` (example: `tests/plugins/acme-engine`). Unknown metrics
+stay out of the results, never 0.
 Datasets are always written by Trino. Load, replay, JMH and `check-sql` are Trino-only and refuse other engines
 (`engines.trino_only`). Changing the interface: update `conformance.py` and the fake engine with it.
 
@@ -270,6 +273,10 @@ small wall-time differences; a change counts only when its 95% interval excludes
 - **A cached file needs no request.** Trino's default file system cache keeps small files in memory, so
   `storage_requests` after a warmup can be empty; look at `first_execution`, or use a variant with the catalog property
   `iceberg.metadata-cache.enabled: "false"` (removing `cache-manager.config-files` is not enough, checked with 484).
+- **DuckDB and Iceberg.** Releases before 1.5.4 return wrong rows without an error for tables ldbench writes (date
+  range on month or date partitions, two filters on tables with several files), so they are refused
+  (`engines/duckdb`, `MIN_VERSION`). Its `cpu_time` metric includes waiting for storage and is not CPU time. New
+  entries in `SETTINGS` must not read files, load extensions or reach other hosts.
 - **Image pulls** can hang on slow networks; `LDBENCH_TRINO_BASE_IMAGE` makes source and JMH builds use an image
   that is already local (only its JDK is used).
 

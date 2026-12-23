@@ -256,9 +256,9 @@ doubles the number of small reads looks free locally. An optional proxy between 
 in two independent ways. Both are off by default, and then no request passes through a proxy.
 
 They are options of `ldbench compare`, `ldbench sweep` and run configs, not of hosted requests, and need the local
-storage and a cluster that ldbench starts on this machine. Load tests and replays refuse them. In the Docker runtime
-ldbench reads the proxy's counters through a socket in a mounted folder; Docker Desktop for macOS may not support that
-(not tested).
+storage and a cluster that ldbench starts on this machine. Load tests and replays refuse them, and so does DuckDB,
+which would read past the proxy. In the Docker runtime ldbench reads the proxy's counters through a socket in a mounted
+folder; Docker Desktop for macOS may not support that (not tested).
 
 ### Count the requests of every query
 
@@ -933,3 +933,60 @@ uv run ldbench dataset build -b tpch --sf 1
 uv run ldbench queries -b tpcds -m 'avg\s*\('          # list a selection
 uv run ldbench compare 483 484 -q q01,q06 -n 2         # Trino releases 483 vs 484; any targets, any options
 ```
+
+### Trino and DuckDB in one run
+
+```yaml
+# uv run ldbench run compare.yaml
+benchmark: tpch
+scale_factor: 1
+resources: {memory: 10g, cpus: 4}
+targets:
+  - {name: trino, source: "484"}
+  - {name: duckdb, engine: duckdb, source: "2.0.1"}    # an exact release, or latest
+```
+
+DuckDB reads the same Iceberg tables through the same REST catalog and storage. ldbench installs each version once
+below `$LDBENCH_HOME/duckdb` (the package from PyPI, the extensions `iceberg`, `httpfs` and `avro` from DuckDB's
+repository) and records versions, commits and hashes in the results. Releases before 1.5.4 return wrong rows for some
+of these tables and are refused. `config` takes the settings listed in `engines/duckdb/__init__.py` (`SETTINGS`).
+
+What to know before reading the numbers:
+
+- **One node.** DuckDB has no workers; a run with workers refuses it. Compare it with a single-node Trino
+  (`workers: 0`), and do not read the result as a statement about clusters.
+- **Wall time.** DuckDB runs in a process of its own, and its time goes from the call until all rows are Python values
+  in that process. Trino's time also has HTTP and JSON between the server and the client. For short queries and large
+  results that is a visible part of the difference.
+- **CPU and memory.** Both get `resources`. Trino in Docker gets a share of all CPUs and the kernel's memory limit.
+  In the process runtime (no Docker) nothing enforces Trino's limits: it sees `cpus` processors but can use more CPU
+  time, and `memory` only sizes its heap. DuckDB always runs as a process, bound to that many CPUs with as many
+  threads, and is ended when it uses more than `memory` (checked every 10 ms). Its own `memory_limit` is 80% of that.
+  It spills to disk, up to 10 times `memory` or 90% of the free disk, whichever is less
+  (`max_temp_directory_size`).
+- **Restarts.** A query that ends the DuckDB process fails; the next one starts a new process with cold caches. The
+  summary and the report say how often that happened and why.
+- **Warm-up.** The same for all: `warmup` runs of each query that do not count. Trino needs them more (JIT compiler).
+- **Caches.** Both keep file data in memory by default (Trino's image up to 2 GB), so after a warm-up they may read
+  nothing from storage. To compare them reading from storage, turn off both:
+
+  ```yaml
+  targets:
+    - {name: trino, source: "484", catalog: {iceberg: {iceberg.metadata-cache.enabled: "false"}}}
+    - {name: duckdb, engine: duckdb, source: "2.0.1", config: {enable_external_file_cache: false}}
+  ```
+
+  Taking the cache manager out of Trino's `config` is not enough: 484 then keeps a cache with default settings. To
+  check a run, look at the executions in `result.json`. Trino with the cache has `scan_bytes_read_cache`; without it,
+  that and `scan_bytes_read_storage` are missing and `physical_input_bytes` is what it read from storage. DuckDB 1.5
+  has the same `scan_bytes_read_storage` in every execution, not 0 after the first. DuckDB 2 does not say; its
+  `settings` show the option, and it still keeps a few KB of metadata.
+- **Statistics.** Planning and analysis time come from DuckDB's profile, spilled bytes only from 2.0, bytes read from
+  storage only from 1.5: 2.0 also counts the catalog's answers and its spill files. The number of 1.5 has the data
+  files but not the Iceberg manifests.
+  DuckDB does not report CPU time or input rows as Trino defines them, so the report shows none. `process_cpu_ms` in
+  `result.json` is the CPU time of its process as the operating system measures it.
+- **Different answers.** The summary lists queries whose rows differ between the engines. On ClickBench expect about
+  15 of the 43 (15 to 17 in a test with generated data) without either engine being wrong: their `LIMIT` cuts
+  through rows with equal sort values, or they have no `ORDER BY`, and each engine picks other rows. The summary
+  says so for queries with a `LIMIT`.

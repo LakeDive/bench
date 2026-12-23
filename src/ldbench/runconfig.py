@@ -268,6 +268,11 @@ def from_dict(d: dict) -> RunConfig:
     capabilities = {name: get_engine(name).capabilities for name in engines.values()}   # unknown engines fail here
     for t in targets:
         check_cluster(get_engine(t.engine), t.cluster or d.get("cluster"))
+        if getattr(get_engine(t.engine), "single_node", False) and (t.cluster or d.get("cluster") or {}).get("workers"):
+            raise ValueError(f"{t.engine} runs on a single node; target {t.name} cannot have workers")
+    if "kubernetes" not in [(c or {}).get("type") for c in (d.get("cluster"), *(t.cluster for t in targets))]:
+        for name in capabilities:   # else the stack is the one in the namespace, which start() finds later
+            getattr(get_engine(name), "check_stack", lambda: None)()
     for section, what in (("load", "load tests run"), ("replay", "a replay runs")):
         if d.get(section):
             trino_only(what, engines)

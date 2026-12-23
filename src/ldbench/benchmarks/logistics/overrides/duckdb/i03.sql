@@ -1,0 +1,2 @@
+-- DuckDB and i03 (canonical: queries/any/i03.sql)
+-- not supported: information_schema.columns has placeholders for the columns of an Iceberg table until the table is used

@@ -368,6 +368,14 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
                 rec.rows = [[validate.exact_cell(c) for c in r] for r in rows[:ENGINE_ROWS_COMPARED]]
 
 
+def _keep_restarts(record: dict, earlier: dict | None) -> None:
+    """Every round starts the engine again and replaces the configuration's record: keep the restarts of the rounds
+    before. The engine goes on adding to the same list."""
+    before = ((earlier or {}).get("effective_config") or {}).get("restarts")
+    if before:
+        record["effective_config"].setdefault("restarts", [])[:0] = before
+
+
 def compare_engines(engine: str, rec: QueryRecord, reference: dict[str, tuple[str, QueryRecord]]) -> None:
     """Compare the first correct result of a query with that of the first other engine that answered it (kept in
     `reference`), cell by cell. Results of one engine are compared by fingerprint only."""
@@ -515,6 +523,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                                                       "layout": lay, "start_error": error[:2000]})
                 prog.advance(left)
                 continue
+            _keep_restarts(conf.record, configurations.get(config_id))
             configurations[config_id] = conf.record
             try:
                 for qid in cfg.queries:
