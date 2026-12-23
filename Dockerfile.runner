@@ -5,7 +5,7 @@
 # Optional custom PyPI / Nexus / Artifactory mirror and download mirror at build time:
 #   docker build -f Dockerfile.runner \
 #     --build-arg UV_DEFAULT_INDEX=https://nexus.internal/repository/pypi-group/simple \
-#     --build-arg KUBECTL_URL=https://nexus.internal/k8s/kubectl HELM_URL=https://nexus.internal/helm.tgz \
+#     --build-arg KUBECTL_URL=https://nexus.internal/k8s/kubectl --build-arg HELM_URL=https://nexus.internal/helm.tgz \
 #     -t registry.internal/lakedive/runner:v0.2.0 .
 #
 # The runner has no docker daemon: ldbench reads images from the registry itself (process runtime). Point it at
@@ -15,11 +15,11 @@ FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 ARG UV_DEFAULT_INDEX=""
 ARG UV_INSECURE_HOST=""
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 ARG KUBECTL_VERSION=v1.34.2
 ARG HELM_VERSION=v3.19.0
-ARG KUBECTL_URL=https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl
-ARG HELM_URL=https://get.helm.sh/helm-${HELM_VERSION}-linux-${TARGETARCH}.tar.gz
+ARG KUBECTL_URL=https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH:-amd64}/kubectl
+ARG HELM_URL=https://get.helm.sh/helm-${HELM_VERSION}-linux-${TARGETARCH:-amd64}.tar.gz
 # keep in sync with generator.version of the TPC benchmarks (benchmarks/*/benchmark.yaml)
 ARG TPCGEN_VERSION=4.0.0
 ENV UV_DEFAULT_INDEX=${UV_DEFAULT_INDEX}

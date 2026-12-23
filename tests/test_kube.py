@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import signal
 import ssl
 import stat
@@ -459,3 +460,13 @@ def test_a_manifest_that_cannot_be_read_never_starts_a_rebuild(monkeypatch, tmp_
         dataset.build("tpch", 1, "unpartitioned")
     with pytest.raises(Building):
         dataset.build("tpch", 1, "unpartitioned", force=True)   # asked for
+
+
+@pytest.mark.parametrize("name", ["Dockerfile", "Dockerfile.runner"])
+def test_images_get_the_tools_of_their_architecture(name):
+    text = (Path(__file__).parent.parent / name).read_text()
+    assert re.findall(r"^ARG TARGETARCH.*$", text, re.MULTILINE) == ["ARG TARGETARCH"]   # a default would hide BuildKit's value
+    urls = re.findall(r"^ARG (?:KUBECTL|HELM)_URL=(.*)$", text, re.MULTILINE)
+    assert len(urls) == 2 and all("${TARGETARCH:-amd64}" in u for u in urls)
+    comment = " ".join(re.findall(r"^#(.*)$", text, re.MULTILINE))
+    assert re.findall(r"(\S+) (?:KUBECTL|HELM)_URL=", comment) == ["--build-arg"] * 2
