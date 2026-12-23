@@ -682,10 +682,11 @@ def _form_options() -> dict[str, list[str]]:
     return out
 
 
-def _forge(run_workflow: str | None = None) -> dict:
+def _forge(run_workflow: str | None = None, request_form: bool = False) -> dict:
     """Where requests are opened: provider (github | gitlab), repository URL and new-issue link for the site's
     request page (GitHub Actions and GitLab CI set these; LDBENCH_REPO_URL / LDBENCH_PROVIDER override).
-    `run_workflow`: a GitHub install without an issue bot, whose runs start from this workflow."""
+    `run_workflow`: a private GitHub install, whose runs start from this workflow; with `request_form` also from an
+    issue, at once when its author may start workflows."""
     if os.environ.get("CI_PROJECT_URL") or os.environ.get("LDBENCH_PROVIDER") == "gitlab":
         url = os.environ.get("LDBENCH_REPO_URL") or os.environ.get("CI_PROJECT_URL") or ""
         return {"provider": "gitlab", "repo_url": url,
@@ -693,6 +694,9 @@ def _forge(run_workflow: str | None = None) -> dict:
     server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
     repo = os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
     url = os.environ.get("LDBENCH_REPO_URL") or f"{server}/{repo}"
+    if run_workflow and request_form:
+        return {"provider": "github", "repo_url": url, "new_issue": f"{url}/issues/new?template=benchmark.yml",
+                "writers_start": True}
     if run_workflow:
         return {"provider": "github", "repo_url": url, "new_issue": None,
                 "run_workflow": f"{url}/actions/workflows/{run_workflow}"}
@@ -760,7 +764,8 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
         (hdir / f"{_safe_name(bname)}.json").write_text(json.dumps(payload, separators=(",", ":")))
 
 
-def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workflow: str | None = None) -> Path:
+def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workflow: str | None = None,
+               request_form: bool = False) -> Path:
     """Build pure JSON data files (no HTML) for the LakeDive web frontend."""
     repo = repo or os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
     runs = _runs(results_dir)
@@ -826,7 +831,7 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workfl
         "schema_version": 2,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "repo": repo,
-        "forge": _forge(run_workflow),
+        "forge": _forge(run_workflow, request_form),
         "stats": stats,
         "query_shards": sorted(q_by_bench.keys()),
         "endpoints": {

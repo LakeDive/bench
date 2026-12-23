@@ -1,0 +1,32 @@
+# The request form of the private install. The request page of the site fills it in; request.yml checks every field.
+name: Benchmark request
+description: Run a benchmark, a load test or a replay. It starts at once if you have write access to this repository.
+title: "Benchmark: "
+body:
+  - {type: input, id: description, attributes: {label: "What are you testing?"}, validations: {required: true}}
+  - {type: input, id: baseline, attributes: {label: Baseline, description: "`external` for an existing cluster, else a release (`484`), `latest` or `image:<registry>/<name>:<tag>`"}, validations: {required: true}}
+  - {type: input, id: change, attributes: {label: Change, description: A second target to compare with the baseline}}
+  - {type: input, id: more, attributes: {label: More targets, description: Space separated}}
+  - {type: input, id: profile, attributes: {label: Cluster profile, description: "A name from profiles/clusters of this repository, for example `__PROFILE__`"}, validations: {required: true}}
+  - {type: input, id: benchmark, attributes: {label: Benchmark, description: "`tpch` (default), `tpcds`, `clickbench`, `hierarchy` or `logistics`"}}
+  - {type: input, id: scale_factor, attributes: {label: Scale factor, description: "One that the cluster profile allows (default `1`)"}}
+  - {type: input, id: layouts, attributes: {label: Table layouts, description: Comma separated}}
+  - {type: input, id: preset, attributes: {label: Repetitions, description: "`quick`, `standard` (default) or `thorough`"}}
+  - {type: input, id: queries, attributes: {label: Queries, description: "`all` (default), `quick`, `tag:<name>` or names such as `q01,q06`"}}
+  - {type: input, id: match, attributes: {label: Query filter, description: A regular expression over the SQL}}
+  - {type: input, id: variants, attributes: {label: Settings variants}}
+  - {type: input, id: access_control, attributes: {label: Access control}}
+  - {type: input, id: profile_mode, attributes: {label: Profile mode, description: "`yes` adds a profiled pass (docker and process clusters)"}}
+  - {type: input, id: load_preset, attributes: {label: Load test, description: "`quick`, `standard` or `capacity`"}}
+  - {type: input, id: run_labels, attributes: {label: Run labels, description: Comma separated}}
+  - {type: textarea, id: resource_groups_config, attributes: {label: Resource groups configuration, description: "Existing cluster: its JSON, stored with the run"}}
+  - {type: input, id: caching, attributes: {label: Caching, description: "Existing cluster: a note, stored with the run"}}
+  - {type: input, id: replay_table, attributes: {label: Replay audit table, description: One that the cluster profile lists}}
+  - {type: input, id: replay_from, attributes: {label: Replay from, placeholder: "2026-11-29T10:00:00Z"}}
+  - {type: input, id: replay_to, attributes: {label: Replay to, placeholder: "2026-11-29T11:00:00Z"}}
+  - {type: textarea, id: replay_filters, attributes: {label: Replay filters}}
+  - {type: input, id: replay_speed, attributes: {label: Replay speed}}
+  - {type: input, id: replay_multiplier, attributes: {label: Replay multiplier}}
+  - {type: input, id: replay_identity, attributes: {label: Replay identity, description: "`impersonate` or `single-user`"}}
+  - {type: input, id: replay_source_from, attributes: {label: Replay source from, description: "`audit` or `ignore`"}}
+  - {type: input, id: replay_client_tags_from, attributes: {label: Replay client tags from, description: "`audit` or `ignore`"}}

@@ -830,6 +830,35 @@ def publish_github_cmd(artifact: Path, run_id: str) -> None:
     click.echo(f"published {run_dir.name}")
 
 
+@main.command("private-request")
+@click.option("--out", type=click.Path(path_type=Path), default=Path("request"), show_default=True)
+def private_request_cmd(out: Path) -> None:
+    """Check a run request that somebody opened as an issue of a private GitHub install (used by its workflow; reads
+    GITHUB_EVENT_PATH, GITHUB_REPOSITORY and GITHUB_TOKEN). Only a person who may start workflows there gets one."""
+    from . import private_site
+
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        api = private_site.GitHub(os.environ)
+        refusal = private_site.may_start(event, api)
+        if refusal:
+            _gh_output(status="refused")
+            click.echo(f"not started: {refusal}")
+            private_site.comment(event, api, f"### This request does not start\n\n{refusal}")
+            return
+        req = private_site.issue_request(event)
+    except (private_site.InstallError, KeyError, OSError, ValueError) as e:
+        raise click.ClickException(f"the request cannot be checked: {e}") from None
+    try:
+        _finish_request(req, out, starts="at once: the author may start workflows in this repository")
+    finally:
+        text = (out / "request.md").read_text() if (out / "request.md").exists() else "The check failed."
+        head = "### This request cannot run" if req.errors else "### Benchmark request"
+        tail = "\nOpen a new request with the problems fixed." if req.errors else ""
+        private_site.comment(event, api, f"{head}\n\n{text}{tail}")
+
+
 @main.command("private-site")
 @click.option("--out", type=click.Path(path_type=Path), required=True, help="Folder to write (new or empty).")
 @click.option("--results", "results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None,
@@ -1158,7 +1187,7 @@ def _gh_output(**kv) -> None:
                 f.write(f"{k}={v}\n")
 
 
-def _finish_request(req, out: Path) -> None:
+def _finish_request(req, out: Path, starts: str | None = None) -> None:
     from . import request as rq
 
     out.mkdir(parents=True, exist_ok=True)
@@ -1172,7 +1201,7 @@ def _finish_request(req, out: Path) -> None:
             req.manifest = {"version": 1, "error": str(e)[:300], "targets": []}
     (out / "request.json").write_text(req.to_json())
     status = "valid" if not req.errors else "invalid"
-    comment = rq.describe(req)
+    comment = rq.describe(req, starts)
     if req.errors:
         comment += "\n\n**Problems:**\n" + "\n".join(f"- {e}" for e in req.errors)
     (out / "request.md").write_text(comment + "\n")

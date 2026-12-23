@@ -209,13 +209,16 @@ export interface Forge {
   repo_url: string;
   new_issue?: string | null;
   run_workflow?: string | null;
+  writers_start?: boolean;
 }
 
 export interface SiteIndex {
   schema_version: number;
   generated_at: string;
   repo: string;
-  /** Where this site's requests go. `run_workflow`: an install without an issue bot starts runs from this workflow. */
+  /** Where this site's requests go. `run_workflow`: a private GitHub install without the request
+   * form starts runs from this workflow. `writers_start`: with the form, a request starts at once when its author has
+   * write access to the repository, and otherwise not at all. */
   forge?: Forge;
   query_shards?: string[];
   stats: {
