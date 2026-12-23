@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import benchmarks, profiles, queryprofile, replay, report, tags
+from . import benchmarks, findings, profiles, queryprofile, replay, report, tags
 from .plans import query_plan_hash
 from .util import log, read_json, result_file, strip_generated_footer
 
@@ -480,7 +480,8 @@ def _write_profile_assets(src_run_dir: Path, r: dict, out_run_dir: Path) -> None
 
 def _write_query_profiles(src_prof: Path, prof: dict, out_prof: Path, counted: dict | None = None) -> dict:
     """Every query profile of the run as plain JSON, so that a page loads the one it shows. The files come out of runs of
-    code nobody reviewed: only valid documents are copied, and the returned `profile` section names no others.
+    code nobody reviewed: only valid documents are copied, and the returned `profile` section names no others. It also
+    gets the findings of each, computed here and not in the run, so that better rules reach old results.
     `counted`: the run's `storage_requests`; a profile gets those of its query."""
     prof = copy.deepcopy(prof)
     for config_id, config in prof.items() if isinstance(prof, dict) else ():
@@ -504,7 +505,8 @@ def _write_query_profiles(src_prof: Path, prof: dict, out_prof: Path, counted: d
                 log.warning("query profile %s: %s", qid, e)
                 index["queries"][qid] = {"error": "not a valid query profile"}
                 continue
-            index["queries"][qid] = {**entry, "file": str(entry["file"]).removesuffix(".gz"), "bytes": len(data)}
+            index["queries"][qid] = {**entry, "file": str(entry["file"]).removesuffix(".gz"), "bytes": len(data),
+                                     "findings": _findings(qid, doc)}
     return prof
 
 
@@ -523,6 +525,17 @@ def _with_requests(doc: dict, counted: Any, config_id: str, qid: str) -> dict:
     except queryprofile.InvalidProfile as e:
         log.warning("storage requests of query %s: %s", qid, e)
         return doc
+
+
+def _findings(qid: str, doc: dict) -> list[dict] | None:
+    """Null: they could not be computed. A strange profile of an unreviewed run must never stop the whole site."""
+    try:
+        found = findings.findings(doc)
+        json.dumps(found, allow_nan=False)
+        return found
+    except Exception as e:  # noqa: BLE001
+        log.warning("findings of query profile %s: %r", qid, e)
+        return None
 
 
 def _write_lazy_plans(r: dict, run_dir: Path) -> None:

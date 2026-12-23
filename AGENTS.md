@@ -64,6 +64,7 @@ src/ldbench/
   jmh.py                 JMH comparisons of two builds
   masking.py             secrets out of recorded configuration (result.json is published)
   queryprofile.py        the common query profile: finish, check, cut, read; fields in query_profile.schema.yaml
+  findings.py            what stands out in a query profile (rules and thresholds), computed when the site is built
   validate.py stats.py   answer checks, fingerprints, bootstrap ratios
   gate.py                regression gate: one result.json -> exit 0 pass, 1 regression, 2 can't tell; --confirm re-run
   report/ site.py        Markdown + HTML reports (report/loadreport.py: load and replay, resource groups, load.json
