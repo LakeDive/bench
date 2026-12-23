@@ -218,8 +218,9 @@ patched image), settings, access control and load, like the hosted profiles. Wha
 **Use a release newer than v0.3.0 in the commands below.** v0.3.0 does not have them yet.
 
 **1. Mirror the images** (air-gapped only), on a machine with Docker that reaches both the internet and your registry,
-after `docker login registry.internal`. This prints the `docker` commands for the storage, the catalog, OPA and the
-Trino releases you name (the release that loads the data is always included); check them, then pipe them to `sh`:
+after `docker login registry.internal`. This prints the `docker` commands for the storage, the catalog, OPA,
+the storage proxy and the Trino releases you name (the release that loads the data is always included); check them, then
+pipe them to `sh`:
 
 ```bash
 docker run --rm ghcr.io/lakedive/bench:v0.3.0 \

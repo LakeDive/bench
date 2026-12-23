@@ -24,7 +24,7 @@ def placeholders() -> dict[str, str]:
     STACK = _stack.STACK   # read at render time: a cluster profile can choose the stack (stack.configure)
     own_keys = STACK.engine_access_key is None
     return {
-        "s3_endpoint": STACK.s3_endpoint_internal,
+        "s3_endpoint": _stack.engine_s3_endpoint(),
         "s3_access_key": STACK.access_key if own_keys else STACK.engine_access_key,
         "s3_secret_key": STACK.secret_key if own_keys else STACK.engine_secret_key,
         "s3_region": STACK.region, "s3_region_without_endpoint": "" if STACK.s3_endpoint_internal else STACK.region,

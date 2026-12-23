@@ -27,6 +27,7 @@ CAPABILITIES: dict[str, tuple[str, str]] = {
     "external": ("engine", "prepare_external"),         # existing clusters that hold their own tables
     "kubernetes": ("engine", "start"),                  # start() deploys into a namespace (kube)
     "command": ("engine", "start"),                     # start() deploys with a profile's scripts (command_cluster)
+    "storage_proxy": ("engine", "start"),               # start() reads S3 at stack.engine_s3_endpoint()
 }
 
 # Targets that only need a download: resolved in parallel. Others may be built, one at a time.

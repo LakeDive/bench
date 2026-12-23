@@ -133,13 +133,14 @@ def layouts(benchmark) -> None:
 # ---------------------------------------------------------------- images (private registries, air-gapped)
 def _needed_images(trino: str) -> list[tuple[str, str]]:
     """(source on the internet, reference ldbench uses with the current settings) of every image a run can need."""
-    from . import dataset, stack
+    from . import dataset, stack, storageproxy
     from .engines.trino import OPA_IMAGE
     from .engines.trino import target as tgt
 
     out = [("chrislusf/seaweedfs:4.55", stack.SEAWEEDFS_IMAGE),
            ("apache/iceberg-rest-fixture:1.10.1", stack.REST_CATALOG_IMAGE),
-           ("openpolicyagent/opa:1.5.1", OPA_IMAGE)]
+           ("openpolicyagent/opa:1.5.1", OPA_IMAGE),
+           (storageproxy.TAG, storageproxy.IMAGE)]
     releases = [x.strip() for x in trino.split(",") if x.strip()]
     if dataset.DEFAULT_LOADER not in releases:
         releases.append(dataset.DEFAULT_LOADER)   # writes every dataset
@@ -156,7 +157,7 @@ def images_cmd() -> None:
 @images_cmd.command("list")
 @click.option("--trino", default="", help="Trino releases to include, e.g. 483,484 (the dataset loader always is).")
 def images_list(trino) -> None:
-    """Every image ldbench can pull (stack, OPA, Trino releases) and the reference it uses with the current
+    """Every image ldbench can pull (stack, OPA, storage proxy, Trino releases) and the reference it uses with the current
     LDBENCH_IMAGE_REGISTRY / LDBENCH_*_IMAGE settings. The LakeDive image itself is not listed (docs/install.md)."""
     for source, used in _needed_images(trino):
         click.echo(f"{source:45s} -> {used}")
@@ -568,6 +569,23 @@ _compare_options = [
                  help="Access control profile (profiles/access/: opa, opa-batched); runs the queries that need it."),
 ]
 
+# compare and sweep only: a load test runs many queries at a time
+_storage_options = [
+    click.option("--storage-requests", is_flag=True,
+                 help="Also count S3 requests per query, in a separate untimed pass behind the storage proxy."),
+    click.option("--storage-delay", default=None,
+                 help="Simulate a slower object store in the whole run: a delay profile (profiles/storage/), e.g. "
+                      "s3-standard. The result is marked as simulated."),
+]
+
+
+def _apply_compare_options(d: dict, kw: dict) -> dict:
+    d["access_control"] = kw["access_control"]
+    for key in ("storage_requests", "storage_delay"):   # only when asked for: run configs without them stay the same
+        if kw[key]:
+            d[key] = kw[key]
+    return d
+
 
 @main.command("compare")
 @click.argument("targets", nargs=-1, required=True)
@@ -577,11 +595,11 @@ def compare_cmd(targets, kind, output, queries, match, warmup, repetitions, roun
     """Compare targets, e.g. `ldbench compare 483 github:me/trino@my-branch`. The first is the baseline."""
     d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"],
                       kw["variants"], kw["name"] or " vs ".join(targets), kind, kw["workers"], kw["cluster_file"])
-    d["access_control"] = kw["access_control"]
+    _apply_compare_options(d, kw)
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 
-for _opt in reversed(_compare_options):
+for _opt in reversed(_compare_options + _storage_options):
     compare_cmd = _opt(compare_cmd)
 
 
@@ -599,11 +617,11 @@ def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rou
                       f"{min(versions)}..{max(versions)}", "sweep", kw["workers"], kw["cluster_file"])
     for t, v in zip(d["targets"], sorted(versions)):
         t["name"] = f"trino-{v}"
-    d["access_control"] = kw["access_control"]
+    _apply_compare_options(d, kw)
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 
-for _opt in reversed(_compare_options):
+for _opt in reversed(_compare_options + _storage_options):
     sweep_cmd = _opt(sweep_cmd)
 
 
@@ -1824,6 +1842,7 @@ def profiles_list() -> None:
     click.echo("variants: " + ", ".join(profiles.variants()))
     click.echo("access control: none, " + ", ".join(profiles.access_controls()))
     click.echo("load tests: " + ", ".join(profiles.load_presets()))
+    click.echo("storage delays (run configs and --storage-delay only): " + ", ".join(profiles.storage_delays()))
 
 
 @profiles_cmd.command("check")

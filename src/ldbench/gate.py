@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import benchmarks, profiles, runconfig, stack, stats, validate
-from .masking import MASK
+from .masking import MASK, mask_text
 from .report import _measured, fmt_bytes, fmt_ms
 from .report.loadreport import is_load
 from .util import read_json, result_file, runtime
@@ -58,8 +58,8 @@ class Check:
 CHECKS = (
     Check("wall", "wall time", "wall_ms", "time", 0.20, 100),
     Check("cpu", "CPU time", "total_cpu_ms", "time", 0.20, 100),
-    # measured runs do not count storage requests yet (profile mode does, but only once per query): listed as not
-    # checked until an engine reports them in its statistics
+    # measured runs do not count storage requests (profile mode and --storage-requests do, in a pass of their own with
+    # one execution per query): listed as not checked until an engine reports them in its statistics
     Check("requests", "storage requests", "storage_requests", "count", 0.10, 10),
     # what the table scans read, from storage or a file system cache; hardly varies between runs
     Check("bytes", "bytes read", "physical_input_bytes", "bytes", 0.05, 1e6),
@@ -382,6 +382,20 @@ def _compare_query(result: dict, base: dict, change: dict, bq: dict | None, cq: 
     return out
 
 
+def _counted(result: dict) -> bool:
+    """Whether the run counted the storage requests of any query in a pass of its own."""
+    pass_ = result.get("storage_requests")
+    configurations = pass_.get("configurations") if isinstance(pass_, dict) else None
+    if not isinstance(configurations, dict):
+        return False
+    per_query = [c["queries"] for c in configurations.values() if isinstance(c, dict) and isinstance(c.get("queries"), dict)]
+    return any(isinstance(q, dict) and q.get("storage") for queries in per_query for q in queries.values())
+
+
+_COUNTED_ONCE = ("--storage-requests counted them in one execution per query, which cannot tell a change from chance; "
+                 "the counts are in the report")
+
+
 def evaluate(result: dict, baseline: str | None = None, checks: Sequence[Check] = CHECKS,
              required: Sequence[str] = ()) -> dict:
     """Compare the run's targets with the baseline. A metric nobody reported in the whole run is listed under
@@ -423,22 +437,26 @@ def evaluate(result: dict, baseline: str | None = None, checks: Sequence[Check] 
                 skipped += not measured and not any(i["status"] == "regression" for i in items)
             add(items, qid)
     not_checked = [c for c in checks if c.key not in reported]
+    counted = _counted(result)
     for c in not_checked:
         if c.key in required or c.key == "wall":
             findings.append({"query": None, "baseline": baseline, "change": None, "check": c.key, "status": "unknown",
                              "reason": f"{c.label}: a limit is set, but the measured runs do not report it"
+                             + (f" ({_COUNTED_ONCE})" if counted and c.key == "requests" else "")
                              if c.key in required else "no query was measured"})
     if skipped > total / 2 or not total:
         findings.append({"query": None, "baseline": baseline, "change": None, "check": None, "status": "unknown",
                          "reason": f"only {total - skipped} of {total} planned queries could be judged"})
     bench, settings = result.get("benchmark") or {}, result.get("settings") or {}
+    storage = settings.get("storage")
     out = {
         "schema_version": 1, "run_id": result.get("run_id"), "name": result.get("name"),
         "benchmark": bench.get("name"), "scale_factor": bench.get("scale_factor"),
         "rounds": settings.get("rounds"), "repetitions": settings.get("repetitions"), "baseline": baseline,
+        "simulated_storage_delay": storage.get("delay") if isinstance(storage, dict) else None,
         "limits": {c.key: {"metric": c.stat, "max_increase": c.max_increase, "min_change": c.min_change}
                    for c in checks},
-        "not_checked": [c.key for c in not_checked], "queries_compared": compared,
+        "not_checked": [c.key for c in not_checked], "storage_requests_counted": counted, "queries_compared": compared,
         "queries_not_compared": skipped, "findings": findings,
     }
     return _judge(out)
@@ -459,8 +477,8 @@ def _to_confirm(gate: dict) -> list[dict]:
 
 # A result file may come from someone else, so nothing in its run config is trusted: every setting is known, has the
 # expected form, and cannot name a command, or a file or program of this machine. Other settings refuse the re-run.
-_NOT_REPEATED = {"name", "kind", "description", "queries", "match", "preset", "profile_mode", "manifest", "request",
-                 "annotations"}     # do not change what is measured
+_NOT_REPEATED = {"name", "kind", "description", "queries", "match", "preset", "profile_mode", "storage_requests",
+                 "manifest", "request", "annotations"}     # do not change what is measured
 _OVERRIDES = {"catalog", "config", "session", "jvm", "resource_groups"}
 _TARGET_KEYS = {"name", "source", "label", "engine", "cluster", *_OVERRIDES}
 _VARIANT_KEYS = {"name", "description", "access_control", *_OVERRIDES}
@@ -475,6 +493,7 @@ _REPEATED = {
     "warmup": lambda v: _count(v, 0), "repetitions": lambda v: _count(v, 1), "rounds": lambda v: _count(v, 1),
     "timeout": lambda v: re.fullmatch(r"\d{1,6}(\.\d{1,3})?(ms|s|m|h)", str(v)),
     "capture_plans": lambda v: isinstance(v, bool),
+    "storage_delay": lambda v: v is None or (isinstance(v, str) and v in profiles.storage_delays()),
     # both end up in jvm.config or in the arguments of docker run
     "resources": lambda v: isinstance(v, dict) and set(v) <= {"memory", "cpus"}
     and re.fullmatch(r"\d{1,6}([kmg]i?b?)?", str(v.get("memory", 1)).lower())
@@ -626,7 +645,7 @@ def confirm(result: dict, gate: dict, checks: Sequence[Check], output: Path) -> 
             raise GateError(f"the re-run measured another build of {', '.join(moved)}")
         again = evaluate(second, gate["baseline"], checks)
     except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001 - no re-run, no verdict
-        info["error"] = " ".join(stack.mask_secrets(str(e)).split())[:500] or type(e).__name__
+        info["error"] = " ".join(mask_text(stack.mask_secrets(str(e))).split())[:500] or type(e).__name__
     findings = [f if f not in failed else _confirmed(f, again) for f in gate["findings"]]
     return _judge({**gate, "findings": findings + (_only_in_rerun(gate, again) if again else []), "confirm": info})
 
@@ -706,9 +725,15 @@ def _facts(gate: dict, checks: Sequence[Check], quote) -> list[str]:
     """What was compared and what was not; `quote` marks text that comes from the result file."""
     out = [(f"{gate['queries_compared']} query comparisons with {quote(gate['baseline'])}. "
             f"Limits: {_limits(gate, checks)}.")]
-    missing = [c.label for c in checks if c.key in gate["not_checked"]]
+    if gate.get("simulated_storage_delay"):
+        out.append(f"The times are not those of a real object store: a proxy simulated the storage delay "
+                   f"{quote(gate['simulated_storage_delay'])}.")
+    missing = [c for c in checks if c.key in gate["not_checked"]]
+    if gate.get("storage_requests_counted") and any(c.key == "requests" for c in missing):
+        out.append(f"Not checked: storage requests. {_COUNTED_ONCE}.")
+        missing = [c for c in missing if c.key != "requests"]
     if missing:
-        out.append(f"Not checked, because the measured runs do not report it: {', '.join(missing)}.")
+        out.append(f"Not checked, because the measured runs do not report it: {', '.join(c.label for c in missing)}.")
     if gate.get("rounds") == 1:
         out.append("One round: the baseline ran before the change, so slow drift of the machine counts as a change. "
                    "Use --rounds 2 or more.")

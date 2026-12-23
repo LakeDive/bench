@@ -156,7 +156,7 @@ A query fails a check when its median grew by more than the limit **and** by at 
 |---|---|---|---|
 | wall time | `--max-slowdown 20%` | `--min-slowdown 100ms` | `wall_ms` |
 | CPU time | `--max-cpu-increase 20%` | `--min-cpu-increase 100ms` | `total_cpu_ms` |
-| storage requests | `--max-requests-increase 10%` | `--min-requests-increase 10` | `storage_requests`: not reported yet, so not checked (profile mode counts requests, but only once per query) |
+| storage requests | `--max-requests-increase 10%` | `--min-requests-increase 10` | `storage_requests`: not reported yet, so not checked (profile mode and `--storage-requests` count requests, but only once per query, which cannot tell a change from chance) |
 | bytes read | `--max-bytes-increase 5%` | `--min-bytes-increase 1MB` | `physical_input_bytes`, from storage or a file system cache |
 
 - **Always a regression:** a wrong result, a query that fails only on the change, a changed engine that does not start
@@ -248,6 +248,89 @@ flame graphs (`cpu.html`, `alloc.html`, one per node); and a `profile` section i
 `result.json`. Download them from the workflow's `results` artifact. For a published or unlisted
 run, the MCP tool `get_run_profiling` (`run_id` or `share_token`) returns the top operators, JMX
 deltas and flame graph links. A profiling failure is listed in `profile.md` and never fails the run.
+
+## Storage requests and simulated latency
+
+The local storage answers in about a millisecond, a cloud object store in tens of milliseconds. So a change that
+doubles the number of small reads looks free locally. An optional proxy between Trino and the local storage shows it,
+in two independent ways. Both are off by default, and then no request passes through a proxy.
+
+They are options of `ldbench compare`, `ldbench sweep` and run configs, not of hosted requests, and need the local
+storage and a cluster that ldbench starts on this machine. Load tests and replays refuse them. In the Docker runtime
+ldbench reads the proxy's counters through a socket in a mounted folder; Docker Desktop for macOS may not support that
+(not tested).
+
+### Count the requests of every query
+
+```bash
+ldbench compare 483 484 -b tpch --storage-requests       # run config: storage_requests: true
+```
+
+The timed runs do not change. After them every configuration gets one more, untimed pass on a fresh cluster behind the
+proxy, one query at a time. `summary.md` lists the requests per query and `result.json` has them in
+`storage_requests.configurations.<configuration>.queries.<query>`:
+
+- `storage`: an execution after the run's warmups, like the measured ones. Trino keeps small files in memory by default,
+  so this can be an empty list: it was measured and nothing was read from storage. To see every read, compare with a
+  variant that sets `iceberg.metadata-cache.enabled: "false"` for the `iceberg` catalog (checked with Trino 484).
+- `first_execution`: the first execution of the query on that cluster. Its caches hold what the queries before it left.
+  It is missing without warmups, and when Trino was still starting and the execution had to be repeated.
+
+Both have one entry per operation and purpose: `{"op": "GET", "purpose": "footer", "count": 40, "bytes": 2621440,
+"ms": {"p50": 1.8, "p95": 4.1}, "retries": null, "throttled": 0}`. `ms` runs from the arrival of the request to the
+last byte of the response, so it includes the time the engine took to read it. `bytes` are body bytes. `retries` is
+always `null`: a proxy sees that a request comes again, not why.
+
+| purpose | how it is recognized |
+|---|---|
+| `table_metadata`, `manifest` | `*.metadata.json` and `*.avro` in a table's `metadata` folder; manifest lists count as manifests. With the REST catalog Trino gets the table metadata from the catalog, which reads it past the proxy |
+| `footer` | a Parquet or ORC read that includes the end of the file or lies in the footer. Engines read a fixed size there, which can include indexes or data |
+| `index` | a Parquet read between the column data and the footer, or between row groups: page indexes and bloom filters |
+| `data` | every other read of a data file, also a small file read in one request with its footer, and `HEAD` on a data file |
+| `delete_file` | position deletes (by their columns), files that name their delete type, `*-deletes.*`, deletion vectors (`.puffin`). An equality delete file without such a mark counts as `data`, and so does every ORC delete file not named like that, because only Parquet files are looked into |
+| `write` | `PUT`, `POST` and `DELETE` |
+| `other` | `LIST`, statistics files and everything else |
+
+The byte ranges are compared with the real layout of each Parquet file, which ldbench reads directly from the storage
+after the pass. If that fails (`unreadable_footers`), only reads of the end of the file are told apart and the rest is
+`data`.
+
+### Simulate a slower object store
+
+```bash
+ldbench compare 483 484 -b tpch --storage-delay s3-standard    # run config: storage_delay: s3-standard
+```
+
+The whole run, timed executions included, goes through the proxy, which delays the first byte of every response and
+limits the bandwidth of every request. The numbers come from a reviewed file in `src/ldbench/profiles/storage/`.
+`s3-standard` has a median of 32 ms and 50 MiB/s per request, from
+[published measurements of S3](https://vldb.org/pvldb/vol16/p2769-durner.pdf). ldbench did not measure them; the file
+says how they were read. The model is too fast for medium reads: for 1 to 4 MiB it gives about half of the total time
+that the paper measured, and a third to a quarter of the time to the first byte. Equal requests get equal delays in every configuration of a
+round (fixed seed, plus the round number).
+
+Such a run is marked as simulated in `result.json` (`settings.storage`), the report (also a merged one), the output of
+`ldbench gate` and the site,
+and it counts as a different machine, so its timings never join a history of undelayed runs. The site's list of single
+query changes (Explore) leaves it out. Data that Trino has
+in its cache is not delayed, as in production. The delay does not include throttling, connection setup or TLS.
+
+### What the proxy costs
+
+The proxy is HAProxy. It only forwards to the local storage, changes no signed header and keeps no file. Measured twice
+on a busy, shared 4-core machine where client, proxy and storage used the same cores, so read these as orders of
+magnitude:
+
+| ranged GET | storage directly | counting | delay profile with zero delay | proxy limit: counting / delay |
+|---|---|---|---|---|
+| 16 KiB, 1 connection, median | 0.95-0.99 ms | 1.08-1.12 ms | 1.2-1.6 ms | |
+| 16 KiB, 64 connections, requests/s | 1,800-3,600 | 2,000-3,700 | 1,600-2,500 | 11,600-18,700 / 9,200-16,300 |
+| 8 MiB, 16 connections, GB/s | 2.0-3.4 | 1.6-2.3 | 1.1-1.3 | 1.9-3.0 / 1.4-2.1 |
+
+The last column is the proxy in front of a test server that answers at once. For small requests the storage is the limit,
+not the proxy. For large parallel reads the proxy can be: on such a machine a simulated run stops being faithful at about
+1.1 GB/s, which is about 20 requests at 50 MiB/s at the same time. The proxy also uses CPU of the machine that runs the
+engine. Counting is not affected, because its pass is untimed.
 
 ## Benchmarking access control (OPA)
 

@@ -259,6 +259,9 @@ Per query and configuration, over the measured runs:
   dynamic filters
 - the distributed plan (and whether it changed), its joins by kind and distribution (e.g. `SemiJoin
   PARTITIONED`), the result fingerprint, and validation status
+- optional: **S3 requests** per query by operation and purpose, counted by a proxy in a separate untimed pass
+  (`--storage-requests`), and runs with the simulated latency of a cloud object store (`--storage-delay`); see
+  [Storage requests and simulated latency](docs/how-to.md#storage-requests-and-simulated-latency)
 
 The summary lists significant changes of wall time **and of CPU time** (what Trino's own release benchmarks flag
 regressions on; less sensitive to noisy neighbours), the CPU geomean per configuration, and every query whose
@@ -371,6 +374,7 @@ ldbench targets resolve SPEC... | targets releases --every 10
 ldbench run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
 ldbench compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m REGEX]
                   [--variants FILE] [--access-control opa|opa-batched] [--workers N | --cluster FILE]
+                  [--storage-requests] [--storage-delay s3-standard]
 ldbench sweep --every 10 [--from 405] [--to latest]
 ldbench jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
 ldbench load TARGET... [-b tpcds] [--users 1,4,16] [--duration 3m] [--mix 'tag:x=80,tag:y=20'] [--variants FILE]
@@ -400,6 +404,7 @@ src/ldbench/
   engines/trino/          target resolution and builds, version profiles, engine plugin, OPA default policy
   profiles/               cluster profiles, presets, variants, access control (reviewed choices for requests)
   stack.py dataset.py     shared storage and catalog, dataset build
+  storageproxy.py         optional S3 proxy: requests per query, simulated latency
   hiergen.py loggen.py    generated data of the hierarchy and logistics benchmarks (numpy, seeded)
   tags.py jmh.py          query tags (from the SQL), JMH comparisons
   runner.py validate.py   execution, metrics, plans, answer validation

@@ -15,6 +15,8 @@ Example::
     repetitions: 3                 # measured executions per query
     rounds: 1                      # >1 alternates targets (A B A B) to spread machine noise
     profile_mode: false            # true: one profiled pass per configuration after the measurements
+    storage_requests: false        # true: count S3 requests per query in a separate untimed pass (storageproxy.py)
+    storage_delay: null            # a name from profiles/storage/: simulate a slower object store in the whole run
     timeout: 10m                   # per-query limit
     resources: {memory: 10g, cpus: 4}   # per engine container
     cluster: {type: docker, workers: 0}  # docker | command | external, see engines/trino
@@ -41,7 +43,7 @@ from typing import Any
 
 import yaml
 
-from . import benchmarks, login, profiles, tags
+from . import benchmarks, login, profiles, stack, tags
 from .engines import get as get_engine
 from .engines import trino_only
 
@@ -104,6 +106,8 @@ class RunConfig:
     # dataset keys: a layout name, or "<layout>@<target name>" for a copy written by that target
     layouts: list[str] = field(default_factory=list)
     profile_mode: bool = False
+    storage_requests: bool = False
+    storage_delay: str | None = None
     # access control the engines run with: None or "opa" (an OPA server with the benchmark's policy)
     access_control: str | None = None
     raw: dict = field(default_factory=dict)
@@ -217,6 +221,28 @@ def check_cluster(engine, cluster: dict | None) -> None:
         raise ValueError(f"the engine {engine.name} does not support a {kind} cluster (cluster.type: {kind})")
 
 
+def _storage_delay(d: dict, capabilities: dict[str, frozenset[str]]) -> str | None:
+    """The run's storage delay profile, after checking that the storage proxy can sit where it is needed."""
+    delay = d.get("storage_delay") or None
+    if not delay and not d.get("storage_requests"):
+        return None
+    clusters = [d.get("cluster"), *(t.get("cluster") for t in d.get("targets") or [] if isinstance(t, dict))]
+    kinds = {(c or {}).get("type", "docker") for c in clusters if c is not None}
+    if stack.EXTERNAL or kinds - {"docker", "process"}:
+        raise ValueError("storage_requests and storage_delay need the local storage and a cluster that ldbench starts "
+                         "on this machine (docker or process)")
+    if d.get("replay") or d.get("load"):
+        raise ValueError("storage_requests and storage_delay do not work with load tests and replays: they need one "
+                         "query at a time")
+    around = sorted(e for e, c in capabilities.items() if "storage_proxy" not in c)
+    if around:
+        raise ValueError(f"storage_requests and storage_delay do not work with the engine {', '.join(around)}: it would "
+                         "read past the storage proxy")
+    if delay:
+        profiles.storage_delay(delay)   # raises for unknown names
+    return delay
+
+
 def from_dict(d: dict) -> RunConfig:
     login.check(d.get("cluster"), "cluster")
     for t in d.get("targets") or []:
@@ -282,6 +308,7 @@ def from_dict(d: dict) -> RunConfig:
         resources=d.get("resources") or {"memory": "10g"}, capture_plans=bool(d.get("capture_plans", True)),
         cluster=d.get("cluster") or _default_cluster(targets),
         targets=targets, variants=variants, layouts=layouts, profile_mode=bool(d.get("profile_mode")),
+        storage_requests=bool(d.get("storage_requests")), storage_delay=_storage_delay(d, capabilities),
         access_control=access, raw=d,
     )
 

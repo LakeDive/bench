@@ -10,7 +10,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from .. import benchmarks, command_cluster, stats, validate
+from .. import benchmarks, command_cluster, stats, storageproxy, validate
 from .. import manifest as feature_manifest
 from ..plans import query_plan_hash
 from ..util import read_json
@@ -33,15 +33,21 @@ def load_results(paths: list[Path]) -> dict:
     merged["name"] = " + ".join(r["name"] for r in results)
     merged["run_id"] = "+".join(r["run_id"] for r in results)
     merged["configurations"], merged["queries"] = [], []
+    counted = {}
     for r in results:
         prefix = r["run_id"].split("-")[0] + ":"
         for c in r["configurations"]:
-            merged["configurations"].append({**c, "id": prefix + c["id"], "run_id": r["run_id"]})
+            merged["configurations"].append({**c, "id": prefix + c["id"], "run_id": r["run_id"],
+                                             "storage": (r.get("settings") or {}).get("storage")})
+        for cid, conf in ((r.get("storage_requests") or {}).get("configurations") or {}).items():
+            counted[prefix + cid] = {**conf, "simulated_delay": r["storage_requests"].get("simulated_delay")}
         for q in r["queries"]:
             merged["queries"].append({**q, "config_id": prefix + q["config_id"]})
     merged["comparable"] = len({r["machine"]["fingerprint"] for r in results}) == 1 and len(
         {(r["benchmark"]["name"], r["benchmark"]["scale_factor"], r["benchmark"]["layout"]) for r in results}) == 1
     merged["machines"] = [r["machine"] for r in results]
+    merged["settings"] = {k: v for k, v in results[0]["settings"].items() if k != "storage"}   # per configuration
+    merged["storage_requests"] = {"configurations": counted}
     return merged
 
 
@@ -312,16 +318,24 @@ def _label(c: dict) -> str:
     return c["id"] + (f" ({c['version']})" if c.get("version") else "")
 
 
+def _machines(result: dict) -> str:
+    """The machine of a run; of a merged report every different one."""
+    machines = result.get("machines") or [result["machine"]]
+    return "; ".join(dict.fromkeys(str(m.get("display")) for m in machines))
+
+
 def markdown(result: dict, a: dict) -> str:
     b = result["benchmark"]
     lines = [f"## ldbench: {result['name']}", "",
              (f"{b['title']} SF{b['scale_factor']}, layout `{b['layout']}`, "
              f"{result['settings']['repetitions']} measured runs per query "
              f"({result['settings']['warmup']} warmup, {result['settings']['rounds']} round(s)). "
-             f"Machine: {result['machine']['display']}."), ""]
+             f"Machine: {_machines(result)}."), ""]
     about = (result.get("run_config") or {}).get("description")
     if about and about != result["name"]:
         lines[1:1] = ["", f"Testing: {' '.join(about.split())[:500]}"]
+    for notice in storageproxy.simulated_notices(result):
+        lines += [f"> **{notice}**", ""]
     if not result.get("comparable", True):
         lines += [("> **Warning:** these results come from different machines or datasets; "
                   "timings are not comparable."), ""]
@@ -412,6 +426,7 @@ def markdown(result: dict, a: dict) -> str:
                 lines.append(f"| {r['query']} | " + " | ".join("–" if v is None else f"{v:,.0f}" for v in vals) + " |")
         lines += ["", "</details>", ""]
     lines += _cold_markdown(cold_and_warm(result, a["configs"]))
+    lines += storageproxy.markdown(result)
     differ = [r["query"] for r in a["queries"] if r["results_differ"]]
     if differ:
         lines += [f"**Result sets differ between configurations:** {', '.join(differ)}", ""]
@@ -553,8 +568,9 @@ def payload(result: dict, a: dict) -> dict:
         "meta": {"name": result["name"], "run_id": result["run_id"], "benchmark": b["title"],
                  "benchmark_id": b["name"], "scale_factor": b["scale_factor"], "layout": b["layout"],
                  "started_at": result["started_at"], "duration_seconds": result.get("duration_seconds"),
-                 "machine": result["machine"].get("display"), "fingerprint": result["machine"].get("fingerprint"),
+                 "machine": _machines(result), "fingerprint": result["machine"].get("fingerprint"),
                  "settings": result.get("settings"), "comparable": result.get("comparable", True),
+                 "simulated": storageproxy.simulated_notices(result),
                  "description": (result.get("run_config") or {}).get("description"),
                  "request": (result.get("run_config") or {}).get("request"),
                  "kind": (result.get("run_config") or {}).get("kind", "manual"),

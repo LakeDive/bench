@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import tarfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
@@ -311,6 +312,24 @@ def _without(value: Any, keys: list[_Rule], places: list[_Rule]) -> Any:
 
     return clean(value)
 
+_s3_proxy: str | None = None
+
+
+def engine_s3_endpoint() -> str:
+    """Where engines reach S3: the storage, or the storage proxy while one runs (storageproxy.py)."""
+    return _s3_proxy or STACK.s3_endpoint_internal
+
+
+@contextmanager
+def s3_through(endpoint: str):
+    """Engines started inside the block use `endpoint` for S3. The catalog and the harness keep using the storage."""
+    global _s3_proxy
+    _s3_proxy = endpoint
+    try:
+        yield
+    finally:
+        _s3_proxy = None
+
 
 def stack_dir() -> Path:
     return home() / "stack"
@@ -468,6 +487,9 @@ def up() -> None:
 def down() -> None:
     if EXTERNAL:
         return
+    from . import storageproxy
+
+    storageproxy.stop()   # before the storage and, with Docker, the network it is in
     if runtime() == "process":
         from . import procs
 

@@ -117,6 +117,31 @@ def test_metric_nobody_reports_is_listed_and_a_limit_for_it_cannot_be_judged():
     assert judge(r, required=["requests"])["exit_code"] == 2
 
 
+def test_requests_counted_in_a_pass_of_their_own_are_not_called_missing():
+    r = result(query("base/default"), query("change/default"))
+    assert "do not report it: storage requests" in gate.text(judge(r))
+    for nothing in (None, [], {"configurations": []}, {"configurations": {"base/default": {"error": "no start"}}},
+                    *({"configurations": {"base/default": {"queries": q}}} for q in ({"q01": {"error": "boom"}}, {"q01": None}, ["q01"]))):
+        assert "do not report it: storage requests" in gate.text(judge({**r, "storage_requests": nothing}))
+    requests = {"storage": {"source": "proxy", "requests": []}}
+    g = judge({**r, "storage_requests": {"configurations": {"base/default": {"queries": {"q01": requests}}}}})
+    assert (g["exit_code"], g["not_checked"], g["storage_requests_counted"]) == (0, ["requests"], True)
+    assert "do not report it" not in gate.text(g) and "counted them in one execution per query" in gate.text(g)
+    g = judge({**r, "storage_requests": {"configurations": {"base/default": {"queries": {"q01": requests}}}}}, required=["requests"])
+    assert g["exit_code"] == 2 and "a limit is set" in gate.text(g) and "one execution per query" in g["findings"][-1]["reason"]
+
+
+def test_simulated_storage_is_named():
+    r = result(query("base/default"), query("change/default", wall=SLOW))
+    assert "simulated" not in gate.text(judge(r)) and judge(r)["simulated_storage_delay"] is None
+    r["settings"]["storage"] = {"simulated": True, "delay": "s3-standard\n::error::x`"}
+    g = judge(r)
+    assert g["exit_code"] == 1 and "a proxy simulated the storage delay s3-standard ::error::x`." in gate.text(g)
+    assert "`s3-standard ::error::x'`" in gate.markdown(g) and json.loads(json.dumps(g)) == g
+    r["settings"]["storage"] = "odd"
+    assert judge(r)["simulated_storage_delay"] is None
+
+
 def test_metric_missing_on_one_side_or_for_one_query():
     one_side = judge(result(query("base/default"), query("change/default", read=None)))
     assert (one_side["exit_code"], found(one_side, "unknown")) == (2, [("q01", "change/default", "bytes")])
@@ -713,7 +738,7 @@ def test_confirm_without_containers_takes_reviewed_variants(rerun, monkeypatch):
     {"resources": {"cpus": "--privileged"}}, {"cluster": {"type": "docker", "deploy": "x"}},
     {"benchmark": "../../../tmp/x"}, {"engine": "acme"}, {"timeout": "1\nx"}, {"repetitions": 10**9}, {"rounds": "2"},
     *({"profile": p} for p in ("../x", "a/b", "a.yaml", "-x", "a\nb", "", "x" * 65, ["a"], {"name": "a"})),
-    {"storage_delay": "5ms"}, {"targets": "x"}, {"access_control": "../x"},
+    {"acme_mode": "5ms"}, {"storage_delay": "../x"}, {"storage_delay": ["s3-standard"]}, {"targets": "x"}, {"access_control": "../x"},
     {"variants": [{"name": "default", "catalog": {"iceberg": {"x": "{s3_secret_key}"}}}]},
     {"variants": [{"name": "default", "init": "x"}]}, {"variants": [{"name": "a\n::error::b"}]}])
 def test_confirm_refuses_settings_it_does_not_know(rerun, change):
@@ -721,7 +746,14 @@ def test_confirm_refuses_settings_it_does_not_know(rerun, change):
 
 
 def test_confirm_names_the_setting_it_does_not_know(rerun):
-    assert "does not know: storage_delay" in refused(rerun, lambda c: c.update(storage_delay="5ms"))
+    assert "does not know: acme_mode" in refused(rerun, lambda c: c.update(acme_mode="5ms"))
+
+
+def test_confirm_repeats_a_simulated_storage_delay_but_not_the_counting_pass(rerun):
+    rerun.first["run_config"].update(storage_delay="s3-standard", storage_requests=True)
+    rerun(result(query("base/default"), query("change/default")))
+    [cfg] = rerun.calls
+    assert (cfg.storage_delay, cfg.storage_requests) == ("s3-standard", False)
 
 
 def test_the_error_of_a_re_run_is_masked_before_it_is_cut(rerun, monkeypatch):
