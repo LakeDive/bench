@@ -565,6 +565,103 @@ REQ_BASELINE=484 REQ_CHANGE=image:localhost:5001/acme/trino:482-acme1 REQ_PROFIL
 uv run ldbench request run req/request.json -o results
 ```
 
+## Your own S3 storage and catalog
+
+`LDBENCH_STACK=external` runs on existing S3 storage and an existing Iceberg REST catalog instead of the local
+SeaweedFS. Any cluster type that ldbench starts can use it (Kubernetes: `stack: {mode: external}`).
+
+```bash
+export LDBENCH_STACK=external LDBENCH_CATALOG_URI=https://catalog.example.com
+export LDBENCH_WAREHOUSE_BUCKET=acme-bench-warehouse LDBENCH_RAW_BUCKET=acme-bench-raw LDBENCH_S3_REGION=eu-west-1
+uv run ldbench compare 482 484 -b tpch --build-dataset
+```
+
+- **Endpoint.** Without `LDBENCH_S3_ENDPOINT` this is AWS S3 in that region, over TLS. For other storage set the
+  endpoint (`https://...`); `LDBENCH_S3_PATH_STYLE` is `true` with an endpoint and `false` without one unless you
+  set it.
+- **The harness's credentials.** `LDBENCH_S3_ACCESS_KEY` and `LDBENCH_S3_SECRET_KEY`, with
+  `LDBENCH_S3_SESSION_TOKEN` for temporary keys. Without them the standard AWS credential chain applies: `AWS_*`
+  variables, a profile, web identity, a container or instance role. Prefer the chain for runs longer than a
+  temporary key lives.
+- **Trino's credentials.** No Trino version has a setting for a session token, so ldbench never writes a temporary
+  key into a catalog file. Trino gets `LDBENCH_S3_ENGINE_ACCESS_KEY` / `LDBENCH_S3_ENGINE_SECRET_KEY` if set, else
+  the harness's key when it is a long-lived one. In every other case, and with
+  `LDBENCH_S3_ENGINE_CREDENTIALS=chain`, it uses the AWS credential chain of the machine it runs on (instance role,
+  or web identity on EKS), so that machine needs a role of its own; the harness's variables are not passed on. On
+  EC2, Trino in a container reaches the instance role only when the instance allows two metadata hops
+  (`HttpPutResponseHopLimit=2`) or the container uses the host's network.
+- **The catalog** is called without a login. It needs its own access to the warehouse bucket.
+- **Datasets stay.** Each has a manifest next to the data (`ldbench-datasets/` in the raw bucket), so a run on a new
+  machine finds it. ldbench does not own these tables: a run stops, without changing anything, when the manifest
+  cannot be read, when it does not match the tables or this version's layout, or when there are tables without a
+  manifest. Only `ldbench dataset build --force` replaces them. A build puts the generated files in a folder of its own
+  in the raw bucket (`<benchmark>/sf<n>-<id>/`) and deletes it at the end; a killed build leaves it there.
+- **Results** say `AWS S3` with the region, or `S3-compatible (external)`, instead of SeaweedFS, and count as another
+  machine class than runs on local storage. Endpoints, bucket names, AWS identities and keys are taken out of
+  `result.json`; the log of the run can still show endpoints and bucket names.
+
+The summary of every run lists each query's first execution on the freshly started engine next to the measured ones
+after it. This matters most here: the first read of a table's metadata and files goes to the storage. Existing numbers
+do not change; with `--warmup 0` the first execution is still one of the measured ones.
+
+Tested with an external SeaweedFS and Iceberg REST catalog, not on AWS itself.
+
+## Servers that your own scripts start
+
+With `cluster.type: command`, a cluster profile names scripts that start Trino on your infrastructure (cloud servers,
+Terraform, Ansible) and remove it again. A request can only pick the profile, never a script, and such a profile always
+needs a maintainer's approval.
+
+```yaml
+cluster:
+  type: command
+  workers: 2
+  url: http://trino.example.com:8080   # or the deploy script writes it to $LDBENCH_CONFIG_DIR/coordinator-url
+  deploy: ./deploy.sh
+  teardown: ./teardown.sh              # must also succeed when nothing is there (any more)
+  verify_teardown: ./verify.sh         # optional: exit code 0 only when nothing is left
+  restart: ./restart.sh                # optional: one deployment for several configurations
+  teardown_attempts: 3                 # the default, like the two below
+  teardown_timeout: 15m                # for each script of one attempt
+  max_lifetime: 6h                     # from the deploy to LDBENCH_EXPIRES_AT
+```
+
+| variable | what the scripts get |
+|---|---|
+| `LDBENCH_RUN_ID` | the id of the run, to find its servers. Set it yourself to know it in advance, else ldbench makes one per run |
+| `LDBENCH_DEPLOYMENT_ID` | a random id of this one deployment, always made by ldbench. Tag everything with it, and remove and check only what carries it |
+| `LDBENCH_EXPIRES_AT` | UTC time (`2026-01-31T18:00:00Z`) after which the servers may be removed by anybody |
+| `LDBENCH_CONFIG_DIR` | folder with the rendered `config.properties`, `worker-config.properties`, `jvm.config` and `catalog/` |
+| `LDBENCH_IMAGE`, `LDBENCH_VERSION`, `LDBENCH_LABEL` | the Trino image, its version, the configuration |
+| `LDBENCH_WORKERS`, `LDBENCH_MEMORY`, `LDBENCH_CPUS` | size of the cluster and of each server |
+
+- **Two ids.** Two runs can have the same `LDBENCH_RUN_ID` by mistake, for example from one `tmux` session. A teardown
+  that filters by it alone would then remove the servers of the other run, so filter by `LDBENCH_DEPLOYMENT_ID`.
+- **Teardown.** It runs when a configuration is done, when a deploy fails or Trino does not get ready, and on SIGTERM,
+  SIGINT and SIGHUP (Ctrl-C, a closed terminal), where a running deploy script is stopped first. More
+  signals do not cut it short, and neither does a terminal that closes: after the first signal, the output of the
+  scripts goes to `teardown-<run id>.log` in `LDBENCH_HOME`. When it or `verify_teardown` fails, it is tried again after 15 seconds, one minute and
+  then every two minutes, `teardown_attempts` times, and as often once more at the end of the run.
+- **When it still fails**, the log says so with both ids, no further cluster is deployed, and `deployments` in
+  `result.json` and the summary record it. The results are written and published, but ldbench exits with code 80, so
+  that a CI job is not green while servers cost money.
+- **A killed ldbench** runs no teardown, and a cancelled CI job kills it: GitHub signals only the shell of the step and
+  ends the rest within 10 seconds. `ldbench request cleanup` on the same machine then runs the profile's teardown and
+  verify scripts with the same ids, from a note in `LDBENCH_HOME`. The workflows of this repository do that
+  in a step with `if: always()`, with `--stop`, which first ends the job's run if it is still going. It also tries a
+  teardown again that failed, and leaves runs alone that are still going or belong to another machine. The note stays
+  until the teardown worked. It holds no commands, so this works for reviewed profiles, not for a cluster file given
+  with `--cluster`.
+- **A dead machine** cannot clean up, so let the servers stop themselves at `LDBENCH_EXPIRES_AT`.
+- **One deployment for several configurations.** With `restart`, the servers stay for the next configuration with the
+  same cluster and resources. The script gets the new variables, must replace the image and the configuration, and
+  return after the old Trino has stopped. ldbench checks that the coordinator is younger than the restart, but not the
+  workers: a script that leaves an old worker running would mix two configurations. Results are then not from a fresh
+  cluster each, and the summary says so. The dataset loader uses the same servers when they have at least 10 GB
+  (`resources.memory`) and the profile has no `loader` section, else servers of its own.
+
+[`deploy/aws-ec2-k3s/`](../deploy/aws-ec2-k3s/README.md) is an example for AWS. It has not been run on AWS yet.
+
 ## Running on Google Colab
 
 The `colab-highmem` profile runs the measurements on a Google Colab runtime instead of the GitHub

@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tarfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 import yaml
@@ -29,49 +32,116 @@ REST_CATALOG_IMAGE = os.environ.get("LDBENCH_REST_CATALOG_IMAGE") or mirrored("a
 
 @dataclass(frozen=True)
 class StackInfo:
-    """How engines (inside the docker network) and the harness (on the host) reach the stack."""
+    """How engines (inside the docker network) and the harness (on the host) reach the stack.
+
+    An empty S3 endpoint is AWS S3 in `region`. Empty keys mean the AWS credential chain of whoever connects: the
+    harness on this machine, engines on theirs."""
 
     s3_endpoint_internal: str = "http://storage:8333"
     s3_endpoint_host: str = "http://127.0.0.1:18333"
     catalog_uri_internal: str = "http://catalog:8181"
     catalog_uri_host: str = "http://127.0.0.1:18181"
-    access_key: str = "ldbench"
-    secret_key: str = "ldbench-secret"
+    access_key: str = "ldbench"                                       # the harness
+    secret_key: str = field(default="ldbench-secret", repr=False)
     region: str = "us-east-1"
     warehouse_bucket: str = "warehouse"
     raw_bucket: str = "raw"
+    session_token: str = field(default="", repr=False)                # the harness only, never an engine's
+    engine_access_key: str | None = None                              # engines; None: the harness's keys
+    engine_secret_key: str | None = field(default=None, repr=False)
+    path_style: bool = True
+    shared: bool = False   # someone else's storage and catalog: never dropped or rebuilt by itself, not SeaweedFS
 
     @property
     def warehouse(self) -> str:
         return f"s3://{self.warehouse_bucket}/"
 
 
+def _keys(prefix: str) -> tuple[str, str]:
+    """A key pair from the environment, or two empty strings."""
+    names = f"{prefix}ACCESS_KEY", f"{prefix}SECRET_KEY"
+    keys = tuple((os.environ.get(n) or "").strip() for n in names)
+    if bool(keys[0]) != bool(keys[1]):
+        raise ValueError(f"set both {names[0]} and {names[1]}, or neither (the AWS credential chain)")
+    return keys
+
+
+def _temporary(access_key: str) -> bool:
+    """AWS key ids of temporary (STS) credentials start with ASIA; they only work with their session token."""
+    return access_key.startswith("ASIA")
+
+
+def _external_from_env() -> StackInfo:
+    e = {k: v.strip() for k, v in os.environ.items() if v.strip()}
+    if "LDBENCH_CATALOG_URI" not in e:
+        raise ValueError("LDBENCH_STACK=external needs LDBENCH_CATALOG_URI")
+    s3 = e.get("LDBENCH_S3_ENDPOINT", "")
+    region = e.get("LDBENCH_S3_REGION") or e.get("AWS_REGION") or e.get("AWS_DEFAULT_REGION")
+    if not region:
+        if not s3:
+            raise ValueError("AWS S3 (no LDBENCH_S3_ENDPOINT) needs its region: LDBENCH_S3_REGION or AWS_REGION")
+        region = "us-east-1"
+    path_style = e.get("LDBENCH_S3_PATH_STYLE", "true" if s3 else "false").lower()
+    if path_style not in ("true", "false"):
+        raise ValueError("LDBENCH_S3_PATH_STYLE must be true or false")
+
+    access, secret = _keys("LDBENCH_S3_")
+    token = e.get("LDBENCH_S3_SESSION_TOKEN", "")
+    if token and not access:
+        raise ValueError("LDBENCH_S3_SESSION_TOKEN needs LDBENCH_S3_ACCESS_KEY and LDBENCH_S3_SECRET_KEY")
+    if _temporary(access) and not token:
+        raise ValueError("LDBENCH_S3_ACCESS_KEY is a temporary key: it needs LDBENCH_S3_SESSION_TOKEN")
+    # Trino has no setting for a session token in any version, and an engine's configuration outlives a
+    # short-lived key. So engines get a key pair only when it is a long-lived one, else their own chain.
+    engine = _keys("LDBENCH_S3_ENGINE_")
+    if _temporary(engine[0]):
+        raise ValueError("LDBENCH_S3_ENGINE_ACCESS_KEY is a temporary key, which Trino cannot use; leave it unset "
+                         "to let engines use the AWS credential chain of their own machines")
+    mode = e.get("LDBENCH_S3_ENGINE_CREDENTIALS", "")
+    if mode not in ("", "chain"):
+        raise ValueError("LDBENCH_S3_ENGINE_CREDENTIALS can only be `chain`")
+    if mode and engine[0]:
+        raise ValueError("LDBENCH_S3_ENGINE_CREDENTIALS=chain and LDBENCH_S3_ENGINE_ACCESS_KEY exclude each other")
+    if not engine[0] and not mode and not token:
+        engine = access, secret
+
+    catalog = e["LDBENCH_CATALOG_URI"]
+    return StackInfo(s3_endpoint_internal=e.get("LDBENCH_S3_ENDPOINT_INTERNAL") or s3, s3_endpoint_host=s3,
+                     catalog_uri_internal=e.get("LDBENCH_CATALOG_URI_INTERNAL") or catalog,
+                     catalog_uri_host=catalog, access_key=access, secret_key=secret, region=region,
+                     warehouse_bucket=e.get("LDBENCH_WAREHOUSE_BUCKET", "warehouse"),
+                     raw_bucket=e.get("LDBENCH_RAW_BUCKET", "raw"), session_token=token,
+                     engine_access_key=engine[0], engine_secret_key=engine[1], path_style=path_style == "true",
+                     shared=True)
+
+
 def _from_env() -> StackInfo:
     """LDBENCH_STACK=external uses existing object storage and an existing Iceberg REST
     catalog (for clusters on real infrastructure) instead of the local docker stack:
 
-        LDBENCH_S3_ENDPOINT  LDBENCH_S3_ACCESS_KEY  LDBENCH_S3_SECRET_KEY  LDBENCH_S3_REGION
-        LDBENCH_CATALOG_URI  LDBENCH_WAREHOUSE_BUCKET  LDBENCH_RAW_BUCKET
+        LDBENCH_CATALOG_URI  LDBENCH_WAREHOUSE_BUCKET  LDBENCH_RAW_BUCKET  LDBENCH_S3_REGION
+        LDBENCH_S3_ENDPOINT          leave it out for AWS S3 (over TLS)
+        LDBENCH_S3_PATH_STYLE        true | false; default: true with an endpoint, false for AWS S3
+        LDBENCH_S3_ACCESS_KEY  LDBENCH_S3_SECRET_KEY  LDBENCH_S3_SESSION_TOKEN
+                                     the harness; without them the AWS credential chain (environment, profile,
+                                     web identity, instance role)
+        LDBENCH_S3_ENGINE_ACCESS_KEY  LDBENCH_S3_ENGINE_SECRET_KEY
+                                     a long-lived pair for engines, written into their catalog files. Without it
+                                     engines get the harness's pair, unless that is a temporary one or none:
+                                     then they use the AWS credential chain of the machine they run on
+        LDBENCH_S3_ENGINE_CREDENTIALS=chain   that chain, also when the harness has a long-lived pair
 
     Engines and the harness use the same endpoints unless LDBENCH_S3_ENDPOINT_INTERNAL /
     LDBENCH_CATALOG_URI_INTERNAL give the ones engines see (e.g. a stack inside a Kubernetes
     namespace: service names for the pods, port-forwards for the harness).
     """
-    if os.environ.get("LDBENCH_STACK") != "external":
-        if runtime() == "process":
-            # no docker network: engines and the harness both use the loopback ports
-            return StackInfo(s3_endpoint_internal="http://127.0.0.1:18333",
-                             catalog_uri_internal="http://127.0.0.1:18181")
-        return StackInfo()
-    e = os.environ
-    s3 = e["LDBENCH_S3_ENDPOINT"]
-    catalog = e["LDBENCH_CATALOG_URI"]
-    return StackInfo(s3_endpoint_internal=e.get("LDBENCH_S3_ENDPOINT_INTERNAL") or s3, s3_endpoint_host=s3,
-                     catalog_uri_internal=e.get("LDBENCH_CATALOG_URI_INTERNAL") or catalog,
-                     catalog_uri_host=catalog, access_key=e["LDBENCH_S3_ACCESS_KEY"],
-                     secret_key=e["LDBENCH_S3_SECRET_KEY"], region=e.get("LDBENCH_S3_REGION", "us-east-1"),
-                     warehouse_bucket=e.get("LDBENCH_WAREHOUSE_BUCKET", "warehouse"),
-                     raw_bucket=e.get("LDBENCH_RAW_BUCKET", "raw"))
+    if os.environ.get("LDBENCH_STACK") == "external":
+        return _external_from_env()
+    if runtime() == "process":
+        # no docker network: engines and the harness both use the loopback ports
+        return StackInfo(s3_endpoint_internal="http://127.0.0.1:18333",
+                         catalog_uri_internal="http://127.0.0.1:18181")
+    return StackInfo()
 
 
 STACK = _from_env()
@@ -91,6 +161,66 @@ def configure(info: StackInfo) -> None:
     STACK, EXTERNAL, MANIFESTS_IN_STACK = info, True, True
     log.info("stack: storage %s (engines: %s), catalog %s (engines: %s)", info.s3_endpoint_host,
              info.s3_endpoint_internal, info.catalog_uri_host, info.catalog_uri_internal)
+
+
+def describe() -> dict:
+    """The stack as datasets and results record it. A shared stack shows what kind of storage it is, never its
+    endpoints or bucket names; its catalog is only known to speak the Iceberg REST protocol."""
+    if not STACK.shared:
+        return {"storage_image": SEAWEEDFS_IMAGE, "catalog_image": REST_CATALOG_IMAGE}
+    host = urlsplit(STACK.s3_endpoint_host).hostname or ""
+    if not host or re.search(r"\.amazonaws\.com(\.cn)?$", host):
+        return {"storage": "AWS S3", "region": STACK.region, "catalog": "external Iceberg REST catalog"}
+    return {"storage": "S3-compatible (external)", "catalog": "external Iceberg REST catalog"}
+
+
+def _redactions() -> list[tuple[re.Pattern, str]]:
+    out = [(re.compile(re.escape(x)), "***") for x in
+           (STACK.access_key, STACK.secret_key, STACK.session_token, STACK.engine_access_key, STACK.engine_secret_key)
+           if x and len(x) >= 8]
+    # keys ldbench does not know, of a role: in presigned URLs and in error messages
+    out += [(re.compile(r"(?i)(\bx-amz-(?:security-token|credential|signature)[\"']?(?:=|%3D|: ?)[\"']?)[^\s&\"',;<>]+"), r"\1***"),
+            (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{12,}\b"), "***")]
+    for label, urls in (("storage", (STACK.s3_endpoint_host, STACK.s3_endpoint_internal)),
+                        ("catalog", (STACK.catalog_uri_host, STACK.catalog_uri_internal))):
+        for url in filter(None, dict.fromkeys(urls)):
+            u = urlsplit(url if "://" in url else f"//{url}")
+            out.append((re.compile(re.escape(url.rstrip("/")), re.IGNORECASE), f"<{label} endpoint>"))
+            out.append((re.compile(rf"(?i)(?<![\w.-]){re.escape(u.netloc)}(?![\w-])"), f"<{label} endpoint>"))
+            if "." in (u.hostname or "") and not re.fullmatch(r"127\.[\d.]+", u.hostname):
+                out.append((re.compile(rf"(?i)(?<![\w-]){re.escape(u.hostname)}(?![\w-])"), f"<{label} endpoint>"))
+    for label, bucket in (("warehouse", STACK.warehouse_bucket), ("raw", STACK.raw_bucket)):
+        # only where a bucket stands: its name may be an ordinary word of a query or a table name (not one with a dash)
+        b = re.escape(bucket) + r"(?![\w-]|\.\w)"
+        before = (r"\bs3[an]?(?:://|%3A%2F%2F)", r":s3:::", r"<storage endpoint>/",
+                  r"\bs3[.-][\w.-]*amazonaws\.com(?:\.cn)?(?::\d+)?/", r"\bbucket(?:[ _]?name)?[\"': =]+")
+        out.append((re.compile(rf"(?i)({'|'.join(before)}){b}"), rf"\1<{label} bucket>"))
+        if "-" in bucket:
+            out.append((re.compile(rf"(?i)(?<![\w.-]){b}"), f"<{label} bucket>"))
+        out.append((re.compile(rf"(?i)(?<![\w.-]){re.escape(bucket)}(?=\.(?:s3[.-]|<storage))"), f"<{label} bucket>"))
+    # what is left with an account number: a role, a user, a KMS key, an access point
+    out.append((re.compile(r"\barn:aws[\w-]*:[\w-]+:[\w-]*:\d{12}:[^\s\"',)]+"), "<AWS resource>"))
+    return out
+
+
+def redact(obj: Any) -> Any:
+    """A result without where the shared storage is: its endpoints, bucket names, the AWS identities that error
+    messages name, and any key. Table definitions, catalog settings and engine errors contain them. The local
+    stack's addresses are the same everywhere and stay."""
+    if not STACK.shared:
+        return obj
+    rules = _redactions()
+
+    def clean(x: Any) -> Any:
+        if isinstance(x, str):
+            for rx, to in rules:
+                x = rx.sub(to, x)
+            return x
+        if isinstance(x, dict):
+            return {clean(k): clean(v) for k, v in x.items()}
+        return [clean(v) for v in x] if isinstance(x, (list, tuple)) else x
+
+    return clean(obj)
 
 
 def stack_dir() -> Path:
@@ -166,11 +296,17 @@ def s3_filesystem(create_buckets: bool = False):
     """`create_buckets`: also on an external stack (only `ldbench stack up` asks for it)."""
     from pyarrow import fs
 
-    scheme, _, host = STACK.s3_endpoint_host.partition("://")
-    return fs.S3FileSystem(
-        access_key=STACK.access_key, secret_key=STACK.secret_key, region=STACK.region,
-        endpoint_override=host, scheme=scheme, allow_bucket_creation=create_buckets or not EXTERNAL,
-    )
+    args: dict[str, Any] = {"region": STACK.region, "allow_bucket_creation": create_buckets or not EXTERNAL}
+    if STACK.s3_endpoint_host:
+        scheme, _, host = STACK.s3_endpoint_host.rpartition("://")
+        args.update(endpoint_override=host, scheme=scheme or "https", force_virtual_addressing=not STACK.path_style)
+    if STACK.access_key:
+        args.update(access_key=STACK.access_key, secret_key=STACK.secret_key,
+                    session_token=STACK.session_token or None)
+    else:
+        # the chain's web identity step needs the region of STS and is skipped without it
+        os.environ.setdefault("AWS_REGION", STACK.region)
+    return fs.S3FileSystem(**args)
 
 
 def _s3_config() -> Path:
@@ -215,6 +351,8 @@ def _up_process() -> None:
 
 
 def up() -> None:
+    from pyarrow import fs
+
     if EXTERNAL:
         log.info("external stack: nothing to start; checking it and creating missing buckets")
     elif runtime() == "process":
@@ -228,11 +366,14 @@ def up() -> None:
     def s3_ready() -> bool:
         s3 = s3_filesystem(create_buckets=True)
         for bucket in (STACK.warehouse_bucket, STACK.raw_bucket):
-            s3.create_dir(bucket)
+            # existing buckets need no right to create one
+            if not STACK.shared or s3.get_file_info(bucket).type == fs.FileType.NotFound:
+                s3.create_dir(bucket)
         return True
 
     wait_until(s3_ready, 120, interval=2, what="S3 storage")
-    log.info("stack up: storage %s, catalog %s", STACK.s3_endpoint_host, STACK.catalog_uri_host)
+    log.info("stack up: storage %s, catalog %s", STACK.s3_endpoint_host or f"AWS S3 {STACK.region}",
+             STACK.catalog_uri_host)
 
 
 def down() -> None:
