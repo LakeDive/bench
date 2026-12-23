@@ -29,6 +29,7 @@ import requests
 import yaml
 
 from .masking import mask_text
+from .stack import mask_secrets
 from .telemetry import group_name
 from .util import log
 
@@ -61,7 +62,7 @@ def discover(running, resource_groups_db: str | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"errors": []}
 
     def err(what: str, e: Exception) -> None:
-        out["errors"].append(f"{what}: {str(e)[:200]}")
+        out["errors"].append(f"{what}: {mask_secrets(str(e))[:200]}")
 
     access = running.access
     try:
@@ -202,13 +203,17 @@ def provided(annotations: dict | None, base: Path | None = None) -> dict[str, An
 
 
 def build(running, annotations: dict | None = None, base: Path | None = None) -> dict[str, Any]:
-    """`cluster_profile` of a configuration: discovered and provided parts."""
+    """`cluster_profile` of a configuration: discovered and provided parts. `running` None: the engine cannot show
+    anything about itself (no `cluster_profile` capability), only the provided part is known."""
     a = annotations or {}
-    try:
-        disc = discover(running, a.get("resource_groups_db"))
-    except Exception as e:  # noqa: BLE001 - a profile never fails a run
-        log.warning("cluster profile discovery failed: %s", e)
-        disc = {"errors": [str(e)[:300]]}
+    disc = None
+    if running is not None:
+        try:
+            disc = running.cluster_profile(a)
+        except Exception as e:  # noqa: BLE001 - a profile never fails a run
+            error = mask_secrets(str(e))
+            log.warning("cluster profile discovery failed: %s", error)
+            disc = {"errors": [error[:300]]}
     return {"discovered": disc, "provided": provided(a, base)}
 
 

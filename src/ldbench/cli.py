@@ -17,6 +17,8 @@ import yaml
 
 from . import __version__, benchmarks, command_cluster, dataset, profiles, report, runconfig, site, stack
 from .engines import get as get_engine
+from .engines import trino_only
+from .engines.base import PULLED_SPEC
 from .engines.trino import target as trino_target
 
 
@@ -171,6 +173,53 @@ def images_mirror(prefix, trino, dry_run) -> None:
             click.echo(f"{source} -> {dest}")
 
 
+# ---------------------------------------------------------------- engines
+@main.group("engines")
+def engines_cmd() -> None:
+    """Built-in engines and the engine plugins installed next to ldbench."""
+
+
+@engines_cmd.command("list")
+def engines_list() -> None:
+    """Every engine, where it comes from and what it supports (loads the installed plugins)."""
+    from .engines import listing
+
+    for e in listing():
+        click.echo(f"{e['name']:15s} {e['origin']:30s} " + (
+            e["error"] or f"SQL dialect {e['sql_dialect']}; supports {', '.join(e['capabilities']) or 'the basics'}"))
+
+
+@engines_cmd.command("check")
+@click.argument("name")
+@click.option("--target", "-t", default="latest", show_default=True, help="Target to start, in the engine's own form.")
+@click.option("--memory", default="4g", show_default=True, help="Engine memory limit.")
+@click.option("--cluster", "cluster_file", type=click.Path(exists=True), default=None,
+              help="YAML with a cluster section (default: the engine's own default cluster).")
+def engines_check(name, target, memory, cluster_file) -> None:
+    """Test an engine: start it, run a query, check the returned types, a failing query, cancel and stop.
+
+    Needs the storage stack (started if necessary), but no dataset. Exits with 1 when a check fails."""
+    from .engines import conformance
+
+    cluster = yaml.safe_load(Path(cluster_file).read_text()) if cluster_file else None
+    cluster = cluster.get("cluster", cluster) if cluster else {}
+    try:
+        engine = get_engine(name)
+        runconfig.check_cluster(engine, cluster)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    if cluster.get("type") == "kubernetes":   # it brings its own stack
+        _prepare_kubernetes([cluster])
+    elif cluster.get("type") != "external":
+        stack.ensure_up()
+    with command_cluster.guard([cluster]):
+        ok = conformance.check(engine, target, cluster or None, {"memory": memory}, report=lambda what, error: click.echo(
+            f"{'ok ' if error is None else 'ERR'} {what}{'' if error is None else ': ' + stack.mask_secrets(error)}"))
+    if command_cluster.failed():
+        raise TeardownFailed("the engine is checked")
+    sys.exit(0 if ok else 1)
+
+
 # ---------------------------------------------------------------- targets
 @main.group("targets")
 def targets_cmd() -> None:
@@ -226,7 +275,7 @@ def sweep_versions(every: int, from_: int | None, to: str) -> list[int]:
 @click.option("--match", "-m", default=None, help="Regex searched in the canonical SQL.")
 @click.option("--access-control", default="opa", show_default=True,
               help="List queries runnable with this access control (none: without).")
-@click.option("--engine", default="trino", show_default=True, help="Show overrides for this engine.")
+@click.option("--engine", default="trino", show_default=True, help="Show the SQL and overrides of this engine.")
 @click.option("--show", is_flag=True, help="Print the SQL that would run.")
 def queries_cmd(benchmark, sf, selection, tag_list, match, access_control, engine, show) -> None:
     """List the queries a selection would run with their tags, e.g. `ldbench queries -b all -t window` or
@@ -247,8 +296,14 @@ def queries_cmd(benchmark, sf, selection, tag_list, match, access_control, engin
                 raise click.ClickException(str(e)) from e
             continue
         for qid in selected:
-            q = bench.query(qid, scale, engine)
             prefix = f"{name:11s} " if benchmark == "all" else ""
+            try:
+                q = bench.query(qid, scale, engine)
+            except ValueError as e:
+                if isinstance(e, benchmarks.TranslationError):   # one query of an engine with another dialect
+                    click.echo(f"{prefix}{qid:20s} {' '.join(tags.query_tags(name, qid))}  [{e}]")
+                    continue
+                raise click.ClickException(str(e)) from e
             click.echo(f"{prefix}{qid:20s} {' '.join(tags.query_tags(name, qid))}"
                        f"{'  [override: ' + q.override['reason'] + ']' if q.override else ''}")
             if show:
@@ -277,6 +332,10 @@ def check_sql(benchmark, target, engine, access_control) -> None:
     """Plan every query on empty tables (no data, no execution) to find needed overrides."""
     from . import sqlcheck
 
+    try:
+        trino_only("check-sql plans queries", {target: engine})
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
     results = sqlcheck.check(benchmark, target, engine, access_control=access_control)
     for r in results:
         mark = "ok " if r["status"] == "ok" else "ERR"
@@ -360,17 +419,21 @@ def _run(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
         if kinds - {"kubernetes"}:
             raise click.ClickException("a run with a kubernetes cluster cannot also run targets on "
                                        f"{', '.join(sorted(kinds - {'kubernetes'}))} clusters: they share one stack")
-        from . import kube
-
-        try:
-            for cl in sections:   # refuses clusters that cannot share a run, before anything is deployed
-                kube.get(cl)
-            for cl in sections:
-                kube.prepare(cl)
-        except ValueError as e:
-            raise click.ClickException(str(e)) from e
+        _prepare_kubernetes(sections)
     with command_cluster.guard(sections):
         return _measure(cfg, cfg_dict, output, build_dataset)
+
+
+def _prepare_kubernetes(sections: list[dict]) -> None:
+    from . import kube
+
+    try:
+        for cl in sections:   # refuses clusters that cannot share a run, before anything is deployed
+            kube.get(cl)
+        for cl in sections:
+            kube.prepare(cl)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
 
 
 def _replay(cfg_dict: dict, output: Path) -> Path:
@@ -388,7 +451,6 @@ def _measure(cfg, cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     # finishes before the first measurement, so it cannot affect the results.
     # Source builds need most of the CPU and memory, so they run alone and one at a time;
     # image pulls overlap with the dataset build.
-    import re as _re
     from concurrent.futures import ThreadPoolExecutor
 
     from . import progress, runner
@@ -396,7 +458,7 @@ def _measure(cfg, cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     progress.get().phase("preparing", "targets and datasets")
 
     def is_pull(t) -> bool:
-        return bool(_re.fullmatch(r"(?:latest|(?:release:|trino:)?\d+|image:.+)", t.source.strip()))
+        return bool(PULLED_SPEC.fullmatch(t.source.strip()))
 
     for t in cfg.targets:
         if not is_pull(t):

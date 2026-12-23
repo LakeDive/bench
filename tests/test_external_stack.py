@@ -338,7 +338,7 @@ def test_results_record_the_kind_of_storage(external, endpoint, storage):
 
 def test_results_do_not_show_where_the_storage_is(external):
     external(LDBENCH_S3_ENDPOINT="https://minio.example.com:9000", LDBENCH_WAREHOUSE_BUCKET="tpch", **LONG)
-    r = stack.redact({
+    r = stack.mask_secrets({
         "ddl": "CREATE TABLE iceberg.tpch.region (r bigint) WITH (location = 's3://tpch/tpch_sf1/region-1')",
         "catalog": trino_config.render_catalogs(484, ["iceberg", "staging"], None)[0],
         "errors": ["GET https://minio.example.com:9000/tpch/a: 503", "UnknownHost: minio.example.com",
@@ -362,7 +362,7 @@ def test_results_do_not_show_where_the_storage_is(external):
 def test_storage_and_keys_in_other_forms(external, text):
     """With a role: the keys are not known to ldbench."""
     external(**AWS)
-    out = json.dumps(stack.redact(text))
+    out = json.dumps(stack.mask_secrets(text))
     for hidden in ("acme-", "123456789012", "example.com", "EXAMPLE", "FwoG", "0a1b"):
         assert hidden.lower() not in out.lower(), out
     assert "20260101" in out or "Date" not in str(text)
@@ -372,7 +372,7 @@ def test_ordinary_words_stay(external):
     external(**AWS, LDBENCH_WAREHOUSE_BUCKET="orders", LDBENCH_RAW_BUCKET="raw")
     for text in ("SELECT * FROM iceberg.tpch.orders", "scan orders: 5 rows", "raw size", "partitioned by bucket(orders_id, 8)",
                  "tpch/orders/a.parquet", "x-amz-request-id: 77"):
-        assert stack.redact(text) == text
+        assert stack.mask_secrets(text) == text
 
 
 @pytest.mark.parametrize("uri", ["http://iceberg", "http://iceberg/", "http://Iceberg/cat"])
@@ -381,15 +381,15 @@ def test_a_host_of_one_word_hides_only_urls(external, uri):
     external(**AWS, LDBENCH_CATALOG_URI="https://cat.example.com", LDBENCH_CATALOG_URI_INTERNAL=uri)
     r = {"iceberg": {"iceberg.metadata-cache.enabled": "false"}, "sql": "SELECT * FROM iceberg.tpch.region, iceberg",
          "see": "https://iceberg.apache.org/spec and http://iceberg-docs/x", "plan": ["iceberg:tpch.region", "iceberg:8080"]}
-    assert stack.redact(r) == r
-    assert stack.redact(["http://iceberg/v1/config", "http://iceberg:80/v1", "Connect to iceberg:80 failed", "at HTTP://ICEBERG."]) \
+    assert stack.mask_secrets(r) == r
+    assert stack.mask_secrets(["http://iceberg/v1/config", "http://iceberg:80/v1", "Connect to iceberg:80 failed", "at HTTP://ICEBERG."]) \
         == ["<catalog endpoint>/v1/config", "<catalog endpoint>:80/v1", "Connect to <catalog endpoint> failed",
             "at <catalog endpoint>."]
 
 
 def test_field_names_are_not_places(external):
     external(**AWS, **LONG, LDBENCH_WAREHOUSE_BUCKET="read-ahead", LDBENCH_CATALOG_URI="http://cat.internal")
-    r = stack.redact({"read-ahead": 1, "cat.internal": 2, "s3://read-ahead/x": 3, "of long-lived-secret": 4})
+    r = stack.mask_secrets({"read-ahead": 1, "cat.internal": 2, "s3://read-ahead/x": 3, "of long-lived-secret": 4})
     assert r == {"read-ahead": 1, "cat.internal": 2, "s3://<warehouse bucket>/x": 3, "of ***": 4}
 
 
@@ -399,11 +399,11 @@ def test_bucket_named_by_a_storage_error(external):
     for text in ("GET /acmeraw/tpch?list-type=2 HTTP/1.1", "HEAD /acmeraw HTTP/1.1", '"path": "/acmeraw/tpch/x"', "/acmeraw?location",
                  "<BucketName>acmeraw</BucketName>", "<Error><Bucket>acmeraw</Bucket>", "<Resource>/acmeraw</Resource>",
                  "<Resource>/acmeraw/tpch/x</Resource>"):
-        assert stack.redact(text) == text.replace("acmeraw", "<raw bucket>")
-    assert stack.redact("PUT /warehouse/x HTTP/1.1") == "PUT /<warehouse bucket>/x HTTP/1.1"
+        assert stack.mask_secrets(text) == text.replace("acmeraw", "<raw bucket>")
+    assert stack.mask_secrets("PUT /warehouse/x HTTP/1.1") == "PUT /<warehouse bucket>/x HTTP/1.1"
     for text in ("/data/acmeraw/x", "tpch/acmeraw/x", "https://example.org/acmeraw/x", "a/acmeraw", "/acmeraw.parquet", "/acmeraws/x",
                  "/warehouse/tablespace/external/hive", "acmeraw", "<Name>acmeraw</Name>", "SELECT x /acmeraw FROM t"):
-        assert stack.redact(text) == text
+        assert stack.mask_secrets(text) == text
 
 
 @pytest.mark.parametrize("text", [
@@ -416,7 +416,7 @@ def test_places_in_urls_that_are_encoded_or_escaped(external, text):
     external(LDBENCH_S3_ENDPOINT="https://s3.example.com:9000", LDBENCH_S3_ENDPOINT_INTERNAL="http://minio:9000",
              LDBENCH_CATALOG_URI="https://cat.example.com", LDBENCH_CATALOG_URI_INTERNAL="http://nessie",
              LDBENCH_WAREHOUSE_BUCKET="acme-lake", LDBENCH_RAW_BUCKET="acmeraw", **LONG)
-    out = stack.redact(text)
+    out = stack.mask_secrets(text)
     assert "<" in out and not any(place in out for place in ("example.com", "nessie", "minio", "acme")), out
 
 
@@ -425,9 +425,9 @@ def test_a_bucket_named_like_a_folder_does_not_change_paths(external, bucket):
     external(**AWS, **LONG, LDBENCH_RAW_BUCKET=bucket)
     for text in (f"node.data-dir=/{bucket}/trino", f"-v /{bucket}/x:/{bucket}/x", f"cannot open '/{bucket}/a.log'", f"/{bucket}",
                  rf'"\/{bucket}\/x"', f"dir=%2F{bucket}%2Fx"):
-        assert stack.redact(text) == text
+        assert stack.mask_secrets(text) == text
     for text in (f"GET /{bucket}/x", f"s3://{bucket}/x", f"<Resource>/{bucket}/x</Resource>"):
-        assert stack.redact(text) == text.replace(bucket, "<raw bucket>")
+        assert stack.mask_secrets(text) == text.replace(bucket, "<raw bucket>")
 
 
 def test_the_quick_check_never_skips_what_a_rule_would_change(external):
@@ -435,7 +435,7 @@ def test_the_quick_check_never_skips_what_a_rule_would_change(external):
     for endpoint, catalog, bucket in (("https://S3.example.com:9000/", "http://nessie/ice", "acmeraw"), ("http://minio", "http://[fd00::5]:80", "acme-raw"),
                                       ("http://10.0.0.5:9000", "https://cat.example.com", "Acme.raw")):
         external(LDBENCH_S3_ENDPOINT=endpoint, LDBENCH_CATALOG_URI=catalog, LDBENCH_RAW_BUCKET=bucket, **LONG)
-        rules = [*stack._key_rules(), *stack._place_rules()]
+        rules = [*map(stack._key_rule, stack.secret_keys()), *stack._key_rules(), *stack._place_rules()]
         parts = [endpoint, catalog, bucket, urlsplit(endpoint).netloc, urlsplit(catalog).netloc, "long-lived-secret", "AKIALONGLIVED"]
         glue = ["", " ", "/", "%2F", "%3A", "\\/", "\\u002F", ":80", ".", "-", "a", '"', "s3://", "bucket=", "GET /", "x-amz-signature="]
         forms = [str, str.upper, str.lower, quote, lambda p: quote(p, safe=""), lambda p: p.replace("/", "\\/")]
@@ -444,7 +444,7 @@ def test_the_quick_check_never_skips_what_a_rule_would_change(external):
             expected = text
             for _, rx, to in rules:
                 expected = rx.sub(to, expected)
-            assert stack.redact(text) == expected
+            assert stack.mask_secrets(text) == expected
             hidden += expected != text
     assert hidden > 5000
 
@@ -459,14 +459,14 @@ def test_a_large_result_is_looked_through_once_per_text(external, monkeypatch):
             seen.append(text)
             return text.replace("acme-raw", to)
     monkeypatch.setattr(stack, "_place_rules", lambda: [("acme-raw", Rule(), "<raw bucket>")])
-    r = stack.redact([{"operator": "TableScan", "from": "ACME-RAW", "to": "acme-raw"}] * 1000)
+    r = stack.mask_secrets([{"operator": "TableScan", "from": "ACME-RAW", "to": "acme-raw"}] * 1000)
     assert r == [{"operator": "TableScan", "from": "ACME-RAW", "to": "<raw bucket>"}] * 1000 and sorted(seen) == ["ACME-RAW", "acme-raw"]
 
 
 def test_local_results_are_not_rewritten(monkeypatch):
     monkeypatch.setattr(stack, "STACK", stack.StackInfo())
     r = {"ddl": "location = 's3://warehouse/x'", "endpoint": "http://storage:8333"}
-    assert stack.redact(r) is r
+    assert stack.mask_secrets(r) == r
     assert stack.describe()["storage_image"] == stack.SEAWEEDFS_IMAGE
 
 

@@ -146,6 +146,13 @@ def _from_env() -> StackInfo:
 
 
 STACK = _from_env()
+
+
+def secret_keys() -> list[str]:
+    """The storage keys nobody may see, of the harness and of the engines."""
+    return [k for k in (STACK.secret_key, STACK.engine_secret_key, STACK.session_token) if k]
+
+
 EXTERNAL = os.environ.get("LDBENCH_STACK") == "external"
 # a stack chosen at run time (configure) keeps the dataset manifests only next to its data: $LDBENCH_HOME/state
 # belongs to the local stack and must not claim datasets of another one (or the reverse)
@@ -179,10 +186,33 @@ def describe() -> dict:
 _Rule = tuple[str, re.Pattern, str]
 
 
+@cache
+def _key_rule(key: str) -> _Rule | None:
+    """The key as it is, URL-encoded, and as a part of JSON, where `"`, `\\` and also `/` or `=` can be escaped, more than
+    once when that JSON is a text in JSON again. Shorter keys are not masked: they would hit ordinary words and
+    numbers."""
+    if len(key) < 8:
+        return None
+
+    def forms(part: str) -> str:
+        if part.isascii() and part.isalnum():
+            return part
+        if part[0] == "\\":
+            plain = rf"\\{{{len(part)},}}"
+        else:
+            plain = rf"\\*{re.escape(part)}" + (r"|\+" if part == " " else "")
+        url = "".join(f"%(?:25)*{byte:02x}" for byte in part.encode())
+        escaped = "".join(rf"\\+u{ord(c):04x}" for c in part)
+        return f"(?:{plain}|(?i:{url}|{escaped}))"
+
+    parts = re.findall(r"[A-Za-z0-9]+|\\+|.", key, re.DOTALL)
+    same_in_all = max((p for p in parts if p.isascii() and p.isalnum()), key=len, default="")
+    return same_in_all.lower(), re.compile("".join(map(forms, parts))), "***"
+
+
 def _key_rules() -> list[_Rule]:
-    out = [(x.lower(), re.compile(re.escape(x)), "***") for x in
-           (STACK.access_key, STACK.secret_key, STACK.session_token, STACK.engine_access_key, STACK.engine_secret_key)
-           if x and len(x) >= 8]
+    """What only a shared stack must not show, besides its secret keys."""
+    out = [r for r in map(_key_rule, filter(None, (STACK.access_key, STACK.engine_access_key))) if r]
     # keys ldbench does not know, of a role: in presigned URLs and in error messages
     out.append(("x-amz-", re.compile(r"(?i)(\bx-amz-(?:security-token|credential|signature)[\"']?(?:=|%3D|: ?)[\"']?)"
                                      r"[^\s&\"',;<>]+"), r"\1***"))
@@ -247,11 +277,13 @@ def _place_rules() -> list[_Rule]:
     return out
 
 
-def redact(obj: Any) -> Any:
-    """A result without where the shared storage is: its endpoints, bucket names, the AWS identities that error
-    messages name, and any key. Table definitions, catalog settings and engine errors contain them. The local
-    stack's addresses are the same everywhere and stay."""
-    return _without(obj, _key_rules(), _place_rules()) if STACK.shared else obj
+def mask_secrets(value: Any) -> Any:
+    """`value` (a text, or JSON-like data) without the keys of the storage, which an engine may repeat in an error, a
+    plan or its settings. Of a shared stack also without where it is: its endpoints, bucket names, and the AWS
+    identities that error messages name. The local stack's addresses are the same everywhere and stay. Mask before
+    cutting a text, or a part of the key stays."""
+    keys = [r for r in map(_key_rule, secret_keys()) if r]
+    return _without(value, keys + _key_rules(), _place_rules()) if STACK.shared else _without(value, keys, [])
 
 
 def _without(value: Any, keys: list[_Rule], places: list[_Rule]) -> Any:

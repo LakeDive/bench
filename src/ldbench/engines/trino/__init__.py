@@ -22,6 +22,7 @@ from ...stack import NETWORK
 from ...util import StopWaiting, home, log, mirrored, run, runtime, wait_until
 from ..base import ResolvedTarget, StatementResult
 from . import config as cfg
+from . import plans
 from . import target as tgt
 
 HOST_PORT = 18080
@@ -397,6 +398,21 @@ class RunningTrino:
                             source=ident.source, client_tags=ident.client_tags, client_info=ident.client_info,
                             timezone=ident.timezone, query_info=query_info)
 
+    def sampler(self, interval: Any = "5s"):
+        from ...telemetry import Sampler
+
+        return Sampler(self, interval=interval)
+
+    def cluster_profile(self, annotations: dict) -> dict[str, Any]:
+        from ...clusterprofile import discover
+
+        return discover(self, annotations.get("resource_groups_db"))
+
+    def cpu_profile(self, queries, sessions, dest: Path) -> dict[str, Any]:
+        from .profiler import profile_cluster
+
+        return profile_cluster(self.containers, queries, sessions, dest)
+
     def stop(self) -> None:
         for c in self.containers + self.side_containers:
             (self.workdir / f"{c}.log").write_text(run(["docker", "logs", c], capture=True, check=False).stdout or "")
@@ -447,9 +463,40 @@ class TrinoEngine:
     """
 
     name = "trino"
+    sql_dialect = "trino"
+    capabilities = frozenset({"explain", "telemetry", "cluster_profile", "cpu_profile", "access_control", "external",
+                              "kubernetes", "command"})
+    monitoring_catalogs = ("jmx",)
+    normalize_plan = staticmethod(plans.normalize_plan)
+    plan_joins = staticmethod(plans.plan_joins)
 
     def resolve(self, spec: str) -> ResolvedTarget:
         return tgt.resolve(spec)
+
+    def timeout_settings(self, timeout: str) -> dict[str, Any]:
+        return {"query_max_execution_time": timeout}
+
+    def prepare_external(self, cluster: dict[str, Any], bench, scale_factor: str, schemas: dict[str, str]) -> None:
+        """Loads the tables that are missing in `cluster.catalog` through the cluster itself (external.py)."""
+        from ... import external
+
+        acc = external_access(cluster)
+        host = cluster.get("url") or os.environ.get(cluster.get("url_env") or "TRINO_HOST", "")
+        if not host:
+            raise ValueError("an external cluster needs `url` (or `url_env`)")
+        catalog = cluster.get("catalog") or "iceberg"
+        disc = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify)
+        if disc.get("cluster_busy"):
+            log.warning("the cluster reports %s running queries; timings may be noisy",
+                        disc.get("running_queries_at_start"))
+        for layout, schema in schemas.items():
+            external.ensure_external_dataset(host, catalog, schema, bench, scale_factor, layout, disc, acc.user,
+                                             password=acc.password, verify=acc.verify,
+                                             no_load=bool(cluster.get("no_load")),
+                                             staging_uri=cluster.get("staging_uri")
+                                             or os.environ.get("LDBENCH_STAGING_URI"),
+                                             staging_catalog=cluster.get("staging_catalog")
+                                             or os.environ.get("LDBENCH_STAGING_CATALOG"))
 
     def _render(self, target: ResolvedTarget, overrides: dict, catalogs, workdir: Path, workers: int,
                 process: bool = False, read_with_images: bool = False):
@@ -578,9 +625,9 @@ class TrinoEngine:
         m = re.search(r"127\.0\.0\.1:(\d+)", port)
         return f"http://{OPA_CONTAINER}:8181", (f"http://127.0.0.1:{m.group(1)}/metrics" if m else None)
 
-    def start(self, target: ResolvedTarget, overrides: dict[str, Any], resources: dict[str, Any],
-              catalogs: tuple[str, ...] = ("iceberg",), label: str = "run",
-              cluster: dict[str, Any] | None = None, access_control: dict[str, Any] | None = None) -> RunningTrino:
+    def start(self, target: ResolvedTarget, overrides: dict[str, Any], resources: dict[str, Any], *,
+              cluster: dict[str, Any] | None = None, catalogs: tuple[str, ...] = ("iceberg",), label: str = "run",
+              access_control: dict[str, Any] | None = None) -> RunningTrino:
         """`access_control`: an access control profile (profiles/access/) plus `policy` (path of the OPA policy)."""
         cfg.check_supported(target.version_number)
         cluster = dict(cluster or {"type": "docker"})

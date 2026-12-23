@@ -14,10 +14,12 @@ Principles every change must keep:
 
 1. **Canonical queries are the source of truth.** Benchmark queries are the official generator output (TPC-H,
    TPC-DS, ClickBench) or, for ldbench's own benchmarks, the checked-in SQL files. An engine that cannot run a
-   query gets an override file with a `-- reason:` line; never edit canonical files to make an engine pass.
+   query gets an override file with a `-- reason:` line; never edit canonical files to make an engine pass. Trino
+   runs the files byte for byte; other dialects get them translated by SQLGlot at run time.
 2. **Requests only pick reviewed names.** Cluster profiles, presets, variants and access control profiles live in
    `src/ldbench/profiles/` and are added by pull request. Nobody passes Trino properties, worker counts or
-   shell text through a request.
+   shell text through a request. Requests run the engines in `request.ENGINES`; an installed engine plugin is
+   code of whoever runs ldbench and must never be reachable from a request.
 3. **Untrusted input never reaches a shell.** Workflow inputs and issue text go to Python through environment
    variables and are validated (`request.py`, `jmh.py`) before anything is built or run. In workflows, never
    interpolate `${{ inputs.* }}` into `run:` scripts; pass them through `env:`.
@@ -72,7 +74,8 @@ src/ldbench/
   command_cluster.py     cluster type command: deploy, restart and teardown scripts of a profile, signals, retries
   images.py procs.py     process runtime: images unpacked without docker, run as processes (no-container hosts)
   colab.py               run a request on a Google Colab runtime (Colab CLI) and fetch the results
-  engines/base.py        engine plugin protocol
+  engines/               engine interface (base.py), built-ins and entry-point plugins (__init__.py), the checks of
+                         `ldbench engines check` (conformance.py)
   engines/trino/         target resolution and source builds (target.py), version profiles (profiles.yaml,
                          config.py), engine start incl. OPA (__init__.py), profiler, opa/default.rego
   benchmarks/<name>/     benchmark.yaml, queries/{any,sfN}/, answers/, overrides/<engine>/, variants/,
@@ -185,9 +188,13 @@ configurations are listed in the summary.
 
 ### Engines
 
-An engine plugin implements `resolve(spec)` and `start(target, overrides, resources, access_control=...)`
-returning a running engine whose `session(schema, props, user)` executes SQL and reports stats. Only Trino exists;
-access control and JMH are Trino-only.
+`engines/base.py` is what the core calls: `resolve(spec)`, `start(...)` returning a running engine, and its
+`session(schema, props, user)`, which executes SQL and reports stats. Everything else is a capability with a hook
+(`CAPABILITIES`): the core checks the capability, never the engine's name, and records what is missing as
+`not_supported`. Trino is the only built-in engine; other packages add engines through the entry-point group
+`ldbench.engines` (example: `tests/plugins/acme-engine`). Unknown metrics stay out of the results, never 0.
+Datasets are always written by Trino. Load, replay, JMH and `check-sql` are Trino-only and refuse other engines
+(`engines.trino_only`). Changing the interface: update `conformance.py` and the fake engine with it.
 
 ## Using the benchmark system
 
@@ -307,7 +314,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   decides. `s3.auth-type` / `s3.use-web-identity-token-credentials-provider` are not needed: the default chain
   includes web identity.
 - **An external stack is someone else's** (`stack.STACK.shared`): never drop, rebuild or delete there without
-  `--force`, and pass results through `stack.redact` before writing them.
+  `--force`, and pass results through `stack.mask_secrets` before writing them.
 - **Command clusters and signals.** Python raises a signal's exception in the main thread, between any two steps, so
   the scripts and their bookkeeping run in threads (`command_cluster._in_thread`) and in sessions of their own (a
   terminal's Ctrl-C goes to the whole foreground group). Keep it that way: otherwise a cancelled run can lose the

@@ -19,7 +19,7 @@ Example::
     resources: {memory: 10g, cpus: 4}   # per engine container
     cluster: {type: docker, workers: 0}  # docker | command | external, see engines/trino
     targets:
-      - {name: base, source: "483"}
+      - {name: base, source: "483"}      # engine: trino (default) or a name from `ldbench engines list`
       - name: head
         source: "github:me/trino@my-branch"
         catalog: {iceberg: {iceberg.some-property: "value"}}   # added on top of the version profile
@@ -42,6 +42,8 @@ from typing import Any
 import yaml
 
 from . import benchmarks, profiles, tags
+from .engines import get as get_engine
+from .engines import trino_only
 
 
 @dataclass
@@ -102,7 +104,7 @@ class RunConfig:
     # dataset keys: a layout name, or "<layout>@<target name>" for a copy written by that target
     layouts: list[str] = field(default_factory=list)
     profile_mode: bool = False
-    # access control the engines run with: None or "opa" (Trino only: an OPA server with the benchmark's policy)
+    # access control the engines run with: None or "opa" (an OPA server with the benchmark's policy)
     access_control: str | None = None
     raw: dict = field(default_factory=dict)
 
@@ -208,6 +210,13 @@ def _default_cluster(targets: list[TargetSpec]) -> dict:
     return {"type": "docker", "workers": 0}
 
 
+def check_cluster(engine, cluster: dict | None) -> None:
+    """ValueError for a cluster only some engines can be deployed on, before its stack or servers are started."""
+    kind = (cluster or {}).get("type")
+    if kind in ("kubernetes", "command") and kind not in engine.capabilities:
+        raise ValueError(f"the engine {engine.name} does not support a {kind} cluster (cluster.type: {kind})")
+
+
 def _no_password(cluster: dict | None, where: str) -> None:
     if isinstance(cluster, dict) and "password" in cluster:
         raise ValueError(f"{where}: give `password_env` (the environment variable that holds the password), never "
@@ -235,6 +244,13 @@ def from_dict(d: dict) -> RunConfig:
 
     if len({t.name for t in targets}) != len(targets):
         raise ValueError("target names must be unique")
+    engines = {t.name: t.engine for t in targets}
+    capabilities = {name: get_engine(name).capabilities for name in engines.values()}   # unknown engines fail here
+    for t in targets:
+        check_cluster(get_engine(t.engine), t.cluster or d.get("cluster"))
+    for section, what in (("load", "load tests run"), ("replay", "a replay runs")):
+        if d.get(section):
+            trino_only(what, engines)
     variants = [Variant(str(v["name"]), Overrides.from_dict(v), v.get("description", ""),
                         access_control_mode(v["access_control"]) if "access_control" in v else "inherit")
                 for v in (d.get("variants") or [{"name": "default"}])]
@@ -245,11 +261,11 @@ def from_dict(d: dict) -> RunConfig:
                                          next((m for m in modes if m), None))
                if (bench.user_queries.get(q) or {}).get("requires") in families | {None}]
     if any(modes):
-        engines = set.intersection(*(set(profiles.access_control(m)["engines"]) for m in modes if m))
-        unsupported = sorted({t.engine for t in targets} - engines)
+        supported = set.intersection(*(set(profiles.access_control(m)["engines"]) for m in modes if m))
+        unsupported = sorted(e for e, c in capabilities.items() if e not in supported or "access_control" not in c)
         if unsupported:
             raise ValueError(f"access control {', '.join(m for m in modes if m)} is supported for engines "
-                             f"{sorted(engines)}, not {unsupported}")
+                             f"{sorted(supported)}, not {unsupported}")
     names = d.get("layouts") or [d.get("layout")]
     if isinstance(names, str):
         names = [x.strip() for x in names.split(",") if x.strip()]
@@ -262,6 +278,7 @@ def from_dict(d: dict) -> RunConfig:
     unknown = [x for x in loaders if x != "default" and x not in target_names]
     if unknown:
         raise ValueError(f"loaders {unknown} are neither `default` nor target names {sorted(target_names)}")
+    trino_only("datasets are written", {x: engines[x] for x in loaders if x != "default"})
     layouts = [lay if loader == "default" else f"{lay}@{loader}" for lay in layouts for loader in dict.fromkeys(loaders)]
     return RunConfig(
         name=d.get("name") or " vs ".join(t.name for t in targets),
