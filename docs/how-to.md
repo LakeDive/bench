@@ -535,6 +535,7 @@ What to know before reading the numbers:
   files but not the Iceberg manifests.
   DuckDB does not report CPU time or input rows as Trino defines them, so the report shows none. `process_cpu_ms` in
   `result.json` is the CPU time of its process as the operating system measures it.
-- **Different answers.** The summary lists queries whose rows differ between the engines. On ClickBench about 15 of
-  the 43 do, although both are right: they have a `LIMIT` that cuts through rows with equal sort values, or no
-  `ORDER BY`, and each engine picks other rows. The summary says so for queries with a `LIMIT`.
+- **Different answers.** The summary lists queries whose rows differ between the engines. On ClickBench expect about
+  15 of the 43 (15 to 17 in a test with generated data) without either engine being wrong: their `LIMIT` cuts
+  through rows with equal sort values, or they have no `ORDER BY`, and each engine picks other rows. The summary
+  says so for queries with a `LIMIT`.
