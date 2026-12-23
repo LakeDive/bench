@@ -486,15 +486,15 @@ def _write_query_profiles(src_prof: Path, prof: dict, out_prof: Path) -> dict:
                 rel = src.relative_to(src_prof.resolve())   # ValueError: outside of the run
                 if not rel.name.endswith(".json.gz"):       # never served as anything but JSON
                     raise ValueError(f"{rel} is not a .json.gz file")
-                doc = queryprofile.read(src)
-            except (ValueError, OSError) as e:
+                data = json.dumps(queryprofile.read(src), separators=(",", ":"))
+                dst = out_prof / rel.with_suffix("")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(data)
+            except (ValueError, OSError) as e:   # OSError also: the name of one file is the folder of another
                 log.warning("query profile %s: %s", qid, e)
                 index["queries"][qid] = {"error": "not a valid query profile"}
                 continue
-            dst = out_prof / rel.with_suffix("")
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_text(json.dumps(doc, separators=(",", ":")))
-            index["queries"][qid] = {**entry, "file": str(entry["file"]).removesuffix(".gz"), "bytes": dst.stat().st_size}
+            index["queries"][qid] = {**entry, "file": str(entry["file"]).removesuffix(".gz"), "bytes": len(data)}
     return prof
 
 

@@ -455,6 +455,19 @@ def test_the_profile_pass_keeps_one_document_per_query(two_engines, acme, tmp_pa
     assert "s3://bucket" not in json.dumps(res) + summary and len(seen["profiled"]) == 2 and "queries" in theirs
 
 
+def test_the_measurements_are_written_before_anything_is_profiled(two_engines, tmp_path, monkeypatch):
+    seen = []
+
+    def run_profile_pass(*args):   # an engine can hang here for ever
+        seen.append(json.loads(next((tmp_path / "out").glob("*/result.json")).read_text()))
+        return {"acme/default": {"errors": [stack.STACK.secret_key]}}
+
+    monkeypatch.setattr(profiling, "run_profile_pass", run_profile_pass)
+    res, *_ = two_engines(profile_mode=True)
+    assert "profile" not in seen[0] and res["queries"] and seen[0]["queries"] == res["queries"]
+    assert res["profile"] == {"acme/default": {"errors": ["***"]}}
+
+
 def test_a_failed_cpu_profile_does_not_cost_the_query_profiles(two_engines, monkeypatch):
     def cpu_profile(self, queries, sessions, dest):
         raise RuntimeError("no profiler here")
