@@ -1,5 +1,6 @@
 """Kubernetes cluster type (ldbench.kube): Helm values with ldbench's files, the credential, the chart, images."""
 
+import io
 import json
 import os
 import signal
@@ -425,3 +426,36 @@ def test_profile_stack_keeps_manifests_out_of_local_state(monkeypatch, tmp_path)
 
     monkeypatch.setattr(stack, "s3_filesystem", lambda **kw: NoS3())
     assert dataset.get_manifest(ds) is None   # the namespace's stack does not have it
+
+
+@pytest.mark.parametrize("answer", [OSError("timed out"), b'{"id": 1'])
+def test_a_manifest_that_cannot_be_read_never_starts_a_rebuild(monkeypatch, tmp_path, answer):
+    from pyarrow import fs
+
+    from ldbench import dataset, stack
+
+    class S3:
+        def get_file_info(self, path):
+            if isinstance(answer, OSError):
+                raise answer
+            return fs.FileInfo(path, fs.FileType.File)
+
+        def open_input_stream(self, path):
+            return io.BytesIO(answer)
+
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path))
+    monkeypatch.setattr(stack, "MANIFESTS_IN_STACK", True)
+    monkeypatch.setattr(stack, "EXTERNAL", True)
+    monkeypatch.setattr(stack, "s3_filesystem", lambda **kw: S3())
+
+    class Building(Exception):
+        pass
+
+    def ensure_up():   # the first step of a build
+        raise Building
+
+    monkeypatch.setattr(stack, "ensure_up", ensure_up)
+    with pytest.raises(RuntimeError, match="nothing was changed"):
+        dataset.build("tpch", 1, "unpartitioned")
+    with pytest.raises(Building):
+        dataset.build("tpch", 1, "unpartitioned", force=True)   # asked for

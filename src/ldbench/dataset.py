@@ -75,7 +75,8 @@ def _stack_manifest(ds: DatasetId) -> str:
 
 
 def get_manifest(ds: DatasetId) -> dict | None:
-    """The manifest of a built dataset, None if it is not built. The local stack keeps manifests in
+    """The manifest of a built dataset, None if it is not built. One that cannot be read is an error, not "not built":
+    building starts with dropping the tables. The local stack keeps manifests in
     $LDBENCH_HOME/state; a stack chosen by the cluster profile (Kubernetes namespace) only next to its data; an
     external stack from the environment in both (local first, as before)."""
     p = manifest_path(ds)
@@ -87,8 +88,11 @@ def get_manifest(ds: DatasetId) -> dict | None:
             if s3.get_file_info(_stack_manifest(ds)).type == pafs.FileType.File:
                 with s3.open_input_stream(_stack_manifest(ds)) as f:
                     return json.loads(f.read())
-        except OSError as e:
-            log.warning("cannot read the dataset manifest from the stack: %s", e)
+        except (OSError, ValueError) as e:
+            raise RuntimeError(f"cannot read s3://{_stack_manifest(ds)}, so it is unknown whether dataset {ds.key} is "
+                               "built; nothing was changed. If it keeps failing, check the endpoint and the key (it "
+                               "needs to list the bucket: without that, S3 answers a missing file with 'access "
+                               f"denied'), or rebuild it with `ldbench dataset build --force`: {e}") from e
     return None
 
 
@@ -221,8 +225,8 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
     engine = get_engine("trino")
     target = engine.resolve(loader) if tag_writer else None
     ds = DatasetId(bench.name, sf, lay.name, writer_tag(target) if target else "")
-    existing = get_manifest(ds)
-    if existing and not force:
+    existing = None if force else get_manifest(ds)   # asked to rebuild: also when the manifest is damaged
+    if existing:
         if existing.get("layout") == lay.as_dict() and existing.get("generator") == bench.generator:
             log.info("dataset %s already built", ds.key)
             return existing
