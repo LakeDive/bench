@@ -290,6 +290,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   headroom and the image's 80% heap it needs pods of about 9 GB or more (default 10g; `cluster.loader`).
 - **Quotas and Helm.** A ResourceQuota that refuses a pod does not fail `helm install --wait`: it waits out its
   timeout. `Kube.check_quota` compares the release's pods with the quota first.
+- **The namespace lock.** Change `ldbench-lock` only with `Kube._write_lock` (it names the `resourceVersion` that was
+  read), and change the namespace only through `Kube.kubectl` / `Kube.helm`: they refuse once the run lost the lock.
 - **Stack chosen at run time.** A kubernetes profile picks the stack after import (`stack.configure`), so code must
   read `stack.STACK` / `stack.EXTERNAL` when it runs, never `from .stack import STACK`.
 - **Parameters of the trino client.** `cursor.execute(sql, params)` binds `?` in text order; in a query that
