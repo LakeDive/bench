@@ -61,10 +61,12 @@ def test_same_build_passes_and_slower_fails():
 
 @pytest.mark.parametrize(("base", "change", "status"), [
     ([1000] * 6, [1190] * 6, "ok"),              # certain, but under 20%
-    ([300] * 6, [390] * 6, "ok"),                # 30%, but less than 100 ms
+    ([300] * 6, [390] * 6, "small"),             # 30%, but less than 100 ms
+    ([5, 5, 5, 5, 5, 95], [5, 5, 95, 95, 95, 5], "ok"),   # the same within the noise
+    ([1000] * 6, [1050] * 6, "ok"),
     ([1000] * 6, [1250] * 6, "regression"),
     ([1000, 900, 1500, 1000, 1000, 1500], [1000, 900, 1500, 1500, 1500, 1000], "noisy"),
-    ([0] * 6, [50] * 6, "ok"),
+    ([0] * 6, [50] * 6, "small"),
     ([0] * 6, [500] * 6, "regression"),          # no ratio to nothing, still more
     ([0, 0, 0, 0, 0, 900], [0, 0, 500, 500, 500, 500], "noisy"),
     ([0] * 6, [0] * 6, "ok"),
@@ -80,7 +82,13 @@ def test_every_check_has_its_own_limit():
     assert judge(r, checks=loose)["exit_code"] == 0
 
 
-@pytest.mark.parametrize("bad", ["0.1", "10", "-5%", "x%", ""])
+def test_a_large_increase_under_the_minimum_is_listed():
+    g = judge(result(query("base/default", wall=[5] * 6), query("change/default", wall=[95] * 6)))
+    assert g["exit_code"] == 0 and found(g, "small")[0] == ("q01", "change/default", "wall")
+    assert "less than the minimum change:\n- q01 change/default: wall time" in gate.text(g)
+
+
+@pytest.mark.parametrize("bad", ["0.1", "10", "-5%", "x%", "", "9" * 400 + "%"])
 def test_percent_needs_a_sign(bad):
     with pytest.raises(gate.GateError):
         gate.parse_percent(bad)
@@ -116,6 +124,34 @@ def test_metric_missing_on_one_side_or_for_one_query():
     assert (one_query["exit_code"], found(one_query, "unknown")) == (2, [("q02", "change/default", "bytes")])
 
 
+def test_metric_reported_for_some_runs_only():
+    r = result(query("base/default"), query("change/default", cpu=[1000] * 3 + [9000] * 3))
+    for e in r["queries"][1]["executions"][-3:]:
+        del e["stats"]["total_cpu_ms"]
+    assert (judge(r)["exit_code"], found(judge(r), "unknown")) == (2, [("q01", "change/default", "cpu")])
+    for e in r["queries"][1]["executions"][1:4]:
+        e["stats"]["total_cpu_ms"] = 5000
+    assert judge(r)["exit_code"] == 1     # what is there is over the limit
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1, "1", True])
+@pytest.mark.parametrize("side", [0, 1])
+def test_values_that_are_no_numbers_cannot_tell(tmp_path, bad, side):
+    r = result(query("base/default"), query("change/default"))
+    r["queries"][side]["executions"][3]["wall_ms"] = bad
+    assert run_cli(tmp_path, r).exit_code == 2
+    assert found(judge(r), "unknown")[0] == ("q01", "change/default", "wall")
+
+
+@pytest.mark.parametrize("settings", [{}, {"rounds": 2}, {"repetitions": 3}, {"rounds": 0, "repetitions": 3},
+                                      {"rounds": None, "repetitions": 3}, {"rounds": "2", "repetitions": 3}])
+def test_unknown_number_of_planned_runs_cannot_tell(settings):
+    r = result(query("base/default"), query("change/default", wall=FAST[:4]))
+    r["settings"] = settings
+    g = judge(r)
+    assert g["exit_code"] == 2 and "planned" in g["findings"][0]["reason"]
+
+
 def test_query_on_one_side_only():
     for only in ("base/default", "change/default"):
         g = judge(result(query("base/default"), query("change/default"), query(only, "q02")))
@@ -148,9 +184,27 @@ def test_failed_queries(base, change, code):
         assert found(g, "note") == [("q02", "change/default", None)]
 
 
+def test_queries_that_were_not_compared_are_in_the_headline():
+    def run(good, failing):
+        qs = [query(c, f"q{i}", status="ok" if i < good else "error") for i in range(good + failing)
+              for c in ("base/default", "change/default")]
+        g = judge(result(*qs))
+        return g["exit_code"], gate.text(g).splitlines()[0]
+    assert run(3, 0) == (0, "gate: pass")
+    assert run(3, 3) == (0, "gate: pass, 3 not compared")
+    assert run(3, 4) == (2, "gate: can't tell (1), 4 not compared")
+
+
 def test_nothing_compared_is_not_a_pass():
     g = judge(result(query("base/default", status="error"), query("change/default", status="error")))
     assert g["exit_code"] == 2
+
+
+def test_no_result_recorded_cannot_tell():
+    for side in (0, 1):
+        r = result(*(query(c, validation="no-reference") for c in ("base/default", "change/default")))
+        r["queries"][side]["result"] = None
+        assert judge(r)["exit_code"] == 2 and "no result recorded" in gate.text(judge(r))
 
 
 def test_wrong_result_without_a_reference_answer():
@@ -233,8 +287,9 @@ def test_targets_are_compared_in_the_same_variant_and_layout():
     assert judge(r, "t/x")["exit_code"] == 1
     with pytest.raises(gate.GateError, match="t/x, t/y"):
         judge(r)
-    with pytest.raises(gate.GateError, match="no target or configuration"):
-        judge(r, "nope")
+    for name in ("nope", ""):
+        with pytest.raises(gate.GateError, match="no target or configuration"):
+            judge(r, name)
 
 
 def test_regression_wins_over_cannot_tell():
@@ -279,6 +334,28 @@ def test_exit_codes_and_outputs(tmp_path):
                                  '{"configurations": [{}], "queries": [{}]}'])
 def test_unusable_input_exits_with_2(tmp_path, bad):
     assert run_cli(tmp_path, bad).exit_code == 2
+
+
+EVIL = "::error::x\r\n::error::y\x1b[31m\u2028##[error]z\x9b"
+
+
+def is_clean(output):
+    assert not {c for c in output if ord(c) < 32 or 0x7f <= ord(c) < 0xa0 or c == "\u2028"} - {"\n"}
+    assert "##[" not in output
+    assert not [line for line in output.splitlines() if line.strip().startswith("::")]
+    return True
+
+
+def test_names_cannot_add_lines_or_commands_to_a_log(tmp_path):
+    configs = (f"{EVIL}/default", f"{EVIL}2/default")
+    r = result(query(configs[0], EVIL), query(configs[1], EVIL, status="error"), configs=configs)
+    r["queries"][1]["error"] = EVIL
+    r["name"] = r["run_id"] = EVIL
+    res = run_cli(tmp_path, r, "--markdown", str(tmp_path / "x.md"))
+    assert res.exit_code == 1 and res.stdout.count("\n") == 6 and is_clean(res.stdout)
+    assert is_clean((tmp_path / "x.md").read_text())
+    res = run_cli(tmp_path, {**r, "configurations": r["configurations"][:1]})
+    assert res.exit_code == 2 and res.stderr.count("\n") == 1 and is_clean(res.stderr)
 
 
 @pytest.mark.parametrize("kind", ["load", "replay"])
@@ -332,7 +409,7 @@ def rerun(monkeypatch, tmp_path):
     def go(second, first=first):
         def run_benchmark(cfg, output):
             calls.append(cfg)
-            if isinstance(second, Exception):
+            if isinstance(second, BaseException):
                 raise second
             path = output / "r2" / "result.json"
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -363,6 +440,69 @@ def test_confirm_with_nothing_to_confirm_does_not_run(rerun):
     first = result(query("base/default"), query("change/default", status="error"))
     assert rerun(RuntimeError("must not run"), first)["exit_code"] == 1
     assert rerun.calls == []
+
+
+NOISY = [1000, 900, 1500, 1500, 1500, 1000]
+
+
+def test_confirm_with_a_noisy_rerun_cannot_tell(rerun):
+    second = result(query("base/default", wall=[1000, 900, 1500, 1000, 1000, 1500]), query("change/default", wall=NOISY))
+    g = rerun(second)
+    assert g["exit_code"] == 2 and "over the limit again, but within the noise" in gate.text(g)
+
+
+def test_confirm_shows_what_only_the_rerun_found(rerun):
+    first = result(query("base/default"), query("change/default", wall=SLOW, cpu=FAST))
+    first.update(run_config=rerun.first["run_config"], machine=rerun.first["machine"])
+    # another check is over the limit now: not twice the same, but not cleared either
+    g = rerun(result(query("base/default"), query("change/default", read=9e6)), first)
+    assert (g["exit_code"], found(g, "unknown")) == (2, [("q01", "change/default", "bytes")])
+    assert "only in the re-run: more bytes read" in gate.text(g)
+    # other rows and a wrong result count at once
+    a, b = (query(c, validation="no-reference", fingerprint=c) for c in ("base/default", "change/default"))
+    g = rerun(result(a, b), first)
+    assert g["exit_code"] == 0 and "only in the re-run: returns other rows" in gate.text(g)
+    b["result"]["rows"] = 5
+    assert rerun(result(a, b), first)["exit_code"] == 1
+
+
+def three(slow):
+    configs = ("base/default", "a/default", "b/default")
+    return result(*(query(c, wall=SLOW if c in slow else FAST) for c in configs), configs=configs)
+
+
+def test_confirm_with_three_targets(rerun, monkeypatch):
+    monkeypatch.setitem(SOURCES, "a", "481")
+    monkeypatch.setitem(SOURCES, "b", "482")
+    first = three({"a/default"})
+    targets = [{"name": n, "source": SOURCES[n]} for n in ("base", "a", "b")]
+    first.update(run_config={**rerun.first["run_config"], "targets": targets}, machine=rerun.first["machine"])
+    # the re-run of another target says nothing about this one
+    g = rerun(three({"b/default"}), first)
+    assert (g["exit_code"], found(g, "regression")) == (0, [])
+    assert {f[1] for f in found(g, "note")} == {"a/default", "b/default"}
+    assert "only in the re-run: more wall time" in gate.text(g)
+    g = rerun(three({"a/default", "b/default"}), first)
+    assert {f[1] for f in found(g, "regression")} == {"a/default"}
+
+
+def test_confirm_checks_the_builds_that_were_measured_again(rerun):
+    second = result(query("base/default"), query("change/default"))
+    second["configurations"][1]["source"]["commit"] = "newer"
+    g = rerun(second)
+    assert g["exit_code"] == 2 and "another build of change" in g["confirm"]["error"]
+
+
+def test_confirm_interrupted_by_the_user_cannot_tell(rerun):
+    g = rerun(KeyboardInterrupt())
+    assert (g["exit_code"], g["confirm"]["error"]) == (2, "KeyboardInterrupt")
+
+
+def test_confirm_needs_targets_that_started(rerun):
+    first = copy.deepcopy(rerun.first)
+    first["run_config"]["targets"].append({"name": "third", "source": "482"})
+    g = rerun(RuntimeError("must not run"), first)
+    assert (g["exit_code"], FakeEngine.resolved) == (2, []) and "third did not start" in g["confirm"]["error"]
 
 
 def test_confirm_that_cannot_tell(rerun):

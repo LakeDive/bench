@@ -68,12 +68,18 @@ CHECKS = (
 _UNITS = {"time": {"ms": 1, "s": 1000}, "bytes": {"b": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9}, "count": {"": 1}}
 
 
+def _finite(v: float, text: str) -> float:
+    if not math.isfinite(v):
+        raise GateError(f"{text[:20]}… is too large")
+    return v
+
+
 def parse_percent(text: str) -> float:
     """"10%" -> 0.1. The sign is required: 0.1 could mean 10% or 0.1%."""
     m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*%", text.strip())
     if not m:
         raise GateError(f"{text!r} is not a percentage such as 10%")
-    return float(m.group(1)) / 100
+    return _finite(float(m.group(1)) / 100, text)
 
 
 def parse_amount(text: str, kind: str) -> float:
@@ -82,7 +88,7 @@ def parse_amount(text: str, kind: str) -> float:
     if not m or m.group(2) not in _UNITS[kind]:
         example = {"time": "50ms or 1s", "bytes": "1MB", "count": "10"}[kind]
         raise GateError(f"{text!r} is not an amount such as {example}")
-    return float(m.group(1)) * _UNITS[kind][m.group(2)]
+    return _finite(float(m.group(1)) * _UNITS[kind][m.group(2)], text)
 
 
 def checks_with(limits: dict[str, str | None], minimums: dict[str, str | None]) -> tuple[Check, ...]:
@@ -127,7 +133,7 @@ def _pairs(result: dict, baseline: str | None) -> tuple[str, list[tuple[dict | N
         raise GateError("the run has no configurations")
     targets = list(dict.fromkeys(c["target"] for c in configs))
     ids = [c["id"] for c in configs]
-    baseline = baseline or targets[0]
+    baseline = targets[0] if baseline is None else baseline   # an empty name is an error, not the default
     if baseline in targets:
         by = {(c["target"], c["variant"], c.get("layout")): c for c in configs}
         settings = list(dict.fromkeys((c["variant"], c.get("layout")) for c in configs))
@@ -181,18 +187,15 @@ def _same_rows(a: dict, b: dict) -> bool | None:
     if len(rows) != a["rows"] or len(others) != b["rows"]:
         return None   # the runner stores up to 1,000 rows
 
-    def number(v) -> bool:
-        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-
     if len({len(r) for r in (*rows, *others)}) != 1:
         return False
-    fractions = [any(number(v) and v != int(v) for v in column) for column in zip(*rows, *others)]
+    fractions = [any(_number(v) and v != int(v) for v in column) for column in zip(*rows, *others)]
     groups: dict[str, tuple[list, list]] = {}   # rows with equal exact cells
     for side, all_rows in enumerate((rows, others)):
         for r in all_rows:
-            tolerance = [None if not number(v) else validate.REL_TOL if f else 1e-9 if abs(v) >= 2**53 else None
+            tolerance = [None if not _number(v) else validate.REL_TOL if f else 1e-9 if abs(v) >= 2**53 else None
                          for v, f in zip(r, fractions)]
-            key = json.dumps([t or (float(v) if number(v) else v) for v, t in zip(r, tolerance)]
+            key = json.dumps([t or (float(v) if _number(v) else v) for v, t in zip(r, tolerance)]
                              + [t is None for t in tolerance])
             groups.setdefault(key, ([], []))[side].append([(v, t) for v, t in zip(r, tolerance) if t])
 
@@ -235,27 +238,41 @@ def _cuts_rows(q: dict) -> bool:
 
 
 def compare(check: Check, base: Sequence[float], change: Sequence[float]) -> dict:
-    """One check of one query, both sides with at least stats.MIN_SAMPLES values: status ok, regression or noisy
-    (over the limit, but the interval includes "no change")."""
+    """One check of one query, both sides with at least stats.MIN_SAMPLES values: status ok, regression, noisy (over
+    the limit, but the interval includes "no change") or small (over the limit, but by less than the minimum)."""
     b, c = statistics.median(base), statistics.median(change)
     out = {"status": "ok", "base": b, "value": c, "ratio": c / b if b else None}
-    if c - b < check.min_change or c <= b:
+    if c <= b or (b and c / b - 1 <= check.max_increase):
         return out
     if b == 0:   # no ratio: more than nothing is over any limit; the runs must not overlap
-        return {**out, "status": "regression" if min(change) > max(base) else "noisy"}
-    if c / b - 1 <= check.max_increase:
-        return out
-    r = stats.ratio_ci(base, change)
-    return {**out, "low": r["low"], "high": r["high"], "status": "regression" if r["significant"] else "noisy"}
+        certain = min(change) > max(base)
+    else:
+        r = stats.ratio_ci(base, change)
+        certain = r["significant"]
+        out.update(low=r["low"], high=r["high"])
+    if c - b < check.min_change:
+        return {**out, "status": "small" if certain else "ok"}
+    return {**out, "status": "regression" if certain else "noisy"}
 
 
 def _error(q: dict) -> str:
     return " ".join(str(q.get("error") or "no message").split())[:200]
 
 
+def _number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _planned(result: dict) -> int | None:
+    """Measured runs of a query on one side, None when the result does not say it."""
+    s = result.get("settings") or {}
+    counts = [s.get("rounds"), s.get("repetitions")]
+    return counts[0] * counts[1] if all(type(n) is int and n > 0 for n in counts) else None
+
+
 def _compare_query(result: dict, base: dict, change: dict, bq: dict | None, cq: dict | None, query: str,
                    checks: Sequence[Check], reported: set[str]) -> list[dict]:
-    """Findings of one query. status: regression, unknown (cannot tell), noisy, note, or ok."""
+    """Findings of one query. status: regression, unknown (cannot tell), noisy, small, note, or ok."""
     def one(status: str, reason: str, **kw) -> list[dict]:
         return [{"status": status, "reason": reason, **kw}]
 
@@ -296,24 +313,27 @@ def _compare_query(result: dict, base: dict, change: dict, bq: dict | None, cq: 
                     "the rows were not stored or are too close to pair" if same is None else
                     "ties under a LIMIT can do that") + ", check the query")
 
-    values = {c.key: (_measured(bq, c.stat), _measured(cq, c.stat)) for c in checks}
     nb, nc = len(_measured(bq, "wall_ms")), len(_measured(cq, "wall_ms"))
     if min(nb, nc) < stats.MIN_SAMPLES:
         return out + one("unknown", f"{nb} and {nc} measured runs; an interval needs {stats.MIN_SAMPLES} on each side")
-    s = result.get("settings") or {}
-    planned = (s.get("rounds") or 0) * (s.get("repetitions") or 0)
-    if min(nb, nc) < planned:
+    planned = _planned(result)
+    if planned and min(nb, nc) < planned:
         out += one("unknown", f"interrupted: {nb} and {nc} of {planned} measured runs")
     for c in checks:
-        b, h = values[c.key]
-        if len(b) >= stats.MIN_SAMPLES and len(h) >= stats.MIN_SAMPLES:
+        b, h = _measured(bq, c.stat), _measured(cq, c.stat)
+        if not all(_number(v) and v >= 0 for v in (*b, *h)):   # e.g. NaN, which is under every limit
+            out += one("unknown", f"{c.label} is not a usable number in some runs", check=c.key)
+            continue
+        if not b and not h:
+            if c.key in reported:
+                out += one("unknown", f"{c.label} not reported", check=c.key)
+            continue
+        if len(b) < nb or len(h) < nc:
+            out += one("unknown", f"{c.label} reported for {len(b)} of {nb} and {len(h)} of {nc} runs", check=c.key)
+        if min(len(b), len(h)) >= stats.MIN_SAMPLES:
             r = compare(c, b, h)
-            why = {"regression": f"more {c.label}", "noisy": f"{c.label} over the limit, but within the noise"}
+            why = {"regression": f"more {c.label}", "noisy": c.label, "small": c.label}
             out.append({"check": c.key, "reason": why.get(r["status"], ""), **r})
-        elif b or h:
-            out += one("unknown", f"{c.label} reported for {len(b)} and {len(h)} runs", check=c.key)
-        elif c.key in reported:
-            out += one("unknown", f"{c.label} not reported", check=c.key)
     return out
 
 
@@ -327,11 +347,17 @@ def evaluate(result: dict, baseline: str | None = None, checks: Sequence[Check] 
                                   *(q["query"] for q in result["queries"])]))
     reported = {c.key for c in checks if any(_measured(q, c.stat) for q in result["queries"])}
     findings: list[dict] = []
-    compared = 0
+    if not _planned(result):
+        findings.append({"query": None, "baseline": baseline, "change": None, "check": None, "status": "unknown",
+                         "reason": "the result does not say how many rounds and repetitions were planned"})
+    compared = skipped = total = 0     # queries both sides were meant to run
     for base, change, base_id, change_id in pairs:
         def add(items: list[dict], query: str | None, ids=(base_id, change_id)) -> None:
             findings.extend({"query": query, "baseline": ids[0], "change": ids[1], "check": None, **i} for i in items)
 
+        if not (base and change) or "start_error" in base or "start_error" in change:
+            skipped += len(queries)
+            total += len(queries)
         if not base or "start_error" in base:
             add([{"status": "unknown", "reason": "the baseline did not start"}], None)
             continue
@@ -345,7 +371,11 @@ def evaluate(result: dict, baseline: str | None = None, checks: Sequence[Check] 
         for qid in queries:
             items = _compare_query(result, base, change, by.get((base["id"], qid)), by.get((change["id"], qid)), qid,
                                    checks, reported)
-            compared += any(i.get("check") == "wall" and i["status"] != "unknown" for i in items)
+            measured = any(i.get("check") == "wall" and i["status"] != "unknown" for i in items)
+            compared += measured
+            if _runs(result, base, qid) and _runs(result, change, qid):
+                total += 1
+                skipped += not measured and not any(i["status"] == "regression" for i in items)
             add(items, qid)
     not_checked = [c for c in checks if c.key not in reported]
     for c in not_checked:
@@ -353,9 +383,9 @@ def evaluate(result: dict, baseline: str | None = None, checks: Sequence[Check] 
             findings.append({"query": None, "baseline": baseline, "change": None, "check": c.key, "status": "unknown",
                              "reason": f"{c.label}: a limit is set, but the measured runs do not report it"
                              if c.key in required else "no query was measured"})
-    if not compared and not any(f["status"] == "unknown" for f in findings):
+    if skipped > total / 2 or not total:
         findings.append({"query": None, "baseline": baseline, "change": None, "check": None, "status": "unknown",
-                         "reason": "no query could be compared"})
+                         "reason": f"only {total - skipped} of {total} planned queries could be judged"})
     bench, settings = result.get("benchmark") or {}, result.get("settings") or {}
     out = {
         "schema_version": 1, "run_id": result.get("run_id"), "name": result.get("name"),
@@ -363,7 +393,8 @@ def evaluate(result: dict, baseline: str | None = None, checks: Sequence[Check] 
         "rounds": settings.get("rounds"), "repetitions": settings.get("repetitions"), "baseline": baseline,
         "limits": {c.key: {"metric": c.stat, "max_increase": c.max_increase, "min_change": c.min_change}
                    for c in checks},
-        "not_checked": [c.key for c in not_checked], "queries_compared": compared, "findings": findings,
+        "not_checked": [c.key for c in not_checked], "queries_compared": compared,
+        "queries_not_compared": skipped, "findings": findings,
     }
     return _judge(out)
 
@@ -533,41 +564,68 @@ def confirm(result: dict, gate: dict, checks: Sequence[Check], output: Path) -> 
     again: dict | None = None
     try:
         path = runner.run_benchmark(confirm_config(result, gate), output)
-        report.write_report([path], path.parent / "report.html", path.parent / "summary.md")
         info["result"] = str(path)
-        again = evaluate(read_json(path), gate["baseline"], checks)
+        report.write_report([path], path.parent / "report.html", path.parent / "summary.md")
+        second = read_json(path)
+        first = {c["target"]: _build(c) for c in result["configurations"] if "start_error" not in c}
+        moved = sorted({c["target"] for c in second["configurations"]
+                        if "start_error" not in c and _build(c) != first.get(c["target"])})
+        if moved:   # e.g. a branch that moved after it was looked up
+            raise GateError(f"the re-run measured another build of {', '.join(moved)}")
+        again = evaluate(second, gate["baseline"], checks)
     except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001 - no re-run, no verdict
         info["error"] = " ".join(str(e).split())[:500] or type(e).__name__
     findings = [f if f not in failed else _confirmed(f, again, info.get("error")) for f in gate["findings"]]
-    return _judge({**gate, "findings": findings, "confirm": info})
+    return _judge({**gate, "findings": findings + (_only_in_rerun(gate, again) if again else []), "confirm": info})
+
+
+def _of_change(again: dict, first: dict) -> list[dict]:
+    """Findings of the re-run about the same query and configuration, or about the whole run."""
+    return [f for f in again["findings"] if f["change"] in (first["change"], None)
+            and f["query"] in (first["query"], None)]
 
 
 def _confirmed(first: dict, again: dict | None, error: str | None) -> dict:
-    """What the re-run says about one measured regression."""
+    """What the re-run says about one measured regression. Only a clear "not over the limit" clears it."""
     if again is None:
         return {**first, "status": "unknown", "reason": f"{first['reason']}, not confirmed: no re-run ({error})"}
-    same = [f for f in again["findings"] if f["change"] in (first["change"], None)
-            and f["query"] in (first["query"], None)]
-    for f in same:   # a wrong result or an error in the re-run fails, whatever was slow before
-        if f["status"] == "regression" and not f["check"]:
-            return {**first, "reason": f"{first['reason']}; in the re-run {f['reason']}"}
-    mine = [f for f in same if f["check"] == first["check"] and f["query"]]
-    second = {k: mine[0].get(k) for k in ("base", "value", "ratio", "low", "high")} if mine else None
-    if mine and mine[0]["status"] == "regression":
+    same = _of_change(again, first)
+    mine = next((f for f in same if f["check"] == first["check"] and f["query"] and f.get("value") is not None), None)
+    second = {k: mine.get(k) for k in ("base", "value", "ratio", "low", "high")} if mine else None
+    if mine and mine["status"] == "regression":
         return {**first, "reason": f"{first['reason']}, again in the re-run", "confirm": second}
-    if mine and mine[0]["status"] in ("ok", "noisy") and not any(f["status"] == "unknown" for f in same):
+    if mine and mine["status"] in ("ok", "small") and not any(f["status"] == "unknown" for f in same):
         return {**first, "status": "note", "reason": f"{first['reason']}, but not in the re-run", "confirm": second}
-    return {**first, "status": "unknown", "reason": f"{first['reason']}; the re-run cannot tell"}
+    why = "over the limit again, but within the noise" if mine and mine["status"] == "noisy" else "cannot tell"
+    return {**first, "status": "unknown", "reason": f"{first['reason']}; the re-run: {why}", "confirm": second}
+
+
+def _only_in_rerun(gate: dict, again: dict) -> list[dict]:
+    """The other findings of the re-run. A wrong result or a new error fails here too. A check that is over the limit
+    only now fails nothing, but it does not clear a configuration whose query was slower before."""
+    failed = _to_confirm(gate)
+    known = [(f["query"], f["change"], f["check"], f["status"], f["reason"]) for f in gate["findings"]]
+    out = []
+    for f in again["findings"]:
+        if f["status"] == "ok" or (f["query"], f["change"], f["check"], f["status"], f["reason"]) in known or \
+                (f["check"] and any((f["query"], f["change"], f["check"]) == (x["query"], x["change"], x["check"])
+                                    for x in failed)):
+            continue   # nothing new, or part of the verdict on that regression
+        status = f["status"]
+        if status in ("regression", "unknown") and (f["check"] or status == "unknown"):
+            status = "unknown" if any(f in _of_change(again, x) for x in failed) else "note"
+        out.append({**f, "status": status, "reason": f"only in the re-run: {f['reason']}"})
+    return out
 
 
 # ---------------------------------------------------------------- output
 _TITLES = (("regression", "Regressions"), ("unknown", "Can't tell"), ("noisy", "Over the limit, but within the noise"),
-           ("note", "Notes"))
+           ("small", "Over the limit, but by less than the minimum change"), ("note", "Notes"))
 MAX_LISTED = 30
 
 
 def _change(f: dict, check: Check | None) -> str:
-    if not check or f.get("value") is None:
+    if not check or f.get("value") is None or f.get("base") is None:
         return ""
     s = f"{check.fmt(f['base'])} → {check.fmt(f['value'])}"
     if f.get("ratio") is not None:
@@ -583,7 +641,8 @@ def _headline(gate: dict) -> str:
     n = {s: len({(f["query"], f["change"]) for f in gate["findings"] if f["status"] == s})
          for s in ("regression", "unknown")}
     s = {PASS: "pass", REGRESSION: f"regression ({n['regression']})", UNKNOWN: f"can't tell ({n['unknown']})"}
-    return s[gate["exit_code"]]
+    skipped = gate["queries_not_compared"]
+    return s[gate["exit_code"]] + (f", {skipped} not compared" if skipped else "")
 
 
 def _limits(gate: dict, checks: Sequence[Check]) -> str:
@@ -591,7 +650,7 @@ def _limits(gate: dict, checks: Sequence[Check]) -> str:
                      if c.key not in gate["not_checked"])
 
 
-def _facts(gate: dict, checks: Sequence[Check], quote=str) -> list[str]:
+def _facts(gate: dict, checks: Sequence[Check], quote) -> list[str]:
     """What was compared and what was not; `quote` marks text that comes from the result file."""
     out = [(f"{gate['queries_compared']} query comparisons with {quote(gate['baseline'])}. "
             f"Limits: {_limits(gate, checks)}.")]
@@ -613,7 +672,10 @@ def _sections(gate: dict, checks: Sequence[Check]):
     by_key = {c.key: c for c in checks}
     for status, title in _TITLES:
         rows: dict[tuple, list[str]] = {}
-        for f in gate["findings"]:
+        findings = gate["findings"]
+        if status in ("noisy", "small"):   # the largest increases first, the list may be cut
+            findings = sorted(findings, key=lambda f: -(f.get("ratio") or math.inf))
+        for f in findings:
             if f["status"] == status:
                 key = (f["change"] or "", f["reason"], _change(f, by_key.get(f["check"])))
                 rows.setdefault(key, []).append(f["query"] or "all queries")
@@ -622,10 +684,11 @@ def _sections(gate: dict, checks: Sequence[Check]):
 
 
 def text(gate: dict, checks: Sequence[Check] = CHECKS) -> str:
-    lines = [f"gate: {_headline(gate)}", *_facts(gate, checks)]
+    """For a terminal or a CI log. Every line starts with text of ours: a log line that starts with `::` is a command."""
+    lines = [f"gate: {_headline(gate)}", *_facts(gate, checks, clean)]
     for title, rows in _sections(gate, checks):
         lines += ["", f"{title}:"]
-        lines += [f"  {q}  {change}: {reason}{f' ({numbers})' if numbers else ''}"
+        lines += [f"- {clean(f'{q}  {change}' if change else q)}: {clean(reason)}{f' ({numbers})' if numbers else ''}"
                   for q, change, reason, numbers in rows[:MAX_LISTED]]
         if len(rows) > MAX_LISTED:
             lines.append(f"  … {len(rows) - MAX_LISTED} more (see --json)")
@@ -634,7 +697,7 @@ def text(gate: dict, checks: Sequence[Check] = CHECKS) -> str:
 
 def _code(s: str) -> str:
     """Text from a result file as inline code, so it cannot add markup, links or mentions to a comment."""
-    s = " ".join(str(s).replace("`", "'").split())
+    s = clean(s).replace("`", "'")
     return f"`{s}`" if s else ""
 
 

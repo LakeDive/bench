@@ -1143,7 +1143,7 @@ def gate_cmd(ctx, results, baseline, confirm, out_md, out_json, **kw) -> None:
             write_json(out_json, verdict)
     except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001 - exit 1 means "regression", nothing else may use it
         log.debug("gate failed", exc_info=True)
-        click.echo(f"gate: can't tell: {str(e) or type(e).__name__}", err=True)
+        click.echo(f"gate: can't tell: {gate.clean(e) or type(e).__name__}", err=True)
         ctx.exit(gate.UNKNOWN)
     ctx.exit(verdict["exit_code"])
 
