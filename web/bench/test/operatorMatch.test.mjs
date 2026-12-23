@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { matchOperators } from '../src/operatorMatch.ts';
+import { matchOperators, withoutBuilds } from '../src/operatorMatch.ts';
 
 // TPC-H q21 on two versions of Trino: what the comparison reads of the two profiles
 const Q21 = JSON.parse(readFileSync(new URL('./q21_operators.json', import.meta.url), 'utf8'));
@@ -74,6 +74,8 @@ test('an engine that does not report operators: no statement about its plan', ()
 test('a time that one operator does not report is not known, not 0', () => {
   const [g] = matchOperators(profile([op('scan', 'S', 10), op('scan', 'S', null)]), profile([op('scan', 'S', 5)])).groups;
   assert.deepEqual([g.ta, g.tb, g.diff], [null, 5, null]);
+  const same = () => profile([op('scan', 'S', 10), op('scan', 'S', null)]);
+  assert.equal(matchOperators(same(), same()).groups[0].changed, true); // not known, so it is shown
 });
 
 test('CPU time is compared when one of them has no scheduled time', () => {
@@ -102,4 +104,66 @@ test('two engines: matched by what an operator does, with what both report', () 
     ['HashAggregation / HASH_GROUP_BY', 7, 6], ['HashAggregation', 1, 0],
   ]);
   assert.ok(match.groups.every((g) => g.distribution === null)); // acme does not report it: no change to show
+});
+
+const row = (g) => [g.name, g.ta, g.tb];
+
+test('two engines: operators of the kind "other" are never a pair', () => {
+  const a = () => [op('other', 'DynamicFilterSourceOperator', 500), op('other', 'AssignUniqueIdOperator', 30)];
+  const b = () => [op('other', 'CTE_SCAN', 20)];
+  assert.deepEqual(matchOperators(profile(a()), profile(b(), 'acme')).groups.map(row),
+    [['DynamicFilterSource', 500, 0], ['AssignUniqueId', 30, 0], ['CTE_SCAN', 0, 20]]);
+  assert.deepEqual(matchOperators(profile(a()), profile([op('other', 'AssignUniqueIdOperator', 7)], 'acme')).groups.length, 3);
+  assert.equal(matchOperators(profile(a()), profile(a())).groups.length, 2); // one engine: the same name is the same operator
+});
+
+test('two engines: building the hash table belongs to the join when one of them does not report it', () => {
+  const trino = profile([op('join', 'LookupJoinOperator', 24, join('partitioned')), op('join_build', 'HashBuilderOperator', 155, join('partitioned'))]);
+  const acme = profile([op('join', 'HASH_JOIN', 200, join('partitioned'))], 'acme');
+  assert.deepEqual(matchOperators(trino, acme).groups.map((g) => [...row(g), g.diff]), [['LookupJoin / HashBuilder / HASH_JOIN', 179, 200, 21]]);
+  const [g] = matchOperators(acme, trino).groups;
+  assert.deepEqual([g.diff, g.distribution, g.cancels], [-21, null, false]); // one join on both sides, not two against one
+  assert.deepEqual(withoutBuilds(g.b).map((o) => o.name), ['LookupJoinOperator']); // whose rows are shown
+  assert.equal(withoutBuilds([trino.operators[1]]).length, 1);
+  assert.equal(matchOperators(profile([op('scan', 'S', 5)]), profile([op('scan', 'T', 5)], 'acme')).groups[0].changed, false);
+  const both = profile([op('join', 'PROBE', 30, join('partitioned')), op('join_build', 'BUILD', 100, join('partitioned'))], 'acme');
+  assert.deepEqual(matchOperators(trino, both).groups.map(row), [['HashBuilder / BUILD', 155, 100], ['LookupJoin / PROBE', 24, 30]]);
+});
+
+test('one engine: the only scans of a table without a counterpart are a pair, with both names', () => {
+  const scan = (name, ms, table = 't') => op('scan', name, ms, { scan: { table } });
+  const pairs = (a, b) => matchOperators(profile(a), profile(b)).groups.map(row);
+  assert.deepEqual(pairs([scan('ScanFilterAndProject', 9)], [scan('TableScan', 4)]), [['ScanFilterAndProject / TableScan', 9, 4]]);
+  // a scan that has its counterpart stays with it
+  assert.deepEqual(pairs([scan('X', 1), scan('Y', 9)], [scan('X', 2), scan('Z', 4)]), [['Y / Z', 9, 4], ['X', 1, 2]]);
+  // two candidates, another table, another kind: no guess
+  assert.equal(pairs([scan('X', 1), scan('Y', 9)], [scan('Z', 4)]).length, 3);
+  assert.equal(pairs([scan('Z', 4)], [scan('X', 1), scan('Y', 9)]).length, 3);
+  assert.equal(pairs([scan('X', 1)], [scan('Z', 4, 'u')]).length, 2);
+  assert.equal(pairs([op('sort', 'X', 1)], [op('sort', 'Z', 4)]).length, 2);
+  // the same time with another operator is a change
+  assert.equal(matchOperators(profile([scan('X', 5)]), profile([scan('Z', 5)])).groups[0].changed, true);
+});
+
+test('changes that cancel inside a group are not hidden', () => {
+  const group = (a, b) => {
+    const make = (ops) => profile(ops.map(([ms, d]) => op('join', 'J', ms, join(d))));
+    const { groups } = matchOperators(make(a), make(b));
+    assert.equal(groups.length, 1);
+    const { diff, distribution, changed, cancels } = groups[0];
+    return { diff, distribution, changed, cancels };
+  };
+  const [B, P] = ['broadcast', 'partitioned'];
+  assert.deepEqual(group([[10, B], [90, B]], [[90, B], [10, B]]), { diff: 0, distribution: null, changed: false, cancels: false });
+  assert.deepEqual(group([[10, B], [90, B]], [[50, B], [50, B]]), { diff: 0, distribution: null, changed: true, cancels: true });
+  assert.deepEqual(group([[10, B], [90, B]], [[60, B], [70, B]]).cancels, true); // 30 of 70
+  assert.deepEqual(group([[10, B], [90, B]], [[20, B], [95, B]]).cancels, false);
+  assert.deepEqual(group([[10, B], [90, B]], [[65, B], [75, B]]).cancels, false); // 40 of 70
+  assert.deepEqual(group([[10, B], [90, B]], [[95, B], [20, B]]).cancels, false); // the order means nothing
+  assert.deepEqual(group([[10, B], [90, B]], [[40, B], [40, B], [30, B]]).cancels, false); // the numbers of them say it
+  assert.deepEqual(group([[5, B], [5, null]], [[5, B], [5, B]]).distribution, null); // not known for all
+  assert.deepEqual(group([[10, B], [90, P]], [[10, P], [90, B]]), { diff: 0, distribution: null, changed: true, cancels: true });
+  assert.deepEqual(group([[5, B], [5, B], [5, P]], [[5, B], [5, P], [5, P]]).distribution, ['2 broadcast + 1 partitioned', '1 broadcast + 2 partitioned']);
+  assert.deepEqual(group([[5, B]], [[5, P]]), { diff: 0, distribution: [B, P], changed: true, cancels: false });
+  assert.deepEqual(group([[5, B]], [[5, null]]), { diff: 0, distribution: null, changed: false, cancels: false }); // not known: no change
 });

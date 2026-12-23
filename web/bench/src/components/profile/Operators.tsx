@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { matchOperators, OperatorGroup, shortName } from '../../operatorMatch';
+import { matchOperators, OperatorGroup, shortName, withoutBuilds } from '../../operatorMatch';
 import { isCut, ProfileOperator, QueryProfile, sum } from '../../queryProfile';
 import { SegmentedControl } from '../../ui/controls';
 import { Side } from './Overview';
@@ -185,7 +185,7 @@ export function OperatorChanges({ sides }: { sides: [Side, Side] }) {
       </Section>
     );
   }
-  const rows = match.groups.filter((g) => g.diff !== 0 || g.distribution);
+  const rows = match.groups.filter((g) => g.changed);
   if (!rows.length) return null;
   const label = match.time === 'cpu_ms' ? 'CPU' : 'Scheduled';
   const sameEngine = a.engine.name === b.engine.name;
@@ -197,7 +197,8 @@ export function OperatorChanges({ sides }: { sides: [Side, Side] }) {
     ) : (
       <span className="text-faint">{cut(p) ? 'not in the profile' : sameEngine ? 'not in the plan' : 'no match'}</span>
     );
-  const rowsOf = (ops: ProfileOperator[]) => sum(ops.map((o) => o.rows_out));
+  // A join can be taken together with the operators that build its hash tables: their rows are not rows of the join.
+  const rowsOf = (ops: ProfileOperator[]) => sum(withoutBuilds(ops).map((o) => o.rows_out));
   const columns: Column<OperatorGroup>[] = [
     {
       label: 'Operator',
@@ -214,6 +215,7 @@ export function OperatorChanges({ sides }: { sides: [Side, Side] }) {
             </div>
           )}
           {g.distribution && <div className="text-[11px] text-warn">{g.distribution.join(' → ')}</div>}
+          {g.cancels && <div className="text-[11px] text-warn">some took more time and some less, so the sum hides it</div>}
         </div>
       ),
     },
