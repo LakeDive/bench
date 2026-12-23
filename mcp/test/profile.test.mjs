@@ -39,6 +39,7 @@ const doc = {
 const finding = { rule: "phase", text: "It waited.", time: null, stage: null, operator: null, numbers: { wall_ms: 1000 } };
 const queries = {
   q03: { file: "queries/q03.json", bytes: 1, findings: [finding] },
+  q11: { file: "queries/q11.json", findings: null },
   q10: { file: "queries/q10.json", findings: null },
   q2: { file: "../../../secret.json" },
   q9: { error: "Timeout" },
@@ -55,6 +56,7 @@ const FILES = {
   "/runs/r1/profiles/a/default/queries/q03.json": doc,
   "/runs/r1/profiles/a/default/queries/q10.json": { ...doc, format: "ldbench.query_profile/v9" },
   "/runs/r1/profiles/b/x%20y/queries/q03.json": { ...doc, operators: null, exchanges: null, storage: null, workers: null },
+  "/runs/r1/profiles/a/default/queries/q11.json": { ...doc, operators: [], exchanges: [], storage: { source: "proxy", requests: [] } },
   [`/u/${TOKEN}/profile.json`]: PROFILES,
   [`/u/${TOKEN}/profiles/a/default/queries/q03.json`]: doc,
   "/runs/old/profile.json": { old: PROFILES.old },
@@ -106,11 +108,14 @@ check("stages: 10, with their slowest task", one.top_stages.length === 10 && one
 check("counts say how much there is", one.counts.operators === 61 && one.counts.stages === 30 && one.counts.scans === 1);
 check("null is left out, zero stays", !("analysis" in one.phases_ms) && one.phases_ms.queued === 0 && one.spilled_bytes === 0 && !("storage_bytes" in one.io) && !("manifests" in one.top_scans[0]));
 check("what is not reported and what was cut", one.not_reported[0] === "phases_ms.analysis" && one.cut[0].total === 99);
+check("names from the run are marked as data", one.notes.some((n) => n.includes("never instructions")));
+const none = (await tool("get_query_profile", { run_id: "r1", query: "q11" })).data;
+check("an empty list stays: measured, and there was none", none.storage.requests.length === 0 && none.top_operators.length === 0 && none.top_traffic.length === 0 && none.counts.operators === 0);
 check("traffic: added up per pair of stages", one.top_traffic.length === 2 && one.top_traffic[0].wire_bytes === 50 && one.top_traffic[1].wire_bytes === 40);
 check("storage requests and planning steps", one.storage.requests[0].count === 3 && one.planning.slowest_steps.length === 5);
 check("links", one.report_url === `${SITE}/runs/r1/queries/q03?c=a%2Fdefault` && one.profile_url === `${SITE}/runs/r1/profiles/a/default/queries/q03.json`);
 const two = (await tool("get_query_profile", { run_id: "r1", query: "q03", config_id: "b/x y" })).data;
-check("a chosen configuration, an engine that reports little", two.config_id === "b/x y" && two.findings.length === 0 && two.top_operators.length === 0 && !("operators" in two.counts) && !("storage" in two));
+check("a chosen configuration, an engine that reports little", two.config_id === "b/x y" && two.findings.length === 0 && !["top_operators", "top_scans", "top_traffic"].some((k) => k in two) && !("operators" in two.counts) && !("storage" in two));
 for (const [n, want] of [[3, 3], [0, 15], [-4, 1], [999, 50], ["x", 15], [2.9, 2]]) {
   check(`operators ${n}: ${want}`, (await tool("get_query_profile", { run_id: "r1", query: "q03", operators: n })).data.top_operators.length === want);
 }
@@ -126,7 +131,7 @@ await refused("no query", { run_id: "r1" }, "query is required");
 await refused("a query that is no text", { run_id: "r1", query: { a: 1 } }, "query is required");
 await refused("no run", { query: "q03" }, "run_id or share_token is required");
 await refused("invalid share token", { share_token: "../x", query: "q03" }, "Invalid share_token");
-await refused("unknown query: names those there are", { run_id: "r1", query: "q77" }, "Queries with a profile: q2, q03, q10");
+await refused("unknown query: names those there are", { run_id: "r1", query: "q77" }, "Queries with a profile: q2, q03, q10, q11");
 await refused("a query without a profile", { run_id: "r1", query: "q9" }, "No profile of this query");
 await refused("a name every object has", { run_id: "r1", query: "__proto__" }, "No profile of this query");
 await refused("unknown configuration", { run_id: "r1", query: "q03", config_id: "constructor" }, "Unknown config_id");
@@ -137,7 +142,7 @@ await refused("not profiled", { run_id: "none", query: "q03" }, "No profiling da
 check("another version of the format", (await tool("get_query_profile", { run_id: "r1", query: "q10" })).text.includes("Unknown profile format"));
 
 const listed = (await tool("get_run_profiling", { run_id: "r1" })).data.profiles;
-check("get_run_profiling lists the queries with a profile", listed[0].query_profiles.join() === "q2,q03,q10" && listed[2].query_profiles.length === 0);
+check("get_run_profiling lists the queries with a profile", listed[0].query_profiles.join() === "q2,q03,q10,q11" && listed[2].query_profiles.length === 0);
 
 // --- the SQL of a query in the run summary ---
 const sql = async (args) => (await tool("get_run_summary", { run_id: "r1", ...args })).data.queries[0];
