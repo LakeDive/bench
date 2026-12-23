@@ -72,6 +72,8 @@ elif command == "describe-instances":
         if "'coordinator'" in query:
             if i["tags"].get("ldbench:node") == "coordinator":
                 print(i["id"], i["ip"], sep="\\t")
+        elif "ldbench:run-id" in query:
+            print(i["tags"].get("ldbench:run-id"))
         elif "expires-at" in query:
             print(i["id"], i["tags"].get("ldbench:expires-at"), sep="\\t")
         else:
@@ -92,6 +94,18 @@ elif command == "send-command":
     print("cmd-1")
 elif command == "get-command-invocation":
     print(state["setup"] if opts["--query"] == ["Status"] else "the log of the setup")
+elif command == "list-objects-v2":
+    print(state.get("keys", 0))
+elif command == "cp" and "--recursive" in args:   # the results
+    src, dest = args[-2:]
+    os.makedirs(os.path.join(dest, "results"), exist_ok=True)
+    open(os.path.join(dest, "log"), "w").write("from " + src)
+elif command == "cp":
+    left = state["exit_codes"].pop(0)   # what each look at s3 finds; None: nothing yet
+    if left is None:
+        json.dump(state, open(state_file, "w"))
+        sys.exit("404")
+    print(left)
 elif command != "wait":
     sys.exit("unknown command " + command)
 json.dump(state, open(state_file, "w"))
@@ -242,15 +256,30 @@ def test_failed_setup_fails_the_deploy(aws):
 
 
 def test_teardown_and_verify_see_only_their_run(aws):
-    aws.add(run_id="other", role="cluster", expires_at=_utc(60))
     aws.run("loadgen.sh", "start")   # runs the teardown itself, so it must survive it
+    aws.add(run_id="other", role="cluster", expires_at=_utc(60))
     aws.run("deploy.sh")
     assert aws.run("verify.sh").returncode != 0
     assert aws.run("teardown.sh").returncode == 0
-    assert aws.running() == ["i-1", "i-2"]
+    assert aws.running() == ["i-1", "i-2"]   # the load generator and the other run
     assert aws.run("verify.sh").returncode == 0 and aws.run("teardown.sh").returncode == 0
     aws.run("loadgen.sh", "stop")
-    assert aws.running() == ["i-1"]
+    assert aws.running() == ["i-2"]
+
+
+def test_one_set_of_servers_at_a_time(aws):
+    """The teardown of the run before gets some time; then the start is refused."""
+    aws.add(run_id="other", role="cluster", expires_at=_utc(600))
+    r = aws.run("loadgen.sh", "start")
+    assert r.returncode == 1 and "still servers of other" in r.stderr and aws.calls("run-instances") == []
+    aws.set(calls=[], fail=["describe-instances"])   # no answer does not mean no servers
+    assert aws.run("loadgen.sh", "start").returncode != 0 and aws.calls("run-instances") == []
+    aws.set(fail=[])
+    # the other teardown ends while this one waits: the fake's `sleep` does it
+    (aws.bin / "sleep").write_text(f"#!/bin/sh\nsed -i 's/\"state\": \"running\"/\"state\": \"terminated\"/' {aws.file}\n")
+    aws.add(name="somebody else's")
+    r = aws.run("loadgen.sh", "start")
+    assert r.returncode == 0 and "waiting for the servers of other" in r.stderr and aws.running() == ["i-2", "i-3"]
 
 
 def test_verify_does_not_believe_a_failed_question(aws):
@@ -363,6 +392,120 @@ def test_the_token_does_not_stay_on_the_load_generator(aws, tmp_path, break_it):
     aws.set(**break_it)
     r = aws.run("deploy.sh", TMPDIR=str(temp))
     assert (r.returncode != 0) == bool(break_it) and list(temp.iterdir()) == []
+
+
+@pytest.fixture
+def job(aws, tmp_path):
+    """What a private GitHub install has where it calls `loadgen.sh run`, and a function that calls it."""
+    where = tmp_path / "repo"
+    (where / "profiles" / "clusters").mkdir(parents=True)
+    (where / "profiles" / "clusters" / "small.yaml").write_text("name: small\n")
+    shutil.copytree(SCRIPTS, where / "deploy" / "aws-ec2-k3s")
+    (where / "request.json").write_text(json.dumps({"description": "$(touch pwned) `id` '\nJOB\n"}))
+    aws.set(exit_codes=[None, None, "0"])
+
+    def run(**env):
+        return subprocess.run(["bash", "deploy/aws-ec2-k3s/loadgen.sh", "run", "request.json", "out"], cwd=where, env={
+            **aws.env, "LAKEDIVE_IMAGE": "ghcr.io/lakedive/bench:v9", "LDBENCH_RAW_BUCKET": "acme-raw",
+            "LDBENCH_WAREHOUSE_BUCKET": "acme-warehouse", "LDBENCH_RESULTS_BUCKET": "acme-results",
+            "LDBENCH_CATALOG_URI": "http://catalog.example.com:8181/a b;$(id)", **env},
+            text=True, capture_output=True, timeout=60, check=False)
+
+    run.where = where
+    return run
+
+
+def test_a_request_runs_on_the_load_generator(aws, job, tmp_path):
+    aws.run("loadgen.sh", "start")
+    aws.add(run_id="other", role="loadgen", expires_at=_utc(600))
+    r = job()
+    assert r.returncode == 0, r.stderr
+    [sent] = aws.calls("send-command")
+    assert sent[sent.index("--instance-ids") + 1] == "i-1"
+    assert (job.where / "out" / "log").read_text() == f"from s3://acme-results/ldbench-runs/{RUN}/out"
+    assert "s3://acme-results/" in str(aws.state["calls"]) and "s3://acme-raw" not in str(aws.state["calls"])
+    assert not (job.where / "pwned").exists()
+
+    # the script that was sent, on a stand-in for the server
+    [command] = aws.state["sent"][-1]
+    server = tmp_path / "server"
+    script = base64.b64decode(re.fullmatch(r"echo (\S+) \| base64 -d \| bash", command).group(1)).decode()
+    fake = tmp_path / "server-bin"
+    fake.mkdir()
+    for name in ("cloud-init", "systemd-run", "docker"):
+        (fake / name).write_text(f'#!/bin/bash\necho "{name} $*" >> {tmp_path}/server-calls\n'
+                                 'case "$*" in *" run request.json "*) exit 3 ;; *" - s3://"*) cat ;; esac\n')
+        (fake / name).chmod(0o755)
+    env = {"PATH": f"{fake}:{aws.bin}:/usr/bin:/bin"}
+    subprocess.run(["bash", "-c", script.replace("/ldbench", str(server))], env=env, check=True)
+    assert json.loads((server / "request.json").read_text())["description"].startswith("$(touch pwned)")
+    assert (server / "profiles" / "clusters" / "small.yaml").exists()
+    assert os.access(server / "deploy" / "aws-ec2-k3s" / "deploy.sh", os.X_OK)
+    settings = dict(line.split("=", 1) for line in (server / "env").read_text().splitlines())
+    assert settings["LDBENCH_RUN_ID"] == RUN and settings["LDBENCH_NO_BUILDS"] == "1"
+    assert settings["LDBENCH_EXPIRES_AT"] == aws.env["LDBENCH_EXPIRES_AT"], "no Trino server outlives the run"
+    assert "acme-results" not in str(settings)
+    assert settings["LDBENCH_CATALOG_URI"] == "http://catalog.example.com:8181/a b;$(id)"
+    assert not any("AWS_ACCESS" in k or "SECRET" in k or "TOKEN" in k for k in settings)
+    ran = subprocess.run(["bash", "-c", (server / "run.sh").read_text().replace("/ldbench", str(server))], env=env,
+                         text=True, capture_output=True, check=True)
+    assert ran.stdout.strip() == "3", "the exit code of ldbench is what is stored"
+    calls = (tmp_path / "server-calls").read_text().splitlines()
+    assert (server / "run.sh").read_text().count(f"s3://acme-results/ldbench-runs/{RUN}/") == 2
+    assert "request run request.json" in calls[-3] and "--recursive" in calls[-2] and "/exit-code" in calls[-1]
+
+
+def test_a_failed_request_fails_the_job_after_its_results_are_here(aws, job):
+    aws.run("loadgen.sh", "start")
+    aws.set(exit_codes=[None, "3"])
+    assert job().returncode == 3 and (job.where / "out" / "log").exists()
+
+
+@pytest.mark.parametrize("code", ["", "256", "-1", "0; id", "x"])
+def test_an_odd_exit_code_is_no_success(aws, job, code):
+    aws.run("loadgen.sh", "start")
+    aws.set(exit_codes=[code])
+    r = job()
+    assert r.returncode == 1 and "bad exit code" in r.stderr
+
+
+@pytest.mark.parametrize(("env", "change", "message"), [
+    ({"LAKEDIVE_IMAGE": "x\nRUN id"}, {}, "bad LAKEDIVE_IMAGE"), ({"LAKEDIVE_IMAGE": ""}, {}, "LAKEDIVE_IMAGE is not"),
+    ({"LDBENCH_RESULTS_BUCKET": "a/$(id)"}, {}, "bad LDBENCH_RESULTS_BUCKET"),
+    ({"LDBENCH_RESULTS_BUCKET": ""}, {}, "LDBENCH_RESULTS_BUCKET is not"),
+    ({"LDBENCH_RESULTS_BUCKET": "acme-raw"}, {}, "bucket of its own"),
+    ({"LDBENCH_RESULTS_BUCKET": "acme-warehouse"}, {}, "bucket of its own"), ({"LDBENCH_RUN_ID": "a*"}, {}, "bad LDBENCH_RUN_ID"),
+    ({"LDBENCH_CATALOG_URI": "http://a\nLDBENCH_NO_BUILDS="}, {}, "bad LDBENCH_CATALOG_URI"),
+    ({}, {"keys": 1}, "has results already"), ({}, {"fail": ["list-objects-v2"]}, ""),
+    ({}, {"instances": []}, "exactly one load generator"), ({}, {"fail": ["describe-instances"]}, "")])
+def test_nothing_is_sent_when_something_is_odd(aws, job, env, change, message):
+    aws.run("loadgen.sh", "start")
+    aws.set(**change)
+    r = job(**env)
+    assert r.returncode != 0 and message in r.stderr and aws.state["sent"] == []
+
+
+def test_waiting_ends_with_the_load_generator_and_with_the_time(aws, job):
+    aws.run("loadgen.sh", "start")
+    aws.set(exit_codes=[None] * 50)
+    r = job(LDBENCH_EXPIRES_AT=_utc(60))
+    assert r.returncode == 1 and "less than 5 minutes" in r.stderr
+    # terminated while ldbench ran: the fake's `sleep` does it
+    (aws.bin / "sleep").write_text(f"#!/bin/sh\nsed -i 's/\"state\": \"running\"/\"state\": \"terminated\"/' {aws.file}\n")
+    r = job()
+    assert r.returncode == 1 and "is gone" in r.stderr
+
+
+def test_a_failed_question_while_waiting_is_asked_again_after_a_pause(aws, job):
+    """The fake's `sleep` counts the pauses; the question fails until the third."""
+    aws.run("loadgen.sh", "start")
+    aws.set(exit_codes=[None] * 3 + ["0"])
+    broken, works = (f"sed -i 's/\"fail\": [^]]*]/\"fail\": [{what}]/' {aws.file}" for what in ('"describe-instances"', ""))
+    pauses = aws.where / "pauses"
+    (aws.bin / "sleep").write_text(f"#!/bin/sh\n[ $1 = 30 ] || exit 0\necho >> {pauses}\n"
+                                   f"if [ $(wc -l < {pauses}) -lt 3 ]; then {broken}; else {works}; fi\n")
+    assert job().returncode == 0
+    assert pauses.read_text() == "\n" * 3
 
 
 def test_profile_runs_the_scripts(aws, cluster):

@@ -371,6 +371,25 @@ def test_publish_creates_and_extends_the_results_branch(tmp_path, remote):
     assert _published(remote) == [f"runs/{r}/{f}" for r in (RUN, second) for f in ("result.json.gz", "summary.md")]
 
 
+def test_publish_never_replaces_a_run(tmp_path, remote):
+    """The files come from another job. A repeated job may bring the same ones again; nothing else changes a run."""
+    def publish(where):
+        return CliRunner().invoke(main, ["publish-github", str(tmp_path / where), "--run-id", RUN])
+
+    def head():
+        return subprocess.run(["git", "-C", str(remote), "rev-parse", "results"], check=True, capture_output=True).stdout
+
+    _run(tmp_path / "first")
+    assert publish("first").exit_code == 0
+    before = head()
+    assert publish("first").exit_code == 0 and head() == before
+    _run(tmp_path / "forged", queries=["faster"])
+    (_run(tmp_path / "more") / "load.json").write_text("{}")
+    for where in ("forged", "more"):
+        res = publish(where)
+        assert res.exit_code == 1 and "already has a run" in res.output and head() == before
+
+
 @pytest.mark.parametrize("run_id", ["../../etc", "", "a/b/c/d/e", "-rf-------", "20261201-101500-other1"])
 def test_publish_refuses_unexpected_run_ids(tmp_path, remote, run_id):
     _run(tmp_path / "artifact")

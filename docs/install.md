@@ -200,6 +200,29 @@ issues here can start a run too, so give no automation such a token.
 If your repository has issues switched off, delete `.github/workflows/request.yml`. The site then links to the form in the
 Actions tab.
 
+### Temporary servers on AWS
+
+**A template that was never run on AWS.** Without a cluster of your own, a request can start Trino servers for the time of
+the run. In step 1, use `--aws` instead of `--host`:
+
+```bash
+docker run --rm -v "$PWD:/repo" ghcr.io/lakedive/bench:v0.3.0 \
+  init-onprem --provider github --profile aws-trino --aws --out /repo
+```
+
+You need no runner of your own and no `TRINO_PASSWORD`. Prepare the AWS account as
+[deploy/aws-ec2-k3s](../deploy/aws-ec2-k3s/README.md) says, set the variables listed at the top of `benchmark.yml`, and try
+the scripts by hand with small servers. Then set `status: available` in the profile. Before that, no request can use it.
+
+**Everybody with write access to the repository can then spend money in that account**, without a second person and as often
+as they like. The number of servers and hours of one run is limited in `benchmark.yml`, not the number of runs. Only what
+you allow in IAM limits the cost; a budget alarm tells you about it. A second person can approve each run only with GitHub Enterprise,
+and limiting who can change the workflows in a private repository of an organization needs GitHub Team or Enterprise
+([details](../deploy/aws-ec2-k3s/README.md#roles)). Use an AWS account that is used for nothing else.
+
+A request only picks the profile. Runs wait for each other. A job of its own always removes the servers, and an hourly
+workflow removes what is left.
+
 ### How the site stays private
 
 - The Worker checks every request before it reads any file: pages, scripts, data and profiles alike. It checks the
@@ -220,7 +243,7 @@ until their session ends, or until you revoke it in Zero Trust.
 
 - **AI agents**: no MCP server on this site.
 - **Approvals**: there is no label with which a writer starts the request of somebody else. They open it themselves.
-- **Machines in the cloud**: the benchmark runs on a cluster you already have.
+- **Machines in the cloud** other than the untested template for AWS above.
 - **Files over 25 MiB**: Cloudflare takes no larger file. The site workflow then stops and names the file. The
   site stays as it was, and the results are safe on the `results` branch.
 - **More files than your Workers plan takes**: 20,000 per site on the free plan. A run adds about 33 files today, so

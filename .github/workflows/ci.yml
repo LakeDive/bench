@@ -92,6 +92,8 @@ jobs:
           mkdir -p private/results private/repo
           docker run --rm -v "$PWD/private:/p" lakedive/bench:test init-onprem --provider github --host https://trino.example.com --out /p/repo
           grep -q 'container: ghcr.io/lakedive/bench:v' private/repo/.github/workflows/site.yml
+          docker run --rm -v "$PWD/private:/p" lakedive/bench:test init-onprem --provider github --aws --out /p/aws
+          test -x private/aws/deploy/aws-ec2-k3s/teardown.sh
           build=(docker run --rm -v "$PWD/private:/p" -e CLOUDFLARE_ACCOUNT_ID=0123456789abcdef0123456789abcdef
                  -e LAKEDIVE_SITE_NAME=ci-test -e LAKEDIVE_SITE_DOMAIN=bench.example.com
                  -e LAKEDIVE_ACCESS_TEAM=example.cloudflareaccess.com)

@@ -1,0 +1,34 @@
+# Terminates servers of temporary clusters whose time is over, of any run, when everything else failed to remove them.
+# It runs on GitHub's machines, not on one of the servers. Settings: benchmark.yml.
+name: cloud-sweep
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sweep:
+    if: vars.LDBENCH_AWS_CLEANUP_ROLE != ''   # no run starts without it either
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.LDBENCH_AWS_CLEANUP_ROLE }}
+          aws-region: ${{ vars.LDBENCH_AWS_REGION }}
+      - name: Terminate what has expired   # fails when a server is left that needs a look
+        env:
+          LDBENCH_AWS_REGION: ${{ vars.LDBENCH_AWS_REGION }}
+        run: deploy/aws-ec2-k3s/sweep.sh

@@ -64,9 +64,10 @@ def publish_run(run_dir: Path, results_repo: Path, unlisted: bool) -> tuple[Path
     return dest, token
 
 
-def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "results") -> str | None:
+def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "results", replace: bool = True) -> str | None:
     """Clone the results branch of `repo_url`, publish the run into it and push (retrying on concurrent pushes);
-    returns the share token of an unlisted run."""
+    returns the share token of an unlisted run. Without `replace`, a run that the branch has already may only be
+    published again unchanged, which does nothing."""
     with tempfile.TemporaryDirectory(prefix="lakedive-publish-") as tmp:
         dest = Path(tmp) / "repo"
         clone = run(["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(dest)], capture=True,
@@ -75,7 +76,13 @@ def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "re
             run(["git", "init", "-q", str(dest)])
             run(["git", "-C", str(dest), "checkout", "-q", "--orphan", branch])
             run(["git", "-C", str(dest), "remote", "add", "origin", repo_url])
+        known = (dest / ("unlisted" if unlisted else "runs") / run_dir.name).exists()
         _, token = publish_run(run_dir, dest, unlisted)
+        if known and not replace:
+            if run(["git", "-C", str(dest), "status", "--porcelain"], capture=True).stdout.strip():
+                raise RuntimeError(f"{branch} already has a run {run_dir.name} with other content; it was not changed")
+            log.info("%s already has run %s", branch, run_dir.name)
+            return token
         run(["git", "-C", str(dest), "config", "user.name", "lakedive-bot"])
         run(["git", "-C", str(dest), "config", "user.email", "maintainers@lakedive.org"])
         run(["git", "-C", str(dest), "add", "-A"])

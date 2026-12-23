@@ -1,0 +1,150 @@
+  # Decides whether servers may be started at all, without any credential for AWS.
+  check:
+    runs-on: ubuntu-24.04
+    container: __LAKEDIVE_IMAGE__
+    permissions:
+      contents: read
+    outputs:
+      request: ${{ steps.request.outputs.request }}
+      run_id: ${{ steps.limits.outputs.run_id }}
+      minutes: ${{ steps.limits.outputs.minutes }}
+    env:
+      LDBENCH_OWN_PROFILES: '1'   # only the cluster profiles of this repository
+      LDBENCH_PROFILES_DIR: profiles
+    steps:
+      - name: The repository must be private and complete
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+          REVIEWED: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          CLEANUP: ${{ vars.LDBENCH_AWS_CLEANUP_ROLE }}
+        run: |
+          [ "$PRIVATE" = "true" ] || { echo "::error::this repository is public, so its results would be too"; exit 1; }
+          [ "$REVIEWED" = "true" ] || { echo "::error::servers are only started from the default branch"; exit 1; }
+          [ -n "$CLEANUP" ] || { echo "::error::LDBENCH_AWS_CLEANUP_ROLE is not set, so nothing could remove the servers"; exit 1; }
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      # inputs reach the code only through the environment and are validated there
+      - name: Check the request
+        id: request
+        env:
+          REQ_JSON: ${{ inputs.request }}
+          REQ_BASELINE: ${{ inputs.baseline }}
+          REQ_CHANGE: ${{ inputs.change }}
+          REQ_PROFILE: __PROFILE__
+          REQ_BENCHMARK: ${{ inputs.benchmark }}
+          REQ_SCALE_FACTOR: ${{ inputs.scale_factor }}
+          REQ_PRESET: ${{ inputs.preset }}
+          REQ_LOAD_PRESET: ${{ inputs.load_preset }}
+          REQ_RUN_LABELS: ${{ inputs.run_labels }}
+          REQ_DESCRIPTION: ${{ inputs.description }}
+          REQ_PUBLISH: "true"   # listed on the site, which only signed-in people can read
+        run: |
+          if [ -n "$REQ_JSON" ]; then ldbench request from-json --out request
+          else ldbench request from-inputs --out request; fi
+      - name: Check the limits
+        id: limits
+        env:   # what one run may use at most; the IAM policies must have the limit on the server types
+          LDBENCH_CLOUD_MAX_WORKERS: '4'
+          LDBENCH_CLOUD_MAX_HOURS: '5'
+        run: ldbench private-cloud request/request.json
+
+  # Starts the load generator, runs the request there and waits. One run at a time; up to 100 wait for their turn.
+  # `queue: max` is documented (https://docs.github.com/actions/reference/workflows-and-actions/workflow-syntax#concurrency),
+  # but actionlint 1.7.12 does not know it: run it with -ignore 'unexpected key "queue" for "concurrency" section'.
+  run:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    concurrency: {group: ldbench-cloud, queue: max, cancel-in-progress: false}   # without max, a third request cancels the second
+    permissions:
+      contents: read
+      id-token: write   # exchanged for credentials of LDBENCH_AWS_ROLE that expire; there are no stored keys
+    outputs:
+      run_id: ${{ steps.bench.outputs.run_id }}
+    env:
+      LAKEDIVE_IMAGE: __LAKEDIVE_IMAGE__
+      LDBENCH_RUN_ID: ${{ needs.check.outputs.run_id }}
+      LDBENCH_AWS_REGION: ${{ vars.LDBENCH_AWS_REGION }}
+      LDBENCH_AWS_SUBNET: ${{ vars.LDBENCH_AWS_SUBNET }}
+      LDBENCH_AWS_SECURITY_GROUP: ${{ vars.LDBENCH_AWS_SECURITY_GROUP }}
+      LDBENCH_AWS_LOADGEN_PROFILE: ${{ vars.LDBENCH_AWS_LOADGEN_PROFILE }}
+      LDBENCH_AWS_INSTANCE_PROFILE: ${{ vars.LDBENCH_AWS_INSTANCE_PROFILE }}
+      LDBENCH_AWS_INSTANCE_TYPE: ${{ vars.LDBENCH_AWS_INSTANCE_TYPE }}
+      LDBENCH_STACK: external
+      LDBENCH_S3_ENGINE_CREDENTIALS: chain
+      LDBENCH_S3_REGION: ${{ vars.LDBENCH_AWS_REGION }}
+      LDBENCH_CATALOG_URI: ${{ vars.LDBENCH_CATALOG_URI }}
+      LDBENCH_WAREHOUSE_BUCKET: ${{ vars.LDBENCH_WAREHOUSE_BUCKET }}
+      LDBENCH_RAW_BUCKET: ${{ vars.LDBENCH_RAW_BUCKET }}
+      LDBENCH_RESULTS_BUCKET: ${{ vars.LDBENCH_RESULTS_BUCKET }}
+    steps:
+      # "Re-run failed jobs" keeps the id of the earlier attempt, and an id is good for one attempt
+      - name: The run id must be of this attempt
+        run: |
+          [ "$LDBENCH_RUN_ID" = "gh-$GITHUB_REPOSITORY_ID-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ] ||
+            { echo "::error::use Re-run all jobs, or make a new request"; exit 1; }
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.LDBENCH_AWS_ROLE }}
+          aws-region: ${{ vars.LDBENCH_AWS_REGION }}
+          role-duration-seconds: 21600   # the longest run; the role must allow it
+      - name: Run
+        id: bench
+        env:
+          REQUEST: ${{ needs.check.outputs.request }}
+          MINUTES: ${{ needs.check.outputs.minutes }}
+        run: |
+          LDBENCH_EXPIRES_AT=$(date -u -d "+$MINUTES minutes" +%Y-%m-%dT%H:%M:%SZ)
+          export LDBENCH_EXPIRES_AT
+          printf '%s' "$REQUEST" > request.json
+          deploy/aws-ec2-k3s/loadgen.sh start
+          code=0
+          deploy/aws-ec2-k3s/loadgen.sh run request.json out || code=$?
+          # the files come from the servers: only an id that looks like one goes on
+          run_id=$(sed -n 's/^run_id=//p' out/output | tail -1) || true
+          if [[ "$run_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{5,79}$ ]]; then echo "run_id=$run_id" >> "$GITHUB_OUTPUT"; fi
+          exit "$code"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: results, path: out/results/, retention-days: 30}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: log, path: out/log, retention-days: 30}
+
+  # Whatever happened to the job above, also when it was cancelled or its machine died: terminate every server that
+  # has this run id, the load generator first, and check that none is left.
+  teardown:
+    needs: [check, run]
+    if: always() && needs.check.outputs.run_id != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      LDBENCH_RUN_ID: ${{ needs.check.outputs.run_id }}
+      LDBENCH_AWS_REGION: ${{ vars.LDBENCH_AWS_REGION }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.LDBENCH_AWS_CLEANUP_ROLE }}
+          aws-region: ${{ vars.LDBENCH_AWS_REGION }}
+      - name: Remove the servers
+        run: |
+          cd deploy/aws-ec2-k3s
+          for _ in 1 2 3; do
+            failed=0
+            for step in "loadgen.sh stop" teardown.sh verify.sh; do
+              # shellcheck disable=SC2086
+              ./$step || failed=1
+            done
+            [ "$failed" = 1 ] || exit 0
+            sleep 30
+          done
+          echo "::error::servers of $LDBENCH_RUN_ID may still run: look in the EC2 console"
+          exit 1
+
