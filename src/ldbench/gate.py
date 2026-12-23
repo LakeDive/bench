@@ -575,7 +575,7 @@ def confirm(result: dict, gate: dict, checks: Sequence[Check], output: Path) -> 
         again = evaluate(second, gate["baseline"], checks)
     except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001 - no re-run, no verdict
         info["error"] = " ".join(str(e).split())[:500] or type(e).__name__
-    findings = [f if f not in failed else _confirmed(f, again, info.get("error")) for f in gate["findings"]]
+    findings = [f if f not in failed else _confirmed(f, again) for f in gate["findings"]]
     return _judge({**gate, "findings": findings + (_only_in_rerun(gate, again) if again else []), "confirm": info})
 
 
@@ -585,10 +585,10 @@ def _of_change(again: dict, first: dict) -> list[dict]:
             and f["query"] in (first["query"], None)]
 
 
-def _confirmed(first: dict, again: dict | None, error: str | None) -> dict:
+def _confirmed(first: dict, again: dict | None) -> dict:
     """What the re-run says about one measured regression. Only a clear "not over the limit" clears it."""
     if again is None:
-        return {**first, "status": "unknown", "reason": f"{first['reason']}, not confirmed: no re-run ({error})"}
+        return {**first, "status": "unknown", "reason": f"{first['reason']}, not confirmed: no re-run"}
     same = _of_change(again, first)
     mine = next((f for f in same if f["check"] == first["check"] and f["query"] and f.get("value") is not None), None)
     second = {k: mine.get(k) for k in ("base", "value", "ratio", "low", "high")} if mine else None

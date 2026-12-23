@@ -153,13 +153,20 @@ interval excludes "no change":
 | storage requests | `--max-requests-increase 10%` | `--min-requests-increase 10` | `storage_requests`: not reported yet, so not checked (profile mode counts requests, but only once per query) |
 | bytes read | `--max-bytes-increase 5%` | `--min-bytes-increase 1MB` | `physical_input_bytes`, from storage or a file system cache |
 
-- **Always a regression:** a wrong result (also when the baseline's is wrong), a query that fails only on the change, a
-  changed engine that does not start and, without an official answer, another number of rows than the baseline.
+- **Always a regression:** a wrong result, a query that fails only on the change, a changed engine that does not start
+  and, without an official answer, another number of rows or other values than the baseline. A wrong result fails also
+  when the baseline's is wrong, so a build that gets one query wrong always fails.
+- Values are compared in any order when both results were stored (up to 1,000 rows) and the query has no `LIMIT`. Whole
+  numbers must be equal, but above 2^53 they are not stored exactly and may differ by 1e-9 of their value; columns with
+  fractions may differ by 0.01 or 1e-6 of their value.
 - **Can't tell:** fewer than 3 measured runs on a side, missing runs (an interrupted run), a query or a metric that only
-  one side has, a baseline that did not start.
-- **Listed, without changing the exit code:** queries that fail on both sides or only on the baseline, increases over
-  the limit that are within the noise, and queries that return as many rows as the baseline but other ones. Several
-  benchmark queries do that on the same build, because of ties under a `LIMIT`, so check these yourself.
+  one side or some of the runs have, values that are not numbers, a baseline that did not start, and a run where more than
+  half of the planned queries could not be judged.
+- **Listed, without changing the exit code:** queries that fail on both sides or only on the baseline (the first line of
+  the output counts what was not compared), increases over the limit that are within the noise or below the minimum
+  change, and queries that return as many rows as the baseline but other ones, when they have a `LIMIT` (ties can do that
+  on the same build) or the rows were not stored. Check these yourself. With a minimum of 100 ms, a query of 50 ms can
+  get twice as slow and still pass.
 - A metric that the run does not report is named as not checked. If you set a limit for it, the gate can't tell.
 
 **How often does it fail an unchanged build?** The defaults come from published runs on the free GitHub runners. No run
@@ -173,16 +180,32 @@ would have failed:
 | **20% (default)** | 23% | 16% | 7% | 1% |
 | 25% | 15% | 8% | 2% | 0% |
 
-With the defaults and 2 rounds, a 30% slowdown of a query of 0.5 s or longer was found in 98% of the cases, a 20% one in
+The more queries, the more false alarms: at the default limits, 1 round of 5 failed 12% of the comparisons with fewer
+than 40 queries, 18% with 40 to 89 and 29% with 90 or more. With the defaults and 2 rounds, a 30% slowdown of a query of 0.5 s or longer was found in 98% of the cases, a 20% one in
 60%. On a quiet machine of your own you can lower the limits. Use at least two rounds: they alternate the targets. Bytes
 read almost never vary by 5%: 2 false alarms in 17,020 query comparisons of 3 runs, none with 5.
 
 `--confirm` runs the queries that got slower (or read more) again, with the run config recorded in `result.json` and
-all its targets, and fails only on what is over the same limit again. The re-run is kept in `<run>/confirm/`. Wrong
-results and errors are not re-run: they fail at once. A re-run needs the same kind of machine, the datasets already
-built there, a cluster that ldbench starts itself, and targets that still are the builds that were measured (a branch
-may have moved; tarball targets cannot be checked). Otherwise the result is "can't tell". It starts the images named
-in `result.json`, so use it where you ran the benchmark, not on a file from someone else.
+all its targets, and fails only on what is over the same limit again. If the increase is there again but within the noise,
+the result is "can't tell". Other findings of the re-run are listed; a wrong result or a new error in it fails too. The
+re-run is kept in `<run>/confirm/`. Wrong results and errors of the first run are not re-run: they fail at once.
+
+Fewer false alarms cost detection, because a slowdown has to show twice. For queries of 0.5 s or longer, 1 round of 5:
+
+| slowdown | found without `--confirm` | found with it | can't tell |
+|---|---|---|---|
+| 20% (at the limit) | 59% | 33% | 1% |
+| 30% | 95% | 91% | 1% |
+| 50% | over 99% | over 99% | under 1% |
+
+A re-run needs the same kind of machine, the datasets already built there, a cluster that ldbench starts itself, and
+targets that still are the builds that were measured (a branch may have moved). Otherwise the result is "can't tell".
+The run config in the file is not trusted: targets must have the forms that requests accept (a release, `image:`,
+`github:owner/repo@ref`, a pull request; no `git:` or `tarball:`), a branch is looked up before anything is built, and
+settings that `--confirm` does not know refuse the re-run. In the process runtime, where Trino runs without a container,
+so do `jvm`, `config` and `catalog` settings, unless they are one of the variants in `profiles/variants/`. The re-run
+still starts the images and builds named in the file, as `ldbench compare` would, so use it where you ran the benchmark,
+not on a file from someone else.
 
 ## Profiling a change (profile mode)
 
