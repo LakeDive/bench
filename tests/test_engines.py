@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from decimal import Decimal
 from pathlib import Path
 
@@ -294,6 +295,27 @@ def test_the_check_accepts_an_engine_that_restarts_to_stop_a_query(acme, monkeyp
     assert out.exit_code == 0 and not errors, out.output
 
 
+@pytest.mark.parametrize("kind", ["timeout", None])
+def test_the_check_wants_a_timeout_when_the_engine_has_a_time_limit_itself(acme, monkeypatch, kind):
+    session = sys.modules["acme_engine"].Session
+    real = session._execute
+
+    def execute(self, sql, *args):
+        if self.properties["limit"] == "0.2s" and "d12" in sql:
+            time.sleep(0.2)
+            e = RuntimeError("deadline")
+            if kind:
+                e.error_kind = kind
+            raise e
+        return real(self, sql, *args)
+
+    monkeypatch.setattr(type(acme), "timeout_settings", lambda self, t: {"limit": t}, raising=False)
+    monkeypatch.setattr(session, "_execute", execute)
+    out, errors = _check(monkeypatch, "acme")
+    assert len(errors) == (0 if kind else 1), out.output
+    assert kind or errors[0].endswith("a query over the time limit failed without the error_kind timeout: deadline")
+
+
 def test_an_engine_without_concurrent_sessions_is_not_checked_for_them(acme, monkeypatch):
     monkeypatch.setattr(type(acme), "capabilities", frozenset({"query_profile"}))
     out, errors = _check(monkeypatch, "acme", "-t", "broken-queue")
@@ -317,11 +339,12 @@ def test_an_engine_without_concurrent_sessions_is_not_checked_for_them(acme, mon
     ("broken-count", "concurrent sessions", "row_count is 0"),
     ("broken-close", "closing sessions", "not the same after its sessions were closed"),
     ("broken-restart", "cancel one of several sessions", "failed without the error_kind engine_restarted"),
+    ("broken-record", "cancel one of several sessions", "effective_config['restarts'] has no entry for it"),
 ])
 def test_the_check_finds_a_broken_promise(acme, monkeypatch, spec, failing, message):
     out, errors = _check(monkeypatch, "acme", "-t", spec)
     assert out.exit_code == 1
-    assert errors[0].startswith(f"ERR {failing}") and message in errors[0], out.output
+    assert any(e.startswith(f"ERR {failing}") and message in e for e in errors), out.output
 
 
 @pytest.mark.parametrize(("capabilities", "message"), [

@@ -205,6 +205,15 @@ def test_an_override_that_says_not_supported_leaves_the_query_out(run, acme, mon
     assert also == {"common_queries": ["q01", "q03"]}
 
 
+def test_the_reason_of_a_query_left_out_is_short_and_masked(acme, monkeypatch):
+    def translate(sql, *_):
+        raise benchmarks.TranslationError("no function f\npassword=hunter2\n" + "x" * 1000)
+
+    monkeypatch.setattr(benchmarks, "translate", translate)
+    _, why = load._load_jobs(benchmarks.load("tpch"), "1", ["q06"], "acme", None)
+    assert len(why["q06"]) == 300 and why["q06"].startswith("no function f") and "hunter2" not in why["q06"]
+
+
 def test_a_mix_that_selects_nothing_common_starts_nothing(run, monkeypatch):
     _refuse_q06(monkeypatch)
     mix = {"load": {**SPEC, "mix": {"q06": 1, "q01": 1}}}
@@ -369,6 +378,87 @@ def test_a_cancel_that_comes_too_early_is_repeated(monkeypatch):
     assert len(calls) == 3 and d.events[0]["status"] == "cancelled"
 
 
+def test_a_query_that_outlives_its_cancel_is_recorded_and_disturbs_every_level_it_runs_into(monkeypatch):
+    monkeypatch.setattr(load, "CANCEL_AGAIN_S", 0.05)
+    monkeypatch.setattr(load, "CANCEL_FOR_S", 0.1)
+    let_go, told, closed = threading.Event(), [], []
+
+    def execute(session, sql, fetch):
+        session.close = lambda: closed.append(sql)
+        if sql == "stuck":
+            assert let_go.wait(20)
+        time.sleep(0.01)
+        return StatementResult(None, [], None, 10.0, {}, 1)
+
+    listener = type("L", (), {"started": lambda self: None, "finished": lambda self, ev: told.append(ev["key"])})()
+    d = _driver(execute, listener=listener)
+    first = d.run_closed([[_job("stuck")], [_job("fine")], [_job("stuck")]], "u1", duration=0.05, drain_timeout=0.05)
+    second = d.run_closed([[_job("fine")]], "u2", duration=0.05)
+    assert "stuck" not in closed and d.in_flight() == 2   # its thread still uses the session
+    let_go.set()
+    while d.in_flight() or closed.count("stuck") < 2:
+        time.sleep(0.01)
+    third = d.run_closed([[_job("fine")]], "u3", duration=0.05)
+    why = "2 queries still ran after they were cancelled"
+    assert [lv.get("disturbed") for lv in (first, second, third)] == [why, why, None]
+    stuck = [e for e in d.events if e["key"] == "stuck"]
+    assert [(e["level"], e["status"], e["error"]) for e in stuck] == [
+        ("u1", "cancelled", "still ran after it was cancelled")] * 2 and told.count("stuck") == 2
+    assert load.summarize_level(d.events, first)["status"]["cancelled"] == 2
+    assert {e["status"] for e in d.events if e["key"] == "fine"} == {"ok"}
+
+
+def test_a_level_of_a_run_says_that_a_cancelled_query_still_ran(run, monkeypatch):
+    monkeypatch.setattr(load, "CANCEL_AGAIN_S", 0.05)
+    monkeypatch.setattr(load, "CANCEL_FOR_S", 0.1)
+    let_go, seen = threading.Event(), []
+
+    def answer(self, sql):
+        seen.append(sql)
+        if len(seen) == 5:
+            let_go.wait(20)
+        return [("a", 1)], ["name", "value"]
+
+    monkeypatch.setattr(run.acme.Running, "answer", answer)
+    monkeypatch.setattr(run.acme.Running, "stop", lambda self: let_go.set())
+    r = run(_config("acme", load={**SPEC, "drain_timeout": "50ms"}))["load_results"]["acme/default"]
+    assert [s["disturbed"] for s in r["summary"]] == ["1 query still ran after it was cancelled"] * 2
+    assert r["summary"][0]["status"]["cancelled"] == 1
+
+
+@pytest.mark.parametrize("loop", ["open", "closed"])
+def test_a_job_that_still_opens_its_session_at_the_drain_timeout_never_starts(monkeypatch, loop):
+    sent = []
+    d = _driver(lambda session, sql, fetch: sent.append(sql))
+    open_session = d.conf.open_session
+
+    def slow(user):
+        assert d._stop.wait(20)
+        time.sleep(0.05)   # after the first cancel
+        return open_session(user)
+
+    monkeypatch.setattr(d.conf, "open_session", slow)
+    if loop == "open":
+        d.run_open([_job()], "l", drain_timeout=0.05, start_at=time.time())
+    else:
+        d.run_closed([[_job()]], "l", duration=0.05, drain_timeout=0.05)
+    assert [e["status"] for e in d.events] == ["cancelled"] and not sent
+
+
+def test_a_replay_repeats_a_cancel_too(monkeypatch):
+    monkeypatch.setattr(load, "CANCEL_AGAIN_S", 0.05)
+    calls = []
+
+    def execute(session, sql, fetch):
+        session.cancel = lambda: calls.append(1) or (len(calls) >= 3 and session.cancelled.set())
+        assert session.cancelled.wait(20)
+        raise RuntimeError("interrupted")
+
+    d = _driver(execute)
+    d.run_open([_job()], "l", drain_timeout=0.05, start_at=time.time())
+    assert len(calls) == 3 and d.events[0]["status"] == "cancelled"
+
+
 def test_a_query_that_another_one_took_down_is_engine_restarted():
     restarts, both = [], threading.Barrier(2)
 
@@ -420,6 +510,7 @@ def test_a_level_with_a_restart_is_disturbed_and_the_next_one_is_warm_again(run,
     assert r["summary"][0]["disturbed"] == r["levels"][0]["disturbed"] and "disturbed" not in r["summary"][1]
     assert {e["level"] for e in r["events"]} == {"u1", "u2", "u3"}   # no warmup, neither the first nor the second
     assert len(seen) == len(r["events"]) + 2 * warm
+    assert r["warmup_errors"] == {}   # the second warmup has sessions of its own
     u1 = len([e for e in r["events"] if e["level"] == "u1"])
     assert sorted(seen[warm + u1:2 * warm + u1]) == sorted(seen[:warm])
     md = loadreport.markdown([res])
@@ -427,6 +518,46 @@ def test_a_level_with_a_restart_is_disturbed_and_the_next_one_is_warm_again(run,
     assert "- acme/default: not comparable: the engine restarted during this level: out of memory" in md
     assert "the engine ended once during the run" in md
     assert [lv.get("disturbed") is not None for lv in site._load_summary(res)["load"]["levels"]] == [True, False, False]
+
+
+def test_a_level_is_not_warm_when_the_second_warmup_fails(run, monkeypatch):
+    seen = []
+
+    def answer(self, sql):
+        seen.append(sql)
+        if len(seen) == 5:
+            self.effective_config["restarts"] = ["out of memory"]
+            raise RuntimeError("the engine is gone")
+        if self.effective_config.get("restarts") and sql == seen[1]:
+            raise RuntimeError("no such file")
+        return [("a", 1)], ["name", "value"]
+
+    monkeypatch.setattr(run.acme.Running, "answer", answer)
+    r = run(_config("acme"))["load_results"]["acme/default"]
+    assert r["levels"][1]["disturbed"] == ("the warmup before this level failed for queries that worked before the "
+                                           "restart: q03")
+    assert r["warmup_errors"] == {"q03": "no such file"}
+
+
+@pytest.mark.parametrize("statement", [2, 5])
+def test_a_restart_that_only_the_failed_query_tells_of_counts_too(run, monkeypatch, statement):
+    """The second statement is part of the warmup, the fifth of the first level."""
+    seen = []
+
+    def answer(self, sql):
+        seen.append(sql)
+        if len(seen) == statement:
+            raise run.acme.Restarted("gone")
+        return [("a", 1)], ["name", "value"]
+
+    monkeypatch.setattr(run.acme.Running, "answer", answer)
+    r = run(_config("acme"))["load_results"]["acme/default"]
+    if statement == 2:
+        assert seen[2] == seen[0] and [lv.get("disturbed") for lv in r["levels"]] == [None, None]
+    else:
+        assert [lv.get("disturbed") for lv in r["levels"]] == [
+            "the engine restarted during this level: it did not say why", None]
+        assert len(seen) == len(r["events"]) + 6 and r["warmup_errors"] == {}
 
 
 def _warm(monkeypatch, run, when, passes=1):
@@ -520,6 +651,16 @@ def test_the_live_view_knows_a_restart_and_leaves_out_what_is_unknown():
     assert snap["status"] == {"engine_restarted": 1} and "cluster" not in snap
     text = "\n".join(progress.live_markdown(snap))
     assert "engine_restarted 1" in text and "| data |" not in text and "| cluster |" not in text
+
+
+def test_the_first_sample_of_the_harness_has_no_cpu():
+    """There is no time before it to measure, only microseconds."""
+    sampler = telemetry.HarnessSampler("1s")
+    sampler.start()
+    while len(sampler.samples) < 2:
+        time.sleep(0.05)
+    sampler.stop()
+    assert "client_cpu_cores" not in sampler.samples[0] and sampler.samples[1]["client_cpu_cores"] >= 0
 
 
 # ---------------------------------------------------------------- end to end

@@ -19,7 +19,8 @@ from ..util import read_json, result_file
 from . import config_diff, fmt_bytes, fmt_ms, restart_notes
 
 MAX_GROUPS = 15
-ENGINE_LABELS = {"trino": "Trino", "duckdb": "DuckDB"}   # others by their name; web/bench/src/loadCompare.ts has the same
+# others by their name; web/bench/src/loadCompare.ts has the same
+ENGINE_LABELS = {"trino": "Trino", "duckdb": "DuckDB"}
 
 
 def is_load(result: dict) -> bool:
@@ -383,7 +384,8 @@ def _pcts(vals: list[float], ps: tuple = (50, 90, 95, 99)) -> dict | None:
 
 
 def _exp_rows(items: list[tuple[str, dict, dict]], total_cpu: float, ratios: bool, has: set[str]) -> list[dict]:
-    """items: (name, measures, event); `has`: the numbers that the level reports (_reported); `ratios`: also each query's wall time against its original (replays)."""
+    """items: (name, measures, event); `has`: the numbers that the level reports (_reported); `ratios`: also each
+    query's wall time against its original (replays)."""
     rows: dict[str, dict] = {}
     for name, m, ev in items:
         r = rows.setdefault(name, {"name": name, "queries": 0, "failed": 0, "wall": [], "queued": [], "run": [],
@@ -909,7 +911,8 @@ def left_out_notes(results: list[dict]) -> list[str]:
     shared = any((c.get("engine") or "trino") != "trino" for r in results for c in r.get("configurations") or [])
     return ["Left out for every configuration, so that all of them do the same work:" if shared else
             "Left out of the load test:", "",
-            *(f"- {', '.join(f'`{q}`' for q in qs)}: {_md(cid)} cannot run {'it' if len(qs) == 1 else 'them'}: {_md(why)}"
+            *(f"- {', '.join(f'`{q}`' for q in qs)}: {_md(cid)} cannot run "
+              f"{'it' if len(qs) == 1 else 'them'}: {_md(why)}"
               for (cid, why), qs in rows.items()), ""]
 
 
@@ -1012,7 +1015,8 @@ def markdown(results: list[dict]) -> str:
         lines += ["Skipped (not replayed): " + ", ".join(f"{k} {v}" for k, v in sorted(sk.items())), ""]
     groups = group_rows(es)
     if groups:
-        lines += [f"### SQL groups with the most {'CPU' if by_cpu(es) else 'wall time'}", "",
+        cpu = by_cpu(es)
+        lines += [f"### SQL groups with the most {'CPU' if cpu else 'wall time'}", "",
                   "| group | " + " | ".join(_md(e["label"]) for e in es) + " | template |",
                   "|---|" + "---:|" * len(es) + "---|"]
         for g in groups:
@@ -1023,7 +1027,7 @@ def markdown(results: list[dict]) -> str:
                     cells.append("–")
                     continue
                 orig = f", orig {c['orig_cpu_share'] * 100:.0f}%" if c.get("orig_cpu_share") is not None else ""
-                cost = (f"CPU {fmt_ms(c['cpu_ms'])} ({c['cpu_share'] * 100:.0f}%{orig})" if "cpu_ms" in c else
+                cost = (f"CPU {fmt_ms(c['cpu_ms'])} ({c['cpu_share'] * 100:.0f}%{orig})" if cpu and "cpu_ms" in c else
                         f"wall {fmt_ms(c['wall_ms_total'])}")
                 cells.append(f"{c['count']}x, {cost}, "
                              f"p95 {fmt_ms(c.get('wall_ms_p95'))}" + (f", {c['errors']} err" if c["errors"] else ""))

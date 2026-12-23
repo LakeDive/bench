@@ -124,7 +124,8 @@ class RunningEngine(Protocol):
         * their statements run at the same time, not one after the other;
         * closing or cancelling one does not change the results of the others. When the engine cannot stop a statement
           without ending the others, those fail with the error_kind "engine_restarted";
-        * a restart is in effective_config["restarts"] before the statements it ended fail;
+        * a restart is in effective_config["restarts"] before the statements it ended fail. A load test then counts
+          all of them as "engine_restarted", also the one that caused it when another one ran at the same time;
         * what the engine warmed up (caches, compiled code, a running process) stays when sessions are closed, also
           when all are: a load test closes them between its levels."""
 
