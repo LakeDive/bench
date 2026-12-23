@@ -263,7 +263,9 @@ def test_verify_does_not_believe_a_failed_question(aws):
     aws.set(fail=[], volumes=[{"id": "vol-1", "tags": tags}])
     assert "vol-1" in aws.run("verify.sh").stderr
     assert "vol-1" in aws.run("verify.sh", LDBENCH_DEPLOYMENT_ID="a1").stderr
-    assert aws.run("verify.sh", LDBENCH_DEPLOYMENT_ID="b2").returncode == 0
+    other = aws.run("verify.sh", LDBENCH_DEPLOYMENT_ID="b2")   # says that it looked at one deployment only
+    assert other.returncode == 0 and f"deployment b2 of run {RUN}" in other.stdout
+    assert f"deployment b2 of run {RUN}" in aws.run("teardown.sh", LDBENCH_DEPLOYMENT_ID="b2").stdout
 
 
 def test_sweep_takes_only_what_has_expired(aws):

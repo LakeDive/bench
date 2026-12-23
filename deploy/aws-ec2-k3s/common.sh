@@ -35,6 +35,9 @@ filter_mine() {
   [ -z "${LDBENCH_DEPLOYMENT_ID:-}" ] || mine+=("Name=tag:ldbench:deployment,Values=$LDBENCH_DEPLOYMENT_ID")
 }
 
+# The same in words: a message about one deployment must not read as if it were about the whole run.
+whose() { echo "${LDBENCH_DEPLOYMENT_ID:+deployment $LDBENCH_DEPLOYMENT_ID of }run $LDBENCH_RUN_ID"; }
+
 ec2() { aws --region "$LDBENCH_AWS_REGION" --output text ec2 "$@"; }
 ssm() { aws --region "$LDBENCH_AWS_REGION" --output text ssm "$@"; }
 
@@ -88,7 +91,7 @@ terminate() {
   found=$(servers "$1")
   read -ra ids <<<"${found//$'\n'/ }"
   if [ "${#ids[@]}" -eq 0 ]; then
-    echo "run $LDBENCH_RUN_ID has no $1 servers"
+    echo "$(whose) has no $1 servers"
     return
   fi
   echo "terminating ${ids[*]}"
@@ -151,8 +154,8 @@ apply_trino() {
   found=$(servers cluster \
     "Reservations[].Instances[?Tags[?Key=='ldbench:node' && Value=='coordinator']][].[InstanceId,PrivateIpAddress]")
   read -r id ip <<<"$found"
-  [ -n "${ip:-}" ] || die "run $LDBENCH_RUN_ID has no coordinator server"
-  [[ "$found" != *$'\n'* ]] || die "run $LDBENCH_RUN_ID has several coordinator servers: two runs use the same id"
+  [ -n "${ip:-}" ] || die "$(whose) has no coordinator server"
+  [[ "$found" != *$'\n'* ]] || die "$(whose) has several coordinator servers: two runs use the same id"
 
   {
     trino_manifest coordinator Deployment "$limits"

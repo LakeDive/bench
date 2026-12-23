@@ -8,6 +8,6 @@ for look in 1 2; do # a server launched just before a deploy was stopped may sho
   left=$(servers cluster)
   disks=$(ec2 describe-volumes --filters "${mine[@]}" \
     "Name=tag:ldbench:role,Values=cluster" --query "Volumes[].[VolumeId]")
-  [ -z "$left$disks" ] || die "run $LDBENCH_RUN_ID still has: $left $disks"
+  [ -z "$left$disks" ] || die "$(whose) still has: $left $disks"
 done
-echo "nothing is left of run $LDBENCH_RUN_ID"
+echo "nothing is left of $(whose)"
