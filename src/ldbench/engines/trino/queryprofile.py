@@ -1,6 +1,6 @@
 """Trino's query info (`/v1/query/{id}`) as a common query profile (ldbench/queryprofile.py).
 
-Field names and meanings were checked with real answers of Trino 405, 440, 470 and 484. What is taken, how it is
+Field names and meanings were checked with real answers of Trino 405, 470, 480 and 484. What is taken, how it is
 computed, and what is left out because results are published: docs/query-profile.md.
 """
 

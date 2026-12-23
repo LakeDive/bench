@@ -176,6 +176,9 @@ def test_trino_times_add_up(version):
     for a, b in (("workers", "stages"), ("stages", None)):
         parts = sum(x["time"]["scheduled_ms"] for x in doc[a])
         assert parts == pytest.approx(sum(x["time"]["scheduled_ms"] for x in doc[b]) if b else t["scheduled_ms"])
+    # milliseconds after the engine accepted the statement; the stage with the result ends last
+    assert all(0 < s["start_ms"] < s["end_ms"] <= doc["engine_ms"] for s in doc["stages"])
+    assert doc["stages"][0]["end_ms"] > 0.8 * doc["engine_ms"]
     # the operators explain the scheduled time of their stage
     for s in doc["stages"]:
         ops = sum(o["time"]["scheduled_ms"] for o in doc["operators"] if o["stage"] == s["id"])
@@ -205,6 +208,12 @@ def test_trino_484_reports_cache_deletes_estimates_and_a_timeline():
     assert scans["d484"]["files"] == {"total": 1, "read": 1} and scans["d484"]["manifests"]["read"] == 1
     assert scans["d484"]["delete_files"]["position"] >= 1 and scans["customer"]["delete_files"]["position"] == 0
     assert doc["not_reported"] == ["storage", "operators[].scan.row_groups.total", "operators[].scan.row_groups.read"]
+    info = copy.deepcopy(INFO["484"])
+    for stage in info["stages"]["stages"]:
+        for report in (stage["stageStats"].get("splitSourceMetrics") or {}).values():
+            report["skippedDataManifests"]["total"] = 4
+    assert {(m["total"], m["read"]) for o in _trino(info=info)["operators"] if o["scan"]
+            for m in [o["scan"]["manifests"]]} == {(5, 1)}
     line = doc["timeline"]
     assert sum(sum(s["scheduled_ms"]) for s in line["series"]) == pytest.approx(
         sum(o["time"]["scheduled_ms"] for o in doc["operators"]), rel=0.02)

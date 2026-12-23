@@ -227,7 +227,7 @@ Time of parallel **units** (what an engine schedules on a thread: a driver, a ta
 | `scheduled_ms` | ms | **Scheduled time**: on a thread. The part that is not CPU time was spent waiting on the thread: a read that blocks it, garbage collection, or more threads than cores. |
 | `cpu_ms` | ms | **CPU time**. Part of `scheduled_ms`. |
 | `blocked_ms` | ms | **Blocked time**: not on a thread, waiting for data, memory or another operator. |
-| `unaccounted_ms` | ms | `total_ms` minus queued, scheduled and blocked: ready to run but without a thread, and what the engine does not measure. Slightly negative when the engine rounds. Null when `total_ms` is. Null: `total_ms` is null. |
+| `unaccounted_ms` | ms | `total_ms` minus queued, scheduled and blocked: ready to run but without a thread, and what the engine does not measure. Slightly negative when the engine rounds. Null: `total_ms` is null. |
 
 ### Reading and writing
 

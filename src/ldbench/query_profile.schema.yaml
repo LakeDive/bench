@@ -207,7 +207,7 @@ definitions:
       scheduled_ms: {$ref: "#/definitions/ms", description: "**Scheduled time**: on a thread. The part that is not CPU time was spent waiting on the thread: a read that blocks it, garbage collection, or more threads than cores."}
       cpu_ms: {$ref: "#/definitions/ms", description: "**CPU time**. Part of `scheduled_ms`."}
       blocked_ms: {$ref: "#/definitions/ms", description: "**Blocked time**: not on a thread, waiting for data, memory or another operator."}
-      unaccounted_ms: {type: ["number", "null"], x-null: "`total_ms` is null", description: "`total_ms` minus queued, scheduled and blocked: ready to run but without a thread, and what the engine does not measure. Slightly negative when the engine rounds. Null when `total_ms` is."}
+      unaccounted_ms: {type: ["number", "null"], x-null: "`total_ms` is null", description: "`total_ms` minus queued, scheduled and blocked: ready to run but without a thread, and what the engine does not measure. Slightly negative when the engine rounds."}
   io:
     type: object
     additionalProperties: false
