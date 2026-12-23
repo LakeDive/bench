@@ -28,12 +28,11 @@ from typing import Any
 import requests
 import yaml
 
+from .masking import mask_text
+from .stack import mask_secrets
 from .telemetry import group_name
 from .util import log
 
-SECRET = re.compile(r"(secret|password|passwd|pwd|token|key|credential|auth)", re.IGNORECASE)
-_URL_SECRET = re.compile(r"((?:password|passwd|pwd|secret|token)=)[^&;\s\"']+", re.IGNORECASE)
-_URL_USERINFO = re.compile(r"(://[^:/@\s]+:)[^@/\s]+@")
 _RG_LIVE = {"runningqueries", "queuedqueries", "node", "object_name", "memoryusage", "cpuusage",
             "waitingqueuedqueries", "eligiblesubgroups"}
 CACHE_KINDS = {
@@ -42,19 +41,6 @@ CACHE_KINDS = {
     "metastore cache": re.compile(r"cachinghivemetastore|cachingmetastore|metastore.*cach"),
     "metadata cache": re.compile(r"(metadata|statistics|table).*cache"),
 }
-
-
-def mask(text: str) -> str:
-    """Masks values of secret-looking keys in properties / JSON / YAML text."""
-    out = []
-    for line in text.splitlines():
-        m = re.match(r"^(\s*\"?([A-Za-z0-9_.\-]+)\"?\s*[=:]\s*)(.*)$", line)
-        if m and SECRET.search(m.group(2)) and m.group(3).strip():
-            line = m.group(1) + "***"
-        # credentials inside values, e.g. jdbc:...?password=x or https://user:pw@host
-        line = _URL_USERINFO.sub(r"\1***@", _URL_SECRET.sub(r"\1***", line))
-        out.append(line)
-    return "\n".join(out)
 
 
 def _quote(name: str) -> str:
@@ -69,15 +55,14 @@ def _ident(name: str) -> str:
 
 def _jvm_args(text: str) -> list[str]:
     args = [a.strip() for a in str(text or "").strip("[]").split(", ") if a.strip()]
-    return sorted(re.sub(r"^(-D[^=]*(?:secret|password|token|key)[^=]*=).*$", r"\1***", a, flags=re.IGNORECASE)
-                  for a in args if not a.startswith("-agentpath"))   # sorted: the JVM reports them in any order
+    return sorted(mask_text(a) for a in args if not a.startswith("-agentpath"))   # sorted: the JVM reports them in any order
 
 
 def discover(running, resource_groups_db: str | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"errors": []}
 
     def err(what: str, e: Exception) -> None:
-        out["errors"].append(f"{what}: {str(e)[:200]}")
+        out["errors"].append(f"{what}: {mask_secrets(str(e))[:200]}")
 
     access = running.access
     try:
@@ -193,7 +178,7 @@ def provided(annotations: dict | None, base: Path | None = None) -> dict[str, An
         value = str(p)
         inline = "\n" in value or value.lstrip().startswith(("{", "["))
         path = None if inline else (base / value).expanduser()
-        text = mask(value if inline else path.read_text())
+        text = mask_text(value if inline else path.read_text())
         parsed = None
         try:
             if inline or path.suffix in (".json", ".yaml", ".yml"):
@@ -213,18 +198,22 @@ def provided(annotations: dict | None, base: Path | None = None) -> dict[str, An
         out["catalog_config"] = [read(f) for f in files]
     for key in ("caching", "cluster_notes"):
         if a.get(key):
-            out[key] = str(a[key])[:2000]
+            out[key] = mask_text(str(a[key]))[:2000]
     return out
 
 
 def build(running, annotations: dict | None = None, base: Path | None = None) -> dict[str, Any]:
-    """`cluster_profile` of a configuration: discovered and provided parts."""
+    """`cluster_profile` of a configuration: discovered and provided parts. `running` None: the engine cannot show
+    anything about itself (no `cluster_profile` capability), only the provided part is known."""
     a = annotations or {}
-    try:
-        disc = discover(running, a.get("resource_groups_db"))
-    except Exception as e:  # noqa: BLE001 - a profile never fails a run
-        log.warning("cluster profile discovery failed: %s", e)
-        disc = {"errors": [str(e)[:300]]}
+    disc = None
+    if running is not None:
+        try:
+            disc = running.cluster_profile(a)
+        except Exception as e:  # noqa: BLE001 - a profile never fails a run
+            error = mask_secrets(str(e))
+            log.warning("cluster profile discovery failed: %s", error)
+            disc = {"errors": [error[:300]]}
     return {"discovered": disc, "provided": provided(a, base)}
 
 

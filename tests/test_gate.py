@@ -2,11 +2,12 @@
 
 import copy
 import json
+from dataclasses import replace
 
 import pytest
 from click.testing import CliRunner
 
-from ldbench import gate, machine, profiles, runconfig, runner
+from ldbench import gate, machine, masking, profiles, runconfig, runner, stack
 from ldbench.cli import main
 from ldbench.engines.base import ResolvedTarget
 from ldbench.engines.trino import target as trino_target
@@ -294,6 +295,28 @@ def test_large_integers_with_one_fingerprint():
     a, b = (query(c, validation="no-reference", rows=2000, fingerprint="f") for c in ("base/default", "change/default"))
     a["result"]["exact"], b["result"]["exact"] = "e1", "e2"
     assert found(judge(result(a, b)), "note")
+
+
+@pytest.mark.parametrize(("change", "agreement", "code", "listed"), [
+    ("2020-01-01", None, 0, 0),                          # a timestamp at midnight of one is a date of the other
+    ("2020-01-02", None, 1, 1),
+    ("2020-01-02", ("base/default", "match"), 0, 0),      # the run compared all rows, also those it did not store
+    ("2020-01-01", ("base/default", "mismatch"), 1, 1),
+    ("2020-01-01", ("base/default", "not-compared"), 0, 1),
+    ("2020-01-02", ("other/default", "match"), 1, 1),     # with another configuration than the baseline
+])
+def test_two_engines_are_compared_by_the_rules_of_the_run(change, agreement, code, listed):
+    a, b = (query(c, validation="no-reference", fingerprint=c) for c in ("base/default", "change/default"))
+    a["sql"] = b["sql"] = "SELECT 1"
+    a["result"]["data"], b["result"]["data"] = [["2020-01-01T00:00:00"]], [[change]]
+    if agreement:
+        b["result"]["agreement"] = dict(zip(("with", "status"), agreement))
+    r = result(a, b)
+    r["configurations"][0]["engine"], r["configurations"][1]["engine"] = "trino", "acme"
+    g = judge(r)
+    assert g["exit_code"] == code and sum(f["status"] in ("regression", "note") for f in g["findings"]) == listed
+    r["configurations"][1]["engine"] = "trino"
+    assert judge(r)["exit_code"] == 1   # within one engine a date is not a timestamp
 
 
 def test_rows_that_were_not_stored_are_listed():
@@ -699,6 +722,38 @@ def test_confirm_refuses_settings_it_does_not_know(rerun, change):
 
 def test_confirm_names_the_setting_it_does_not_know(rerun):
     assert "does not know: storage_delay" in refused(rerun, lambda c: c.update(storage_delay="5ms"))
+
+
+def test_the_error_of_a_re_run_is_masked_before_it_is_cut(rerun, monkeypatch):
+    key = "Q7" * 30
+    monkeypatch.setattr(stack, "STACK", replace(stack.STACK, secret_key=key))
+    error = rerun(RuntimeError("x" * 470 + key))["confirm"]["error"]
+    assert "Q7" not in error and error.endswith("***")
+
+
+def test_confirm_refuses_settings_that_were_masked(rerun):
+    settings = {"catalog": {"iceberg": {"iceberg.rest-catalog.oauth2.credential": "id:hunter22"}}}
+    recorded = masking.mask_tree({"variants": [{"name": "default", **settings}]})
+    assert "secrets that were masked" in refused(rerun, lambda c: c.update(recorded))
+
+
+@pytest.mark.parametrize("value", [
+    "https://s3.example.com:9000", "https://cat.example.com/v1", "s3://acme-lake/other", "s3://acme-raw/x",
+    "arn:aws:iam::123456789012:role/bench"])
+def test_confirm_refuses_places_that_were_masked(rerun, monkeypatch, value):
+    shared = stack.StackInfo(shared=True, s3_endpoint_host="https://s3.example.com:9000", warehouse_bucket="acme-lake",
+                             raw_bucket="acme-raw", catalog_uri_host="https://cat.example.com")
+    monkeypatch.setattr(stack, "STACK", shared)
+    recorded = stack.mask_secrets({"variants": [{"name": "default", "catalog": {"iceberg": {"x": value}}}]})
+    assert value not in str(recorded)
+    message = refused(rerun, lambda c: c.update(recorded))
+    assert "hides the storage or the catalog" in message and "<" in message
+    assert all(stack.PLACEHOLDER.search(to) for _, _, to in stack._place_rules())
+
+
+def test_confirm_refuses_clusters_that_ldbench_deploys_elsewhere(rerun):
+    for kind in ("kubernetes", "command", "external"):
+        assert f"not '{kind}'" in refused(rerun, lambda c, kind=kind: c.update(cluster={"type": kind}))
 
 
 def test_confirm_config_is_a_valid_run_config(rerun):

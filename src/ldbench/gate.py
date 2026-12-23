@@ -19,7 +19,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import benchmarks, profiles, runconfig, stats, validate
+from . import benchmarks, profiles, runconfig, stack, stats, validate
+from .masking import MASK
 from .report import _measured, fmt_bytes, fmt_ms
 from .report.loadreport import is_load
 from .util import read_json, result_file, runtime
@@ -253,6 +254,14 @@ def _same_rows(a: dict, b: dict) -> bool | None:
     return True if certain else None
 
 
+def _same_in_both_engines(base: dict, change: dict, base_id: str) -> bool | None:
+    """The run's own comparison (it saw rows that are not stored), or the same rules on what was stored."""
+    verdict = change.get("agreement") or {}
+    if verdict.get("with") != base_id:
+        verdict = validate.compare_results(change, base)
+    return {"match": True, "mismatch": False}.get(verdict.get("status"))
+
+
 _NOT_SQL = re.compile(r"--[^\n]*|/\*.*?\*/|'[^']*'|\"[^\"]*\"", re.DOTALL)
 _CUTS_ROWS = re.compile(r"\blimit\s+(?!all\b)|\boffset\s+\S|\bfetch\s+(?:first|next)\b", re.IGNORECASE)
 
@@ -338,7 +347,8 @@ def _compare_query(result: dict, base: dict, change: dict, bq: dict | None, cq: 
         elif br["rows"] != cr["rows"]:
             return one("regression", f"wrong result: {cr['rows']} rows, the baseline returns {br['rows']}")
         else:
-            same = _same_rows(br, cr)
+            same = _same_rows(br, cr) if (base.get("engine") or "trino") == (change.get("engine") or "trino") else \
+                _same_in_both_engines(br, cr, base["id"])
             if same is False and not (bq.get("sql") and cq.get("sql")):
                 out += one("unknown", "returns other values than the baseline, and the SQL was not recorded")
             elif same is False and not _cuts_rows(bq) and not _cuts_rows(cq):
@@ -528,6 +538,11 @@ def _checked_config(recorded) -> dict:
     unknown = sorted(set(raw) - set(_REPEATED))
     if unknown:
         raise GateError(f"the run config has settings a re-run does not know: {', '.join(unknown)}")
+    if MASK in json.dumps(raw, default=str):
+        raise GateError("the recorded run config has secrets that were masked, so a re-run would use other settings")
+    if hidden := stack.PLACEHOLDER.search(json.dumps(raw, default=str)):
+        raise GateError(f"the recorded run config has {hidden[0]} where the result hides the storage or the catalog, so a "
+                        "re-run would use other settings")
     for k, v in raw.items():
         if not _REPEATED[k](v):
             raise GateError(f"the recorded {k} cannot be used: {str(v)[:80]!r}")
@@ -611,7 +626,7 @@ def confirm(result: dict, gate: dict, checks: Sequence[Check], output: Path) -> 
             raise GateError(f"the re-run measured another build of {', '.join(moved)}")
         again = evaluate(second, gate["baseline"], checks)
     except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001 - no re-run, no verdict
-        info["error"] = " ".join(str(e).split())[:500] or type(e).__name__
+        info["error"] = " ".join(stack.mask_secrets(str(e)).split())[:500] or type(e).__name__
     findings = [f if f not in failed else _confirmed(f, again) for f in gate["findings"]]
     return _judge({**gate, "findings": findings + (_only_in_rerun(gate, again) if again else []), "confirm": info})
 

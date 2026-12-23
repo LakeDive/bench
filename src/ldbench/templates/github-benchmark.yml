@@ -70,6 +70,8 @@ jobs:
   # Adds the run to the results branch. The artifact is data: the run id and the files are checked before use.
   publish:
     needs: run
+    # also a run that failed after its results were written (the teardown of its cluster failed)
+    if: always() && (needs.run.result == 'success' || (needs.run.result == 'failure' && needs.run.outputs.run_id != ''))
     runs-on: ubuntu-24.04
     container: __LAKEDIVE_IMAGE__
     permissions:
@@ -88,7 +90,7 @@ jobs:
 
   site:
     needs: publish
-    if: vars.LAKEDIVE_SITE_DOMAIN != ''
+    if: always() && needs.publish.result == 'success' && vars.LAKEDIVE_SITE_DOMAIN != ''
     uses: ./.github/workflows/site.yml
     permissions:
       contents: read

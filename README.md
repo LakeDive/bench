@@ -60,9 +60,9 @@ benchmark to flatter its change. Branch and pull request runs are listed on the
 - **Table format: Iceberg only.** Every benchmark reads Iceberg tables (Parquet, format v2)
   through an Iceberg REST catalog on S3-compatible storage. Hive, Delta Lake or other
   connectors are not implemented yet.
-- **Engine: Trino only.** The engine plugin interface (`src/ldbench/engines/base.py`) is
-  engine-agnostic and everything else (data, queries, validation, reports) is shared, but Trino is
-  the only plugin so far.
+- **Engine: Trino is the only built-in one.** The rest (data, queries, validation, reports) is shared. Other
+  engines can be installed next to ldbench as [plugins](#adding-an-engine-or-connector) for local runs; requests on
+  bench.lakedive.org run Trino only, and so do load tests, replays, JMH and `check-sql`.
 - **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two ldbench benchmarks:
   **hierarchy** (20 queries: `WITH RECURSIVE` over 30-level trees, 15 to 22 joins of every kind, CTEs
   read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (34 queries: Trino
@@ -182,7 +182,11 @@ Setup: [install](docs/install.md) · [upgrading](docs/upgrade.md) · [adding a p
 
 - **Canonical queries** are the official generator output (TPC-H `qgen -d`, TPC-DS kit templates
   with the specification's qualification parameters, ClickBench's own Trino queries). An engine
-  that cannot run one uses an override file with a stated reason, shown in the report.
+  that cannot run one uses an override file with a stated reason, shown in the report. Engines with another SQL
+  dialect get the canonical query translated by SQLGlot, and results show the text each engine ran. A query that
+  would mean something else there (integer division, a group in a regular expression) needs an override.
+- **Engines must agree:** results of different engines are compared cell by cell: integers, text and dates exactly,
+  other numbers with the tolerance of the answer check (0.01). The order of rows is not checked.
 - **Write once, read by everyone:** all targets read the same Iceberg snapshot.
 - **Version-aware configuration:** Trino renames catalog properties between releases; profiles in
   `src/ldbench/engines/trino/profiles.yaml` pick the right ones per version, and the report lists
@@ -392,6 +396,7 @@ src/ldbench/
   benchmarks/<name>/      benchmark.yaml (tables, scale factors, layouts, subsets, overrides, user queries,
                           tags), queries/, answers/, overrides/<engine>/, descriptions.yaml, schema.yaml,
                           opa/ (access control policy)
+  engines/                engine interface (base.py), plugin lookup, `ldbench engines check` (conformance.py)
   engines/trino/          target resolution and builds, version profiles, engine plugin, OPA default policy
   profiles/               cluster profiles, presets, variants, access control (reviewed choices for requests)
   stack.py dataset.py     shared storage and catalog, dataset build
@@ -402,7 +407,8 @@ src/ldbench/
   stats.py report/ site.py  statistics, reports, results site
   gate.py                 pass or fail of a run for CI (`ldbench gate`)
 scripts/                  query generation from the official tools, overrides, docs
-deploy/kubernetes/        example deployer for multi-node profiles
+deploy/kubernetes/        service account grant for a Kubernetes namespace (cluster type kubernetes)
+deploy/aws-ec2-k3s/       example scripts for temporary servers on AWS (cluster type command; not run on AWS yet)
 deploy/helm/              the Helm chart of on-prem installs (also inside the image: `lakedive-bench chart`)
 Dockerfile                the one on-prem image: runner, site, MCP server, chart, Compose file
 docs/                     the docs (also rendered at bench.lakedive.org/docs), benchmarks, funding, plans
@@ -412,12 +418,24 @@ docs/                     the docs (also rendered at bench.lakedive.org/docs), b
 
 ## Adding an engine or connector
 
-1. Add `src/ldbench/engines/<name>/` exposing `ENGINE` with `resolve()` and `start()`
-   (see `engines/base.py`) and register it in `engines/__init__.py`.
-2. Point it at the shared Iceberg REST catalog (`stack.STACK`). Another table format needs a
-   loader for it in `dataset.py` and a catalog section in the engine's profiles.
-3. Run `ldbench check-sql -b tpch -t <target> --engine <name>` and add overrides under
-   `benchmarks/<b>/overrides/<name>/` only where needed, each with a `-- reason:` line.
+1. Implement `Engine`, `RunningEngine` and `EngineSession` of [`engines/base.py`](src/ldbench/engines/base.py) and
+   expose the engine as `ENGINE`. What an engine cannot do (plans, telemetry, profiles, ...) it leaves out of
+   `capabilities`; results then say "not supported".
+2. Announce it in your own package, which can stay private, and install that next to ldbench:
+
+   ```toml
+   [project.entry-points."ldbench.engines"]
+   myengine = "my_package.ldbench_engine:ENGINE"
+   ```
+
+   Its code runs with the rights of ldbench, so install only plugins you trust. Built-in names cannot be replaced.
+   A built-in engine is a package in `src/ldbench/engines/` registered in `engines/__init__.py`.
+3. Read the tables from the shared Iceberg REST catalog (`stack.STACK`). Trino writes them. Another table format
+   needs a loader for it in `dataset.py`.
+4. Run `ldbench engines list` and `ldbench engines check <name>` (starts the engine, checks types, errors, cancel
+   and stop), then a run config with `engine: <name>` on one of its `targets`.
+5. Add overrides only for queries that cannot be translated or need another form, each with a `-- reason:` line: in
+   the directory the plugin names in `overrides_dir`, or `benchmarks/<b>/overrides/<name>/` for a built-in engine.
 
 After changing benchmark definitions, regenerate `docs/benchmarks.md` with
 `uv run python scripts/make_docs.py` (and `scripts/make_generated_schemas.py` after changing a data generator).
