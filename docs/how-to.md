@@ -542,6 +542,47 @@ REQ_BASELINE=484 REQ_CHANGE=image:localhost:5001/acme/trino:482-acme1 REQ_PROFIL
 uv run ldbench request run req/request.json -o results
 ```
 
+## Your own S3 storage and catalog
+
+`LDBENCH_STACK=external` runs on existing S3 storage and an existing Iceberg REST catalog instead of the local
+SeaweedFS. Any cluster type that ldbench starts can use it (Kubernetes: `stack: {mode: external}`).
+
+```bash
+export LDBENCH_STACK=external LDBENCH_CATALOG_URI=https://catalog.example.com
+export LDBENCH_WAREHOUSE_BUCKET=acme-bench-warehouse LDBENCH_RAW_BUCKET=acme-bench-raw LDBENCH_S3_REGION=eu-west-1
+uv run ldbench compare 482 484 -b tpch --build-dataset
+```
+
+- **Endpoint.** Without `LDBENCH_S3_ENDPOINT` this is AWS S3 in that region, over TLS. For other storage set the
+  endpoint (`https://...`); `LDBENCH_S3_PATH_STYLE` is `true` with an endpoint and `false` without one unless you
+  set it.
+- **The harness's credentials.** `LDBENCH_S3_ACCESS_KEY` and `LDBENCH_S3_SECRET_KEY`, with
+  `LDBENCH_S3_SESSION_TOKEN` for temporary keys. Without them the standard AWS credential chain applies: `AWS_*`
+  variables, a profile, web identity, a container or instance role. Prefer the chain for runs longer than a
+  temporary key lives.
+- **Trino's credentials.** No Trino version has a setting for a session token, so ldbench never writes a temporary
+  key into a catalog file. Trino gets `LDBENCH_S3_ENGINE_ACCESS_KEY` / `LDBENCH_S3_ENGINE_SECRET_KEY` if set, else
+  the harness's key when it is a long-lived one. In every other case, and with
+  `LDBENCH_S3_ENGINE_CREDENTIALS=chain`, it uses the AWS credential chain of the machine it runs on (instance role,
+  or web identity on EKS), so that machine needs a role of its own; the harness's variables are not passed on. On
+  EC2, Trino in a container reaches the instance role only when the instance allows two metadata hops
+  (`HttpPutResponseHopLimit=2`) or the container uses the host's network.
+- **The catalog** is called without a login. It needs its own access to the warehouse bucket.
+- **Datasets stay.** Each has a manifest next to the data (`ldbench-datasets/` in the raw bucket), so a run on a new
+  machine finds it. ldbench does not own these tables: a run stops, without changing anything, when the manifest
+  cannot be read, when it does not match the tables or this version's layout, or when there are tables without a
+  manifest. Only `ldbench dataset build --force` replaces them. The raw bucket must not hold other files under
+  `<benchmark>/sf<n>/`.
+- **Results** say `AWS S3` with the region, or `S3-compatible (external)`, instead of SeaweedFS, and count as another
+  machine class than runs on local storage. Endpoints, bucket names, AWS identities and keys are taken out of
+  `result.json`; the log of the run can still show endpoints and bucket names.
+
+The summary of every run lists each query's first execution on the freshly started engine next to the measured ones
+after it. This matters most here: the first read of a table's metadata and files goes to the storage. Existing numbers
+do not change; with `--warmup 0` the first execution is still one of the measured ones.
+
+Tested with an external SeaweedFS and Iceberg REST catalog, not on AWS itself.
+
 ## Running on Google Colab
 
 The `colab-highmem` profile runs the measurements on a Google Colab runtime instead of the GitHub

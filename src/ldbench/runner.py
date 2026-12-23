@@ -135,7 +135,10 @@ def _capture_plan(session, q: benchmarks.Query) -> dict | None:
 
 
 def _dataset_summary(manifest: dict) -> dict:
-    return dict(manifest)  # includes SHOW CREATE TABLE per table, so the applied layout is visible
+    out = dict(manifest)  # includes SHOW CREATE TABLE per table, so the applied layout is visible
+    if stack.STACK.shared and "stack" in out:   # older manifests name the local stack's images whatever they ran on
+        out["stack"] = stack.describe()
+    return out
 
 
 # ---------------------------------------------------------------- one configuration (shared by every run kind)
@@ -305,6 +308,7 @@ def prepare(cfg: RunConfig) -> tuple[benchmarks.Benchmark, dict[str, ResolvedTar
         if not manifests[lay]:
             raise RuntimeError(f"dataset {ds.key} is not built; run `ldbench dataset build --benchmark "
                                f"{bench.name} --sf {cfg.scale_factor} --layout {ds.layout}` first")
+        dataset.check_shared(ds, manifests[lay], bench)
     stack.ensure_up()
     return bench, resolved, manifests
 
@@ -357,7 +361,7 @@ def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
     return machine.describe(topology={
         "profile": cfg.raw.get("profile"),
         "cluster": {k: v for k, v in cfg.cluster.items() if k not in ("deploy", "teardown", "url", "password")},
-        "resources": cfg.resources})
+        "resources": cfg.resources, **({"stack": stack.describe()} if stack.STACK.shared else {})})
 
 
 def _planned_queries(cfg: RunConfig, bench: benchmarks.Benchmark, t: TargetSpec, v: Variant) -> list[str]:
@@ -475,6 +479,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         results["telemetry"] = telemetry
     if cfg.raw.get("annotations"):
         results["annotations"] = cfg.raw["annotations"]
+    results = stack.redact(results)
     out = output_dir / run_id / "result.json"
     write_json(out, results)
     if profile is not None:

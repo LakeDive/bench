@@ -35,7 +35,8 @@ def _memory_gb() -> float | None:
 
 def describe(topology: dict | None = None) -> dict:
     """``topology`` (cluster type, worker count, per-container limits) is part of the machine
-    class: one node and three workers on the same host are not comparable."""
+    class: one node and three workers on the same host are not comparable, and neither are the local
+    storage and an external one (``stack``)."""
     gh = os.environ.get("GITHUB_ACTIONS") == "true"
     runner = {
         "kind": ("github-hosted" if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" else
@@ -62,6 +63,9 @@ def describe(topology: dict | None = None) -> dict:
     res = (topology or {}).get("resources", {})
     shape = f"{cl.get('type', 'docker')}, {cl.get('workers', 0)} worker(s)" + (
         f", {res.get('memory', '')} / {res.get('cpus', 'all')} cpus per node" if res else "")
+    storage = (topology or {}).get("stack")
+    if storage:
+        shape += f" · {storage['storage']}" + (f" {storage['region']}" if storage.get("region") else "")
     profile = (topology or {}).get("profile")
     info["profile"] = profile
     info["display"] = (f"{profile or runner.get('label') or runner['kind']}: {info['cpu_count']}x {info['cpu_model']}, "

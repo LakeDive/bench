@@ -1,0 +1,284 @@
+"""LDBENCH_STACK=external: credentials, endpoints, datasets that belong to someone else, what results show."""
+
+import http.server
+import json
+import os
+import threading
+
+import pytest
+from pyarrow import fs
+
+from ldbench import benchmarks, dataset, report, runner, stack
+from ldbench.engines.trino import config as trino_config
+
+LONG = {"LDBENCH_S3_ACCESS_KEY": "AKIALONGLIVED", "LDBENCH_S3_SECRET_KEY": "long-lived-secret"}
+SHORT = {"LDBENCH_S3_ACCESS_KEY": "ASIASHORTLIVED", "LDBENCH_S3_SECRET_KEY": "short-lived-secret",
+         "LDBENCH_S3_SESSION_TOKEN": "short-lived-token"}
+AWS = {"LDBENCH_S3_REGION": "eu-west-1"}
+
+
+@pytest.fixture
+def external(monkeypatch, tmp_path):
+    """Selects an external stack from the given variables."""
+    for var in list(os.environ):
+        if var.startswith(("LDBENCH_", "AWS_")):
+            monkeypatch.delenv(var)
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "home"))
+
+    def use(**env):
+        for k, v in {"LDBENCH_STACK": "external", "LDBENCH_CATALOG_URI": "http://catalog.example.com:8181",
+                     "LDBENCH_WAREHOUSE_BUCKET": "acme-warehouse", "LDBENCH_RAW_BUCKET": "acme-raw", **env}.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.setattr(stack, "STACK", stack._from_env())
+        monkeypatch.setattr(stack, "EXTERNAL", True)
+        return stack.STACK
+    return use
+
+
+def _catalogs(version):
+    return trino_config.render_catalogs(version, ["iceberg", "staging"], None)[0]
+
+
+# ---------------------------------------------------------------- engine settings
+def test_local_stack_settings_are_unchanged(monkeypatch):
+    monkeypatch.setattr(stack, "STACK", stack.StackInfo())
+    native = {"s3.endpoint": "http://storage:8333", "s3.region": "us-east-1", "s3.path-style-access": "true",
+              "s3.aws-access-key": "ldbench", "s3.aws-secret-key": "ldbench-secret"}
+    rest = {"connector.name": "iceberg", "iceberg.catalog.type": "rest",
+            "iceberg.rest-catalog.uri": "http://catalog:8181", "iceberg.file-format": "PARQUET"}
+    assert _catalogs(484)["iceberg"] == {**rest, **native, "fs.s3.enabled": "true"}
+    assert _catalogs(470)["iceberg"] == {**rest, **native, "fs.native-s3.enabled": "true"}
+    assert _catalogs(430)["iceberg"] == {
+        **rest, "hive.s3.endpoint": "http://storage:8333", "hive.s3.aws-access-key": "ldbench",
+        "hive.s3.aws-secret-key": "ldbench-secret", "hive.s3.path-style-access": "true",
+        "hive.s3.ssl.enabled": "false"}
+
+
+def test_aws_with_a_temporary_key(external):
+    """Only the harness gets the temporary key; Trino is left to its own credential chain on AWS's endpoint, by TLS."""
+    s = external(**AWS, **SHORT)
+    assert s.session_token == "short-lived-token"
+    for version in (430, 470, 484, None):
+        for props in _catalogs(version).values():
+            text = json.dumps(props)
+            assert "short-lived" not in text and "ASIA" not in text
+            assert not [k for k in props if "key" in k or "endpoint" in k]
+            prefix = "hive.s3" if version == 430 else "s3"
+            assert props[f"{prefix}.region"] == "eu-west-1"
+            assert props[f"{prefix}.path-style-access"] == "false"
+    assert _catalogs(430)["iceberg"]["hive.s3.ssl.enabled"] == "true"
+    assert "short-lived" not in repr(s)
+
+
+@pytest.mark.parametrize("env,key", [
+    (LONG, "AKIALONGLIVED"),                                                      # as before: both use it
+    ({**LONG, "LDBENCH_S3_ENGINE_CREDENTIALS": "chain"}, None),
+    ({}, None),                                                                   # the harness has a role
+    ({**SHORT, "LDBENCH_S3_ENGINE_ACCESS_KEY": "AKIAENGINE", "LDBENCH_S3_ENGINE_SECRET_KEY": "x"}, "AKIAENGINE"),
+])
+def test_engine_credentials(external, env, key):
+    external(**AWS, **env)
+    assert _catalogs(484)["iceberg"].get("s3.aws-access-key") == key
+
+
+@pytest.mark.parametrize("env,message", [
+    ({}, "needs its region"),
+    ({**AWS, "LDBENCH_S3_ACCESS_KEY": "AKIA"}, "set both"),
+    ({**AWS, "LDBENCH_S3_SESSION_TOKEN": "t"}, "needs LDBENCH_S3_ACCESS_KEY"),
+    ({**AWS, "LDBENCH_S3_ACCESS_KEY": "ASIAX", "LDBENCH_S3_SECRET_KEY": "s"}, "needs LDBENCH_S3_SESSION_TOKEN"),
+    ({**AWS, "LDBENCH_S3_ENGINE_ACCESS_KEY": "ASIAX", "LDBENCH_S3_ENGINE_SECRET_KEY": "s"}, "temporary key"),
+    ({**AWS, "LDBENCH_S3_PATH_STYLE": "maybe"}, "true or false"),
+])
+def test_unusable_settings_are_refused(external, env, message):
+    with pytest.raises(ValueError, match=message):
+        external(**env)
+
+
+def test_custom_endpoint_keeps_its_defaults(external):
+    s = external(LDBENCH_S3_ENDPOINT="https://s3.example.com", **LONG)
+    assert s.region == "us-east-1" and s.path_style
+    props = _catalogs(484)["iceberg"]
+    assert props["s3.endpoint"] == "https://s3.example.com" and props["s3.path-style-access"] == "true"
+    assert _catalogs(430)["iceberg"]["hive.s3.ssl.enabled"] == "true"
+    external(LDBENCH_S3_ENDPOINT="https://s3.example.com", LDBENCH_S3_PATH_STYLE="false", **LONG)
+    assert _catalogs(484)["iceberg"]["s3.path-style-access"] == "false"
+
+
+# ---------------------------------------------------------------- the harness's requests
+@pytest.fixture
+def server():
+    """A web server that records requests and answers GETs from `pages` ({path: JSON})."""
+    seen, pages = [], {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            seen.append(self.headers)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            body = json.dumps(pages.get(self.path, {})).encode()
+            self.send_response(200 if self.path in pages else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    s.seen, s.pages, s.url = seen, pages, f"http://127.0.0.1:{s.server_port}"
+    yield s
+    s.shutdown()
+
+
+@pytest.mark.parametrize("env,key,token", [
+    (SHORT, "ASIASHORTLIVED", "short-lived-token"),
+    ({"AWS_ACCESS_KEY_ID": "ASIAFROMCHAIN", "AWS_SECRET_ACCESS_KEY": "s", "AWS_SESSION_TOKEN": "chain-token"},
+     "ASIAFROMCHAIN", "chain-token"),
+    (LONG, "AKIALONGLIVED", None),
+])
+def test_harness_signs_with_its_credentials(external, server, env, key, token):
+    external(LDBENCH_S3_ENDPOINT=server.url, **env)
+    stack.s3_filesystem().get_file_info("acme-raw/x")
+    assert f"Credential={key}/" in server.seen[0]["Authorization"]
+    assert server.seen[0].get("x-amz-security-token") == token
+
+
+# ---------------------------------------------------------------- datasets of an external stack
+DS = dataset.DatasetId("tpch", "1", "unpartitioned")
+
+
+def _manifest(**change):
+    b = benchmarks.load("tpch")
+    return {"id": DS.schema, "layout": b.layout("unpartitioned").as_dict(), "generator": b.generator,
+            "tables": {"region": {"snapshot_id": 7}}, **change}
+
+
+@pytest.fixture
+def buckets(external, server, monkeypatch, tmp_path):
+    """An external stack whose buckets are directories and whose catalog has tpch.region at snapshot 7."""
+    root = tmp_path / "s3"
+    (root / "acme-raw" / "ldbench-datasets").mkdir(parents=True)
+    external(LDBENCH_S3_ENDPOINT="http://s3.example.com", LDBENCH_CATALOG_URI=server.url, **LONG)
+    server.pages["/v1/config"] = {"overrides": {"prefix": "ws/one"}}
+    server.pages[f"/v1/ws/one/namespaces/{DS.schema}/tables/region"] = {"metadata": {"current-snapshot-id": 7}}
+    monkeypatch.setattr(stack, "s3_filesystem", lambda **kw: fs.SubTreeFileSystem(str(root), fs.LocalFileSystem()))
+    # anything that generates data or starts an engine is a rebuild
+    monkeypatch.setattr(dataset, "generate", lambda *a: pytest.fail("the dataset would be rebuilt"))
+    return root
+
+
+def _store(root, text):
+    (root / "acme-raw" / "ldbench-datasets" / f"{DS.schema}.json").write_text(text)
+
+
+def test_dataset_found_from_the_manifest_next_to_the_data(buckets):
+    _store(buckets, json.dumps(_manifest()))
+    assert dataset.build("tpch", "1", "unpartitioned")["tables"] == {"region": {"snapshot_id": 7}}
+
+
+@pytest.mark.parametrize("text", ["{not json", json.dumps(_manifest(id="someone_elses")),
+                                  json.dumps(_manifest(layout={"name": "other"})),
+                                  json.dumps(_manifest(generator={"tool": "other"})),
+                                  json.dumps(_manifest(tables={"region": {"snapshot_id": 8}})),
+                                  json.dumps(_manifest(tables={"nation": {"snapshot_id": 7}}))])
+def test_unusable_or_mismatching_manifest_stops_the_run(buckets, text):
+    _store(buckets, text)
+    with pytest.raises(RuntimeError, match="(?i)nothing was changed"):
+        dataset.build("tpch", "1", "unpartitioned")
+    with pytest.raises(RuntimeError, match="(?i)nothing was changed"):   # also without --build-dataset
+        manifest = dataset.get_manifest(DS)
+        dataset.check_shared(DS, manifest, benchmarks.load("tpch"))
+
+
+def test_local_manifest_counts_only_for_the_stack_it_describes(buckets, server):
+    """The same LDBENCH_HOME may hold the manifest of a local stack's dataset."""
+    dataset.write_json(dataset.manifest_path(DS), _manifest())
+    assert dataset.get_manifest(DS) == _manifest()
+    server.pages[f"/v1/ws/one/namespaces/{DS.schema}/tables/region"]["metadata"]["current-snapshot-id"] = 9
+    assert dataset.get_manifest(DS) is None
+
+
+def test_tables_and_raw_files_of_others_are_refused(buckets, tmp_path):
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+    ours = {"SHOW SCHEMAS FROM iceberg": [["other"]]}
+    dataset._check_no_tables(lambda sql: Result(ours[sql]), DS, benchmarks.load("tpch"))
+    theirs = {"SHOW SCHEMAS FROM iceberg": [[DS.schema]], f"SHOW TABLES FROM iceberg.{DS.schema}": [["lineitem"]]}
+    with pytest.raises(RuntimeError, match="already has tables"):
+        dataset._check_no_tables(lambda sql: Result(theirs[sql]), DS, benchmarks.load("tpch"))
+
+    local, remote = tmp_path / "local", buckets / "acme-raw" / "tpch" / "sf1"
+    for d in (local, remote):
+        (d / "region").mkdir(parents=True)
+        (d / "region" / "region.parquet").write_text("same")
+    s3 = stack.s3_filesystem()
+    dataset._check_raw_prefix(s3, "acme-raw/tpch/none", local)
+    dataset._check_raw_prefix(s3, "acme-raw/tpch/sf1", local)   # left by an interrupted build
+    (remote / "region" / "theirs.parquet").write_text("x")
+    with pytest.raises(RuntimeError, match="did not write"):
+        dataset._check_raw_prefix(s3, "acme-raw/tpch/sf1", local)
+
+
+# ---------------------------------------------------------------- results
+@pytest.mark.parametrize("endpoint,storage", [
+    (None, "AWS S3"), ("https://s3.eu-west-1.amazonaws.com", "AWS S3"),
+    ("https://s3.example.com", "S3-compatible (external)"), ("https://amazonaws.com.example.com", "S3-compatible (external)")])
+def test_results_record_the_kind_of_storage(external, endpoint, storage):
+    external(**AWS, **LONG, **({"LDBENCH_S3_ENDPOINT": endpoint} if endpoint else {}))
+    old = {"id": "x", "stack": {"storage_image": "chrislusf/seaweedfs:4.55"}}
+    recorded = runner._dataset_summary(old)["stack"]
+    assert recorded["storage"] == storage and "seaweed" not in json.dumps(recorded)
+
+
+def test_results_do_not_show_where_the_storage_is(external):
+    external(LDBENCH_S3_ENDPOINT="https://minio.example.com:9000", LDBENCH_WAREHOUSE_BUCKET="tpch", **LONG)
+    r = stack.redact({
+        "ddl": "CREATE TABLE iceberg.tpch.region (r bigint) WITH (location = 's3://tpch/tpch_sf1/region-1')",
+        "catalog": trino_config.render_catalogs(484, ["iceberg", "staging"], None)[0],
+        "errors": ["GET https://minio.example.com:9000/tpch/a: 503", "UnknownHost: minio.example.com",
+                   "User: arn:aws:sts::123456789012:assumed-role/bench/i-1 may not read arn:aws:s3:::acme-raw/a", "The bucket name 'acme-raw' is wrong",
+                   "https://acme-raw.s3.eu-west-1.amazonaws.com/a", "key long-lived-secret"],
+        "query": "SELECT * FROM iceberg.tpch.region -- raw", "n": 3, "none": None})
+    text = json.dumps(r)
+    for hidden in ("example.com", "acme-raw", "123456789012", "s3://tpch", "/tpch/a", "long-lived-secret", "AKIA"):
+        assert hidden not in text, hidden
+    assert r["query"] == "SELECT * FROM iceberg.tpch.region -- raw" and r["n"] == 3 and r["none"] is None
+    assert "iceberg.tpch.region" in r["ddl"]
+
+
+def test_local_results_are_not_rewritten(monkeypatch):
+    monkeypatch.setattr(stack, "STACK", stack.StackInfo())
+    r = {"ddl": "location = 's3://warehouse/x'", "endpoint": "http://storage:8333"}
+    assert stack.redact(r) is r
+    assert stack.describe()["storage_image"] == stack.SEAWEEDFS_IMAGE
+
+
+# ---------------------------------------------------------------- cold and warm
+def _query(cid, walls, warmup=1, rounds=1, status="ok"):
+    ex = [{"round": r, "rep": i, "warmup": i < warmup, "ok": True, "wall_ms": w}
+          for r in range(rounds) for i, w in enumerate(walls)]
+    return {"config_id": cid, "query": "q01", "status": status, "executions": ex, "summary": {}}
+
+
+def _config(cid, kind="docker"):
+    return {"id": cid, "effective_config": {"cluster": {"type": kind}}}
+
+
+def test_cold_and_warm():
+    r = {"queries": [_query("a", [900, 100, 120, 140], rounds=2), _query("b", [500, 100, 200], warmup=0)]}
+    cw = report.cold_and_warm(r, [_config("a"), _config("b")])
+    assert cw["queries"]["q01"] == {"a": {"cold_ms": 900, "warm_ms": 120}, "b": {"cold_ms": 500, "warm_ms": 150}}
+    assert "900 ms / 120 ms (7.5x)" in "\n".join(report._cold_markdown(cw))
+
+
+def test_cold_needs_a_fresh_engine_and_both_kinds():
+    r = {"queries": [_query("a", [900, 100])]}
+    assert report.cold_and_warm(r, [_config("a", "external")])["totals"] == {}
+    assert report.cold_and_warm({"queries": [_query("a", [900], warmup=0)]}, [_config("a")])["totals"] == {}
+    assert report._cold_markdown({"totals": {}}) == []

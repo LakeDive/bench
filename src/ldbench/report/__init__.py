@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import statistics
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,46 @@ def _measured(q: dict, metric: str) -> list[float]:
         if v is not None:
             out.append(v)
     return out
+
+
+def cold_and_warm(result: dict, configs: list[dict]) -> dict:
+    """Median wall time of each query's first execution on a fresh engine (one per round) and of the measured ones
+    after it: {"queries": {query: {config id: {"cold_ms", "warm_ms"}}}, "totals": {config id: ...}} over the queries
+    that have both everywhere. `summary` is not touched: without warmups it includes the first execution. An existing
+    cluster is not fresh, so its configurations are left out."""
+    ids = [c["id"] for c in configs
+           if ((c.get("effective_config") or {}).get("cluster") or {}).get("type") not in (None, "external")]
+    queries: dict[str, dict] = {}
+    for q in result["queries"]:
+        done = [e for e in q.get("executions") or [] if e.get("ok") and q["config_id"] in ids]
+        cold = [e["wall_ms"] for e in done if e.get("rep") == 0]
+        warm = [e["wall_ms"] for e in done if e.get("rep") and not e.get("warmup")]
+        if cold and warm and min(warm) > 0 and q["status"] == "ok":
+            queries.setdefault(q["query"], {})[q["config_id"]] = {"cold_ms": statistics.median(cold),
+                                                                  "warm_ms": statistics.median(warm)}
+    common = [cells for cells in queries.values() if len(cells) == len(ids)]
+    totals = {cid: {k: sum(cells[cid][k] for cells in common) for k in ("cold_ms", "warm_ms")}
+              for cid in ids} if common else {}
+    return {"queries": queries, "totals": totals, "common_queries": len(common)}
+
+
+def _cold_markdown(cw: dict) -> list[str]:
+    if not cw["totals"]:
+        return []
+    ids = list(cw["totals"])
+
+    def times(c: dict | None) -> str:
+        return f"{fmt_ms(c['cold_ms'])} / {fmt_ms(c['warm_ms'])} ({c['cold_ms'] / c['warm_ms']:.1f}x)" if c else "–"
+
+    return ["<details><summary>First execution vs warm (wall time)</summary>", "",
+            ("The first execution of each query on a freshly started engine (median over rounds) / the measured "
+             "executions after it. Its plan was read just before in the first round, and earlier queries may have "
+             "filled caches for the same tables, so this is not a cold start of the engine."), "",
+            "| query | " + " | ".join(ids) + " |", "|---|" + "---|" * len(ids),
+            f"| **total ({cw['common_queries']} common queries)** | "
+            + " | ".join(times(cw["totals"][i]) for i in ids) + " |",
+            *(f"| {q} | " + " | ".join(times(cells.get(i)) for i in ids) + " |" for q, cells in cw["queries"].items()),
+            "", "</details>", ""]
 
 
 def _median(q: dict | None, metric: str) -> float | None:
@@ -317,6 +358,7 @@ def markdown(result: dict, a: dict) -> str:
             if any(v is not None for v in vals):
                 lines.append(f"| {r['query']} | " + " | ".join("–" if v is None else f"{v:,.0f}" for v in vals) + " |")
         lines += ["", "</details>", ""]
+    lines += _cold_markdown(cold_and_warm(result, a["configs"]))
     differ = [r["query"] for r in a["queries"] if r["results_differ"]]
     if differ:
         lines += [f"**Result sets differ between configurations:** {', '.join(differ)}", ""]

@@ -64,7 +64,8 @@ src/ldbench/
   private_site.py        private GitHub install: its workflows (templates/github-*.yml), publish to its own results
                          branch, the site as a Cloudflare Worker behind Access (templates/private-site/worker.mjs)
   sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
-  stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack
+  stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack (its
+                         credentials, what results may show of it)
   kube/                  cluster type kubernetes: Helm release per configuration, namespace stack, OPA, port-forwards;
                          charts/ holds the vendored Trino chart
   images.py procs.py     process runtime: images unpacked without docker, run as processes (no-container hosts)
@@ -292,6 +293,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   timeout. `Kube.check_quota` compares the release's pods with the quota first.
 - **The namespace lock.** Change `ldbench-lock` only with `Kube._write_lock` (it names the `resourceVersion` that was
   read), and change the namespace only through `Kube.kubectl` / `Kube.helm`: they refuse once the run lost the lock.
+- **Trino and temporary S3 keys.** No Trino version has a property for a session token. Engines on an external stack
+  get a long-lived pair or no keys at all (the SDK's default chain on their own machine); `stack._external_from_env`
+  decides. `s3.auth-type` / `s3.use-web-identity-token-credentials-provider` are not needed: the default chain
+  includes web identity.
+- **An external stack is someone else's** (`stack.STACK.shared`): never drop, rebuild or delete there without
+  `--force`, and pass results through `stack.redact` before writing them.
 - **Stack chosen at run time.** A kubernetes profile picks the stack after import (`stack.configure`), so code must
   read `stack.STACK` / `stack.EXTERNAL` when it runs, never `from .stack import STACK`.
 - **Parameters of the trino client.** `cursor.execute(sql, params)` binds `?` in text order; in a query that

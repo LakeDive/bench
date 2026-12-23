@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import benchmarks, live, progress, runconfig, sqlgroups, stats, tags, telemetry
+from . import benchmarks, live, progress, runconfig, sqlgroups, stack, stats, tags, telemetry
 from .util import log, sha256_text, stable_hash
 
 READ_ONLY_STATEMENT = re.compile(r"^\s*(with|select|\(|values|table|show|describe|explain)\b", re.IGNORECASE)
@@ -612,6 +612,6 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
         "sql_sha256": {qid: sha256_text(bench.query(qid, cfg.scale_factor).sql)[:16] for qid in cfg.queries},
     }
     out_path = output / run_id / "result.json"
-    write_json(out_path, results)
+    write_json(out_path, stack.redact(results))
     log.info("results written to %s", out_path)
     return out_path
