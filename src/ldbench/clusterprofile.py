@@ -218,13 +218,16 @@ def provided(annotations: dict | None, base: Path | None = None) -> dict[str, An
 
 
 def build(running, annotations: dict | None = None, base: Path | None = None) -> dict[str, Any]:
-    """`cluster_profile` of a configuration: discovered and provided parts."""
+    """`cluster_profile` of a configuration: discovered and provided parts. `running` None: the engine cannot show
+    anything about itself (no `cluster_profile` capability), only the provided part is known."""
     a = annotations or {}
-    try:
-        disc = discover(running, a.get("resource_groups_db"))
-    except Exception as e:  # noqa: BLE001 - a profile never fails a run
-        log.warning("cluster profile discovery failed: %s", e)
-        disc = {"errors": [str(e)[:300]]}
+    disc = None
+    if running is not None:
+        try:
+            disc = running.cluster_profile(a)
+        except Exception as e:  # noqa: BLE001 - a profile never fails a run
+            log.warning("cluster profile discovery failed: %s", e)
+            disc = {"errors": [str(e)[:300]]}
     return {"discovered": disc, "provided": provided(a, base)}
 
 

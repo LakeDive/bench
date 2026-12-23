@@ -9,7 +9,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from .. import benchmarks, stats
+from .. import benchmarks, stats, validate
 from .. import manifest as feature_manifest
 from ..plans import query_plan_hash
 from ..util import read_json
@@ -62,6 +62,36 @@ def _median(q: dict | None, metric: str) -> float | None:
     return s["median"] if s else None
 
 
+def _compare_answers(answers: dict[str, dict], engines: dict[str, str]) -> dict:
+    """`answers`: configuration -> `result` record of the configurations that ran a query. Configurations of one
+    engine must have the same fingerprint; engines are compared through one configuration each, with the verdict of
+    the run (runner.compare_engines) or, for results of separate runs, from the rows that were kept."""
+    differ, details, unknown = False, [], []
+    first: dict[str, tuple[str, dict]] = {}
+    for cid, res in answers.items():
+        same = first.setdefault(engines[cid], (cid, res))[1]
+        differ = differ or same["fingerprint"] != res["fingerprint"]
+    (ref_id, ref), *others = first.values() if first else [(None, None)]
+    for cid, res in others:
+        verdict = next((r["agreement"] for r, other in ((res, ref_id), (ref, cid))
+                        if r.get("agreement") and other.endswith(r["agreement"]["with"])), None) \
+            or validate.compare_results(res, ref)
+        if verdict["status"] != "match":
+            (details if verdict["status"] == "mismatch" else unknown).append(
+                f"{cid} vs {ref_id}: {verdict.get('detail', '')}")
+    out: dict[str, Any] = {"results_differ": differ or bool(details)}
+    if details:
+        out["difference"] = details
+    if unknown:
+        out["not_compared"] = unknown
+    return out
+
+
+def _sum(values: list[float | None]) -> float | None:
+    """None when no query reported the metric (an engine that does not have it), not 0."""
+    return None if values and all(v is None for v in values) else sum(v or 0 for v in values)
+
+
 def analyze(result: dict, baseline: str | None = None) -> dict:
     configs = [c for c in result["configurations"] if "start_error" not in c]
     failed_configs = [c for c in result["configurations"] if "start_error" in c]
@@ -69,6 +99,7 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
         return {"configs": [], "failed_configs": failed_configs, "baseline": None, "queries": [], "totals": {},
                 "changes": [], "cpu_changes": [], "input_changes": [], "common_queries": 0, "config_diff": []}
     base = baseline or configs[0]["id"]
+    engines = {c["id"]: c.get("engine") or "trino" for c in configs}
     by = {(q["config_id"], q["query"]): q for q in result["queries"]}
     qids = list(dict.fromkeys(q["query"] for q in result["queries"]))
     rows, changes, cpu_changes, input_changes = [], [], [], []
@@ -100,7 +131,8 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
                 bi, hi = _median(bq, "physical_input_bytes"), cell["input_bytes"]
                 cell["input_ratio"] = (hi / bi) if bi and hi is not None else None
                 bp = query_plan_hash(bq)
-                cell["plan_changed"] = bool(bp and cell["plan_hash"] and bp != cell["plan_hash"])
+                cell["plan_changed"] = bool(bp and cell["plan_hash"] and bp != cell["plan_hash"]
+                                            and engines[c["id"]] == engines[base])   # plans of one engine only
                 r = cell["ratio"]
                 if r and r["significant"] and abs(r["ratio"] - 1) >= SIGNIFICANT_CHANGE:
                     changes.append({"query": qid, "config": c["id"], "ratio": r["ratio"], "low": r["low"],
@@ -116,11 +148,13 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
                     input_changes.append({"query": qid, "config": c["id"], "ratio": cell["input_ratio"],
                                           "base_bytes": bi, "bytes": hi, "plan_changed": cell["plan_changed"]})
             cells[c["id"]] = cell
-        fps = {v["fingerprint"] for v in cells.values() if v and v.get("fingerprint") and v["status"] == "ok"}
+        answers = {cid: by[(cid, qid)]["result"] for cid, v in cells.items()
+                   if v and v.get("fingerprint") and v["status"] == "ok"}
         ok_everywhere = all(v and v["status"] == "ok" for v in cells.values())
         if ok_everywhere:
             all_ok.append(qid)
-        rows.append({"query": qid, "cells": cells, "results_differ": len(fps) > 1, "ok_everywhere": ok_everywhere})
+        rows.append({"query": qid, "cells": cells, **_compare_answers(answers, engines),
+                     "ok_everywhere": ok_everywhere})
 
     totals = {}
     for c in configs:
@@ -134,8 +168,8 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
         validations = [r["cells"][cid]["validation"] for r in rows if r["cells"][cid]]
         totals[cid] = {
             "total_ms": sum(m for m in medians if m is not None),
-            "total_cpu_ms": sum(r["cells"][cid]["cpu_ms"] or 0 for r in rows if r["query"] in all_ok),
-            "total_input_bytes": sum(r["cells"][cid]["input_bytes"] or 0 for r in rows if r["query"] in all_ok),
+            "total_cpu_ms": _sum([r["cells"][cid]["cpu_ms"] for r in rows if r["query"] in all_ok]),
+            "total_input_bytes": _sum([r["cells"][cid]["input_bytes"] for r in rows if r["query"] in all_ok]),
             "geomean_ratio": stats.geomean(ratios) if cid != base else 1.0,
             "cpu_geomean_ratio": stats.geomean(cpu_ratios) if cid != base else 1.0,
             "ok": statuses.count("ok"), "error": statuses.count("error"),
@@ -180,6 +214,7 @@ def config_diff(configs: list[dict]) -> list[dict]:
     JVM, session). Shows exactly what changed between versions and variants."""
     flat = {c["id"]: _flatten({"catalog": c.get("effective_config", {}).get("catalogs", {}),
                                "config.properties": c.get("effective_config", {}).get("config.properties", {}),
+                               "settings": c.get("effective_config", {}).get("settings", {}),
                                "session": c.get("session", {}),
                                "resource groups": (c.get("overrides") or {}).get("resource_groups") or {},
                                "jvm.config": _jvm_options(c.get("effective_config", {}).get("jvm.config", []))})
@@ -263,6 +298,8 @@ def markdown(result: dict, a: dict) -> str:
         if c.get("overrides_not_applied"):
             lines += [(f"> **{c['id']}** runs on an existing cluster that keeps its own settings; not applied: "
                       f"`{json.dumps(c['overrides_not_applied'])}`"), ""]
+        if c.get("not_supported"):
+            lines += [f"> **{c['id']}**: the engine {c['engine']} does not support {', '.join(c['not_supported'])}", ""]
     features = feature_manifest.markdown(result.get("manifest"))
     if features:
         lines += [features]
@@ -320,6 +357,11 @@ def markdown(result: dict, a: dict) -> str:
     differ = [r["query"] for r in a["queries"] if r["results_differ"]]
     if differ:
         lines += [f"**Result sets differ between configurations:** {', '.join(differ)}", ""]
+        lines += [f"- {r['query']}, {html.escape(d, quote=False)[:300]}" for r in a["queries"] for d in r.get("difference", [])]
+        lines += [""] if lines[-1] else []
+    unknown = [f"{r['query']} ({html.escape(d, quote=False)})" for r in a["queries"] for d in r.get("not_compared", [])]
+    if unknown:
+        lines += [f"**Results of different engines not compared:** {'; '.join(unknown[:MAX_LISTED])}", ""]
     if a["config_diff"]:
         lines += ["<details><summary>Settings that differ between configurations</summary>", "",
                   "| setting | " + " | ".join(c["id"] for c in a["configs"]) + " |",

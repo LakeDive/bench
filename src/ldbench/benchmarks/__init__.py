@@ -1,9 +1,9 @@
 """Benchmark definitions: tables, canonical queries, official answers, validated layouts.
 
 Canonical queries are the official generator output (see scripts/generate-queries) and are
-the source of truth. An engine may override a query only through a file in
-``benchmarks/<name>/overrides/<engine>/[sf<N>/]<query>.sql`` that states its reason in a
-``-- reason:`` header line; every override used is recorded in the results.
+the source of truth. An engine whose ``sql_dialect`` is not Trino's gets them translated by SQLGlot. An engine
+may override a query only through a file in ``benchmarks/<name>/overrides/<engine>/[sf<N>/]<query>.sql`` that
+states its reason in a ``-- reason:`` header line; every override and translation is recorded in the results.
 """
 
 from __future__ import annotations
@@ -13,9 +13,12 @@ from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 
+import sqlglot
 import yaml
+from sqlglot import exp
 
 BENCH_DIR = Path(__file__).resolve().parent
+CANONICAL_DIALECT = "trino"
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,7 @@ class Query:
     canonical_sql: str
     sql: str
     override: dict | None = None
+    translated: dict | None = None   # {"from", "to", "by"}: `sql` was translated from the canonical SQL
     statements: tuple[str, ...] = field(default=())
     # user the query runs as (None: the harness user). With access control the policy decides per user which row
     # filters and column masks apply, so one SQL file can run as several users (see `user_queries`).
@@ -75,6 +79,26 @@ def _split_statements(sql: str) -> tuple[str, ...]:
     body = "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
     parts = [p.strip() for p in re.split(r";\s*(?:\n|$)", body)]
     return tuple(p for p in parts if p)
+
+
+class TranslationError(ValueError):
+    """A canonical query that SQLGlot cannot express in an engine's dialect: it needs an override."""
+
+
+@cache
+def translate(sql: str, dialect: str) -> str:
+    """Canonical SQL (read as Trino SQL) in another SQLGlot dialect. Raises instead of passing on what SQLGlot does
+    not understand or cannot express, which could silently change the query."""
+    out = []
+    for stmt in _split_statements(sql):
+        try:
+            tree = sqlglot.parse_one(stmt, read=CANONICAL_DIALECT)
+            if isinstance(tree, exp.Command):
+                raise TranslationError(f"SQLGlot does not parse `{stmt.split()[0]}` statements")
+            out.append(tree.sql(dialect=dialect, pretty=True, unsupported_level=sqlglot.ErrorLevel.RAISE))
+        except (sqlglot.errors.SqlglotError, ValueError) as e:
+            raise TranslationError(f"cannot translate to {dialect}, write an override: {str(e)[:500]}") from e
+    return "".join(f"{s};\n\n" for s in out)
 
 
 def format_sf(sf: float | str) -> str:
@@ -97,7 +121,7 @@ class Benchmark:
     answer_exceptions: dict | None = None
     staging: dict | None = None   # custom raw table DDL / load SELECT files
     subsets: dict | None = None   # named query subsets, e.g. "quick"
-    # engine settings every query of the benchmark needs (config / session / catalog, same shape as a variant),
+    # Trino settings every query of the benchmark needs (config / session / catalog, same shape as a variant),
     # applied to every target below the target's and variant's own settings; recorded in the results
     overrides: dict = field(default_factory=dict)
     # access control modes the benchmark has policies for, e.g. {"opa": {"engines": ["trino"], "policy": "..."}}
@@ -125,7 +149,23 @@ class Benchmark:
             raise ValueError(f"unknown layout {name!r} for {self.name}; available: {sorted(self.layouts)}")
         return self.layouts[name]
 
+    def engine_overrides(self, engine: str) -> dict:
+        """The settings of `overrides:`; they are Trino properties, so other engines get none."""
+        return self.overrides if engine == "trino" else {}
+
+    def _override_files(self, engine, sf: str, qid: str):
+        """(directory the override belongs to, file, name to record), first match wins: the plugin's own directory,
+        overrides/<engine>/, then the overrides written for the engine's dialect (overrides/trino/ for another
+        engine that speaks Trino SQL)."""
+        own = getattr(engine, "overrides_dir", None)
+        dirs = [(engine.name, Path(own) / self.name, engine.name + ":")] if own else []
+        dirs += [(n, self.dir / "overrides" / n, "") for n in dict.fromkeys((engine.name, engine.sql_dialect))]
+        for name, root, prefix in dirs:
+            for cand in (root / f"sf{sf}" / f"{qid}.sql", root / f"{qid}.sql"):
+                yield name, cand, prefix + str(cand.relative_to(Path(own) if prefix else BENCH_DIR))
+
     def query(self, qid: str, sf: str | float, engine: str | None = None) -> Query:
+        """`engine`: the SQL this engine runs: its override, else the canonical SQL in the engine's dialect."""
         sf = format_sf(sf)
         if sf not in self.supported_sf:
             raise ValueError(f"{self.name} supports scale factors {list(self.supported_sf)}, not {sf}")
@@ -135,20 +175,26 @@ class Benchmark:
         if not path.exists():
             path = self.dir / "queries" / "any" / f"{qid_sql}.sql"
         canonical = path.read_text()
-        sql, override = canonical, None
+        sql, override, translated = canonical, None, None
         if engine:
-            for cand in (self.dir / "overrides" / engine / f"sf{sf}" / f"{qid_sql}.sql",
-                         self.dir / "overrides" / engine / f"{qid_sql}.sql"):
+            from ..engines import get as get_engine
+
+            plugin = get_engine(engine)
+            for name, cand, shown in self._override_files(plugin, sf, qid_sql):
                 if cand.exists():
                     sql = cand.read_text()
                     reason = re.findall(r"^--\s*reason:\s*(.+)$", sql, re.MULTILINE)
                     if not reason:
                         raise ValueError(f"override {cand} must state a '-- reason:' header")
-                    override = {"engine": engine, "file": str(cand.relative_to(BENCH_DIR)),
-                                "reason": " ".join(reason)}
+                    override = {"engine": name, "file": shown, "reason": " ".join(reason)}
                     break
-        return Query(qid, self.name, sf, canonical, sql, override, _split_statements(sql), uq.get("user"),
-                     uq.get("requires"))
+            else:
+                if plugin.sql_dialect != CANONICAL_DIALECT:
+                    sql = translate(canonical, plugin.sql_dialect)
+                    translated = {"from": CANONICAL_DIALECT, "to": plugin.sql_dialect,
+                                  "by": f"sqlglot {sqlglot.__version__}"}
+        return Query(qid, self.name, sf, canonical, sql, override, translated, _split_statements(sql),
+                     uq.get("user"), uq.get("requires"))
 
     def queries_for(self, access_control: str | None) -> list[str]:
         """The benchmark's queries that can run with the given access control mode (None: no access control)."""

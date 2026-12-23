@@ -33,6 +33,10 @@ TARGET_PATTERNS = [
 ]
 _TARGET_RX = re.compile("^(?:" + "|".join(TARGET_PATTERNS) + ")$")
 
+# Engines a request can run, reviewed like the profiles. A request has no field for the engine; one that is added
+# may only offer these, and an installed plugin (engines.GROUP) never belongs here.
+ENGINES = ("trino",)
+
 BENCHMARK_LABELS = {"tpch": "tpch", "tpc-h": "tpch", "tpcds": "tpcds", "tpc-ds": "tpcds"}
 
 
@@ -414,6 +418,13 @@ def to_run_config(req: Request) -> dict:
         d["load"] = {k: p[k] for k in ("users", "duration", "ramp", "think_time") if k in p}
         d["load"]["preset"] = req.load_preset
         d["telemetry"] = {"interval": "5s"}
+    return _reviewed_engines(d)
+
+
+def _reviewed_engines(d: dict) -> dict:
+    refused = {t.get("engine", d.get("engine", "trino")) for t in d["targets"]} - set(ENGINES)
+    if refused:
+        raise RequestError(f"requests can run the engines {', '.join(ENGINES)}, not {', '.join(sorted(refused))}")
     return d
 
 

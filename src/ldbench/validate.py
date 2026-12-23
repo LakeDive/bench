@@ -2,7 +2,8 @@
 
 Answer files are only published for SF1. For other scale factors the report compares
 result fingerprints across configurations instead (all configurations of a run read the
-same dataset, so their results must agree).
+same dataset, so their results must agree). Results of different engines may differ in the last
+digits, so when their fingerprints differ they are compared cell by cell (compare_results).
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import decimal
 import hashlib
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -181,6 +183,56 @@ def compare(actual_rows: list[tuple], expected: list[list[str | None]]) -> dict:
         if not _rows_equal(a, e):
             return {"status": "mismatch", "detail": f"first differing row: got {a!r}, expected {e!r}"[:500]}
     return {"status": "match", "detail": "rows match ignoring order of ties"}
+
+
+def _cells_agree(a: Any, b: Any) -> bool:
+    """Two normalized cells of different engines, with the tolerance of the answer check."""
+    if a is None or b is None:
+        return a is b
+    if isinstance(a, float) and isinstance(b, float):
+        return a == b or (math.isnan(a) and math.isnan(b)) or abs(a - b) <= max(ABS_TOL, REL_TOL * abs(b))
+    return _cells_equal(a, str(b)) or _cells_equal(b, str(a))
+
+
+def _exact_key(row: list[Any], numeric: list[bool]) -> tuple:
+    """The cells that have to be equal as they are; a date and the same midnight timestamp count as equal."""
+    return tuple("" if n else None if c is None else
+                 "".join(re.sub(r"^(\d{4}-\d{2}-\d{2})T00:00:00$", r"\1", str(c)).split())
+                 for c, n in zip(row, numeric))
+
+
+def compare_results(result: dict, reference: dict) -> dict:
+    """Whether two engines returned the same rows: {"status": match | mismatch | not-compared, "detail"}. Both are
+    `result` records ({rows, fingerprint, data}); `data` may be missing or cut for large results. The order of rows
+    is not compared, as in the answer check: ties in ORDER BY may permute them."""
+    if result["fingerprint"] == reference["fingerprint"]:
+        return {"status": "match"}
+    if result["rows"] != reference["rows"]:
+        return {"status": "mismatch", "detail": f"{result['rows']} rows, the other engine returned {reference['rows']}"}
+    rows, others = result.get("data") or [], reference.get("data") or []
+    if len(rows) < result["rows"] or len(others) < reference["rows"]:
+        return {"status": "not-compared", "detail": f"the {result['rows']} rows were not kept"}
+    widths = {len(r) for r in (*rows, *others)}
+    if len(widths) > 1:
+        return {"status": "mismatch", "detail": f"rows of {' and '.join(map(str, sorted(widths)))} columns"}
+    # Rows are matched by their exact cells; among rows that only differ in numbers, by the first one within the
+    # tolerance. Sorting by rounded numbers instead would tear apart rows on both sides of a rounding boundary.
+    numeric = [any(isinstance(r[k], float) for r in (*rows, *others)) for k in range(max(widths, default=0))]
+
+    def by_number(row: list[Any]) -> list[tuple]:
+        return [(1, c) if isinstance(c, float) and not math.isnan(c) else (0, 0.0) for c, n in zip(row, numeric) if n]
+
+    groups: dict[tuple, list[list[Any]]] = {}
+    for r in sorted(others, key=by_number):
+        groups.setdefault(_exact_key(r, numeric), []).append(r)
+    for r in sorted(rows, key=by_number):
+        left = groups.get(_exact_key(r, numeric), [])
+        k = next((k for k, o in enumerate(left) if all(map(_cells_agree, r, o))), None)
+        if k is None:
+            near = f", the closest row of the other engine is {left[0]!r}" if left else ""
+            return {"status": "mismatch", "detail": f"no matching row for {r!r}{near}"[:500]}
+        left.pop(k)
+    return {"status": "match", "detail": "cells match within the tolerance"}
 
 
 def validate(bench: Benchmark, qid: str, sf: str, result_sets: list[list[tuple]]) -> dict:

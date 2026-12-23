@@ -14,14 +14,16 @@ from typing import Any
 
 from . import __version__, benchmarks, dataset, machine, progress, runconfig, stack, validate
 from .engines import get as get_engine
-from .engines.base import ResolvedTarget
-from .plans import plan_hash
+from .engines.base import Engine, ResolvedTarget, RunningEngine
+from .plans import plan_record
 from .runconfig import RunConfig, TargetSpec, Variant, access_family, access_settings, merged_overrides
 from .stats import summarize
+from .telemetry import seconds
 from .util import PACKAGE_DIR, log, run, sha256_text, stable_hash, write_json
 
 RESULTS_SCHEMA_VERSION = 1
 RESULT_ROWS_KEPT = 1000
+ENGINE_ROWS_COMPARED = 200_000   # rows of one query kept in memory to compare engines cell by cell
 
 
 def _telemetry_setting(value) -> dict | None:
@@ -55,12 +57,15 @@ class QueryRecord:
     query: str
     sql: str
     override: dict | None
+    translated: dict | None = None   # how the SQL was made for another dialect (benchmarks.translate)
     executions: list[dict] = field(default_factory=list)
     status: str = "ok"
     error: str | None = None
     validation: dict | None = None
     result: dict | None = None
     plan: dict | None = None
+    keep_rows: bool = False          # the run has several engines: keep `rows` for compare_engines()
+    rows: list[list] | None = None   # normalized rows of the first execution
 
     def as_dict(self) -> dict:
         measured = [e for e in self.executions if not e["warmup"] and e.get("ok")]
@@ -74,6 +79,7 @@ class QueryRecord:
         return {
             "config_id": self.config_id, "query": self.query, "status": self.status, "error": self.error,
             "sql_sha256": sha256_text(self.sql)[:16], "sql": self.sql, "override": self.override,
+            **({"translated": self.translated} if self.translated else {}),
             "validation": self.validation, "result": self.result, "plan": self.plan,
             "summary": summary, "executions": self.executions,
         }
@@ -108,20 +114,7 @@ def _execute_query(session, q: benchmarks.Query) -> tuple[float, dict, list[list
     return wall, _sum_stats(stats), result_sets, ids
 
 
-def plan_joins(text: str) -> dict[str, int]:
-    """Join operators of a distributed plan by kind and distribution, e.g. {"InnerJoin REPLICATED": 3, "SemiJoin
-    PARTITIONED": 1}: shows whether row filters with sub-queries turn into broadcast or partitioned semi joins."""
-    out: dict[str, int] = {}
-    for line in text.splitlines():
-        m = re.search(r"\b(\w*Join)\[", line)
-        if m:
-            dist = re.search(r"distribution = (\w+)", line)
-            key = f"{m.group(1)} {dist.group(1)}" if dist else m.group(1)
-            out[key] = out.get(key, 0) + 1
-    return dict(sorted(out.items()))
-
-
-def _capture_plan(session, q: benchmarks.Query) -> dict | None:
+def _capture_plan(engine: Engine, session, q: benchmarks.Query) -> dict | None:
     texts = []
     for stmt in q.statements:
         if re.match(r"^\s*(with|select|\()", stmt, re.IGNORECASE):
@@ -130,8 +123,7 @@ def _capture_plan(session, q: benchmarks.Query) -> dict | None:
             session.execute(stmt, fetch=False)  # e.g. CREATE VIEW in TPC-H Q15
     if not texts:
         return None
-    text = "\n\n".join(texts)
-    return {"hash": plan_hash(text), "text": text, "joins": plan_joins(text)}
+    return plan_record(engine, "\n\n".join(texts))
 
 
 def _dataset_summary(manifest: dict) -> dict:
@@ -139,14 +131,50 @@ def _dataset_summary(manifest: dict) -> dict:
 
 
 # ---------------------------------------------------------------- one configuration (shared by every run kind)
+class _TimeLimit:
+    """A session of an engine without a setting for the query timeout: the core cancels its statements."""
+
+    def __init__(self, session, limit_s: float):
+        self._session, self._limit_s = session, limit_s
+
+    def __getattr__(self, name: str):
+        return getattr(self._session, name)
+
+    def execute(self, sql: str, fetch: bool = True):
+        lock, state = threading.Lock(), {"done": False, "cancelled": False}
+
+        def cancel() -> None:
+            with lock:   # never reaches the statement after this one
+                if not state["done"]:
+                    state["cancelled"] = True
+                    self._session.cancel()
+
+        timer = threading.Timer(self._limit_s, cancel)
+        timer.daemon = True
+        timer.start()
+        try:
+            return self._session.execute(sql, fetch)
+        except Exception as e:
+            if state["cancelled"]:
+                raise TimeoutError(f"cancelled: the query ran longer than {self._limit_s:g} s") from e
+            raise
+        finally:
+            timer.cancel()
+            with lock:
+                state["done"] = True
+
+
 class Configuration:
     """A started cluster for one target x variant x layout: its settings, the record that goes into
     result.json `configurations`, sessions per user and, when asked for, the telemetry sampler."""
 
-    def __init__(self, config_id: str, running, schema: str | None, props: dict, access_mode: str | None,
-                 record: dict):
+    def __init__(self, config_id: str, engine: Engine, running: RunningEngine, schema: str | None, props: dict,
+                 access_mode: str | None, record: dict, limit_s: float | None = None):
+        """`limit_s`: cancel statements after this time (None: `props` hold the engine's own limit)."""
         self.id = config_id
+        self.engine = engine
         self.running = running
+        self.limit_s = limit_s
         self.schema = schema
         self.props = props
         self.access_mode = access_mode
@@ -158,18 +186,27 @@ class Configuration:
         self._extra: list = []
         self._lock = threading.Lock()
 
+    def supports(self, capability: str) -> bool:
+        """Whether the engine has the capability a run asks for; one it lacks is recorded, not failed or zero."""
+        if capability in self.engine.capabilities:
+            return True
+        missing = self.record.setdefault("not_supported", [])
+        if capability not in missing:
+            missing.append(capability)
+        return False
+
     def session(self, user: str | None = None):
         """The cached session of `user` (one per user: with access control the user selects row filters and
         column masks). For one thread; concurrent drivers use new_session()."""
         if user not in self._sessions:
-            self._sessions[user] = self.running.session(self.schema, self.props, user)
+            s = self.running.session(self.schema, self.props, user)
+            self._sessions[user] = _TimeLimit(s, self.limit_s) if self.limit_s else s
         return self._sessions[user]
 
-    def new_session(self, user: str | None = None, identity=None, impersonate: bool = False, props: dict | None = None,
-                    query_info: bool = True):
-        """A session of its own (closed with the configuration), e.g. one per virtual user."""
-        s = self.running.session(self.schema, {**self.props, **(props or {})}, user, identity=identity,
-                                 impersonate=impersonate, query_info=query_info)
+    def new_session(self, user: str | None = None, props: dict | None = None, **trino):
+        """A session of its own (closed with the configuration), e.g. one per virtual user. Load and replay only,
+        so `trino` are the arguments that only RunningTrino.session has (identity, impersonate, query_info)."""
+        s = self.running.session(self.schema, {**self.props, **(props or {})}, user, **trino)
         with self._lock:
             self._extra.append(s)
         return s
@@ -189,17 +226,16 @@ class Configuration:
 def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: ResolvedTarget,
                        bench: benchmarks.Benchmark, cluster: dict, resources: dict, timeout: str,
                        schema: str | None, access_mode: str | None, layout: str | None = None,
-                       catalogs: tuple[str, ...] = ("iceberg",), label: str | None = None,
+                       monitoring: bool = False, label: str | None = None,
                        telemetry: dict | None = None, extra_session: dict | None = None,
                        cluster_profile: dict | None = None):
     """Start a fresh cluster with the configuration's settings (benchmark < target < variant), yield it, stop it.
-    `telemetry` ({interval: 5s}) samples the cluster in the background while the block runs (needs the jmx
-    catalog for most metrics: it is added to `catalogs` on clusters ldbench starts). `cluster_profile`
-    ({annotations, base}) records what the cluster shows about itself plus what the user provided."""
-    ov = merged_overrides(t, v, bench.overrides)
+    `telemetry` ({interval: 5s}) samples the cluster in the background while the block runs. It and `monitoring`
+    (the profile pass) add the catalogs the engine needs for it (Trino: jmx) on clusters ldbench starts.
+    `cluster_profile` ({annotations, base}) records what the cluster shows about itself plus what the user provided."""
+    ov = merged_overrides(t, v, bench.engine_overrides(t.engine))
     engine = get_engine(t.engine)
-    if telemetry and "jmx" not in catalogs:
-        catalogs = (*catalogs, "jmx")
+    catalogs = ("iceberg", *(getattr(engine, "monitoring_catalogs", ()) if telemetry or monitoring else ()))
     not_applied: dict = {}
     if (cluster or {}).get("type") == "external":
         # an existing cluster keeps its own config, catalogs, JVM and resource groups: only session properties
@@ -208,7 +244,8 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
         ov = runconfig.Overrides(session=ov.session)
     running = engine.start(target, ov.as_dict(), resources, catalogs=catalogs, label=label or config_id,
                            cluster=cluster, access_control=access_settings(bench, access_mode))
-    props = {"query_max_execution_time": timeout, **ov.session, **(extra_session or {})}
+    limit = engine.timeout_settings(timeout) if hasattr(engine, "timeout_settings") else None
+    props = {**(limit or {}), **ov.session, **(extra_session or {})}
     version = target.version
     if version == "external":
         version = ((running.effective_config or {}).get("cluster") or {}).get("version") or "unknown"
@@ -223,18 +260,18 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
     }
     if not_applied:
         record["overrides_not_applied"] = not_applied
-    conf = Configuration(config_id, running, schema, props, access_mode, record)
+    conf = Configuration(config_id, engine, running, schema, props, access_mode, record,
+                         limit_s=None if limit else seconds(timeout))
     sampler = None
     try:
         if cluster_profile is not None:
             from . import clusterprofile
 
-            record["cluster_profile"] = clusterprofile.build(running, cluster_profile.get("annotations"),
+            record["cluster_profile"] = clusterprofile.build(running if conf.supports("cluster_profile") else None,
+                                                             cluster_profile.get("annotations"),
                                                              cluster_profile.get("base"))
-        if telemetry:
-            from .telemetry import Sampler
-
-            sampler = Sampler(running, interval=telemetry.get("interval", "5s"))
+        if telemetry and conf.supports("telemetry"):
+            sampler = running.sampler(telemetry.get("interval", "5s"))
             sampler.start()
             conf.sampler = sampler
         yield conf
@@ -256,9 +293,9 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
     """Warmup and measured executions of one query on one configuration, with plan capture (once) and answer
     validation (first execution). Errors end the query's executions in this configuration."""
     session = conf.session(q.user)
-    if capture_plans and rec.plan is None:
+    if capture_plans and rec.plan is None and conf.supports("explain"):
         try:
-            rec.plan = _capture_plan(session, q)
+            rec.plan = _capture_plan(conf.engine, session, q)
         except Exception as e:  # noqa: BLE001
             rec.plan = {"error": str(e)[:1000]}
     for i in range(warmup + repetitions):
@@ -285,6 +322,22 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
             rec.validation = validate.validate(bench, q.id, sf, result_sets)
             if rec.validation["status"] == "mismatch":
                 rec.status = "wrong_result"
+            if rec.keep_rows:
+                rec.rows = [[validate.norm_cell(c) for c in r] for r in rows[:ENGINE_ROWS_COMPARED]]
+
+
+def compare_engines(engine: str, rec: QueryRecord, reference: dict[str, tuple[str, QueryRecord]]) -> None:
+    """Compare the first correct result of a query with that of the first other engine that answered it (kept in
+    `reference`): equal fingerprints, or cell by cell. Results of one engine are compared by fingerprint only."""
+    rows, rec.rows = rec.rows, None
+    if rows is None or rec.status != "ok":
+        return
+    ref_engine, ref = reference.setdefault(rec.query, (engine, rec))
+    if ref is rec:
+        rec.rows = rows
+    elif ref_engine != engine:
+        rec.result["agreement"] = {"with": ref.config_id, **validate.compare_results(
+            {**rec.result, "data": rows}, {**ref.result, "data": ref.rows})}
 
 
 def prepare(cfg: RunConfig) -> tuple[benchmarks.Benchmark, dict[str, ResolvedTarget], dict[str, dict]]:
@@ -314,35 +367,21 @@ def external_schema(cluster: dict, bench: str, sf: str, layout: str) -> str:
 
 
 def _external_datasets(cfg: RunConfig, bench: benchmarks.Benchmark) -> tuple[dict, dict]:
-    import os
-
-    from . import external
-    from .engines.trino import external_access
-
     cl = cfg.cluster
     bad = [t.name for t in cfg.targets if t.source != "external"]
-    if bad:
-        raise ValueError(f"an existing (external) cluster runs one version: targets must be `external`, not {bad}")
-    acc = external_access(cl)
-    host = cl.get("url") or os.environ.get(cl.get("url_env") or "TRINO_HOST", "")
-    if not host:
-        raise ValueError("an external cluster needs `url` (or `url_env`)")
+    if bad or len({t.engine for t in cfg.targets}) > 1:
+        raise ValueError("an existing (external) cluster runs one version of one engine: targets must be `external`, "
+                         f"not {bad or sorted({t.engine for t in cfg.targets})}")
+    engine = get_engine(cfg.targets[0].engine)
+    if "external" not in engine.capabilities:
+        raise ValueError(f"the engine {engine.name} does not support an existing cluster (cluster.type: external)")
+    schemas = {lay: external_schema(cl, bench.name, cfg.scale_factor, lay) for lay in cfg.layouts}
+    engine.prepare_external(cl, bench, cfg.scale_factor, schemas)
     catalog = cl.get("catalog") or "iceberg"
-    disc = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify)
-    if disc.get("cluster_busy"):
-        log.warning("the cluster reports %s running queries; timings may be noisy", disc.get("running_queries_at_start"))
-    manifests = {}
-    for lay in cfg.layouts:
-        schema = external_schema(cl, bench.name, cfg.scale_factor, lay)
-        external.ensure_external_dataset(host, catalog, schema, bench, cfg.scale_factor, lay, disc, acc.user,
-                                         password=acc.password, verify=acc.verify, no_load=bool(cl.get("no_load")),
-                                         staging_uri=cl.get("staging_uri") or os.environ.get("LDBENCH_STAGING_URI"),
-                                         staging_catalog=cl.get("staging_catalog")
-                                         or os.environ.get("LDBENCH_STAGING_CATALOG"))
-        manifests[lay] = {"id": f"{catalog}.{schema}", "schema": schema, "catalog": catalog, "external": True,
-                          "layout": {"name": lay, "description": f"tables of {catalog}.{schema} on the cluster"},
-                          "tables": {}, "generator": {}, "loader": {}}
-    return {t.name: get_engine(t.engine).resolve("external") for t in cfg.targets}, manifests
+    manifests = {lay: {"id": f"{catalog}.{schema}", "schema": schema, "catalog": catalog, "external": True,
+                       "layout": {"name": lay, "description": f"tables of {catalog}.{schema} on the cluster"},
+                       "tables": {}, "generator": {}, "loader": {}} for lay, schema in schemas.items()}
+    return {t.name: engine.resolve("external") for t in cfg.targets}, manifests
 
 
 def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
@@ -351,7 +390,8 @@ def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
         cl = (record.get("effective_config") or {}).get("cluster") or {}
         env = cl.get("environment") or "external"
         # no coordinator URL: the display is published with the run, and an internal address is nobody's business
-        display = f"External Trino {record.get('version')} {env} ({cl.get('workers', '?')}w/{cl.get('nodes', '?')}n)"
+        display = (f"External {str(record.get('engine') or 'trino').capitalize()} {record.get('version')} {env} "
+                   f"({cl.get('workers', '?')}w/{cl.get('nodes', '?')}n)")
         return {"display": display, "fingerprint": stable_hash(["external", env, cl.get("url"), cl.get("nodes")], 12),
                 "profile": cfg.raw.get("profile") or f"external-{env}", "external": True}
     return machine.describe(topology={
@@ -382,6 +422,8 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
 
     configurations: dict[str, dict] = {}
     records: dict[tuple[str, str], QueryRecord] = {}
+    several_engines = len({t.engine for t in cfg.targets}) > 1
+    answers: dict[str, tuple[str, QueryRecord]] = {}   # query -> the result other engines are compared with
     telemetry: dict[str, list] = {}
     telemetry_cfg = _telemetry_setting(cfg.raw.get("telemetry"))
 
@@ -416,10 +458,19 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
             configurations[config_id] = conf.record
             try:
                 for qid in cfg.queries:
-                    q = bench.query(qid, cfg.scale_factor, t.engine)
+                    try:
+                        q = bench.query(qid, cfg.scale_factor, t.engine)
+                    except benchmarks.TranslationError as e:
+                        records.setdefault((config_id, qid), QueryRecord(config_id, qid, "", None, status="error",
+                                                                         error=str(e)))
+                        left -= 1
+                        prog.advance(1)
+                        continue
                     if q.requires and q.requires != access_family(mode):
                         continue  # needs access control this configuration does not have
-                    rec = records.setdefault((config_id, qid), QueryRecord(config_id, qid, q.sql, q.override))
+                    rec = records.setdefault((config_id, qid), QueryRecord(config_id, qid, q.sql, q.override,
+                                                                           q.translated,
+                                                                           keep_rows=several_engines))
                     if rec.status == "error":
                         left -= 1
                         prog.advance(1)
@@ -427,6 +478,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                     prog.at(round=rnd + 1, configuration=config_id, index=i + 1, query=qid)
                     measure_query(conf, bench, q, rec, rnd, cfg.warmup, cfg.repetitions, cfg.capture_plans,
                                   cfg.scale_factor)
+                    compare_engines(t.engine, rec, answers)
                     left -= 1
                     prog.advance(1)
                     log.info("  %s %s %s", qid, rec.status,
