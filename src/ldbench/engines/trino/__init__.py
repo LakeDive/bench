@@ -68,7 +68,8 @@ def _snake(name: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 
 
-def extract_stats(info: dict) -> dict[str, Any]:
+def extract_stats(info: dict, version: str | None = None) -> dict[str, Any]:
+    """`version`: of the cluster; without it, bytes read from storage are only those that a cache loaded."""
     qs = info.get("queryStats") or {}
     out: dict[str, Any] = {}
     for k in _DURATIONS:
@@ -87,8 +88,11 @@ def extract_stats(info: dict) -> dict[str, Any]:
         })
     if inputs:
         out["inputs"] = inputs
+    storage = _read_from_storage(info, version)
     out.update(_scan_metrics(qs))
-    tables = table_scans(info)
+    if storage:
+        out["scan_bytes_read_storage"] = sum(storage.values())
+    tables = table_scans(info, storage)
     if tables:
         out["tables"] = tables
     return {k: v for k, v in out.items() if v is not None}
@@ -112,10 +116,17 @@ def _scan_nodes(node: dict, out: dict[str, str]) -> None:
         _scan_nodes(child, out)
 
 
-def table_scans(info: dict) -> list[dict]:
+def _read_from_storage(info: dict, version: str | None) -> dict[tuple, int]:
+    from .queryprofile import read_from_storage
+
+    return read_from_storage(info, version)
+
+
+def table_scans(info: dict, storage: dict[tuple, int] | None = None) -> list[dict]:
     """What each table scan read, summed per table: bytes and rows from storage, the time reading them, and the
     bytes Iceberg read from the file system cache and from storage. Scans are matched to tables through the scan
-    nodes of each stage's plan (operator summaries only name the stage and the plan node)."""
+    nodes of each stage's plan (operator summaries only name the stage and the plan node). `storage`: bytes from storage
+    per scan operator, where Trino's own number leaves some out (read_from_storage)."""
     nodes: dict[tuple[str, str], str] = {}
     for stage in ((info.get("stages") or {}).get("stages") or []):
         rep = (stage.get("plan") or {}).get("jsonRepresentation")
@@ -149,6 +160,8 @@ def table_scans(info: dict) -> list[dict]:
                           ("dataFiles", "data_files")):
             total = ((op.get("connectorMetrics") or {}).get(name) or {})
             total = total.get("total") if isinstance(total, dict) else None
+            if key == "storage_bytes":
+                total = (storage or {}).get((str(op.get("stageId")), op.get("pipelineId"), op.get("operatorId")), total)
             if isinstance(total, (int, float)):
                 t[key] = t.get(key, 0) + total
     for name, t in out.items():
@@ -235,8 +248,8 @@ class TrinoSession:
                  catalog: str | None = "iceberg", password: str | None = None, verify: bool | str = True,
                  principal: str | None = None, source: str | None = None, client_tags=None,
                  client_info: str | None = None, timezone: str | None = None, query_info: bool = True,
-                 token: login.TokenAuth | None = None):
-        """`principal`: who logs in (with `password`); default `user`; with `token` the token says it.
+                 token: login.TokenAuth | None = None, version: str | None = None):
+        """`version`: of the cluster (extract_stats). `principal`: who logs in (with `password`); default `user`; with `token` the token says it.
         `query_info`: fetch /v1/query/{id} after every statement for the engine statistics (one request per
         statement)."""
         u = urlparse(base_url)
@@ -247,6 +260,7 @@ class TrinoSession:
         self.http_auth = Access(self.principal, password, verify, token).http_auth()
         self.verify = verify
         self.query_info = query_info
+        self.version = version
         self.last_info: dict = {}
         self._cursor = None
         headers = {"X-Trino-Client-Info": client_info} if client_info else None
@@ -290,7 +304,8 @@ class TrinoSession:
         columns = [d[0] for d in cur.description] if cur.description else None
         info = self._query_info(cur.query_id)
         self.last_info = info  # full query info of the last statement (profile pass, resource group)
-        return StatementResult(rows if fetch else None, columns, cur.query_id, wall_ms, extract_stats(info), count)
+        return StatementResult(rows if fetch else None, columns, cur.query_id, wall_ms,
+                               extract_stats(info, self.version), count)
 
     def cancel(self) -> None:
         """Cancel the running statement (from another thread)."""
@@ -425,7 +440,9 @@ class RunningTrino:
                             verify=self.access.verify,
                             principal=self.access.user if (impersonate or self.access.password) else run_as,
                             source=ident.source, client_tags=ident.client_tags, client_info=ident.client_info,
-                            timezone=ident.timezone, query_info=query_info)
+                            timezone=ident.timezone, query_info=query_info,
+                            version=(self.effective_config.get("cluster") or {}).get("version")
+                            or getattr(self.target, "version", None))
 
     def sampler(self, interval: Any = "5s"):
         from ...telemetry import Sampler

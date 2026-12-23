@@ -382,6 +382,23 @@ def _compare_query(result: dict, base: dict, change: dict, bq: dict | None, cq: 
     return out
 
 
+def _shared_checks(base: dict, change: dict, by: dict, queries: list[str],
+                   checks: Sequence[Check]) -> tuple[list[Check], list[tuple[Check, str]]]:
+    """The checks two targets can be compared with, and those that only one of two different engines reports, with its
+    name. Within one engine a metric that is missing on one side is a fault, which _compare_query reports."""
+    engines = [clean(c.get("engine") or "trino")[:40] for c in (base, change)]
+    if engines[0] == engines[1]:
+        return list(checks), []
+    shared, one_sided = [], []
+    for c in checks:
+        has = [any(_measured(by[k], c.stat) for q in queries if (k := (side["id"], q)) in by) for side in (base, change)]
+        if c.key != "wall" and has[0] != has[1]:
+            one_sided.append((c, engines[has.index(True)]))
+        else:
+            shared.append(c)
+    return shared, one_sided
+
+
 def _counted(result: dict) -> bool:
     """Whether the run counted the storage requests of any query in a pass of its own."""
     pass_ = result.get("storage_requests")
@@ -427,9 +444,13 @@ def evaluate(result: dict, baseline: str | None = None, checks: Sequence[Check] 
             add([{"status": "regression", "reason": f"the engine did not start: {_error({'error': change['start_error']})}"}],
                 None)
             continue
+        shared, one_sided = _shared_checks(base, change, by, queries, checks)
+        for c, engine in one_sided:
+            add([{"check": c.key, "status": "unknown" if c.key in required else "note",
+                  "reason": f"{c.label} not compared: only {engine} reports it"}], None)
         for qid in queries:
             items = _compare_query(result, base, change, by.get((base["id"], qid)), by.get((change["id"], qid)), qid,
-                                   checks, reported)
+                                   shared, reported)
             measured = any(i.get("check") == "wall" and i["status"] != "unknown" for i in items)
             compared += measured
             if _runs(result, base, qid) and _runs(result, change, qid):
@@ -480,8 +501,6 @@ def _to_confirm(gate: dict) -> list[dict]:
 _NOT_REPEATED = {"name", "kind", "description", "queries", "match", "preset", "profile_mode", "storage_requests",
                  "manifest", "request", "annotations"}     # do not change what is measured
 _OVERRIDES = {"catalog", "config", "session", "jvm", "resource_groups"}
-_TARGET_KEYS = {"name", "source", "label", "engine", "cluster", *_OVERRIDES}
-_VARIANT_KEYS = {"name", "description", "access_control", *_OVERRIDES}
 _REPEATED = {
     # only a label, but part of the machine fingerprint: never looked up, and no path
     "profile": lambda v: v is None or (isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", v)),
@@ -571,11 +590,11 @@ def _checked_config(recorded) -> dict:
     for t in raw["targets"]:
         name = str(t.get("name") or t.get("source"))[:80]
         _check_source(name, str(t.get("source")))
-        _check_settings(t, f"target {name}", _TARGET_KEYS, process)
+        _check_settings(t, f"target {name}", runconfig.TARGET_KEYS, process)
         if not _REPEATED["engine"](t.get("engine", "trino")) or not _local_cluster(t.get("cluster")):
             raise GateError(f"target {name}: the recorded engine or cluster cannot be used")
     for v in raw.get("variants") or []:
-        _check_settings(v, f"variant {str(v.get('name'))[:80]}", _VARIANT_KEYS, process)
+        _check_settings(v, f"variant {str(v.get('name'))[:80]}", runconfig.VARIANT_KEYS, process)
     return raw
 
 

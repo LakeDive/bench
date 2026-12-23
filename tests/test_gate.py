@@ -792,3 +792,19 @@ def test_confirm_config_is_a_valid_run_config(rerun):
     cfg = gate.confirm_config(rerun.first, gate.evaluate(rerun.first))
     assert isinstance(cfg, runconfig.RunConfig) and cfg.raw["queries"] == ["q01"] and "match" not in cfg.raw
     assert rerun.first["run_config"]["queries"] == "all"   # the first result is not changed
+
+
+def test_a_metric_that_only_one_of_two_engines_reports_is_listed():
+    """DuckDB has no CPU time and bytes read as Trino defines them; the wall time still decides."""
+    def run(wall=FAST, engine="acme"):
+        r = result(query("base/default"), query("change/default", wall=wall, cpu=[None] * 6, read=None))
+        r["configurations"][1]["engine"] = engine
+        return r
+
+    g = judge(run())
+    assert (g["exit_code"], g["queries_compared"], g["queries_not_compared"]) == (0, 1, 0)
+    assert found(g, "note") == [(None, "change/default", "cpu"), (None, "change/default", "bytes")]
+    assert "CPU time not compared: only trino reports it" in gate.text(g)
+    assert judge(run(SLOW))["exit_code"] == 1
+    assert judge(run(), required=["cpu"])["exit_code"] == 2      # the caller set a limit for it
+    assert judge(run(engine="trino"))["exit_code"] == 2          # one engine: something is broken

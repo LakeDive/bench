@@ -175,6 +175,8 @@ A query fails a check when its median grew by more than the limit **and** by at 
   can do that on the same build) or the rows were not stored. Check these yourself. With a minimum of 100 ms, a query
   of 50 ms can get twice as slow and still pass.
 - A metric that the run does not report is named as not checked. If you set a limit for it, the gate can't tell.
+- Two different engines are compared by the metrics that both report. DuckDB has no CPU time and bytes read as Trino
+  defines them, so these are listed as not compared, and the wall time and the results decide.
 
 **How often does it fail an unchanged build?** The defaults come from published runs on the free GitHub runners. No run
 measures the same build twice, so the rounds of one configuration, each on a fresh cluster, were compared with each

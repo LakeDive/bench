@@ -2,8 +2,10 @@
 
 import json
 
+import pytest
+
 from ldbench import load, replay
-from ldbench.engines.trino import scan_table_name, table_scans
+from ldbench.engines.trino import extract_stats, scan_table_name, table_scans
 from ldbench.report import loadreport
 
 
@@ -135,3 +137,29 @@ def test_replays_compare_against_the_original_window_first():
     other_window = [runs[0], {**runs[1], "replay_window": {"from": "c", "to": "d"}}]
     assert loadreport._compare_original(other_window) is None
     assert loadreport.original_entry({"levels": [level({"qps": 1})]}) is None
+
+
+def _with_tasks(*ops: dict) -> dict:
+    ops = [{**o, "pipelineId": 0, "operatorId": i} for i, o in enumerate(ops)]
+    return {"inputs": [{"catalogName": "c", "schema": "s", "table": "t", "columns": []}],
+            "stages": {"stages": [{"stageId": "q.1", "tasks": [{"stats": {"pipelines": [{"operatorSummaries": ops}]}}]}]},
+            "queryStats": {"operatorSummaries": ops}}
+
+
+@pytest.mark.parametrize(("version", "ops", "expected"), [
+    ("484", [("1000B", 100, 100)], 1000),                       # 900 B in files that the memory cache does not take
+    ("484", [("1000B", 100, 0)], 900),
+    ("484", [("1000B", 1000, 0)], 0),                           # all of it from the cache
+    ("484", [("1000B", 600, 400)], 400),                        # Alluxio: 400 B missed; never less than what was loaded
+    ("484", [("1000B", 100, 100), ("5000B", None, None)], 6000),   # a second scan, of large files only
+    ("484", [("5000B", None, None)], None),                     # no cache at all: physical_input_bytes says it
+    ("483", [("1000B", 100, 100)], 100),                        # these numbers do not prove more
+    (None, [("1000B", 100, 100)], 100),
+])
+def test_bytes_from_storage_include_files_the_memory_cache_does_not_take(version, ops, expected):
+    info = _with_tasks(*(_op(1, "4", size, 1, "1.00ms", cache, ext) for size, cache, ext in ops))
+    for o in info["queryStats"]["operatorSummaries"]:
+        o["connectorMetrics"]["ParquetReaderCompressionFormat_ZSTD"] = {"total": 1}
+    stats = extract_stats(info, version)
+    assert stats.get("scan_bytes_read_storage") == expected
+    assert stats["tables"][0].get("storage_bytes") == expected
