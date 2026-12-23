@@ -232,8 +232,8 @@ _CUTS_ROWS = re.compile(r"\blimit\s+(?!all\b)|\boffset\s+\S|\bfetch\s+(?:first|n
 
 
 def _cuts_rows(q: dict) -> bool:
-    """Whether the query has a LIMIT, where ties may give other rows (also when the SQL was not recorded)."""
-    return not q.get("sql") or bool(_CUTS_ROWS.search(_NOT_SQL.sub(" ", q["sql"])))
+    """Whether the query has a LIMIT, where ties may give other rows."""
+    return bool(_CUTS_ROWS.search(_NOT_SQL.sub(" ", q["sql"])))
 
 
 def compare(check: Check, base: Sequence[float], change: Sequence[float]) -> dict:
@@ -275,6 +275,9 @@ def _compare_query(result: dict, base: dict, change: dict, bq: dict | None, cq: 
     def one(status: str, reason: str, **kw) -> list[dict]:
         return [{"status": status, "reason": reason, **kw}]
 
+    odd = [q["status"] for q in (bq, cq) if q and q["status"] not in ("ok", "error", "wrong_result")]
+    if odd:
+        return one("unknown", f"unknown query status {str(odd[0])[:40]!r}")
     if cq and cq["status"] == "wrong_result":
         both = bool(bq) and bq["status"] == "wrong_result"
         return one("regression", "wrong result" + (" (the baseline's is wrong too)" if both else ""))
@@ -305,9 +308,11 @@ def _compare_query(result: dict, base: dict, change: dict, bq: dict | None, cq: 
             return one("regression", f"wrong result: {cr['rows']} rows, the baseline returns {br['rows']}")
         else:
             same = _same_rows(br, cr)
-            if same is False and not _cuts_rows(bq) and not _cuts_rows(cq):
+            if same is False and not (bq.get("sql") and cq.get("sql")):
+                out += one("unknown", "returns other values than the baseline, and the SQL was not recorded")
+            elif same is False and not _cuts_rows(bq) and not _cuts_rows(cq):
                 return one("regression", "wrong result: other values than the baseline, and no LIMIT explains it")
-            if not same:
+            elif not same:
                 out += one("note", "returns other rows than the baseline (as many); " + (
                     "the rows were not stored or are too close to pair" if same is None else
                     "ties under a LIMIT can do that") + ", check the query")

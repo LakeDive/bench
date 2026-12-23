@@ -195,6 +195,12 @@ def test_queries_that_were_not_compared_are_in_the_headline():
     assert run(3, 4) == (2, "gate: can't tell (1), 4 not compared")
 
 
+def test_unknown_query_status_cannot_tell():
+    for statuses in (("skipped", "skipped"), ("skipped", "ok"), ("ok", "skipped")):
+        qs = [query(c, "q02", status=s) for c, s in zip(("base/default", "change/default"), statuses)]
+        assert judge(result(query("base/default"), query("change/default"), *qs))["exit_code"] == 2
+
+
 def test_nothing_compared_is_not_a_pass():
     g = judge(result(query("base/default", status="error"), query("change/default", status="error")))
     assert g["exit_code"] == 2
@@ -239,9 +245,10 @@ def answers(base, change, sql="SELECT 1", **stored):
 def test_other_values_without_a_limit_are_a_wrong_result(base, change):
     code, reasons = answers(base, change)
     assert code == 1 and "other values" in reasons[0]
-    for cut in ("SELECT x FROM t ORDER BY y LIMIT 10", "SELECT 1 fetch first 10 rows only", "", None):
+    for cut in ("SELECT x FROM t ORDER BY y LIMIT 10", "SELECT 1 fetch first 10 rows only"):
         code, reasons = answers(base, change, cut)
         assert code == 0 and "check the query" in reasons[0]
+    assert answers(base, change, None)[0] == 2     # cannot say whether a LIMIT explains it
     for no_cut in ("SELECT 1 -- LIMIT 10", "SELECT 'limit 10' /* limit 10 */", "SELECT 1 LIMIT ALL"):
         assert answers(base, change, no_cut)[0] == 1
 
