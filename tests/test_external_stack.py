@@ -350,6 +350,29 @@ def test_results_do_not_show_where_the_storage_is(external):
     assert "iceberg.tpch.region" in r["ddl"]
 
 
+@pytest.mark.parametrize("text", [
+    "https://s3.eu-west-1.amazonaws.com/acme-warehouse/t/a.parquet", "s3%3A%2F%2Facme-warehouse%2Fx",
+    '{"bucketName":"acme-warehouse"}', "bucket_name=acme-raw", "GetObject acme-warehouse/x failed", "GET https://ACME-raw.s3.amazonaws.com/x",
+    "arn:aws:kms:eu-west-1:123456789012:key/abcd-1", "arn:aws:s3:eu-west-1:123456789012:accesspoint/ap",
+    "http://CATALOG.example.com:8181/v1", "key ASIAIOSFODNN7EXAMPLE is not valid",
+    "https://x/y?X-Amz-Security-Token=FwoGZXIvYXdzE&X-Amz-Signature=0a1b&X-Amz-Date=20260101",
+    {"s3://acme-warehouse/a": 1}])
+def test_storage_and_keys_in_other_forms(external, text):
+    """With a role: the keys are not known to ldbench."""
+    external(**AWS)
+    out = json.dumps(stack.redact(text))
+    for hidden in ("acme-", "123456789012", "example.com", "EXAMPLE", "FwoG", "0a1b"):
+        assert hidden.lower() not in out.lower(), out
+    assert "20260101" in out or "Date" not in str(text)
+
+
+def test_ordinary_words_stay(external):
+    external(**AWS, LDBENCH_WAREHOUSE_BUCKET="orders", LDBENCH_RAW_BUCKET="raw")
+    for text in ("SELECT * FROM iceberg.tpch.orders", "scan orders: 5 rows", "raw size", "partitioned by bucket(orders_id, 8)",
+                 "tpch/orders/a.parquet", "x-amz-request-id: 77"):
+        assert stack.redact(text) == text
+
+
 def test_local_results_are_not_rewritten(monkeypatch):
     monkeypatch.setattr(stack, "STACK", stack.StackInfo())
     r = {"ddl": "location = 's3://warehouse/x'", "endpoint": "http://storage:8333"}

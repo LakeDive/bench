@@ -175,22 +175,31 @@ def describe() -> dict:
 
 
 def _redactions() -> list[tuple[re.Pattern, str]]:
-    out = []
+    out = [(re.compile(re.escape(x)), "***") for x in
+           (STACK.access_key, STACK.secret_key, STACK.session_token, STACK.engine_access_key, STACK.engine_secret_key)
+           if x and len(x) >= 8]
+    # keys ldbench does not know, of a role: in presigned URLs and in error messages
+    out += [(re.compile(r"(?i)(\bx-amz-(?:security-token|credential|signature)[\"']?(?:=|%3D|: ?)[\"']?)[^\s&\"',;<>]+"), r"\1***"),
+            (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{12,}\b"), "***")]
     for label, urls in (("storage", (STACK.s3_endpoint_host, STACK.s3_endpoint_internal)),
                         ("catalog", (STACK.catalog_uri_host, STACK.catalog_uri_internal))):
         for url in filter(None, dict.fromkeys(urls)):
             u = urlsplit(url if "://" in url else f"//{url}")
-            out.append((re.compile(re.escape(url.rstrip("/"))), f"<{label} endpoint>"))
-            out.append((re.compile(rf"(?<![\w.-]){re.escape(u.netloc)}(?![\w-])"), f"<{label} endpoint>"))
+            out.append((re.compile(re.escape(url.rstrip("/")), re.IGNORECASE), f"<{label} endpoint>"))
+            out.append((re.compile(rf"(?i)(?<![\w.-]){re.escape(u.netloc)}(?![\w-])"), f"<{label} endpoint>"))
             if "." in (u.hostname or "") and not re.fullmatch(r"127\.[\d.]+", u.hostname):
-                out.append((re.compile(rf"(?<![\w-]){re.escape(u.hostname)}(?![\w-])"), f"<{label} endpoint>"))
+                out.append((re.compile(rf"(?i)(?<![\w-]){re.escape(u.hostname)}(?![\w-])"), f"<{label} endpoint>"))
     for label, bucket in (("warehouse", STACK.warehouse_bucket), ("raw", STACK.raw_bucket)):
-        # only where a bucket stands: its name may be an ordinary word of a query or a table name
+        # only where a bucket stands: its name may be an ordinary word of a query or a table name (not one with a dash)
         b = re.escape(bucket) + r"(?![\w-]|\.\w)"
-        out.append((re.compile(rf"(?i)(\bs3[an]?://|:s3:::|<storage endpoint>/|\bbucket(?: name)?[\"': =]+){b}"),
-                    rf"\1<{label} bucket>"))
-        out.append((re.compile(rf"(?<![\w.-]){re.escape(bucket)}(?=\.(?:s3[.-]|<storage))"), f"<{label} bucket>"))
-    out.append((re.compile(r"\barn:aws[\w-]*:(?:iam|sts)::\d+:[^\s\"',)]+"), "<AWS identity>"))
+        before = (r"\bs3[an]?(?:://|%3A%2F%2F)", r":s3:::", r"<storage endpoint>/",
+                  r"\bs3[.-][\w.-]*amazonaws\.com(?:\.cn)?(?::\d+)?/", r"\bbucket(?:[ _]?name)?[\"': =]+")
+        out.append((re.compile(rf"(?i)({'|'.join(before)}){b}"), rf"\1<{label} bucket>"))
+        if "-" in bucket:
+            out.append((re.compile(rf"(?i)(?<![\w.-]){b}"), f"<{label} bucket>"))
+        out.append((re.compile(rf"(?i)(?<![\w.-]){re.escape(bucket)}(?=\.(?:s3[.-]|<storage))"), f"<{label} bucket>"))
+    # what is left with an account number: a role, a user, a KMS key, an access point
+    out.append((re.compile(r"\barn:aws[\w-]*:[\w-]+:[\w-]*:\d{12}:[^\s\"',)]+"), "<AWS resource>"))
     return out
 
 
@@ -200,9 +209,7 @@ def redact(obj: Any) -> Any:
     stack's addresses are the same everywhere and stay."""
     if not STACK.shared:
         return obj
-    rules = [(re.compile(re.escape(x)), "***") for x in
-             (STACK.access_key, STACK.secret_key, STACK.session_token, STACK.engine_access_key,
-              STACK.engine_secret_key) if x and len(x) >= 8] + _redactions()
+    rules = _redactions()
 
     def clean(x: Any) -> Any:
         if isinstance(x, str):
@@ -210,7 +217,7 @@ def redact(obj: Any) -> Any:
                 x = rx.sub(to, x)
             return x
         if isinstance(x, dict):
-            return {k: clean(v) for k, v in x.items()}
+            return {clean(k): clean(v) for k, v in x.items()}
         return [clean(v) for v in x] if isinstance(x, (list, tuple)) else x
 
     return clean(obj)
