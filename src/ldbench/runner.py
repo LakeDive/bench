@@ -275,7 +275,8 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
                        cluster_profile: dict | None = None, storage_proxy: dict | None = None):
     """Start a fresh cluster with the configuration's settings (benchmark < target < variant), yield it, stop it.
     `telemetry` ({interval: 5s}) samples the cluster in the background while the block runs; with `harness: true` an
-    engine without telemetry still gets samples of the harness itself. It and `monitoring` (the profile pass) add the catalogs the engine needs for it (Trino: jmx) on clusters ldbench starts.
+    engine without telemetry still gets samples of the harness itself. It and `monitoring` (the profile pass) add the
+    catalogs the engine needs for it (Trino: jmx) on clusters ldbench starts.
     `cluster_profile` ({annotations, base}) records what the cluster shows about itself plus what the user provided.
     `storage_proxy` ({delay, round, count}) puts the storage proxy between the engine and the storage."""
     if storage_proxy:

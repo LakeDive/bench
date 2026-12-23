@@ -451,9 +451,12 @@ load: {users: [1, 4], duration: 1m, ramp: 10s}
 - **Between queries** is what a user waits from the end of one query to the start of the next, without the think time
   (median). A Trino user fetches the statistics of the query in that time, about 30 to 100 ms. Another engine may need
   almost nothing, and then has more queries per second at the same wall times. So compare wall times too.
-- **Restarts.** When a query ends the engine's process, the other queries that ran at that moment count as
-  `engine_restarted`. The level is marked as disturbed and is not compared with other runs. Before the next level the
-  warmup runs again.
+- **Restarts.** When a query ends the engine's process, all queries that ran at that moment count as
+  `engine_restarted`, also the one that caused it when another one ran at the same time. The level is marked as
+  disturbed and is not compared with other runs. Before the next level the warmup runs again; if it fails for a query
+  that worked before, the next level is disturbed too.
+- **Queries that do not stop.** A query that still runs one minute after it was cancelled counts as `cancelled`. Its
+  level, and every level that it still runs into, is marked as disturbed.
 - **Numbers an engine does not report** (CPU time, data read, time in queue) are left out, not 0. Without CPU time the
   SQL groups are sorted by wall time. Without telemetry only the harness's own CPU and its queries in flight are
   sampled.

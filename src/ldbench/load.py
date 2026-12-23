@@ -30,6 +30,7 @@ import time
 import traceback
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as wait_for
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -66,6 +67,18 @@ def _short_error(e: Exception) -> tuple[str, str | None, str | None]:
     return mask_secrets(str(msg))[:300], name, etype
 
 
+@dataclass(eq=False)
+class _Execution:
+    """One that runs. `late`: it outlived its cancel, so its level has recorded it and what comes of it is ignored."""
+
+    ev: dict
+    late: bool = False
+
+
+class _Stopped(Exception):
+    """The level ended before the statement was sent."""
+
+
 class Driver:
     def __init__(self, conf, impersonate: bool = False, max_in_flight: int = 256, extra_tags: tuple[str, ...] = (),
                  listener=None):
@@ -79,7 +92,8 @@ class Driver:
         self.events: list[dict] = []
         self._lock = threading.Lock()
         self._local = threading.local()
-        self._active: set = set()
+        self._active: set = set()          # sessions with a job
+        self._running: set[_Execution] = set()
         self._cancelled: set = set()       # sessions that cancel_all() cancelled in this level
         self._sessions: list = []          # every session of the current level, closed when the level ends
         self._stop = threading.Event()     # set after the drain timeout: jobs that have not started are skipped
@@ -111,10 +125,12 @@ class Driver:
         return cache[key]
 
     def _end_level(self) -> None:
-        """Close the level's sessions (worker threads are gone; their caches with them)."""
+        """Close the level's sessions and forget the caches of every thread, also of this one, which warms up. A
+        session with a query that outlived its cancel is closed when that query ends (`execute`)."""
         with self._lock:
-            sessions, self._sessions = self._sessions, []
+            sessions, self._sessions = [s for s in self._sessions if s not in self._active], []
             self._cancelled.clear()
+            self._local = threading.local()
         for s in sessions:
             try:
                 s.close()
@@ -152,7 +168,9 @@ class Driver:
                     self.events.append({k: v for k, v in ev.items() if v is not None})
             self._tell("finished", ev)
             return ev
+        me = _Execution(ev)
         with self._lock:
+            self._running.add(me)
             self._in_flight += 1
             self._started += 1
             alone, started = self._in_flight == 1, self._started
@@ -166,6 +184,7 @@ class Driver:
                 self._active.add(session)
             wall, engine_wall, rows, qids, st, groups, tables = 0.0, 0.0, 0, [], {}, None, {}
             for stmt in job.statements:
+                self._go_on(me, session)
                 called = time.perf_counter()
                 r = session.execute(stmt, fetch=False)
                 took = (time.perf_counter() - called) * 1000
@@ -202,8 +221,8 @@ class Driver:
             msg, name, etype = _short_error(e)
             with self._lock:
                 alone = alone and self._started == started
-            ev.update({"status": self._outcome(e, session, alone, restarts), "error": msg, "error_name": name, "error_type": etype,
-                       "wall_ms": round((time.time() - start) * 1000, 1)})
+            ev.update({"status": self._outcome(e, session, alone, restarts), "error": msg, "error_name": name,
+                       "error_type": etype, "wall_ms": round((time.time() - start) * 1000, 1)})
             qid = getattr(e, "query_id", None)
             if qid:
                 ev["query_ids"] = [qid]
@@ -215,11 +234,45 @@ class Driver:
         ev["end"] = round(time.time(), 3)
         ev = {k: v for k, v in ev.items() if v is not None}
         with self._lock:
-            if len(self.events) < MAX_EVENTS:
+            self._running.discard(me)
+            if not me.late and len(self.events) < MAX_EVENTS:
                 self.events.append(ev)
-        if level != WARMUP:
+        if me.late:
+            if session is not None:
+                try:
+                    session.close()
+                except Exception as e:  # noqa: BLE001
+                    log.debug("session close: %s", e)
+        elif level != WARMUP:
             self._tell("finished", ev)
         return ev
+
+    def _go_on(self, me: _Execution, session) -> None:
+        """Before each statement: a cancel that came while the session was opened did not reach the engine."""
+        with self._lock:
+            if self._stop.is_set() or me.late:
+                self._cancelled.add(session)
+                raise _Stopped("cancelled before the statement started")
+
+    def _give_up(self) -> None:
+        """Record what still runs as cancelled."""
+        now, given_up = time.time(), []
+        with self._lock:
+            for x in self._running:
+                if x.late:
+                    continue
+                x.late = True
+                ev = {k: v for k, v in x.ev.items() if v is not None}
+                ev.update({"status": "cancelled", "error": "still ran after it was cancelled", "end": round(now, 3),
+                           "wall_ms": round((now - ev["start"]) * 1000, 1)})
+                given_up.append(ev)
+            self.events += given_up[:max(0, MAX_EVENTS - len(self.events))]
+        for ev in given_up:
+            self._tell("finished", ev)
+
+    def _late(self) -> set[_Execution]:
+        with self._lock:
+            return {x for x in self._running if x.late}
 
     def _tell(self, what: str, *args) -> None:
         if self.listener is None:
@@ -239,6 +292,14 @@ class Driver:
             except Exception as e:  # noqa: BLE001 - the others are cancelled all the same
                 log.warning("cancel failed: %s", mask_secrets(str(e))[:300])
         return len(active)
+
+    def _cancel_running(self, running, wait) -> None:
+        """Cancel until `running()` is false or CANCEL_FOR_S has passed: one cancel can come before the engine knows
+        the statement. `wait(seconds)` returns earlier when all are done."""
+        deadline = time.time() + CANCEL_FOR_S
+        while running() and (left := deadline - time.time()) > 0:
+            self.cancel_all()
+            wait(min(left, CANCEL_AGAIN_S))
 
     # ------------------------------------------------------------ open loop (replay)
     def run_open(self, jobs: list[Job], level: str, speed: float = 1.0, drain_timeout: float = 600.0,
@@ -269,7 +330,7 @@ class Driver:
             if unfinished:
                 log.warning("level %s: %d queries not finished after the drain timeout: cancelling", level, unfinished)
                 self._stop.set()     # queued jobs record `not_started` instead of running
-                self.cancel_all()
+                self._cancel_running(lambda: not all(f.done() for f in futures), lambda s: wait_for(futures, s))
         finally:
             pool.shutdown(wait=True)
             self._end_level()
@@ -279,7 +340,9 @@ class Driver:
     # ------------------------------------------------------------ closed loop (load)
     def run_closed(self, streams: list[list[Job]], level: str, duration: float, ramp: float = 0.0,
                    think_time: float = 0.0, drain_timeout: float = 600.0) -> dict:
-        """One thread per stream (virtual user); each starts its next job until `duration` has passed."""
+        """One thread per stream (virtual user); each starts its next job until `duration` has passed. A query that
+        does not end when it is cancelled is given up; the level, and each one that it still runs into, is disturbed."""
+        late = self._late()
         t0 = time.time()
         end = t0 + ramp + duration
         n = len(streams)
@@ -302,15 +365,23 @@ class Driver:
         if any(t.is_alive() for t in threads):
             log.warning("level %s: queries still running after the drain timeout: cancelling", level)
             self._stop.set()
-            deadline = time.time() + CANCEL_FOR_S
-            while any(t.is_alive() for t in threads) and time.time() < deadline:
-                self.cancel_all()   # again and again: one can come before the engine knows the statement
-                again = min(deadline, time.time() + CANCEL_AGAIN_S)
+
+            def wait(seconds: float) -> None:
+                until = time.time() + seconds
                 for t in threads:
-                    t.join(timeout=max(0.0, again - time.time()))
+                    t.join(timeout=max(0.0, until - time.time()))
+
+            self._cancel_running(lambda: any(t.is_alive() for t in threads), wait)
+            self._give_up()
+            late |= self._late()
         self._end_level()
-        return {"name": level, "users": n, "start": round(t0, 3), "measure_start": round(t0 + ramp, 3),
-                "end": round(time.time(), 3), "duration_s": duration, "ramp_s": ramp, "think_time_s": think_time}
+        out = {"name": level, "users": n, "start": round(t0, 3), "measure_start": round(t0 + ramp, 3),
+               "end": round(time.time(), 3), "duration_s": duration, "ramp_s": ramp, "think_time_s": think_time}
+        if late:
+            out["disturbed"] = ("1 query still ran after it was cancelled" if len(late) == 1 else
+                                f"{len(late)} queries still ran after they were cancelled")
+            log.warning("level %s: %s", level, out["disturbed"])
+        return out
 
 
 # ---------------------------------------------------------------- summaries
@@ -529,7 +600,7 @@ def _load_jobs(bench: benchmarks.Benchmark, sf: str, qids: list[str], engine: st
         try:
             q = bench.query(qid, sf, engine)
         except benchmarks.TranslationError as e:
-            left_out[qid] = str(e)
+            left_out[qid] = mask_text(mask_secrets(str(e)))[:300]
             continue
         if q.requires and q.requires != runconfig.access_family(access):
             left_out[qid] = f"needs access control ({q.requires})"
@@ -607,30 +678,48 @@ def user_streams(jobs: list[Job], users: int, seed: int, mix: dict[str, float], 
     return streams
 
 
-def _warm_up(driver: Driver, jobs: list[Job], passes: int, errors: dict[str, str]) -> str | None:
-    """Run every query `passes` times, one at a time: JIT, caches, metadata. A restart of the engine loses that, so the
-    queries before it run once more, without the one that caused it. After a second restart the engine is not warm:
-    returns why, for the next level."""
-    todo, warmed, crashed, disturbed = deque(j for _ in range(passes) for j in jobs), {}, set(), None
+def _restarts(conf, before: int, events: list[dict]) -> list[str]:
+    """Why the engine restarted since it had been restarted `before` times. An engine may say it in the failed
+    `events` only."""
+    return conf.restarts()[before:] or (
+        ["it did not say why"] if any(e.get("status") == "engine_restarted" for e in events) else [])
+
+
+def _warm_up(driver: Driver, jobs: list[Job], passes: int, errors: dict[str, str],
+             worked: set[str] | None = None) -> str | None:
+    """Run every query `passes` times, one at a time: JIT, caches, metadata. A restart of the engine loses that, so
+    the queries before it run once more, without the one that caused it. Returns why the engine is not warm for the
+    next level: a second restart, or a query that fails now and `worked` before a restart (a set that is kept from
+    one warmup of the engine to the next)."""
+    worked = set() if worked is None else worked
+    again, failed, disturbed = bool(worked), [], None
+    todo, warmed, crashed = deque(j for _ in range(passes) for j in jobs), {}, set()
     while todo:
         job = todo.popleft()
         if job.key in crashed:
             continue
         before = len(driver.conf.restarts())
         ev = driver.execute(job, WARMUP)
-        if ev.get("status") != "ok":
+        if ev.get("status") == "ok":
+            worked.add(job.key)
+        else:
             errors[job.key] = ev.get("error")
-        restarts = driver.conf.restarts()[before:]
+        restarts = _restarts(driver.conf, before, [ev])
+        if restarts and crashed:
+            disturbed = f"the engine restarted again during the warmup before this level: {'; '.join(restarts)}"
+        elif ev.get("status") != "ok" and job.key in worked and (again or crashed) and job.key not in failed:
+            failed.append(job.key)
         if not restarts:
             warmed[job.key] = job
             continue
-        if crashed:
-            disturbed = f"the engine restarted again during the warmup before this level: {'; '.join(restarts)}"
-        else:
+        if not crashed:
             todo.extendleft(j for k, j in reversed(warmed.items()) if k != job.key)
         crashed.add(job.key)
     driver._end_level()
-    return disturbed
+    if not failed:
+        return disturbed
+    why = f"the warmup before this level failed for queries that worked before the restart: {', '.join(failed)}"
+    return f"{disturbed}; {why}" if disturbed else why
 
 
 def run_load(cfg_dict: dict, output: Path) -> Path:
@@ -681,7 +770,8 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                     live_stats = live.LiveStats(sampler=conf.sampler)   # progress counts levels here, not queries
                     driver = Driver(conf, max_in_flight=spec.max_in_flight, listener=live_stats)
                     try:
-                        disturbed = _warm_up(driver, jobs, spec.warmup, out["warmup_errors"])
+                        worked: set[str] = set()
+                        disturbed = _warm_up(driver, jobs, spec.warmup, out["warmup_errors"], worked)
                         with live.Publisher(live_stats, prog):
                             for li, users in enumerate(spec.users):
                                 name = f"r{rnd}-u{users}" if cfg.rounds > 1 else f"u{users}"
@@ -689,13 +779,15 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                 log.info("  level %s: %d users", name, users)
                                 live_stats.level(name, 0, index=li + 1, levels=len(spec.users), users=users,
                                                  round=rnd + 1, expected_s=spec.ramp + spec.duration)
-                                restarts = len(conf.restarts())
+                                restarts, first = len(conf.restarts()), len(driver.events)
                                 level = driver.run_closed(streams, name, spec.duration, spec.ramp, spec.think_time,
                                                           spec.drain_timeout)
                                 level["round"] = rnd
-                                if restarted := conf.restarts()[restarts:]:
-                                    disturbed = f"the engine restarted during this level: {'; '.join(restarted)}"
-                                if disturbed:
+                                restarted = _restarts(conf, restarts, driver.events[first:])
+                                why = [disturbed, level.get("disturbed")]
+                                if restarted:
+                                    why.append(f"the engine restarted during this level: {'; '.join(restarted)}")
+                                if disturbed := "; ".join(x for x in why if x):
                                     level["disturbed"] = mask_text(mask_secrets(disturbed))[:1000]
                                     log.warning("  level %s: %s", name, level["disturbed"])
                                 out["levels"].append(level)
@@ -703,7 +795,7 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                 prog.advance(1)
                                 disturbed = None
                                 if restarted and li + 1 < len(spec.users):
-                                    disturbed = _warm_up(driver, jobs, spec.warmup, out["warmup_errors"])
+                                    disturbed = _warm_up(driver, jobs, spec.warmup, out["warmup_errors"], worked)
                     finally:   # finished levels keep their events when a later one fails
                         out["events"] += [e for e in driver.events if e["level"] != WARMUP]
             except Exception:  # noqa: BLE001

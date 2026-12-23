@@ -22,12 +22,14 @@ class Session:
         self.running, self.schema, self.properties = running, schema, properties
         self.cancelled = threading.Event()
         self.busy = False
-        self.dead = False
+        self.dead = self.closed = False
 
     def execute(self, sql, fetch=True):
         spec, t0 = self.running.target.spec, time.perf_counter()
         if self.running.stopped or self.dead:
             raise RuntimeError("connection closed")
+        if self.closed:
+            raise RuntimeError("the session is closed")
         if spec == "broken-queue":   # one statement after the other
             with self.running.queue:
                 return self._execute(sql, fetch, spec, t0)
@@ -79,11 +81,12 @@ class Session:
 
     def cancel(self):
         if self.busy and self.running.target.spec != "broken-cancel":
-            if self.running.target.spec in ("restarts-on-cancel", "broken-restart"):
+            if self.running.target.spec in ("restarts-on-cancel", "broken-restart", "broken-record"):
                 self.running.restart("cancelled a query", self)
             self.cancelled.set()
 
     def close(self):
+        self.closed = True
         self.running.sessions.remove(self)
         if self.running.target.spec == "broken-close" and not self.running.sessions:
             self.running.restart("the last session was closed")
@@ -102,7 +105,8 @@ class Running:
 
     def restart(self, why, by=None):
         """What an engine does that can only stop everything: the statements of the other sessions end too."""
-        self.effective_config.setdefault("restarts", []).append(why)
+        if self.target.spec != "broken-record":
+            self.effective_config.setdefault("restarts", []).append(why)
         for s in list(self.sessions):
             if s is not by and s.busy:
                 s.restarted = True

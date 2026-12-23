@@ -1022,7 +1022,7 @@ const TOOLS = [
   {
     name: "compare_load_runs",
     description:
-      "Compare 2 to 6 load tests or replays (published or unlisted) to see what changed between them and what it did. Returns: attributes_diff (the runs' key=value attributes side by side by key, e.g. cache=on / cache=off, differing keys first) and profile_diff (cluster settings that differ); replay windows; comparison against the first run per level with every metric (throughput, success rate, wall and queued percentiles, harness lag, CPU, input / cache / storage bytes, cache hit ratio, peak running and queued, CPU load, heap, memory pool, cluster memory, GC, spill, OOM kills, replay slowdown against the original, phase p95s, read time, network and output bytes) as baseline, value, delta, relative change and whether it is better, per table (bytes, rows, read time, cache hit ratio), the same per resource group (queued and wall p95, peak queued, time at its limit, rejections), and highlights (the largest changes); for replays of one window also comparison_with_original, every run against the window as it originally ran; experience_comparison, every run side by side per user, source, resource group and SQL group (total, queued and running time p50 / p90 / p95, CPU and memory p95, share of CPU and of time queued, change against the first run), to see who a setting helped or hurt (e.g. a resource group limit on one heavy user); and each run's levels. Add sections timeline for the series over time of every run to overlay, or queries for each run's drill-down. Levels with the same name ran the same work when the runs have the same workload_id (the same replay window, filters and levels), also on different engines: note then says how long a user of each waits between two queries, which queries per second include. A level with not_comparable has values only, because the engine restarted. Typical loop: open_benchmark_issue with a replay and run_labels like cache=off, wait with get_my_benchmark_request, then compare_load_runs with the earlier run.",
+      "Compare 2 to 6 load tests or replays (published or unlisted) to see what changed between them and what it did. Returns: attributes_diff (the runs' key=value attributes side by side by key, e.g. cache=on / cache=off, differing keys first) and profile_diff (cluster settings that differ); replay windows; comparison against the first run per level with every metric (throughput, success rate, wall and queued percentiles, harness lag, CPU, input / cache / storage bytes, cache hit ratio, peak running and queued, CPU load, heap, memory pool, cluster memory, GC, spill, OOM kills, replay slowdown against the original, phase p95s, read time, network and output bytes) as baseline, value, delta, relative change and whether it is better, per table (bytes, rows, read time, cache hit ratio), the same per resource group (queued and wall p95, peak queued, time at its limit, rejections), and highlights (the largest changes); for replays of one window also comparison_with_original, every run against the window as it originally ran; experience_comparison, every run side by side per user, source, resource group and SQL group (total, queued and running time p50 / p90 / p95, CPU and memory p95, share of CPU and of time queued, change against the first run), to see who a setting helped or hurt (e.g. a resource group limit on one heavy user); and each run's levels. Add sections timeline for the series over time of every run to overlay, or queries for each run's drill-down. Levels with the same name ran the same work when the runs have the same workload_id (the same replay window, filters and levels), also on different engines: note then says how long a user of each waits between two queries, which queries per second include. A level with not_comparable has values only, because the engine restarted or cancelled queries still ran. Typical loop: open_benchmark_issue with a replay and run_labels like cache=off, wait with get_my_benchmark_request, then compare_load_runs with the earlier run.",
     inputSchema: {
       type: "object",
       required: ["runs"],
@@ -1550,7 +1550,7 @@ function change(base: number | null, other: number | null, better: "higher" | "l
   return out;
 }
 
-/** Why a level of two runs cannot be compared: the engine restarted in one of them (not_comparable in loadreport.py). */
+/** Why a level of two runs cannot be compared, e.g. the engine restarted in one of them (not_comparable in loadreport.py). */
 function notComparable(base: unknown, other: unknown): string | null {
   const why = [base, other].map((lv) => (lv as { summary?: { disturbed?: unknown } } | undefined)?.summary?.disturbed).filter(Boolean);
   return [...new Set(why)].join("; ") || null;
@@ -1564,8 +1564,8 @@ function betweenNote(levels: Array<[LoadEntryJson, unknown]>): string | null {
     known.map(([label, ms]) => `${label} ${ms} ms`).join(", ") + "), wall times do not";
 }
 
-/** Every entry against the first, level by level (levels with the same name ran the same work). A level that a restart
- * of the engine disturbed says not_comparable and has values only. */
+/** Every entry against the first, level by level (levels with the same name ran the same work). A level that e.g. a
+ * restart of the engine disturbed says not_comparable and has values only. */
 function compareLoadEntries(entries: LoadEntryJson[], levelFilter: string | null, minChange = 0.1) {
   const base = entries[0];
   return {

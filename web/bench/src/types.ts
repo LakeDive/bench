@@ -376,7 +376,7 @@ export interface LoadLevelStats {
   /** what a virtual user waits between two queries besides the think time (median), and its share of the time */
   between_ms?: number;
   between_share?: number;
-  /** why the numbers of the level say nothing about the engine: it restarted */
+  /** why the numbers of the level say nothing about the engine, e.g. it restarted */
   disturbed?: string;
   /** absent when the engine does not report CPU time */
   cpu_ms_total?: number;

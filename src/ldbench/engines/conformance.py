@@ -96,8 +96,8 @@ def check(engine: Engine, spec: str, cluster: dict | None = None, resources: dic
 
                 run("concurrent sessions", lambda: _concurrent_sessions(sessions, sql))
                 run("closing sessions", lambda: _closing_sessions(running, sessions, sql))
-                run("time limit in every session", lambda: _time_limit(engine, sessions, sql))
-                run("cancel one of several sessions", lambda: _cancel_one(sessions, sql))
+                run("time limit in every session", lambda: _time_limit(engine, running, sessions, sql))
+                run("cancel one of several sessions", lambda: _cancel_one(running, sessions, sql))
     finally:
         run("stop", lambda: _stop(running, external))
     return passed
@@ -283,7 +283,25 @@ def _closing_sessions(running, sessions, sql: Callable[[str], str]) -> None:
             "the engine is not the same after its sessions were closed (effective_config, e.g. a restart)")
 
 
-def _time_limit(engine: Engine, sessions, sql: Callable[[str], str]) -> None:
+def _restart_said(running) -> Callable[[Exception | None], str | None]:
+    """A function that says what is wrong with the error of a statement which another one ended, None if nothing: it
+    has the error_kind, and the restart is recorded when it fails."""
+    def restarts() -> int:
+        return len((running.effective_config or {}).get("restarts") or [])
+
+    before = restarts()
+
+    def wrong(e: Exception | None) -> str | None:
+        if getattr(e, "error_kind", None) != "engine_restarted":
+            return f"failed without the error_kind engine_restarted: {e}"
+        return None if restarts() > before else \
+            f"failed with engine_restarted, but effective_config['restarts'] has no entry for it: {e}"
+    return wrong
+
+
+def _time_limit(engine: Engine, running, sessions, sql: Callable[[str], str]) -> None:
+    """Every session reaches the limit, or fails because the engine had to restart for the limit of another one."""
+    not_restarted, reached = _restart_said(running), []
     settings = engine.timeout_settings(f"{CANCEL_AFTER_S}s") if hasattr(engine, "timeout_settings") else None
     with sessions(**(settings or {})) as opened:
         def limited(session):
@@ -291,19 +309,28 @@ def _time_limit(engine: Engine, sessions, sql: Callable[[str], str]) -> None:
             try:
                 rows = (session if settings else _TimeLimit(session, CANCEL_AFTER_S)).execute(sql(SLOW)).rows
             except Exception as e:  # noqa: BLE001 - this is what should happen
-                return None if time.monotonic() - started >= CANCEL_AFTER_S / 2 else f"failed at once: {e}"
+                if getattr(e, "error_kind", None) == "engine_restarted":
+                    return not_restarted(e)
+                if time.monotonic() - started < CANCEL_AFTER_S / 2:
+                    return f"failed at once: {e}"
+                if settings and getattr(e, "error_kind", None) != "timeout":
+                    return f"failed without the error_kind timeout: {e}"
+                if not settings and not hasattr(e, "time_limit_s"):   # another one's limit ended it
+                    return not_restarted(e)
+                reached.append(session)
+                return None
             return f"returned {rows!r}"
 
         for wrong in _together(limited, opened, CANCEL_AFTER_S + CANCEL_WITHIN_S):
             _expect(not wrong, f"a query over the time limit {wrong}")
+        _expect(reached, "no query over the time limit failed because of it; all failed because of a restart")
         for s in opened:
             _usable(s, sql, "a query over the time limit")
 
 
-def _cancel_one(sessions, sql: Callable[[str], str]) -> None:
+def _cancel_one(running, sessions, sql: Callable[[str], str]) -> None:
     """The others go on, or fail because the engine had to restart; they never get a wrong result."""
-    def fair(e: Exception | None) -> bool:
-        return getattr(e, "error_kind", None) == "engine_restarted"
+    not_restarted = _restart_said(running)
 
     with sessions() as opened:
         cancelled, other = (_LongQuery(s, sql) for s in opened[:2])
@@ -320,8 +347,8 @@ def _cancel_one(sessions, sql: Callable[[str], str]) -> None:
                 try:
                     rows = _values(session.execute(sql(THREE_ROWS)))
                 except Exception as e:  # noqa: BLE001
-                    if not fair(e):
-                        return f"failed without the error_kind engine_restarted: {e}"
+                    if wrong := not_restarted(e):
+                        return wrong
                 else:
                     if rows != [1.0, 2.0, 3.0]:
                         return f"returned {rows!r}"
@@ -334,9 +361,8 @@ def _cancel_one(sessions, sql: Callable[[str], str]) -> None:
         if other.running():
             other.cancel()
         else:
-            _expect(fair(other.error), "when another session was cancelled, the long query "
-                    + (f"returned {other.rows!r}" if other.error is None else
-                       f"failed without the error_kind engine_restarted: {other.error}"))
+            wrong = f"returned {other.rows!r}" if other.error is None else not_restarted(other.error)
+            _expect(not wrong, f"when another session was cancelled, the long query {wrong}")
         for s in opened:
             _usable(s, sql, "another one was cancelled")
 

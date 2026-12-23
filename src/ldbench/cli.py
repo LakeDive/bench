@@ -565,8 +565,8 @@ def _compare_dict(targets, benchmark, sf, layout, memory, cpus, variants, name, 
 def _one_engine(ctx, param, names: tuple[str, ...]) -> str | None:
     """The engine of every target. Targets of different engines need more settings than fit on a command line."""
     if len(set(names)) > 1 or any("," in n for n in names):
-        raise click.BadParameter("one engine for every target; to compare different engines, write a run config with an "
-                                 "`engine` per target and use `ldbench run` (docs/how-to.md, configs/)")
+        raise click.BadParameter("one engine for every target; to compare different engines, write a run config with "
+                                 "an `engine` per target and use `ldbench run` (docs/how-to.md, configs/)")
     if names:
         try:
             get_engine(names[0])

@@ -530,8 +530,9 @@ class TrinoEngine:
 
     name = "trino"
     sql_dialect = "trino"
-    capabilities = frozenset({"explain", "concurrent_sessions", "telemetry", "cluster_profile", "cpu_profile", "query_profile",
-                              "access_control", "external", "kubernetes", "command", "storage_proxy"})
+    capabilities = frozenset({"explain", "concurrent_sessions", "telemetry", "cluster_profile", "cpu_profile",
+                              "query_profile", "access_control", "external", "kubernetes", "command",
+                              "storage_proxy"})
     monitoring_catalogs = ("jmx",)
     normalize_plan = staticmethod(plans.normalize_plan)
     plan_joins = staticmethod(plans.plan_joins)

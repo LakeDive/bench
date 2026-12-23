@@ -108,6 +108,8 @@ class _Loop:
     """Takes a sample every `interval` in a background thread and adds the harness's own load to it: its CPU (for an
     engine that runs in this process, the engine's too), threads and queries in flight."""
 
+    first_cpu = True   # sample() takes long enough to measure the CPU during the first one
+
     def __init__(self, interval: Any, in_flight: Callable[[], int] | None = None):
         self.interval = max(1.0, seconds(interval))
         self.in_flight = in_flight
@@ -142,7 +144,8 @@ class _Loop:
             self._before_sample(started)
             sample = self.sample()
             cpu1, t1 = _cpu_seconds(), time.monotonic()
-            sample["client_cpu_cores"] = round((cpu1 - cpu0) / (t1 - t0), 3) if t1 > t0 else None
+            if self.samples or self.first_cpu:
+                sample["client_cpu_cores"] = round((cpu1 - cpu0) / (t1 - t0), 3) if t1 > t0 else None
             cpu0, t0 = cpu1, t1
             sample["client_threads"] = threading.active_count()
             if self.in_flight:
@@ -159,6 +162,8 @@ class _Loop:
 
 class HarnessSampler(_Loop):
     """For an engine without the capability `telemetry`: only what the harness knows about itself."""
+
+    first_cpu = False
 
     def info(self) -> dict:
         return {**super().info(), "only": "harness"}

@@ -332,7 +332,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   `workload_id` only when it differs from Trino's, so runs of the same work share an id across engines. Do not change
   how ids and query orders are made: published runs would no longer match new ones.
 - **Outcome of a query under load.** `load._outcome` decides, never the engine's name: the time limit, then a cancel
-  by the driver, then a restart caused by another query, then the `error_kind` that the engine set, else `error`.
+  by the driver, then a restart while another query ran, then the `error_kind` that the engine set, else `error`.
 - **Trino Helm chart and ldbench's files.** The chart mounts a ConfigMap on `/etc/trino`; subPath mounts of single
   files over it fail in runc ("not a directory"). `kube.trino_values` moves the chart's files to `/etc/trino-chart`
   and mounts a full `/etc/trino` (the image's files + ldbench's rendered ones) from a Secret. Each `secretMounts` entry
