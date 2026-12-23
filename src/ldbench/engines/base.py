@@ -124,6 +124,7 @@ class Engine(Protocol):
     # Optional, looked up when they are needed:
     #   timeout_settings(timeout) -> dict | None         session properties that limit a query to `timeout` ("10m").
     #                                                    Without it the core cancels the query itself.
+    #   single_node: bool                                True: a run config with workers is refused before it starts
     #   overrides_dir: Path                              the plugin's own query overrides,
     #                                                    <benchmark>/[sf<N>/]<query>.sql with a `-- reason:` line
     #   monitoring_catalogs: tuple[str, ...]             catalogs start() has to add for sampler() / cpu_profile()

@@ -73,6 +73,7 @@ src/ldbench/
                          `ldbench engines check` (conformance.py)
   engines/trino/         target resolution and source builds (target.py), version profiles (profiles.yaml,
                          config.py), engine start incl. OPA (__init__.py), profiler, opa/default.rego
+  engines/duckdb/        installs, settings list, limits (__init__.py); the process that runs DuckDB (worker.py)
   benchmarks/<name>/     benchmark.yaml, queries/{any,sfN}/, answers/, overrides/<engine>/, variants/,
                          descriptions.yaml, schema.yaml, opa/ (policy)
   profiles/              clusters/*.yaml, presets.yaml, variants/*.yaml, access/*.yaml, load/*.yaml
@@ -184,8 +185,9 @@ configurations are listed in the summary.
 `engines/base.py` is what the core calls: `resolve(spec)`, `start(...)` returning a running engine, and its
 `session(schema, props, user)`, which executes SQL and reports stats. Everything else is a capability with a hook
 (`CAPABILITIES`): the core checks the capability, never the engine's name, and records what is missing as
-`not_supported`. Trino is the only built-in engine; other packages add engines through the entry-point group
-`ldbench.engines` (example: `tests/plugins/acme-engine`). Unknown metrics stay out of the results, never 0.
+`not_supported`. Trino and DuckDB are built in, requests only run Trino (`request.ENGINES`); other packages add
+engines through the entry-point group `ldbench.engines` (example: `tests/plugins/acme-engine`). Unknown metrics
+stay out of the results, never 0.
 Datasets are always written by Trino. Load, replay, JMH and `check-sql` are Trino-only and refuse other engines
 (`engines.trino_only`). Changing the interface: update `conformance.py` and the fake engine with it.
 
@@ -241,6 +243,10 @@ small wall-time differences; a change counts only when its 95% interval excludes
   (precondition failed)" and the driver waits for a free one (Colab.new).
   mirror.gcr.io sometimes answers 429 for layers it does not have cached; images.py then fetches them from
   Docker Hub.
+- **DuckDB and Iceberg.** Releases before 1.5.4 return wrong rows without an error for tables ldbench writes (date
+  range on month or date partitions, two filters on tables with several files), so they are refused
+  (`engines/duckdb`, `MIN_VERSION`). Its `cpu_time` metric includes waiting for storage and is not CPU time. New
+  entries in `SETTINGS` must not read files, load extensions or reach other hosts.
 - **Image pulls** can hang on slow networks; `LDBENCH_TRINO_BASE_IMAGE` makes source and JMH builds use an image
   that is already local (only its JDK is used).
 

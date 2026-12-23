@@ -483,3 +483,40 @@ uv run ldbench dataset build -b tpch --sf 1
 uv run ldbench queries -b tpcds -m 'avg\s*\('          # list a selection
 uv run ldbench compare 483 484 -q q01,q06 -n 2         # Trino releases 483 vs 484; any targets, any options
 ```
+
+### Trino and DuckDB in one run
+
+```yaml
+# uv run ldbench run compare.yaml
+benchmark: tpch
+scale_factor: 1
+resources: {memory: 10g, cpus: 4}
+targets:
+  - {name: trino, source: "484"}
+  - {name: duckdb, engine: duckdb, source: "2.0.1"}    # an exact release, or latest
+```
+
+DuckDB reads the same Iceberg tables through the same REST catalog and storage. ldbench installs each version once
+below `$LDBENCH_HOME/duckdb` (the package from PyPI, the extensions `iceberg`, `httpfs` and `avro` from DuckDB's
+repository) and records versions, commits and hashes in the results. Releases before 1.5.4 return wrong rows for some
+of these tables and are refused. `config` takes the settings listed in `engines/duckdb/__init__.py` (`SETTINGS`).
+
+What to know before reading the numbers:
+
+- **One node.** DuckDB has no workers; a run with workers refuses it. Compare it with a single-node Trino
+  (`workers: 0`), and do not read the result as a statement about clusters.
+- **Wall time.** DuckDB runs in a process of its own, and its time goes from the call until all rows are Python values
+  in that process. Trino's time also has HTTP and JSON between the server and the client. For short queries and large
+  results that is a visible part of the difference.
+- **CPU and memory.** Both get `resources`. Trino in Docker gets a share of all CPUs and the kernel's memory limit.
+  DuckDB is bound to that many CPUs with as many threads, and its process is ended when it uses more than `memory`
+  (checked every 10 ms). Its own `memory_limit` is 80% of that, and it spills to disk like by default. A query that
+  ends the process fails; the next one starts a new process with cold caches (`restarts` in the results).
+- **Warm-up.** The same for all: `warmup` runs of each query that do not count. Trino needs them more (JIT compiler).
+- **Caches.** Both keep file data in memory by default (Trino's image up to 2 GB), so after a warm-up they may read
+  nothing from storage. To compare them reading from storage, turn off both: `config: {enable_external_file_cache:
+  false}` for DuckDB and `config: {cache-manager.config-files: null}` for Trino. The bytes read from storage show it.
+- **Statistics.** Bytes read from storage, planning and analysis time come from DuckDB's profile, spilled bytes only
+  from 2.0.
+  DuckDB does not report CPU time or input rows as Trino defines them, so the report shows none. `process_cpu_ms` in
+  `result.json` is the CPU time of its process as the operating system measures it.

@@ -54,7 +54,7 @@ def test_a_plugin_cannot_replace_a_built_in_engine(acme):
 
 
 def test_without_the_package_the_engine_does_not_exist():
-    assert engines.available() == ["trino"]
+    assert engines.available() == ["duckdb", "trino"]
     with pytest.raises(ValueError, match="unknown engine 'acme'"):
         engines.get("acme")
 

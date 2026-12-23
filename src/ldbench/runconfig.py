@@ -231,6 +231,9 @@ def from_dict(d: dict) -> RunConfig:
         raise ValueError("target names must be unique")
     engines = {t.name: t.engine for t in targets}
     capabilities = {name: get_engine(name).capabilities for name in engines.values()}   # unknown engines fail here
+    for t in targets:
+        if getattr(get_engine(t.engine), "single_node", False) and (t.cluster or d.get("cluster") or {}).get("workers"):
+            raise ValueError(f"{t.engine} runs on a single node; target {t.name} cannot have workers")
     for section, what in (("load", "load tests run"), ("replay", "a replay runs")):
         if d.get(section):
             trino_only(what, engines)
