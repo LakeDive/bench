@@ -128,6 +128,7 @@ class World:
         self.api_status, self.api_seen = 200, []
         self.answers = {"data/index.json": (302, f"{TEAM}/cdn-cgi/access/login/x"), "mcp": (401, "")}
         self.asked: list[tuple[str, str | None]] = []
+        self.terminal = True
 
     def program(self, name: str, body: str) -> None:
         text = PROGRAM.format(python=sys.executable, place=str(self.place)) + body
@@ -168,7 +169,11 @@ def world(tmp_path, monkeypatch, caplog):
     subprocess.run(["git", "init", "-q", "--bare", str(w.bare)], check=True)
     w.program("node", NODE.format(version="v22.19.0"))
     w.program("npm", NPM + TOOLS)
-    w.program("git", f"os.execv({GIT!r}, ['git', *args])\n")
+    # the servers of the tests. `git remote get-url` answers without them, so that it shows what git would really use
+    hosts = ("https://github.com/acme/", "https://gitlab.com/acme/", "https://git.example.com/acme/",
+             "git@github.com:acme/", "git@git.example.com:acme/")
+    servers = [a for u in hosts for a in ("-c", f"url.file://{tmp_path}/server/acme/.insteadOf={u}")]
+    w.program("git", f"os.execv({GIT!r}, ['git', *([] if 'get-url' in args else {servers!r}), *args])\n")
 
     class Api(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -198,13 +203,13 @@ def world(tmp_path, monkeypatch, caplog):
     (api, api_url), (site, w.url) = _serve(Api), _serve(Site)
     monkeypatch.setattr(pp, "SERVICES", tuple(dataclasses.replace(s, api=f"{api_url}/{s.tool}/") for s in pp.SERVICES))
     monkeypatch.setattr(pp, "address", lambda s: w.url)
+    monkeypatch.setattr(pp, "terminal", lambda: w.terminal)
     monkeypatch.setattr(site_data, "_build_meta", lambda out: {})   # slow, and the same for every site
     for name, value in (("SETTLE_S", 0), ("RETRY_S", 0.01), ("CHECK_S", 0.1)):
         monkeypatch.setattr(pp, name, value)
     # the command changes its environment: give it a small one, and put the old one back after the test
     config = tmp_path / "gitconfig"
-    config.write_text("".join(f'[url "file://{tmp_path}/server/"]\n\tinsteadOf = {u}\n' for u in (
-        "https://github.com/", "https://gitlab.com/", "https://git.example.com/", "git@git.example.com:")))
+    config.write_text("")
     before = dict(os.environ)
     for key in list(os.environ):
         if key not in ("PYTEST_CURRENT_TEST", "TMPDIR"):
@@ -237,9 +242,11 @@ def test_a_run_becomes_a_site(world, tmp_path, caplog):
     worker = world.worker()
     assert worker["assets"]["run_worker_first"] is True
     assert worker["workers_dev"] is False and worker["preview_urls"] is False
-    assert worker["vars"] == {"ACCESS_TEAM_DOMAIN": TEAM, "ACCESS_AUD": "a" * 64, "LAKEDIVE_RUNS": "1",
+    assert worker["vars"] == {"ACCESS_TEAM_DOMAIN": TEAM, "ACCESS_AUD": "a" * 64,
+                              "LAKEDIVE_SITE_ADDRESS": "bench.example.com", **private_site.run_variables([f"runs/{RUN}"]),
                               "LAKEDIVE_RESULTS_SOURCE": private_site.repository_source("github.com", "acme/bench-results")}
-    assert [" ".join(p["args"][:2]) for p in world.started("wrangler")] == ["deployments status", "deploy --config"]
+    assert [" ".join(p["args"][:2]) for p in world.started("wrangler")] == [
+        "deployments status", "deployments status", "deploy --config"]
     assert world.asked == [("/data/index.json", None), ("/mcp", None)]
     assert "OPEN" not in caplog.text
     # the next run: the same results, one more
@@ -497,6 +504,142 @@ def test_what_somebody_else_added_meanwhile_is_on_the_site(world, tmp_path, monk
     assert world.worker()["vars"]["LAKEDIVE_RUNS"] == "2"
 
 
+# ---------------------------------------------------------------- git on this computer
+
+
+def _git(*args) -> str:
+    return subprocess.run([GIT, "-c", "user.name=x", "-c", "user.email=x@example.com", *map(str, args)], check=True,
+                          capture_output=True, text=True).stdout
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    """Another repository, a public one, with a clone and a file that waits for a commit."""
+    public, work = tmp_path / "public.git", tmp_path / "checkout"
+    _git("init", "-q", "--bare", "-b", "main", public)
+    _git("clone", "-q", public, work)
+    (work / "a").write_text("x")
+    _git("-C", work, "add", "a")
+    _git("-C", work, "commit", "-qm", "x")
+    _git("-C", work, "push", "-q", "origin", "HEAD:main")
+    (work / "staged").write_text("x")
+    _git("-C", work, "add", "staged")
+    return work
+
+
+def _state(work: Path) -> list[str]:
+    return [_git("-C", work, *a) for a in (["status", "--porcelain", "-b"], ["for-each-ref"], ["config", "--local", "-l"],
+                                           ["ls-remote", "origin"])]
+
+
+def test_git_variables_do_not_choose_another_repository(world, tmp_path, checkout):
+    before, git = _state(checkout), checkout / ".git"
+    wrong = {"GIT_DIR": git, "GIT_WORK_TREE": checkout, "GIT_INDEX_FILE": git / "index", "GIT_COMMON_DIR": git,
+             "GIT_OBJECT_DIRECTORY": git / "objects", "GIT_NAMESPACE": "x", "GIT_PREFIX": "x/",
+             "GIT_CONFIG": git / "config", "GIT_TEMPLATE_DIR": git, "GIT_CEILING_DIRECTORIES": "/"}
+    for i, run in enumerate((RUN, SECOND)):   # without and with a results branch
+        os.environ.update({k: str(v) for k, v in wrong.items()} | TOKENS)
+        world(_run(tmp_path / "out", run), "--results-repo", REPO)
+        assert len(world.published()) == i + 1
+    assert _state(checkout) == before
+    assert not [p for p in world.started() if set(wrong) & set(p["env"])]
+
+
+def test_every_repository_variable_of_git_is_removed():
+    names = {*_git("rev-parse", "--local-env-vars").split(), "GIT_NAMESPACE", "GIT_WORK_TREE", "GIT_INDEX_FILE"}
+    kept = {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_SSH_COMMAND", "GIT_CONFIG_KEY_0", "GIT_SSL_CAINFO", "GIT_ASKPASS"}
+    environ = dict.fromkeys(names | kept, "x")
+    pp.take_tokens(environ)
+    assert set(environ) == kept
+
+
+@pytest.mark.parametrize("how", ["global", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"])
+@pytest.mark.parametrize("setting", [
+    ("url.{public}.pushInsteadOf", "https://github.com/acme/bench-results.git"),
+    ("url.{public}.insteadOf", "https://github.com/acme/bench-results.git"),
+    ("url.https://github.com/other/.pushInsteadOf", "https://github.com/acme/"),
+    ("url.git@github.example.com:.insteadOf", "https://github.com/"),
+    ("url.https://github.com:8443/.insteadOf", "https://github.com/"),
+    ("remote.origin.pushurl", "{public}"),
+    ("remote.origin.pushurl", "https://github.com/acme/other.git")])
+@pytest.mark.parametrize("branch", [False, True])
+def test_git_settings_do_not_choose_another_repository(world, tmp_path, checkout, how, setting, branch):
+    if branch:
+        world(_run(tmp_path / "out"), "--results-repo", REPO)
+        os.environ.update(TOKENS)
+    before, there, deploys = _state(checkout), world.published(), len(world.deploys())
+    key, value = (x.format(public=f"file://{tmp_path}/public.git") for x in setting)
+    if how == "global":
+        _git("config", "--file", os.environ["GIT_CONFIG_GLOBAL"], key, value)
+    elif how == "GIT_CONFIG_COUNT":
+        os.environ.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": value})
+    else:
+        os.environ["GIT_CONFIG_PARAMETERS"] = f"'{key}'='{value}'"
+    res = world(_run(tmp_path / "out", SECOND), "--results-repo", REPO, code=1)
+    assert "would not use acme/bench-results on github.com" in res.output
+    assert _state(checkout) == before and world.published() == there and len(world.deploys()) == deploys
+    assert not [p for p in world.started("git") if "push" in p["args"]] or branch
+
+
+def test_the_results_are_not_read_from_another_repository(world, checkout):
+    """It has no results branch, which must not look like a first publish."""
+    _git("config", "--file", os.environ["GIT_CONFIG_GLOBAL"], f"url.file://{checkout}.insteadOf",
+         "https://github.com/acme/bench-results.git")
+    assert "would not use" in world("--results-repo", REPO, "--replace-site", code=1).output
+    assert world.worker() is None and not [p for p in world.started("git") if "clone" in p["args"]]
+
+
+def test_a_second_push_address_is_refused(world, tmp_path):
+    config = os.environ["GIT_CONFIG_GLOBAL"]
+    for url in ("https://github.com/acme/bench-results.git", "https://github.com/acme/other.git"):
+        _git("config", "--file", config, "--add", "remote.origin.pushurl", url)
+    assert "would not use" in world(_run(tmp_path / "out"), "--results-repo", REPO, code=1).output
+    assert world.published() == []
+
+
+@pytest.mark.parametrize("base", ["git@github.com:", "ssh://git@github.com/", "ssh://git@ssh.github.com:443/",
+                                  "https://someone:pw-secret-7@github.com/"])
+def test_another_way_to_the_same_repository_works(world, tmp_path, base, caplog):
+    _git("config", "--file", os.environ["GIT_CONFIG_GLOBAL"], f"url.{base}.insteadOf", "https://github.com/")
+    res = world(_run(tmp_path / "out"), "--results-repo", REPO)
+    assert world.published() == [RUN] and "pw-secret-7" not in res.output + caplog.text
+
+
+def test_a_message_of_git_has_no_login():
+    assert publishing.without_logins("fatal: 'https://me:pw@host/x' and https://host/a@b") == (
+        "fatal: 'https://host/x' and https://host/a@b")
+
+
+def test_a_folder_in_a_checkout_is_refused(world, tmp_path, checkout):
+    """The next commit there would publish the results."""
+    folder = checkout / "bench" / "results"
+    folder.mkdir(parents=True)
+    run = _run(tmp_path / "out")
+    link = tmp_path / "link"
+    link.symlink_to(folder)
+    for at in (folder, checkout, link):
+        for more in ((), ("--dry-run",)):
+            res = world(run, "--results-repo", at, *more, code=1)
+            assert "git checkout that does not ignore it" in res.output
+    (checkout / ".gitignore").write_text("result.json.gz\n")   # not all files
+    world(run, "--results-repo", folder, code=1)
+    (checkout / ".gitignore").write_text("results/\n")
+    (folder / "old").write_text("x")
+    _git("-C", checkout, "add", "-f", folder / "old")          # ignored, but in the repository already
+    world(run, "--results-repo", folder, code=1)
+    _git("-C", checkout, "rm", "-q", "--cached", folder / "old")
+    assert world.worker() is None
+    world(run, "--results-repo", folder)
+    assert "bench" not in _git("-C", checkout, "status", "--porcelain")
+
+
+def test_a_checkout_that_git_cannot_read_is_no_yes(world, tmp_path):
+    broken = tmp_path / "broken"
+    (broken / "results").mkdir(parents=True)
+    (broken / ".git").write_text("gitdir: /nowhere\n")
+    world(_run(tmp_path / "out"), "--results-repo", broken / "results", code=1)
+
+
 # ---------------------------------------------------------------- links of the site
 
 
@@ -517,6 +660,23 @@ def test_links_only_to_the_repository_that_is_private(world, folder, monkeypatch
     assert linked or "github.com" not in json.dumps(index)
 
 
+def test_the_links_come_from_the_checked_repository_alone(world, tmp_path, monkeypatch):
+    os.environ.update({"GITHUB_REPOSITORY": "Acme/bench-results", "LDBENCH_REPO_URL": "https://github.com/LakeDive/bench",
+                       "GITHUB_SERVER_URL": "https://ghe.example.com", "CI_PROJECT_URL": "https://gitlab.example.com/x",
+                       "LDBENCH_PROVIDER": "gitlab"})
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    (tmp_path / ".github" / "workflows" / "request.yml").touch()
+    monkeypatch.chdir(tmp_path)
+    found = []
+    real = private_site.build
+    monkeypatch.setattr(private_site, "build", lambda out, *a: (real(out, *a), found.append(
+        json.loads((out / "public" / "data" / "index.json").read_text()))))
+    world("--results-repo", REPO)
+    assert found[0]["repo"] == "acme/bench-results"
+    assert found[0]["forge"] == {"provider": "github", "repo_url": "https://github.com/acme/bench-results", "new_issue": None,
+                                 "run_workflow": "https://github.com/acme/bench-results/actions/workflows/benchmark.yml"}
+
+
 # ---------------------------------------------------------------- what is deployed now
 
 
@@ -525,17 +685,78 @@ def test_a_site_with_other_results_stays(world, folder, tmp_path):
     before = world.worker()
     other = tmp_path / "other"
     other.mkdir()
-    refused = [(other, "another repository or folder"), (REPO, "another repository or folder")]
-    shutil.rmtree(folder / "runs" / SECOND)
-    refused.append((folder, "2 runs, but the results have only 1"))
-    for at, why in refused:
+    for at in (other, REPO):
         os.environ.update(TOKENS)
-        # a run added now does not hide that another one is missing
-        res = world(_run(tmp_path / f"new-{len(why)}-{at == other}", THIRD), "--results-repo", at, code=1)
-        assert why in res.output and "--replace-site" in res.output and world.worker() == before
+        res = world(_run(tmp_path / f"new-{at == REPO}", THIRD), "--results-repo", at, code=1)
+        assert "another repository or folder" in res.output and "--replace-site" in res.output
+        assert world.worker() == before
+    assert list(other.iterdir()) == [] and world.published() == [], "the results stay as they were too"
     assert world.asked == [("/data/index.json", None), ("/mcp", None)], "nothing was deployed, so nothing is checked"
     world("--results-repo", other, "--replace-site")
-    assert world.worker()["vars"]["LAKEDIVE_RUNS"] == "1"
+    assert world.worker()["vars"]["LAKEDIVE_RUNS"] == "0"
+
+
+def test_a_lost_run_stops_every_try(world, folder, tmp_path):
+    """Also the second one, after a refusal or a failed build, and with as many new runs as were lost."""
+    out = tmp_path / "out"
+    world(_run(out), _run(out, SECOND), "--results-repo", folder)
+    before = world.worker()
+    (folder / "runs" / SECOND).rename(tmp_path / "lost")
+    new = _run(out, THIRD)
+    (world.place / "npm-fails").touch()
+    world(new, "--results-repo", folder, code=1)
+    (world.place / "npm-fails").unlink()
+    for _ in range(3):
+        res = world(new, "--results-repo", folder, code=1)
+        assert "the results do not have: 1." in res.output and "--replace-site" in res.output
+        assert world.worker() == before and [p.name for p in (folder / "runs").iterdir()] == [RUN]
+    # the lost run again, or the word of the person
+    world(new, out / SECOND, "--results-repo", folder)
+    assert world.worker()["vars"]["LAKEDIVE_RUNS"] == "3"
+    shutil.rmtree(folder / "runs" / SECOND)
+    world("--results-repo", folder, "--replace-site")
+    assert world.worker()["vars"]["LAKEDIVE_RUNS"] == "2"
+
+
+def test_a_run_lost_while_the_site_is_built_stops_the_deploy(world, folder, tmp_path, monkeypatch):
+    world(_run(tmp_path / "out"), "--results-repo", folder)
+    real = pp.Results.latest
+    monkeypatch.setattr(pp.Results, "latest", lambda self: (shutil.rmtree(folder / "runs" / RUN), real(self))[1])
+    assert "do not have: 1." in world(_run(tmp_path / "out", SECOND), "--results-repo", folder, code=1).output
+    assert len(world.deploys()) == 1
+
+
+def test_two_copies_of_a_folder(world, folder, tmp_path):
+    world(_run(tmp_path / "out"), "--results-repo", folder)
+    copy = tmp_path / "copy"
+    shutil.copytree(folder, copy)
+    world(_run(tmp_path / "out", SECOND), "--results-repo", folder)
+    for _ in range(2):
+        world(_run(tmp_path / "out", THIRD) if not (tmp_path / "out" / THIRD).exists() else tmp_path / "out" / THIRD,
+              "--results-repo", copy, code=1)
+
+
+def test_unlisted_runs_count_too(world, folder, tmp_path):
+    run = _run(folder / "unlisted", share_token="a-secret-share-token")
+    world("--results-repo", folder)
+    assert world.worker()["vars"]["LAKEDIVE_RUNS"] == "1" and "share-token" not in json.dumps(world.worker())
+    shutil.rmtree(run)
+    assert "do not have: 1." in world("--results-repo", folder, code=1).output
+
+
+def test_without_a_terminal_no_address_is_taken(world, folder, tmp_path):
+    """wrangler takes it from another Worker or DNS record when it cannot ask."""
+    world.terminal = False
+    res = world(_run(tmp_path / "out"), "--results-repo", folder, code=1)
+    assert "does not have the address bench.example.com yet" in res.output and "--replace-site" in res.output
+    assert world.deploys() == [] and list(folder.iterdir()) == []
+    world(tmp_path / "out" / RUN, "--results-repo", folder, "--replace-site")
+    world("--results-repo", folder)   # its own address
+    os.environ["LAKEDIVE_SITE_DOMAIN"] = "other.example.com"
+    assert "does not have the address other.example.com yet" in world("--results-repo", folder, code=1).output
+    assert len(world.deploys()) == 2
+    world.terminal = True             # wrangler asks
+    world("--results-repo", folder)
 
 
 V1, V2 = "11111111-2222-3333-4444-555555555555", "66666666-7777-8888-9999-000000000000"
@@ -571,7 +792,10 @@ SAME = _var("LAKEDIVE_RESULTS_SOURCE", SOURCE)
     (_status("--config"), None, False), ([0, '{"versions": ["x"]}', ""], None, False),
     (_status(V1), _view(SAME, _var("LAKEDIVE_RUNS", "0")), True),
     (_status(V1, V2), _view(SAME, _var("LAKEDIVE_RUNS", "0")), True),
-    (_status(V1), _view(SAME, _var("LAKEDIVE_RUNS", "1")), False),
+    (_status(V1), _view(SAME, _var("LAKEDIVE_RUNS", "1")), False),   # a count alone
+    (_status(V1), _view(SAME, _var("LAKEDIVE_RUNS", "1"), _var("LAKEDIVE_RUNS_1", "AAAAAAAA")), False),
+    (_status(V1), _view(SAME, _var("LAKEDIVE_RUNS", "0"), _var("LAKEDIVE_RUNS_1", "AAAAAAAA")), False),
+    (_status(V1), _view(SAME, _var("LAKEDIVE_RUNS_1", "AAAAAAAA")), False),
     (_status(V1), _view(SAME, _var("LAKEDIVE_RUNS", "-1")), False),
     (_status(V1), _view(SAME, _var("LAKEDIVE_RUNS", "many")), False),
     (_status(V1), _view(SAME), False), (_status(V1), _view(_var("LAKEDIVE_RUNS", "0")), False), (_status(V1), _view(), False),
@@ -586,9 +810,9 @@ def test_only_a_clear_answer_lets_the_deploy_go_on(world, status, view, ok):
 
 
 def test_every_deployed_version_counts(world, monkeypatch):
-    now = [{"LAKEDIVE_RESULTS_SOURCE": "a", "LAKEDIVE_RUNS": "1"}, {"LAKEDIVE_RESULTS_SOURCE": "a", "LAKEDIVE_RUNS": "5"}]
-    assert pp.refusal(now, "a", 5, 0) is None and pp.refusal(None, "a", 0, 0) is None
-    assert "5 runs" in pp.refusal(now, "a", 4, 0) and "5 runs" in pp.refusal(now, "a", 5, 1)
+    now = [{"LAKEDIVE_RESULTS_SOURCE": "a", **private_site.run_variables(runs)} for runs in (["runs/1"], ["runs/1", "runs/2"])]
+    assert pp.refusal(now, "a", {"runs/1", "runs/2", "runs/3"}) is None and pp.refusal(None, "a", set()) is None
+    assert "have: 1" in pp.refusal(now, "a", {"runs/1", "runs/3"}) and "have: 2" in pp.refusal(now, "a", set())
 
 
 @pytest.mark.parametrize(("key", "value"), [
@@ -617,6 +841,17 @@ def test_a_deploy_that_did_not_happen_is_no_success(world, folder, how):
     world.say(**{"deploy worker.mjs": how})
     res = world("--results-repo", folder, code=1)
     assert "--check-only" in res.output and world.asked == []
+
+
+def test_the_errors_of_wrangler_come_first(world, folder):
+    world.terminal = False
+    text = "X [ERROR] A request to the Cloudflare API failed.\n  conflict [code: 100117]\n" + "+ /assets/x.js\n" * 500 + "the end"
+    world.say(deployments_status=[1, "", text])
+    lines = world("--results-repo", folder, code=1).output.splitlines()
+    assert lines[1:4] == ["X [ERROR] A request to the Cloudflare API failed.", "  conflict [code: 100117]", "..."]
+    assert lines[-1] == "the end" and len(lines) < 150
+    r = subprocess.CompletedProcess([], 1, "no error line", "")
+    assert pp._errors(r) == "no error line"
 
 
 # ---------------------------------------------------------------- the check
@@ -698,13 +933,33 @@ def test_a_site_that_cannot_be_closed_says_so(world, folder, caplog):
     assert "could not be closed" in caplog.text and "Delete the Worker bench-private now" in caplog.text
 
 
-def test_an_interrupted_check_is_not_verified(world, folder, monkeypatch, caplog):
+@pytest.mark.parametrize(("first", "code"), [(302, 3), (200, 1)])
+def test_ctrl_c_keeps_the_answers_so_far(world, folder, monkeypatch, caplog, first, code):
+    real = pp.ask
+
+    def ask(url, team):
+        if url.endswith("mcp") and len(world.deploys()) == 1:
+            raise KeyboardInterrupt
+        return real(url, team)
+
+    monkeypatch.setattr(pp, "ask", ask)
+    good = world.answers
+    world.answers = lambda worker: (
+        {p: (403, "") for p in pp.PATHS} if worker["main"] == "closed.mjs" else {**good, "data/index.json": (first, LOGIN_PAGE)})
+    world("--results-repo", folder, code=code)
+    assert ("NOT VERIFIED" in caplog.text) == (code == 3) and ("OPEN" in caplog.text) == (code == 1)
+    assert world.worker()["main"] == ("closed.mjs" if code == 1 else "worker.mjs")
+
+
+def test_ctrl_c_before_the_first_answer_is_not_verified(world, folder, monkeypatch, caplog):
     def stop(*args):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(pp, "check", stop)
-    world("--results-repo", folder, code=3)
-    assert "NOT VERIFIED" in caplog.text
+    for name in ("ask", "check"):
+        monkeypatch.setattr(pp, name, stop)
+        world("--results-repo", folder, code=3)
+        assert "NOT VERIFIED" in caplog.text
+        caplog.clear()
 
 
 @pytest.mark.parametrize("args", [["--check-only", "--dry-run"], ["--check-only", "--replace-site"],

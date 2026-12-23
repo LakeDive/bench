@@ -1233,7 +1233,8 @@ def private_site_cmd(out: Path, results_dir: Path | None, site_dir: Path | None)
 @click.option("--mcp", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
               help="MCP server built before (index.js), from the same version [default: build it from this checkout].")
 @click.option("--replace-site", is_flag=True,
-              help="Replace what is deployed even if it shows other results, or runs that the results no longer have.")
+              help="Replace what is deployed even if it shows other results, or runs that the results no longer have. "
+                   "Also needed for a first deploy without a terminal, where wrangler cannot ask.")
 @click.option("--dry-run", is_flag=True, help="Build everything, but push, deploy and check nothing.")
 @click.option("--check-only", is_flag=True, help="Only check that the site refuses without a login.")
 def publish_private_site_cmd(run_dirs, results_repo, said_private, site_dir, mcp, replace_site, dry_run,

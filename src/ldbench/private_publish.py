@@ -5,7 +5,8 @@ Here one command does what the workflows of a private GitHub install do:
 
   results   a private repository (its `results` branch) or a folder; finished runs are added, never replaced
   build     the web app and the MCP server from the checkout, then private_site.build
-  compare   the site that is there now must show the same results, and no run that would get lost
+  compare   the site that is there now must show the same results, and no run that would get lost. This comes first,
+            and again before the deploy
   deploy    with the wrangler of templates/private-site/wrangler/package-lock.json
   check     without a login the site must refuse; if it answers, a Worker that refuses everything takes its place
 
@@ -35,7 +36,7 @@ import requests
 
 from . import private_site, site
 from .onprem import REPO_ROOT, TEMPLATES
-from .private_site import FOLDER_ID, RUNS_VAR, SOURCE_VAR, InstallError
+from .private_site import ADDRESS_VAR, FOLDER_ID, SOURCE_VAR, InstallError
 from .publishing import publish_run, push_results
 from .util import log, read_json
 
@@ -45,6 +46,10 @@ WRANGLER = TEMPLATES / "private-site" / "wrangler"
 CLOUDFLARE_TOKEN = "CLOUDFLARE_API_TOKEN"
 # other names of a Cloudflare login that wrangler reads; no program gets them
 OTHER_LOGINS = ("CF_API_TOKEN", "CLOUDFLARE_API_KEY", "CF_API_KEY", "CLOUDFLARE_EMAIL", "CF_EMAIL")
+# What git may take from the environment: settings, logins and how to connect. The rest (GIT_DIR, GIT_WORK_TREE,
+# GIT_INDEX_FILE, ...) can make it work on another repository, and GIT_TRACE* writes the login to a file.
+GIT_KEPT = re.compile(r"GIT_(?:CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS|GLOBAL|SYSTEM|NOSYSTEM)|SSH(?:_COMMAND|_VARIANT)?|"
+                      r"ASKPASS|TERMINAL_PROMPT|EXEC_PATH|ALLOW_PROTOCOL|(?:SSL|PROXY|HTTP)_\w+)")
 # all that npm, the build and wrangler see of the environment
 PASSED_ON = re.compile(
     r"PATH|HOME|USER|LOGNAME|SHELL|TERM|TZ|LANG|LANGUAGE|LC_\w+|TMPDIR|TMP|TEMP|XDG_\w+|NO_COLOR|"
@@ -82,11 +87,11 @@ VERIFIED, FAILED, NOT_VERIFIED = 0, 1, 3   # exit codes (2: wrong command line)
 
 
 def take_tokens(environ: MutableMapping[str, str]) -> dict[str, str]:
-    """Remove the tokens from the environment, so that no program gets one by accident, and return them."""
+    """Remove the tokens from the environment, so that no program gets one by accident, and return them. Also remove
+    what would point git to another repository: git's own environment is always added to this one."""
     found = {k: (environ.pop(k, None) or "").strip() for k in (CLOUDFLARE_TOKEN, *(s.token for s in SERVICES))}
     for key in list(environ):
-        # git would write its requests, with the login, to a file or the terminal
-        if key in OTHER_LOGINS or key.startswith(("GIT_TRACE", "GIT_CURL_VERBOSE")):
+        if key in OTHER_LOGINS or (key.startswith("GIT_") and not GIT_KEPT.fullmatch(key)):
             del environ[key]
     for key, value in found.items():
         if not re.fullmatch(r"[\x21-\x7e]*", value):
@@ -107,6 +112,13 @@ def _start(cmd: Sequence[str], env: Mapping[str, str], cwd: Path | None = None) 
 def _tail(r: subprocess.CompletedProcess, chars: int = 1500) -> str:
     text = re.sub(r"\x1b\[[0-9;]*m", "", f"{r.stdout}\n{r.stderr}")
     return "\n".join(line for line in text.splitlines() if line.strip())[-chars:]
+
+
+def _errors(r: subprocess.CompletedProcess) -> str:
+    """What a failed wrangler says: its error lines first, which can be far above the end, then the end."""
+    lines = _tail(r, 1_000_000).splitlines()
+    errors = [line[:500] for line in lines if "[ERROR]" in line or "[code: " in line][:20]
+    return "\n".join([*errors, "...", _tail(r)]) if errors else _tail(r)
 
 
 def _step(what: str, cmd: Sequence[str], env: Mapping[str, str], cwd: Path) -> None:
@@ -142,6 +154,22 @@ class Repository:
         return next((s for s in SERVICES if self.host == s.host), None)
 
 
+def _parse(url: str) -> tuple[str, str, str] | None:
+    """(host, port of https, owner/name) of a repository's URL as git takes it; None for anything else."""
+    host = r"(?P<host>[A-Za-z0-9][A-Za-z0-9.-]*)"
+    m = (re.fullmatch(rf"https://(?:[^/@\s]*@)?{host}(?P<port>:\d+)?/(?P<path>.+)", url)
+         or re.fullmatch(rf"ssh://(?:[\w.-]+@)?{host}(?::\d+)?/(?P<path>.+)", url)
+         or re.fullmatch(rf"[\w.-]+@{host}:(?P<path>.+)", url))
+    path = m["path"].strip("/").removesuffix(".git") if m else ""
+    if not m or not re.fullmatch(r"[A-Za-z0-9_~-][\w.~-]*(?:/[A-Za-z0-9_~-][\w.~-]*)*", path, re.ASCII):
+        return None
+    name = m["host"].lower().rstrip(".")
+    # www.github.com, ssh.github.com and altssh.gitlab.com are the same service
+    name = next((s.host for s in SERVICES if name.endswith(f".{s.host}")), name)
+    port = m.groupdict().get("port") or ""
+    return name, "" if port == ":443" else port, path
+
+
 def results_at(text: str) -> Repository | Path:
     """What --results-repo names: a repository's URL or an existing folder."""
     if "://" not in text and not re.match(r"[\w.-]+@[^/]+:", text):
@@ -150,22 +178,15 @@ def results_at(text: str) -> Repository | Path:
             raise InstallError("--results-repo is no folder. Create it to start a new one, or give a repository with "
                                "its full URL, e.g. https://github.com/acme/bench-results")
         return folder.absolute()
-    host = r"(?P<host>[A-Za-z0-9][A-Za-z0-9.-]*)"
-    m = (re.fullmatch(rf"https://{host}(?P<port>:\d+)?/(?P<path>.+)", text)
-         or re.fullmatch(rf"ssh://(?:[\w.-]+@)?{host}(?P<port>:\d+)?/(?P<path>.+)", text)
-         or re.fullmatch(rf"[\w.-]+@{host}:(?P<path>.+)", text))
     if text.startswith("https://") and "@" in text:   # not repeated: this can be a token
         raise InstallError("--results-repo has a login in its URL. Leave it out and set GITHUB_TOKEN or GITLAB_TOKEN")
-    path = m["path"].strip("/").removesuffix(".git") if m else ""
-    if not re.fullmatch(r"[A-Za-z0-9_~-][\w.~-]*(?:/[A-Za-z0-9_~-][\w.~-]*)*", path, re.ASCII):
+    if not (parsed := _parse(text)):
         raise InstallError("--results-repo takes a folder, or a repository as https://host/owner/name or "
                            "git@host:owner/name")
-    name = m["host"].lower().rstrip(".")
-    # www.github.com, ssh.github.com and altssh.gitlab.com are the same service
-    name = next((s.host for s in SERVICES if name.endswith(f".{s.host}")), name)
+    name, port, path = parsed
     if not text.startswith("https://"):
         return Repository(text, "", name, path)
-    server = f"https://{name}{m['port'] or ''}"
+    server = f"https://{name}{port}"
     return Repository(f"{server}/{path}.git", server, name, path)
 
 
@@ -225,6 +246,41 @@ def git_login(repo: Repository, tokens: Mapping[str, str], environ: Mapping[str,
     return private_site.git_env(repo.server, token, service.user if service else "", config)
 
 
+def check_remote(clone: Path, repo: Repository, git: Mapping[str, str]) -> None:
+    """Stop unless git reads from and pushes to the repository that was checked. Its settings can send both elsewhere
+    (insteadOf, pushInsteadOf, pushurl, includeIf), so ask git itself, in the clone that pushes."""
+    env = {**os.environ, **git}
+    for args in (["origin"], ["--push", "--all", "origin"]):
+        r = _start(["git", "-C", str(clone), "remote", "get-url", *args], env)
+        urls = r.stdout.splitlines()
+        for at in [_parse(u) for u in urls] if r.returncode == 0 and urls else [None]:
+            same_path = at and (at[2].lower() == repo.path.lower() if repo.service else at[2] == repo.path)
+            if not at or at[0] != repo.host or not same_path or (at[1] and f"https://{at[0]}{at[1]}" != repo.server):
+                raise InstallError(f"git on this computer would not use {repo.path} on {repo.host}, but another address, "
+                                   "so nothing was sent. See `git config --show-origin --get-regexp "
+                                   "'insteadof|pushurl'` and remove that setting, or name the other address in "
+                                   "--results-repo")
+
+
+def check_folder(folder: Path) -> None:
+    """Stop when the next commit of a git checkout could publish the results in this folder."""
+    # `git -C` finds the checkout as a commit there would; also one that starts on another file system
+    env = {**os.environ, "LC_ALL": "C", "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1"}
+    git = ["git", "-C", str(folder)]
+    inside = _start([*git, "rev-parse", "--is-inside-work-tree"], env)
+    if inside.returncode != 0 and "not a git repository (or any" in inside.stderr:
+        return
+    if inside.returncode != 0:
+        raise InstallError(f"cannot tell whether {folder} is in a git checkout: {_tail(inside, 300)}")
+    if inside.stdout.strip() == "true":
+        probes = [FOLDER_ID, *(f"{d}/x/{f}" for d in ("runs", "unlisted") for f in ("result.json.gz", "events.csv"))]
+        ignored = _start([*git, "check-ignore", *probes], env).stdout.splitlines()
+        tracked = _start([*git, "ls-files", "--", "."], env)
+        if len(ignored) < len(probes) or tracked.returncode != 0 or tracked.stdout:
+            raise InstallError(f"{folder} is in a git checkout that does not ignore it, so a commit there could publish "
+                               "the results. Keep them in a folder outside any checkout, or give a private repository")
+
+
 def _runs(folder: Path) -> set[str]:
     return {p.name for p in (folder / "runs").iterdir()} if (folder / "runs").is_dir() else set()
 
@@ -263,7 +319,7 @@ def check_shown(runs: Sequence[Path], tmp: Path) -> None:
         publish_run(run, trial / "results", unlisted=False)
         try:
             site.build_data(trial / "results", trial / "site", links=False)
-            problem = "" if private_site.count_runs(trial / "site") == 1 else "its result.json cannot be read"
+            problem = "" if private_site.served_runs(trial / "site") == {f"runs/{run.name}"} else "its result.json cannot be read"
         except Exception as e:  # noqa: BLE001 - whatever is wrong with it, it is not added
             problem = f"{type(e).__name__}: {e}"
         if problem:
@@ -277,22 +333,28 @@ def _check_links(folder: Path) -> None:
 
 
 class Results:
-    """The results the site is built from: `add` runs, then `latest` gives the folder to build from."""
+    """The results the site is built from: `before` they change, `add` runs, then `latest` is the folder to build from."""
 
     def __init__(self, at: Repository | Path, tmp: Path, git: Mapping[str, str], dry_run: bool):
         self.at, self.tmp, self.git, self.dry_run = at, tmp, git, dry_run
+        self.before = self._fetch("before")
         self.added: set[str] = set()
+        self.new_id = secrets.token_hex(16)   # for a folder that has none
 
     def add(self, runs: Sequence[Path]) -> None:
-        folder = self._fetch("before")
+        folder = self.before
         known = _runs(folder)
         if self.dry_run and isinstance(self.at, Path) and runs:
             folder = self._overlay(folder)
+        if isinstance(self.at, Path) and not self.dry_run and not (self.at / FOLDER_ID).exists():
+            with (self.at / FOLDER_ID).open("x") as f:   # "x": another publish at this moment must not lose its id
+                f.write(self.new_id + "\n")
         for run in runs:
             if isinstance(self.at, Path) or self.dry_run or run.name in known:
                 add_run(run, folder)
             else:
-                push_results(run, self.at.url, unlisted=False, replace=False, env=dict(self.git))
+                push_results(run, self.at.url, unlisted=False, replace=False, env=dict(self.git),
+                             before_push=lambda clone: check_remote(clone, self.at, self.git))
         self.added = {r.name for r in runs} - known
         for run in sorted(self.added):
             log.info("%s run %s", "dry run: would add" if self.dry_run else "added", run)
@@ -310,16 +372,20 @@ class Results:
     def source(self) -> str:
         if isinstance(self.at, Repository):
             return private_site.repository_source(self.at.host, self.at.path)
-        if not (self.at / FOLDER_ID).exists() and not self.dry_run:
-            (self.at / FOLDER_ID).write_text(secrets.token_hex(16) + "\n")
-        return private_site.folder_source(self.at) or "a new folder"   # only in a dry run
+        return private_site.folder_source(self.at) or private_site.source_of_id(self.new_id)
 
     def _fetch(self, name: str) -> Path:
         if isinstance(self.at, Path):
             folder = self.at
         else:
-            folder = self.tmp / name
-            if not private_site.clone_results(self.at.url, folder, self.git):
+            folder, empty = self.tmp / name, self.tmp / f"{name}-remote"
+            # before anything is read: another repository without results would look like the first publish
+            for cmd in (["init", "-q", str(empty)], ["-C", str(empty), "remote", "add", "origin", self.at.url]):
+                _start(["git", *cmd], {**os.environ, **self.git})
+            check_remote(empty, self.at, self.git)
+            if private_site.clone_results(self.at.url, folder, self.git):
+                check_remote(folder, self.at, self.git)
+            else:
                 log.info("%s has no results branch yet", self.at.path)
         _check_links(folder)
         return folder
@@ -335,6 +401,11 @@ class Results:
 
 
 # ---------------------------------------------------------------- the web app, the MCP server, wrangler
+
+
+def terminal() -> bool:
+    """Whether wrangler can ask a person."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def build_app(tmp: Path, env: Mapping[str, str], site_dir: Path | None, mcp: Path | None) -> tuple[Path, Path]:
@@ -397,13 +468,13 @@ class Wrangler:
         the address from another Worker or DNS record; otherwise it takes it."""
         done = folder.parent / f"{folder.name}.deployed"
         cmd, env = [str(self.program), "deploy", "--config", "wrangler.json"], self._env(WRANGLER_OUTPUT_FILE_PATH=str(done))
-        if questions and sys.stdin.isatty() and sys.stdout.isatty():
+        if questions and terminal():
             log.debug("$ %s", " ".join(cmd))
             r = subprocess.run(cmd, check=False, cwd=folder, env=env)
         else:
             r = _start(cmd, env, folder)
         if r.returncode != 0:
-            return f"wrangler deploy failed (exit {r.returncode})" + (f":\n{_tail(r)}" if r.stderr is not None else "")
+            return f"wrangler deploy failed (exit {r.returncode})" + (f":\n{_errors(r)}" if r.stderr is not None else "")
         # after a "no" to one of its questions wrangler ends without an error
         text = done.read_text() if done.is_file() else ""
         return None if re.search(r'^\{"type":"deploy",', text, re.MULTILINE) else "wrangler ended without a deploy"
@@ -440,7 +511,7 @@ def deployed(wrangler: Wrangler, folder: Path, name: str) -> list[dict[str, str]
             data = None
         if not isinstance(data, dict):
             raise InstallError(f"cannot read what is deployed as {name} now, so nothing was deployed. Is "
-                               f"{CLOUDFLARE_TOKEN} right, or wrangler signed in (`npx wrangler login`)?\n{_tail(r)}")
+                               f"{CLOUDFLARE_TOKEN} right, or wrangler signed in (`npx wrangler login`)?\n{_errors(r)}")
         return data
 
     r = wrangler.read(folder, "deployments", "status", "--name", name)
@@ -460,17 +531,36 @@ def deployed(wrangler: Wrangler, folder: Path, name: str) -> list[dict[str, str]
     return found
 
 
-def refusal(now: list[dict[str, str]] | None, source: str, runs: int, added: int) -> str | None:
-    """Why the new site must not take the place of the one that is there, or None. `added`: runs this command added."""
+def refusal(now: list[dict[str, str]] | None, source: str, served: set[str]) -> str | None:
+    """Why a site with these runs (their folders) must not take the place of the one that is there, or None."""
+    new = private_site.run_hashes(private_site.run_variables(served)) or set()
+    lost: set[str] = set()
     for variables in now or ():
-        there = variables.get(RUNS_VAR, "")
-        if not variables.get(SOURCE_VAR) or not re.fullmatch(r"\d{1,9}", there):
-            return "it does not say which results it shows (another Worker, or a site of an older LakeDive)"
+        there = private_site.run_hashes(variables)
+        if not variables.get(SOURCE_VAR) or there is None:
+            return "it does not say which results it shows (another Worker, or a site of an older or newer LakeDive)"
         if variables[SOURCE_VAR] != source:
             return "it shows the results of another repository or folder"
-        if runs - added < int(there):
-            return f"it shows {int(there)} runs, but the results have only {runs - added}, without what was added now"
-    return None
+        lost |= there - new
+    return f"runs that it shows and the results do not have: {len(lost)}" if lost else None
+
+
+def check_deployed(wrangler: Wrangler, tmp: Path, s: Mapping[str, str], source: str, served: set[str]) -> None:
+    """Stop when the deploy would take something away: runs of the site that is there, or an address in use."""
+    folder = tmp / "now"
+    folder.mkdir(exist_ok=True)
+    (folder / "wrangler.json").write_text(json.dumps({"name": s["name"], "account_id": s["account"]}))
+    now = deployed(wrangler, folder, s["name"])
+    if why := refusal(now, source, served):
+        raise InstallError(f"the site was not deployed, because the Worker {s['name']} would lose something: {why}. "
+                           "Check --results-repo and LAKEDIVE_SITE_NAME. If it is right to replace it, add "
+                           "--replace-site")
+    here = now is not None and all(v.get(ADDRESS_VAR) == s["domain"] for v in now)
+    if not here and not terminal():
+        raise InstallError(f"the site was not deployed: the Worker {s['name']} does not have the address {s['domain']} yet. "
+                           "Without a terminal wrangler cannot ask, and takes the address from another Worker or DNS "
+                           "record that uses it. Run this in a terminal, or look in the Cloudflare dashboard that nothing "
+                           "uses the address and add --replace-site")
 
 
 # ---------------------------------------------------------------- the check
@@ -504,16 +594,21 @@ def ask(url: str, team: str) -> tuple[str, str]:
 
 def check(base: str, team: str, seconds: float) -> dict[str, tuple[str, str]]:
     """Ask for the data and the MCP server without a login, until both give a clear answer, one is open, or the time
-    is up."""
-    end, answers = time.monotonic() + seconds, {}
-    while True:
-        for path in PATHS:
-            if answers.get(path, (UNKNOWN,))[0] == UNKNOWN:
-                answers[path] = ask(f"{base}/{path}", team)
-        states = {state for state, _ in answers.values()}
-        if OPEN in states or UNKNOWN not in states or time.monotonic() >= end:
-            return answers
-        time.sleep(RETRY_S)
+    is up. Ctrl-C ends it with the answers so far."""
+    end = time.monotonic() + seconds
+    answers = dict.fromkeys(PATHS, (UNKNOWN, "not asked: interrupted"))
+    try:
+        while True:
+            for path in PATHS:
+                if answers[path][0] == UNKNOWN:
+                    answers[path] = ask(f"{base}/{path}", team)
+            states = {state for state, _ in answers.values()}
+            if OPEN in states or UNKNOWN not in states or time.monotonic() >= end:
+                break
+            time.sleep(RETRY_S)
+    except KeyboardInterrupt:
+        log.warning("the check was interrupted")
+    return answers
 
 
 def verdict(base: str, answers: Mapping[str, tuple[str, str]]) -> int:
@@ -537,7 +632,8 @@ def verdict(base: str, answers: Mapping[str, tuple[str, str]]) -> int:
 
 
 def close(wrangler: Wrangler, folder: Path, s: Mapping[str, str], variables: Mapping[str, str]) -> None:
-    """Put a Worker that refuses everything in the place of the site, and check again."""
+    """Put a Worker that refuses everything in the place of the site, and check again. It keeps the variables of the
+    site, so that the next publish still compares."""
     base = address(s)
     log.error("OPEN: %s answers without a login. Replacing it with a Worker that refuses everything ...", base)
     folder.mkdir()
@@ -594,7 +690,9 @@ def publish(run_dirs: Sequence[Path], results_repo: str, *, said_private: bool =
     if len({r.name for r in runs}) < len(runs):
         raise InstallError("a run is named twice")
     git: Mapping[str, str] = {}
-    if isinstance(at, Repository):
+    if isinstance(at, Path):
+        check_folder(at)
+    else:
         if dry_run:
             log.info("dry run: not asked whether %s is private", at.path)
         else:
@@ -605,28 +703,31 @@ def publish(run_dirs: Sequence[Path], results_repo: str, *, said_private: bool =
         tmp = Path(name).resolve()
         check_shown(runs, tmp)
         results = Results(at, tmp, git, dry_run)
-        results.add(runs)
         app, mcp_file = build_app(tmp, env, site_dir, mcp)
         wrangler = Wrangler(install_wrangler(tmp, env), env, tokens.get(CLOUDFLARE_TOKEN))
         folder, source = tmp / "site", results.source()
-        # links to a repository and its requests only when it is the one that was found to be private
+        if replace_site:
+            log.warning("--replace-site: what is deployed as %s now is not compared", s["name"])
+        elif not dry_run:   # before the results change, so that they stay as they are when this stops
+            check_deployed(wrangler, tmp, s, source, site.served(results.before) | {f"runs/{r.name}" for r in runs})
+        results.add(runs)
+        # links to a repository and its workflow only when it is the one that was found to be private
         linked = isinstance(at, Repository) and at.host == "github.com" and not dry_run \
             and os.environ.get("GITHUB_REPOSITORY", "").lower() == at.path.lower()
-        site_env = {k: v for k, v in os.environ.items() if k != "GITHUB_REPOSITORY" or linked}
-        private_site.build(folder, site_env, results.latest(), app, mcp_file, source)
+        site_env = {k: v for k, v in os.environ.items() if k != "GITHUB_REPOSITORY"}
+        repo_url = None
+        if linked:
+            site_env["GITHUB_REPOSITORY"], repo_url = at.path, f"https://{at.host}/{at.path}"
+        private_site.build(folder, site_env, results.latest(), app, mcp_file, source, repo_url)
         check_config(folder, s)
-        count = private_site.count_runs(folder / "public")
-        log.info("runs on the site: %d", count)
+        served = private_site.served_runs(folder / "public")
+        log.info("runs on the site: %d", len(served))
         if dry_run:
             wrangler.dry_run(folder)
             log.info("dry run: nothing was added to the results, deployed or checked at %s", address(s))
             return VERIFIED
-        if replace_site:
-            log.warning("--replace-site: what is deployed as %s now is not compared", s["name"])
-        elif why := refusal(deployed(wrangler, folder, s["name"]), source, count, len(results.added)):
-            raise InstallError(f"the site was not deployed, because the Worker {s['name']} would lose something: {why}. "
-                               "Check --results-repo and LAKEDIVE_SITE_NAME. If it is right to replace it, add "
-                               "--replace-site")
+        if not replace_site:   # again: somebody else may have published meanwhile
+            check_deployed(wrangler, tmp, s, source, served)
         log.info("deploying %s to %s ...", s["name"], address(s))
         try:
             if problem := wrangler.deploy(folder, questions=True):
@@ -640,7 +741,7 @@ def publish(run_dirs: Sequence[Path], results_repo: str, *, said_private: bool =
         code = verdict(address(s), answers)
         if code == FAILED:
             try:
-                close(wrangler, tmp / "closed", s, {SOURCE_VAR: source, RUNS_VAR: str(count)})
+                close(wrangler, tmp / "closed", s, private_site.wrangler_config(s, source, served)["vars"])
             except (KeyboardInterrupt, OSError) as e:
                 log.error("OPEN: closing the site was interrupted (%s). Delete the Worker %s now in the Cloudflare "
                           "dashboard", type(e).__name__, s["name"])

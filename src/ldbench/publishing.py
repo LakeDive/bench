@@ -10,10 +10,12 @@ make it hundreds of MB, over GitHub's 100 MB file limit. Readers use `util.read_
 
 from __future__ import annotations
 
+import re
 import secrets
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -24,6 +26,11 @@ RUN_FILES = ("summary.md", "load.json", "events.csv", "telemetry.csv", "resource
 
 # GitHub rejects a push with any file over 100 MB; stop before committing one, with a message that says which
 MAX_FILE_BYTES = 95 * 1024 * 1024
+
+
+def without_logins(text: str) -> str:
+    """A message of git without the login that a URL in it can have (git's `insteadOf` setting can add one)."""
+    return re.sub(r"://[^/@\s]+@", "://", text)
 
 
 def _check_sizes(dest: Path) -> None:
@@ -75,10 +82,11 @@ def publish_run(run_dir: Path, results_repo: Path, unlisted: bool) -> tuple[Path
 
 
 def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "results", replace: bool = True,
-                 env: dict[str, str] | None = None) -> str | None:
+                 env: dict[str, str] | None = None, before_push: Callable[[Path], None] | None = None) -> str | None:
     """Clone the results branch of `repo_url`, publish the run into it and push (retrying on concurrent pushes);
     returns the share token of an unlisted run. Without `replace`, a run that the branch has already may only be
-    published again unchanged, which does nothing. `env` is for git only (its login)."""
+    published again unchanged, which does nothing. `env` is for git only (its login). `before_push`
+    gets the clone and can stop the push."""
     git = partial(run, env=env)
     with tempfile.TemporaryDirectory(prefix="lakedive-publish-") as tmp:
         dest = Path(tmp) / "repo"
@@ -99,6 +107,8 @@ def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "re
         git(["git", "-C", str(dest), "config", "user.email", "maintainers@lakedive.org"])
         git(["git", "-C", str(dest), "add", "-A"])
         git(["git", "-C", str(dest), "commit", "-q", "-m", f"Add run {run_dir.name}"])
+        if before_push:
+            before_push(dest)
         for attempt in range(1, 6):
             push = git(["git", "-C", str(dest), "push", "origin", f"HEAD:{branch}"], capture=True, check=False)
             if push.returncode == 0:
@@ -110,4 +120,4 @@ def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "re
                 # commit: the next push would have nothing to push and look like a success
                 git(["git", "-C", str(dest), "rebase", "--abort"], capture=True, check=False)
             time.sleep(attempt * 3)
-    raise RuntimeError(f"failed to push {run_dir.name} to {repo_url} ({branch}): {push.stderr.strip()[-300:]}")
+    raise RuntimeError(f"failed to push {run_dir.name} to {repo_url} ({branch}): {without_logins(push.stderr).strip()[-300:]}")

@@ -25,13 +25,14 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
 
 from .onprem import APP, REPO_ROOT, TEMPLATES
+from .publishing import push_results, without_logins
 from .util import log, read_json, result_file
 
 WRANGLER_VERSION = "4.177.0"
@@ -49,9 +50,12 @@ MAX_ASSET_BYTES = 25 * 2**20
 MAX_ASSETS_FREE = 20_000
 MAX_ASSETS = 100_000
 
-# Variables of the deployed Worker: which results it shows, and how many runs. private_publish.py reads them before it
-# replaces a site.
-SOURCE_VAR, RUNS_VAR = "LAKEDIVE_RESULTS_SOURCE", "LAKEDIVE_RUNS"
+# Variables of the deployed Worker: its address, which results it shows, the number of runs, and a hash of each run in
+# LAKEDIVE_RUNS_1, _2, ... private_publish.py reads them before it replaces a site.
+ADDRESS_VAR, SOURCE_VAR, RUNS_VAR = "LAKEDIVE_SITE_ADDRESS", "LAKEDIVE_RESULTS_SOURCE", "LAKEDIVE_RUNS"
+# Cloudflare takes 64 variables per Worker (128 on a paid plan) of 5 KB each:
+# https://developers.cloudflare.com/workers/platform/limits/#environment-variables
+HASH_CHARS, HASHES_PER_VAR, MAX_HASH_VARS = 8, 600, 50
 FOLDER_ID = ".lakedive-results-id"
 
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")   # no apps: their names end in [bot]
@@ -321,8 +325,6 @@ def publish(artifact: Path, run_id: str) -> Path:
     """Push the run `run_id` from a downloaded results artifact to this repository's results branch. Every run is
     listed: the repository and its site are private. A run that is there already is never replaced: the files come from
     another job, and a wrong or forged id must not change an older result."""
-    from .publishing import push_results
-
     if not RUN_ID.fullmatch(run_id):
         raise InstallError(f"unexpected run id {run_id[:100]!r}")
     run_dir = artifact / run_id
@@ -349,7 +351,7 @@ def clone_results(url: str, dest: Path, env: Mapping[str, str]) -> bool:
         return True
     # only this answer means "no results yet"; anything else must not replace the site with an empty one
     if "Remote branch results not found" not in r.stderr:
-        raise InstallError(f"cannot read the results branch: {r.stderr.strip()[-300:]}")
+        raise InstallError(f"cannot read the results branch: {without_logins(r.stderr).strip()[-300:]}")
     dest.mkdir(parents=True, exist_ok=True)
     return False
 
@@ -400,6 +402,10 @@ def folder_source(folder: Path) -> str | None:
     value = file.read_text().strip()
     if not re.fullmatch(r"[0-9a-f]{32}", value):
         raise InstallError(f"{file} is damaged; restore it, or remove it and publish with --replace-site")
+    return source_of_id(value)
+
+
+def source_of_id(value: str) -> str:
     return hashlib.sha256(f"folder {value}".encode()).hexdigest()[:32]
 
 
@@ -410,7 +416,33 @@ def _source(env: Mapping[str, str], results: Path | None) -> str | None:
     return folder_source(results) if results else None
 
 
-def wrangler_config(s: Mapping[str, str], source: str | None = None, runs: int = 0) -> dict:
+def run_variables(served: Iterable[str]) -> dict[str, str]:
+    """The number of runs, and 48 bits of the hash of each: `served` are their folders on the site."""
+    hashes = "".join(sorted({base64.urlsafe_b64encode(hashlib.sha256(p.encode()).digest())[:HASH_CHARS].decode()
+                             for p in served}))
+    size = HASH_CHARS * HASHES_PER_VAR
+    parts = [hashes[i:i + size] for i in range(0, len(hashes), size)]
+    if len(parts) > MAX_HASH_VARS:
+        raise InstallError(f"the results have {len(hashes) // HASH_CHARS} runs, and a site takes up to "
+                           f"{HASHES_PER_VAR * MAX_HASH_VARS}: its Worker lists them in its variables, whose number and "
+                           "size Cloudflare limits. The site was not changed. Remove old runs from the results")
+    return {RUNS_VAR: str(len(hashes) // HASH_CHARS)} | {f"{RUNS_VAR}_{i}": p for i, p in enumerate(parts, 1)}
+
+
+def run_hashes(variables: Mapping[str, str]) -> set[str] | None:
+    """What run_variables wrote, read back; None when anything else is there."""
+    parts = {k: v for k, v in variables.items() if k.startswith(f"{RUNS_VAR}_")}
+    hashes = []
+    for i in range(1, len(parts) + 1):
+        part = parts.get(f"{RUNS_VAR}_{i}", "")
+        if not re.fullmatch(rf"(?:[A-Za-z0-9_-]{{{HASH_CHARS}}})+", part):
+            return None
+        hashes += [part[j:j + HASH_CHARS] for j in range(0, len(part), HASH_CHARS)]
+    found = set(hashes)
+    return found if variables.get(RUNS_VAR) == str(len(found)) and len(found) == len(hashes) else None
+
+
+def wrangler_config(s: Mapping[str, str], source: str | None = None, served: Iterable[str] = ()) -> dict:
     return {
         "name": s["name"],
         "account_id": s["account"],
@@ -427,7 +459,7 @@ def wrangler_config(s: Mapping[str, str], source: str | None = None, runs: int =
             "not_found_handling": "single-page-application",
         },
         "vars": {"ACCESS_TEAM_DOMAIN": s["team"], "ACCESS_AUD": s["aud"],
-                 **({SOURCE_VAR: source} if source else {}), RUNS_VAR: str(runs)},
+                 ADDRESS_VAR: s["domain"], **({SOURCE_VAR: source} if source else {}), **run_variables(served)},
         # the automatic request log would store the visitors' login tokens
         "observability": {"enabled": True, "logs": {"enabled": True, "invocation_logs": False}},
     }
@@ -451,16 +483,17 @@ def check_assets(public: Path) -> int:
     return len(files)
 
 
-def count_runs(public: Path) -> int:
-    """The runs a built site shows, listed and unlisted."""
-    return sum(p.is_dir() for d in ("runs", "u") if (public / d).is_dir() for p in (public / d).iterdir())
+def served_runs(public: Path) -> set[str]:
+    """The folders of the runs of a built site, listed and unlisted."""
+    return {f"{d}/{p.name}" for d in ("runs", "u") if (public / d).is_dir() for p in (public / d).iterdir() if p.is_dir()}
 
 
 def build(out: Path, env: Mapping[str, str], results: Path | None = None, app: Path | None = None,
-          mcp: Path | None = None, source: str | None = None) -> int:
+          mcp: Path | None = None, source: str | None = None, repo_url: str | None = None) -> int:
     """Write the deployable folder: worker.mjs with its mcp.mjs, wrangler.json and public/ (the UI and the data).
     `source` says where the results are from [default: GITHUB_REPOSITORY, or the id of the results folder]. Without
-    GITHUB_REPOSITORY the site links to no repository and offers no requests. Returns the number of files in public/."""
+    GITHUB_REPOSITORY the site links to no repository and offers no requests. With `repo_url` it links to that one, and
+    to its workflow for requests. Returns the number of files in public/."""
     from . import site
 
     s = settings(env)
@@ -484,11 +517,12 @@ def build(out: Path, env: Mapping[str, str], results: Path | None = None, app: P
             if not fetch_results(results):
                 log.info("no results branch yet: the site shows no runs until the first benchmark finishes")
         # without the workflow that answers the form (say, issues are switched off), the site links to the runs' own
-        form = Path(".github/workflows/request.yml").is_file()
+        form = not repo_url and Path(".github/workflows/request.yml").is_file()
         repo = env.get("GITHUB_REPOSITORY")
-        site.build_data(results, public, repo, run_workflow=RUN_WORKFLOW, request_form=form, links=bool(repo))
+        site.build_data(results, public, repo, run_workflow=RUN_WORKFLOW, request_form=form, links=bool(repo),
+                        repo_url=repo_url)
     count = check_assets(public)
     shutil.copy(TEMPLATES / "private-site" / "worker.mjs", out / "worker.mjs")
     shutil.copy(mcp, out / "mcp.mjs")
-    (out / "wrangler.json").write_text(json.dumps(wrangler_config(s, source, count_runs(public)), indent=2) + "\n")
+    (out / "wrangler.json").write_text(json.dumps(wrangler_config(s, source, served_runs(public)), indent=2) + "\n")
     return count

@@ -69,6 +69,17 @@ def _runs(results_dir: Path, subdir: str = "runs") -> list[tuple[Path, dict]]:
     return out
 
 
+def _share_token(r: dict) -> str | None:
+    token = r.get("share_token")
+    return token if isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{12,64}", token) else None
+
+
+def served(results_dir: Path) -> set[str]:
+    """Where build_data puts the runs of a results folder: runs/<run id>, and u/<token> for unlisted ones."""
+    unlisted = {_share_token(r) for _, r in _runs(results_dir, "unlisted")} - {None}
+    return {f"runs/{_safe_name(r['run_id'])}" for _, r in _runs(results_dir)} | {f"u/{t}" for t in unlisted}
+
+
 _TITLES: dict[str, str | None] = {}
 
 
@@ -759,18 +770,18 @@ def _form_options() -> dict[str, list[str]]:
     return out
 
 
-def _forge(run_workflow: str | None = None, request_form: bool = False) -> dict:
+def _forge(run_workflow: str | None = None, request_form: bool = False, repo_url: str | None = None) -> dict:
     """Where requests are opened: provider (github | gitlab), repository URL and new-issue link for the site's
     request page (GitHub Actions and GitLab CI set these; LDBENCH_REPO_URL / LDBENCH_PROVIDER override).
     `run_workflow`: a private GitHub install, whose runs start from this workflow; with `request_form` also from an
-    issue, at once when its author may start workflows."""
-    if os.environ.get("CI_PROJECT_URL") or os.environ.get("LDBENCH_PROVIDER") == "gitlab":
+    issue, at once when its author may start workflows. `repo_url`: this GitHub repository, whatever is set."""
+    if not repo_url and (os.environ.get("CI_PROJECT_URL") or os.environ.get("LDBENCH_PROVIDER") == "gitlab"):
         url = os.environ.get("LDBENCH_REPO_URL") or os.environ.get("CI_PROJECT_URL") or ""
         return {"provider": "gitlab", "repo_url": url,
                 "new_issue": f"{url}/-/issues/new?issuable_template=benchmark" if url else None}
     server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
     repo = os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
-    url = os.environ.get("LDBENCH_REPO_URL") or f"{server}/{repo}"
+    url = repo_url or os.environ.get("LDBENCH_REPO_URL") or f"{server}/{repo}"
     if run_workflow and request_form:
         return {"provider": "github", "repo_url": url, "new_issue": f"{url}/issues/new?template=benchmark.yml",
                 "writers_start": True}
@@ -842,9 +853,9 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
 
 
 def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workflow: str | None = None,
-               request_form: bool = False, links: bool = True) -> Path:
+               request_form: bool = False, links: bool = True, repo_url: str | None = None) -> Path:
     """Build pure JSON data files (no HTML) for the LakeDive web frontend. Without `links` the site belongs to no
-    repository: it links to none and offers no requests."""
+    repository: it links to none and offers no requests. `repo_url`: link to this one [default: from the environment]."""
     repo = repo or os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
     runs = _runs(results_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -865,8 +876,8 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workfl
         qrows += _query_rows(r, a)
     # Unlisted runs: written ONLY under u/<share_token>/, excluded from all public indexes.
     for path, r in _runs(results_dir, "unlisted"):
-        token = r.get("share_token")
-        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", token):
+        token = _share_token(r)
+        if not token:
             continue
         u_dir = out / "u" / token
         r = {**r, "comparable": True, "visibility": "unlisted"}
@@ -909,7 +920,7 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workfl
         "schema_version": 2,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "repo": repo if links else None,
-        "forge": _forge(run_workflow, request_form) if links else None,
+        "forge": _forge(run_workflow, request_form, repo_url) if links else None,
         "stats": stats,
         "query_shards": sorted(q_by_bench.keys()),
         "endpoints": {
