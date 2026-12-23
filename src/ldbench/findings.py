@@ -150,7 +150,7 @@ _PHASE_TEXT = {
 def _phase(doc: dict) -> Iterator[dict]:
     phases, wall = doc["phases_ms"], doc["wall_ms"]
     for name, text in _PHASE_TEXT.items():
-        ms = phases.get(name)
+        ms = phases[name]
         if name == "unaccounted" and phases["running"] is None:
             continue   # the running phase is in there
         if wall and ms is not None and ms >= MIN_MS and ms / wall >= PHASE_SHARE[name]:
@@ -248,13 +248,13 @@ def _task_skew(doc: dict) -> Iterator[dict]:
 
 def _exchange(doc: dict) -> Iterator[dict]:
     ops = _operators(doc, "exchange_send", "exchange_receive")
-    parts = [o["time"]["scheduled_ms"] for o in ops]
-    if None in parts or any(c["what"] in ("operators", "stages") for c in doc["cut"]):
+    parts, cut = [o["time"]["scheduled_ms"] for o in ops], {c["what"] for c in doc["cut"]}
+    if None in parts or cut & {"operators", "stages"}:
         return
     time = _work(doc, sum(parts))
     if _much(time, EXCHANGE_SHARE):
         received = [w["exchange_bytes_in"] for w in doc["workers"] or []]
-        known = bool(received) and None not in received
+        known = bool(received) and None not in received and "workers" not in cut
         numbers = {f"operators[{o['id']}].time.scheduled_ms": p for o, p in zip(ops, parts, strict=True)}
         yield _finding(f"Sending and receiving data between stages took {_pct(time['share'])} of the scheduled time: "
                        f"{fmt_ms(time['ms'])}{f' for {fmt_bytes(sum(received))}' if known else ''}.",

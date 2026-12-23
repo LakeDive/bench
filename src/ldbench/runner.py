@@ -523,14 +523,6 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                 telemetry.setdefault(config_id, []).append({"round": rnd, "info": conf.telemetry_info,
                                                             "samples": conf.telemetry})
 
-    profile = None
-    if cfg.profile_mode:
-        # after every measurement, on fresh clusters, so the timings above are unaffected
-        from .profiling import run_profile_pass
-
-        prog.phase("profiling")
-        profile = run_profile_pass(cfg, bench, resolved, manifests, output_dir / run_id)
-
     results = {
         "schema_version": RESULTS_SCHEMA_VERSION,
         "run_id": run_id,
@@ -552,8 +544,6 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         "configurations": list(configurations.values()),
         "queries": [r.as_dict() for r in records.values()],
     }
-    if profile is not None:
-        results["profile"] = profile
     if telemetry:
         results["telemetry"] = telemetry
     if cfg.raw.get("annotations"):
@@ -561,9 +551,15 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
     out = output_dir / run_id / "result.json"
     results = mask_secrets(results)
     write_json(out, results)
-    if profile is not None:
-        from .profiling import write_markdown
+    if cfg.profile_mode:
+        # after every measurement, on fresh clusters, so the timings above are unaffected; they are written already,
+        # because an engine can hang while it is profiled
+        from .profiling import run_profile_pass, write_markdown
 
+        prog.phase("profiling")
+        results["profile"] = mask_secrets(run_profile_pass(cfg, bench, resolved, manifests, out.parent))
+        results["duration_seconds"] = round(time.time() - started, 1)
+        write_json(out, results)
         try:
             log.info("profile summary written to %s", write_markdown(results, out.parent))
         except Exception:  # noqa: BLE001 - profiling never fails the run

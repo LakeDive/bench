@@ -3,7 +3,10 @@
 A query profile says where the time of one execution of one query went: phases, stages, operators, workers, storage and
 cache. The format, `ldbench.query_profile/v1`, is the same for every engine. The schema is
 [`query_profile.schema.yaml`](../src/ldbench/query_profile.schema.yaml); `queryprofile.check()` tests a document
-against it and also tests that its parts add up.
+against it and also tests the numbers ([below](#reading-it)).
+
+The format can grow within `v1`: new fields that can be null, and new kinds. Published profiles stay valid, because
+`queryprofile.read()` adds the fields they do not have as null.
 
 ## Getting one
 
@@ -13,7 +16,8 @@ timed runs have. The timed numbers do not change. Files:
 
 - `profiles/<configuration>/queries/<query>.json.gz` in the run's directory, one document each. The site has the same
   documents without compression, `runs/<run_id>/profiles/<configuration>/queries/<query>.json`, so a page loads only the
-  one it shows.
+  one it shows. That is one file per query and configuration, e.g. 396 for TPC-DS with 4 configurations; a site on the
+  free Workers plan takes 20,000 files.
 - `profile.<configuration>.query_profiles` in `result.json` (`profile.json` on the site) lists them:
   `{"format": ..., "queries": {"q01": {"file": "queries/q01.json.gz", "bytes": 5120}}}`, or `{"error": ...}` for a query
   without one. `file` is relative to the configuration's `dir`.
@@ -28,8 +32,14 @@ timed runs have. The timed numbers do not change. Files:
   tasks to their stage and stages to the statement. What is missing is in `unaccounted`, never hidden.
 - What does not: CPU time is inside scheduled time. Read time is inside scheduled time, too. Stages and planning steps
   overlap. Operators of one unit can be blocked at the same moment, so their blocked times must not be added up.
+- `check()` tests these sums where both sides are reported and nothing was cut: phases, the parts of every `time`, tasks
+  per stage, stages and workers per statement (to 1% and 1 ms, because engines round). It also refuses more CPU than
+  scheduled time (beyond 10% and 5 ms), an `unaccounted` far below zero, more bytes from the cache than were read, and an
+  `io.storage_bytes` that is not the sum of the `GET` requests the engine counted. It does **not** test the numbers of
+  operators and exchanges against their stage, nor `storage` of the proxy against `io`.
 - Large plans are cut: at most 300 stages, 3,000 operators (the most expensive ones, with all above them), 2,000 exchanges,
-  50 tasks per stage and 2 MiB as JSON. `cut` says what is missing. Totals are made before cutting.
+  50 tasks per stage and 2 MiB as JSON. `cut` says what is missing. Totals are made before cutting. Names longer than
+  their limit are shortened.
 
 ## Findings
 
@@ -66,6 +76,10 @@ data (such as dynamic filters or column statistics), no users, session propertie
 locations, and no catalog or schema name. Workers are called `w1`, `w2`, ... A query that cannot be profiled is recorded with
 the kind of the error, not with the engine's message.
 
+The check refuses text that does not look like a name (ids, operator names), leaves out names of tables and columns with
+unusual characters, and lets only numbers into `extra`. It cannot know what a name means: an engine must not put
+anything else there.
+
 ## Trino
 
 The profile comes from the query info of the web UI (`/v1/query/{id}`), which Trino keeps for every query, so
@@ -74,12 +88,13 @@ and 484. A unit of work is a driver.
 
 | field | from |
 |---|---|
-| `phases_ms` | Trino's query states. `analysis` runs during `queuedTime`, `resourceWaitingTime` and `dispatchingTime`, so it is subtracted from them to get `queued`. `running` is the rest of `elapsedTime`. `starting` is part of `running` before Trino reported it (it does in 470, not in 440). |
+| `phases_ms` | Trino's query states. `analysis` runs during `queuedTime`, `resourceWaitingTime` and `dispatchingTime`, so it is subtracted from them to get `queued`. `running` is the rest of `elapsedTime`. `starting` is part of `running` before Trino reported it (it does in 470, not in 440). Trino has one number for committing and for the client fetching the last rows: it is `result` for a statement that only reads, else `finishing`. |
 | `time` | Trino rounds scheduled, CPU and blocked time to three digits, so `unaccounted_ms` can be off by that. |
-| `operators[].parent` | Position in the pipeline; the last operator of a pipeline feeds the operator with the same plan node in another pipeline (local exchange, join). |
+| `operators[].parent` | Position in the pipeline; a pipeline that does not leave the stage feeds the operator with the same plan node in another pipeline (local exchange, join). |
 | `operators[].time.blocked_on` | Follows from the kind of operator. Trino does not record the reason. |
 | `exchanges[].from_worker` | Only when the sending stages ran on one worker; the final query info no longer says who sent what. |
-| `scan.io` cache fields | Since 484. In-memory cache: `cache_read_bytes` includes what was just loaded, and `read_ms` does not include the loading. |
+| `operators[].estimated_rows_out` | Not for partial and intermediate steps, and not for a join with a `LookupOuter`, which shares its rows with the `LookupJoin`. |
+| `scan.io` cache fields | Since 484. Its two caches count differently, and the metrics do not say which one it was. In-memory cache (by default on the coordinator, only for files up to 8 MB): `cache_read_bytes` includes what was just loaded, and `read_ms` does not include the loading. `storage_bytes` is null when the two would give different numbers, and `cache_read_bytes` when Trino counted more than the input, e.g. after a `LIMIT`. |
 | `scan.files`, `manifests`, `delete_files`, `planning_ms` | Iceberg's scan report, since 476. |
 | `timeline` | Since 481, in steps of at least a second. Not useful for shorter queries. |
 | `storage`, `scan.row_groups` | Not reported. |
@@ -103,7 +118,7 @@ section into a profile.
 
 | field | unit or type | meaning |
 |---|---|---|
-| `format` | `ldbench.query_profile/v1` | Name and version of this format. A change that breaks readers gets a new version. |
+| `format` | `ldbench.query_profile/v1` | Name and version of this format. Fields that can be null and new kinds may be added to a version; any other change gets a new one. |
 | `engine` | object | What ran the statement. |
 | `engine.name` | text | Engine name of the run config, e.g. `trino`. |
 | `engine.version` | text | Version the engine reports. |
@@ -119,9 +134,10 @@ section into a profile.
 | `phases_ms.planning` | ms | Making and optimizing the plan. Includes analysis when `analysis` is null and the engine has only one number. |
 | `phases_ms.starting` | ms | Scheduling the first tasks. Part of `running` when null. |
 | `phases_ms.running` | ms | Tasks run. Rows can already go to the client. |
-| `phases_ms.finishing` | ms | After the last task, e.g. committing a write. |
+| `phases_ms.finishing` | ms | Work after the last task, e.g. committing a write. Part of `result` when only that is reported. |
+| `phases_ms.result` | ms | The tasks are done and the client still fetches rows. Part of `finishing` when only that is reported. |
 | `phases_ms.client` | ms | `wall_ms - engine_ms`: outside the engine, before it accepted the statement and after it was done. |
-| `phases_ms.unaccounted` | ms | `wall_ms` minus all phases above. Also holds phases that are null. Slightly negative when the engine rounds its numbers. |
+| `phases_ms.unaccounted` | ms | `wall_ms` minus all phases above. Also holds phases that are null. Slightly negative when the engine rounds its numbers; more than 5% of `wall_ms` and 50 ms below zero is refused. |
 | `planning` | object | Inside the planning phase. |
 | `planning.cpu_ms` | ms | **CPU time** of planning. |
 | `planning.steps` | list | Optimizer rules or steps the engine names, the slowest first. Engines report only some, and steps can contain each other: never add them up. |
@@ -178,12 +194,12 @@ section into a profile.
 | `stages[].task_list[].exchange_bytes_in` | bytes | Received from other tasks (wire bytes). |
 | `stages[].task_list[].peak_memory_bytes` | bytes | Peak user memory. |
 | `stages[].task_list[].spilled_bytes` | bytes | Spilled to local disk. |
-| `operators` | list | Operators of all stages, as a flat list that forms one tree per stage through `parent`. |
+| `operators` | list | Operators of all stages, as a flat list that forms trees through `parent`. Mostly one tree per stage, but a stage can have several operators without a parent (in Trino: a right or full join and `MERGE`, where the rows without a match leave the stage on a path of their own). |
 | `operators[].id` | text | Id in this profile, unique over all stages. |
 | `operators[].stage` | text | Stage it runs in. |
-| `operators[].parent` | text | Operator that takes its output, in the same stage. Null: the top operator of its stage, or the engine does not say. |
+| `operators[].parent` | text | Operator that takes its output, in the same stage. Null: its output leaves the stage, or the engine does not say. |
 | `operators[].from_stages` | list | Stages it receives data from. Null: it does not read an exchange between stages. |
-| `operators[].name` | text | The engine's name of the operator. |
+| `operators[].name` | text | The engine's name of the operator, without its arguments. |
 | `operators[].kind` | `scan`, `filter_project`, `join`, `join_build`, `aggregation`, `sort`, `top_n`, `window`, `limit`, `exchange_receive`, `exchange_send`, `local_exchange`, `write`, `output`, `other` | What it does, in words all engines share. `join` is the probe side when `join_build` is an operator of its own; `local_exchange` moves data between threads of one task; `output` hands the result to the client. |
 | `operators[].plan_node` | text | Id of the plan node in the engine's plan text. Several operators can belong to one node. |
 | `operators[].units` | number | Units that ran it. |
@@ -200,7 +216,7 @@ section into a profile.
 | `operators[].time.tasks.max_worker` | text | Where the slowest one ran. |
 | `operators[].rows_in` | number | Rows it got. |
 | `operators[].rows_out` | number | Rows it produced. |
-| `operators[].estimated_rows_out` | number | Rows the optimizer expected of the plan node. On the operator that produces the node's rows only. Null: no estimate, or another operator of the node has it. |
+| `operators[].estimated_rows_out` | number | Rows the optimizer expected of the plan node. On the operator that produces all rows of the node only. Never on a step that works on a part of the data (partial aggregation, partial top N), where optimizers have no useful number. Null: no estimate, or this operator does not produce all rows of the node. |
 | `operators[].bytes_in` | bytes | Bytes it got, in memory. |
 | `operators[].bytes_out` | bytes | Bytes it produced, in memory. |
 | `operators[].peak_memory_bytes` | bytes | Largest peak of one unit. Peaks of units need not be at the same moment. |
@@ -208,9 +224,9 @@ section into a profile.
 | `operators[].join` | object | Type and distribution of a join. Null: no join. |
 | `operators[].join.type` | `inner`, `left`, `right`, `full`, `semi`, `cross`, `other` | Join type. |
 | `operators[].join.distribution` | `partitioned`, `broadcast` | `partitioned`: both sides are split by key. `broadcast`: every worker gets the whole build side. |
-| `operators[].keys` | list | Columns it joins, groups, sorts or partitions by: names only, never expressions or values. Null: none, or not known. |
+| `operators[].keys` | list | Columns it joins, groups, sorts or partitions by: names only, never expressions or values. Names with other characters than letters, digits, `_` and `$` are left out. Null: none, or not known. |
 | `operators[].scan` | object | What a table scan read. Null: no scan. |
-| `operators[].scan.table` | text | Table name without catalog and schema. |
+| `operators[].scan.table` | text | Table name without catalog and schema. Null when it has other characters than letters, digits, `_`, `$` and `-`. |
 | `operators[].scan.io` | [io](#reading-and-writing) | Its part of the statement's `io`. |
 | `operators[].scan.planning_ms` | ms | **Wall time** of listing the files to read. Runs next to other work. |
 | `operators[].scan.manifests` | [pruning](#pruning) | Iceberg data manifests. |
@@ -241,7 +257,7 @@ section into a profile.
 | `cut[].kept` | number | Entries in this document. |
 | `cut[].total` | number | Entries the engine reported. |
 | `not_reported` | list | Fields that are null everywhere in this profile because the engine does not report them, e.g. `operators[].time.cpu_ms`. A field inside a null object is not listed, only the object. |
-| `extra` | object | What one engine has and the format does not, under the engine's name: `extra.trino.…`. Readers that know the engine may show it; nothing may depend on it. |
+| `extra` | object | What one engine has and the format does not, under the engine's name: `extra.trino.…`. Only numbers, true, false and null, in objects and lists, because nobody checks what a text says. Readers that know the engine may show it; nothing may depend on it. |
 
 ### Time of parallel work
 
@@ -264,9 +280,9 @@ Time of parallel **units** (what an engine schedules on a thread: a driver, a ta
 | `input_bytes` | bytes | Bytes of table data read, from storage or from the file system cache, as they are in the files (compressed). |
 | `input_rows` | number | Rows read, before filters that the reader does not apply. |
 | `read_ms` | ms | Time in read calls, summed over units. Part of the scheduled time of the scans; overlaps with their CPU time. |
-| `cache_read_bytes` | bytes | Part of `input_bytes` that the file system cache delivered. With some caches this includes what the cache had just loaded for the read, so it must not be added to `cache_loaded_bytes`. |
+| `cache_read_bytes` | bytes | Part of `input_bytes` that the file system cache delivered, never more. With some caches this includes what the cache had just loaded for the read, so it must not be added to `cache_loaded_bytes`. |
 | `cache_loaded_bytes` | bytes | Read from storage to fill the cache. Can be more than was needed, because caches load whole files or pages. |
-| `storage_bytes` | bytes | Bytes that came from storage for this statement. Null when the engine's numbers do not tell cache and storage apart. |
+| `storage_bytes` | bytes | Bytes that came from storage for this statement. Null when the engine's numbers do not tell cache and storage apart, never a guess. When `storage.source` is `engine`, the bytes of its `GET` requests add up to it. |
 | `written_bytes` | bytes | Bytes of table data written. |
 | `written_rows` | number | Rows written. |
 

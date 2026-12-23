@@ -12,6 +12,7 @@ from __future__ import annotations
 import gzip
 import json
 import math
+import re
 import zlib
 from functools import cache
 from pathlib import Path
@@ -26,12 +27,13 @@ FORMAT = "ldbench.query_profile/v1"
 # What a browser loads for one query; gzip makes it about 10x smaller. finish() cuts long lists to the schema's
 # `maxItems`, and shorter if the document is still larger than this.
 MAX_BYTES = 2 * 2**20
-PHASES = ("queued", "analysis", "planning", "starting", "running", "finishing", "client")
+PHASES = ("queued", "analysis", "planning", "starting", "running", "finishing", "result", "client")
 _SUM_TOLERANCE_MS = 0.05   # every number is rounded to 0.001 ms
 
 
 class InvalidProfile(ValueError):
-    """A document that breaks the format. The message names fields and ids, never values, so it can be published."""
+    """A document that breaks the format. The message is published: it names fields of the schema and positions, never
+    anything the engine wrote."""
 
 
 @cache
@@ -41,7 +43,7 @@ def schema() -> dict:
 
 def _without_limits(node: Any) -> Any:
     if isinstance(node, dict):
-        return {k: _without_limits(v) for k, v in node.items() if k != "maxItems"}
+        return {k: _without_limits(v) for k, v in node.items() if k not in ("maxItems", "maximum")}
     return [_without_limits(v) for v in node] if isinstance(node, list) else node
 
 
@@ -72,8 +74,8 @@ def _is(node: dict, kind: str) -> bool:
 
 
 def _fill(node: dict, value: Any) -> Any:
-    """`value` with every missing field as null and every number rounded. Fields the schema does not know stay, for
-    the check to complain about."""
+    """`value` with every missing field as null, every number rounded, long texts shortened and `x-drop` texts left
+    out. Fields the schema does not know stay, for the check to complain about."""
     node, nullable = _options(node)
     if _is(node, "object") and "properties" in node:
         if value is None and nullable:
@@ -86,10 +88,35 @@ def _fill(node: dict, value: Any) -> Any:
     if _is(node, "array"):
         if value is None:
             return None if nullable else []
-        return [_fill(node["items"], v) for v in value] if isinstance(value, (list, tuple)) else value
+        if not isinstance(value, (list, tuple)):
+            return value
+        items = [_fill(node["items"], v) for v in value]
+        if "x-drop" in node["items"]:
+            items = [v for v in items if v is not None] or None
+        return items
+    if isinstance(value, str) and _is(node, "string"):
+        value = value[:node.get("maxLength")]
+        return None if "x-drop" in node and not re.fullmatch(node["pattern"], value) else value
     if isinstance(value, float) and math.isfinite(value):
         return round(value) if _is(node, "integer") else round(value, 3)
     return {} if value is None and _is(node, "object") else value
+
+
+def _add_missing(node: dict, value: Any, path: str, added: dict[str, None]) -> None:
+    """Fields that came into the format after the document was written, as null; `added` gets their paths."""
+    node, _ = _options(node)
+    if isinstance(value, dict):
+        for k, p in node.get("properties", {}).items():
+            here = f"{path}.{k}" if path else k
+            if k in value:
+                _add_missing(p, value[k], here, added)
+            elif _options(p)[1]:
+                value[k] = None
+                if "x-null" not in resolve(p):
+                    added[here] = None
+    elif isinstance(value, list) and "items" in node:
+        for v in value:
+            _add_missing(node["items"], v, f"{path}[]", added)
 
 
 def _not_reported(doc: dict) -> list[str]:
@@ -192,16 +219,37 @@ def _keep(items: list[dict], n: int, cost) -> list[dict]:
 
 
 def _keep_operators(ops: list[dict], n: int) -> list[dict]:
-    """The operators that cost the most, each with everything above it, so that the trees stay whole."""
-    by_id, kept = {o["id"]: o for o in ops}, set()
-    for o in sorted(ops, key=lambda o: -_cost(o)):
-        path, up = [], o
-        while up and up["id"] not in kept and up["id"] not in path:
-            path.append(up["id"])
-            up = by_id.get(up["parent"])
-        if len(kept) + len(path) <= n:
-            kept.update(path)
+    """The operators that cost the most, each with everything above it, so that the trees stay whole: an operator ranks
+    as high as the most expensive one below it, and before those below it."""
+    by_id, depth = {o["id"]: o for o in ops}, {}
+    for o in ops:
+        path = []
+        while o and o["id"] not in depth:
+            path.append(o["id"])
+            depth[o["id"]] = 0
+            o = by_id.get(o["parent"])
+        above = depth[o["id"]] if o else 0
+        for i, op in enumerate(reversed(path), 1):
+            depth[op] = above + i
+    rank = {o["id"]: _cost(o) for o in ops}
+    for o in sorted(ops, key=lambda o: -depth[o["id"]]):
+        if o["parent"] in rank:
+            rank[o["parent"]] = max(rank[o["parent"]], rank[o["id"]])
+    kept = set(sorted(by_id, key=lambda i: (-rank[i], depth[i]))[:n])
     return [o for o in ops if o["id"] in kept]
+
+
+def _shorten(node: dict, value: Any, path: str, sizes: dict[str, list[int]]) -> Any:
+    """`value` with every list that is still too long shortened to its first entries; `sizes` gets [kept, total]."""
+    node, _ = _options(node)
+    if isinstance(value, dict) and "properties" in node:
+        return {k: _shorten(node["properties"][k], v, f"{path}.{k}" if path else k, sizes) for k, v in value.items()}
+    if isinstance(value, list) and "items" in node:
+        kept = value[:node.get("maxItems")]
+        size = sizes.setdefault(path, [0, 0])
+        size[0], size[1] = size[0] + len(kept), size[1] + len(value)
+        return [_shorten(node["items"], v, f"{path}[]", sizes) for v in kept]
+    return value
 
 
 def _cut(doc: dict) -> dict:
@@ -232,13 +280,22 @@ def _cut(doc: dict) -> dict:
             doc["exchanges"] = _keep([e for e in full["exchanges"] if e["to_stage"] in ids],
                                      max(1, int(fields["exchanges"]["maxItems"] * factor)), lambda e: e["wire_bytes"] or 0)
             note("exchanges", len(doc["exchanges"]), len(full["exchanges"]))
+        if full["workers"] is not None:
+            doc["workers"] = _keep(full["workers"], fields["workers"]["maxItems"], _cost)
+            note("workers", len(doc["workers"]), len(full["workers"]))
         if full["timeline"]:
             series = full["timeline"]["series"]
-            doc["timeline"] = {**full["timeline"], "series": [s for s in series if s["stage"] in ids]}
-            note("timeline.series", len(doc["timeline"]["series"]), len(series))
+            line = {**full["timeline"], "series": [s for s in series if s["stage"] in ids]}
+            # too many buckets: without the timeline, as buckets cannot be left out of it
+            doc["timeline"] = line if line["buckets"] <= fields["timeline"]["properties"]["buckets"]["maximum"] else None
+            note("timeline.series", len(line["series"]) if doc["timeline"] else 0, len(series))
         if factor < 1 and full["extra"]:
             doc["extra"] = {}
             note("extra", 0, 1)
+        sizes: dict[str, list[int]] = {}
+        doc = _shorten(schema(), doc, "", sizes)
+        for what, (kept, of) in sizes.items():
+            note(what, kept, of, doc)
         # room for not_reported, which is added later
         if _size(doc) <= MAX_BYTES - 32 * 1024 or factor < 1e-4:
             return doc
@@ -255,16 +312,25 @@ def add_storage(doc: dict, section: dict) -> dict:
 
 
 # ---------------------------------------------------------------- checking
+def _least(whole: float) -> float:
+    """How far below zero an unaccounted rest may be: engines round to three digits and have clocks of their own."""
+    return -50 - 0.05 * whole
+
+
 def _check_schema(doc: Any, limits: bool = True) -> None:
     try:
         _validator(limits)(doc)
     except fastjsonschema.JsonSchemaValueException as e:
-        raise InvalidProfile(f"not a valid {FORMAT}: {e.message[:500]}") from e
+        # `e.message` starts with the path and can name unknown fields; a path below `extra` has the engine's names
+        path = "extra" if e.path[1:2] == ["extra"] else e.name.partition(".")[2] or "the document"
+        rule = "has a field the format does not know" if e.rule == "additionalProperties" else (
+            e.message.removeprefix(e.name)[:300].strip())
+        raise InvalidProfile(f"not a valid {FORMAT}: {path} {rule}") from None
 
 
 def check(doc: Any) -> None:
     """Raises InvalidProfile unless `doc` follows the schema, fits the size limit, refers only to stages, operators and
-    workers it has, and its parts add up."""
+    workers it has, and its parts add up. What is tested of the numbers is listed in docs/query-profile.md."""
     try:
         size = len(json.dumps(doc, separators=(",", ":"), allow_nan=False).encode())
     except (TypeError, RecursionError, ValueError):   # ValueError: NaN and infinity
@@ -283,49 +349,78 @@ def _check_content(doc: dict) -> None:
     phases = doc["phases_ms"]
     expect(abs(sum(phases[p] or 0 for p in PHASES) + phases["unaccounted"] - doc["wall_ms"]) <= _SUM_TOLERANCE_MS,
            "phases_ms do not add up to wall_ms")
+    expect(phases["unaccounted"] >= _least(doc["wall_ms"]), "phases_ms are longer than wall_ms")
     for path, t in _time_objects(doc):
+        expect(t["cpu_ms"] is None or t["scheduled_ms"] is None or t["cpu_ms"] <= 1.1 * t["scheduled_ms"] + 5,
+               f"{path}: more cpu_ms than scheduled_ms")
         expect((t["total_ms"] is None) == (t["unaccounted_ms"] is None), f"{path}: unaccounted_ms without total_ms")
         if t["total_ms"] is not None:
             parts = sum(p or 0 for p in _time_parts(t)) + t["unaccounted_ms"]
             expect(abs(parts - t["total_ms"]) <= _SUM_TOLERANCE_MS, f"{path} does not add up to total_ms")
+            expect(t["unaccounted_ms"] >= _least(t["total_ms"]), f"{path} has parts that are longer than total_ms")
+
+    def adds_up(whole: dict, parts: list[dict], what: str) -> None:
+        for k, v in sum_times([p["time"] for p in parts]).items():
+            if v is not None and whole[k] is not None:
+                expect(abs(whole[k] - v) <= 1 + 0.01 * v, f"{what} do not add up: {k}")
+
+    cut = {c["what"] for c in doc["cut"]}
+    partial = "stages" in cut
+    if not partial:
+        adds_up(doc["time"], doc["stages"], "time and stages[].time")
+    if "workers" not in cut:
+        adds_up(doc["time"], doc["workers"] or [], "time and workers[].time")
+    for i, s in enumerate(doc["stages"]):
+        if "stages[].task_list" not in cut:
+            adds_up(s["time"], s["task_list"] or [], f"stages[{i}].time and its task_list")
+    for path, io in [("io", doc["io"]), *((f"operators[{i}].scan.io", o["scan"]["io"])
+                                          for i, o in enumerate(doc["operators"] or []) if o["scan"])]:
+        expect(None in (io["cache_read_bytes"], io["input_bytes"]) or io["cache_read_bytes"] <= io["input_bytes"],
+               f"{path}: more cache_read_bytes than input_bytes")
+    if doc["storage"] and doc["storage"]["source"] == "engine" and doc["io"]["storage_bytes"] is not None:
+        got = [r["bytes"] for r in doc["storage"]["requests"] if r["op"] == "GET"]
+        expect(None in got or sum(got) == doc["io"]["storage_bytes"],
+               "io.storage_bytes is not the sum of the GET requests the engine counted")
 
     stages = {s["id"] for s in doc["stages"]}
     expect(len(stages) == len(doc["stages"]), "two stages with one id")
-    partial = any(c["what"] == "stages" for c in doc["cut"])
-    workers = None if doc["workers"] is None else {w["id"] for w in doc["workers"]}
+    workers = {w["id"] for w in doc["workers"] or []}
 
     def refers(ids, known, what: str) -> None:
-        missing = [i for i in ids if i is not None and i not in known]
-        expect(not missing, f"{what} {missing[:3]} is not in the document")
+        expect(all(i is None or i in known for i in ids), f"{what} is not in the document")
 
-    for s in doc["stages"]:
+    def ran_on(ids, what: str) -> None:
+        if "workers" not in cut:
+            refers(ids, workers, what)
+
+    for i, s in enumerate(doc["stages"]):
         if not partial:
-            refers(s["inputs"], stages, "input stage")
-        refers([t["worker"] for t in s["task_list"] or []], workers or (), "worker")
+            refers(s["inputs"], stages, f"stages[{i}].inputs")
+        ran_on([t["worker"] for t in s["task_list"] or []], f"stages[{i}].task_list[].worker")
     ops = {o["id"]: o for o in doc["operators"] or []}
     expect(len(ops) == len(doc["operators"] or []), "two operators with one id")
-    for o in ops.values():
-        refers([o["stage"]], stages, "stage")
-        refers([o["parent"]], ops, "parent operator")
+    for n, o in enumerate(ops.values()):
+        refers([o["stage"]], stages, f"operators[{n}].stage")
+        refers([o["parent"]], ops, f"operators[{n}].parent")
         if not partial:
-            refers(o["from_stages"] or [], stages, "stage")
-        refers([(o["time"]["tasks"] or {}).get("max_worker")], workers or (), "worker")
+            refers(o["from_stages"] or [], stages, f"operators[{n}].from_stages")
+        ran_on([(o["time"]["tasks"] or {}).get("max_worker")], f"operators[{n}].time.tasks.max_worker")
         expect(o["parent"] is None or ops[o["parent"]]["stage"] == o["stage"],
-               f"operator {o['id']} has a parent in another stage")
+               f"operators[{n}] has a parent in another stage")
     connected: set[str] = set()   # operators known to end at a top operator
-    for i in ops:
+    for n, i in enumerate(ops):
         path: dict[str, None] = {}
         while i is not None and i not in connected:
-            expect(i not in path, f"operator {i} is above itself")
+            expect(i not in path, f"operators[{n}] is above itself")
             path[i] = None
             i = ops[i]["parent"]
         connected.update(path)
-    for e in doc["exchanges"] or []:
-        refers([e["to_stage"], *([] if partial else e["from_stages"])], stages, "stage")
-        refers([e["from_worker"], e["to_worker"]], workers or (), "worker")
+    for i, e in enumerate(doc["exchanges"] or []):
+        refers([e["to_stage"], *([] if partial else e["from_stages"])], stages, f"a stage of exchanges[{i}]")
+        ran_on([e["from_worker"], e["to_worker"]], f"a worker of exchanges[{i}]")
     if doc["timeline"]:
         for s in doc["timeline"]["series"]:
-            refers([s["stage"]], stages, "stage")
+            refers([s["stage"]], stages, "a stage of the timeline")
             for k in ("cpu_ms", "scheduled_ms"):
                 expect(s[k] is None or len(s[k]) == doc["timeline"]["buckets"], f"timeline {k} has not one value per bucket")
 
@@ -338,7 +433,8 @@ def write(path: Path, doc: dict) -> int:
 
 
 def read(path: Path) -> dict:
-    """A document from a file of a run, checked. Raises InvalidProfile for anything else."""
+    """A document from a file of a run, checked, with the fields that are newer than the file as null. Raises
+    InvalidProfile for anything else."""
     try:
         with gzip.open(path, "rb") as f:
             data = f.read(MAX_BYTES + 1)
@@ -346,6 +442,10 @@ def read(path: Path) -> dict:
             raise InvalidProfile(f"larger than {MAX_BYTES} bytes")
         doc = json.loads(data)
     except (OSError, EOFError, zlib.error, RecursionError, ValueError) as e:   # not gzip, cut off, too deep, not JSON
-        raise InvalidProfile(f"{path.name} is not a query profile: {e}") from e
+        raise InvalidProfile(f"the file is not a query profile: {type(e).__name__}") from e
+    added: dict[str, None] = {}
+    _add_missing(schema(), doc, "", added)
+    if added and isinstance(doc.get("not_reported"), list):
+        doc["not_reported"] += added
     check(doc)
     return doc

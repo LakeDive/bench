@@ -41,12 +41,13 @@ _BLOCKED_ON = {"scan": "scan_input", "exchange_receive": "exchange", "exchange_s
                "LocalMergeSource": "local_exchange"}
 _JOIN_TYPES = {"InnerJoin": "inner", "LeftJoin": "left", "RightJoin": "right", "FullJoin": "full", "SemiJoin": "semi",
                "CrossJoin": "cross"}
+_OTHER_END = {"LocalExchangeSink": ("LocalExchangeSource", "LocalMergeSource"), "HashBuilder": ("LookupJoin",),
+              "SetBuilder": ("HashSemiJoin",), "NestedLoopBuild": ("NestedLoopJoin",),
+              "SpatialIndexBuilder": ("SpatialJoin",)}
 _DISTRIBUTIONS = {"PARTITIONED": "partitioned", "REPLICATED": "broadcast"}
-# The first version whose file system cache reports what it read and loaded in the scan's metrics. Since then a scan
-# without these metrics did not read through the cache; before, it is not known.
+# The first version whose file system caches all report what they read and loaded in the scan's metrics.
 CACHE_METRICS_SINCE = 484
 MAX_BUCKETS = 240
-MAX_STEPS = 20
 _NAME = r"[A-Za-z_][A-Za-z0-9_$]*"
 _COLUMN = rf'(?:{_NAME}|"{_NAME}")'   # old versions quote the columns of a plan
 
@@ -92,7 +93,13 @@ def _sum(values) -> float | None:
 
 def _names(text: Any) -> list[str]:
     """Column names of a plan's `[a, b DESC, c::bigint]`; anything that is not a plain name is left out."""
-    parts = str(text or "").strip("[]").split(", ")
+    text = re.sub(r"'(?:[^']|'')*'", "?", str(text or "").strip("[]"))   # a constant can look like a list of names
+    text = re.sub(rf'"(?!{_NAME}")(?:[^"]|"")*"', "?", text)
+    while text != (shorter := re.sub(r"\([^()]*\)", "?", text)):
+        text = shorter
+    if re.search(r"['()]", text):   # cut off in the middle: no telling what is inside of it
+        return []
+    parts = text.split(", ")
     return [m.group(1).strip('"') for p in parts if (m := re.match(rf"({_COLUMN})(?=$| |::)", p))]
 
 
@@ -123,7 +130,7 @@ def query_profile(info: dict, wall_ms: float, version: str | None) -> dict:
         "query_id": info.get("queryId"),
         "wall_ms": wall_ms,
         "engine_ms": elapsed,
-        "phases_ms": _phases(qs, elapsed),
+        "phases_ms": _phases(qs, elapsed, writes=info.get("updateType") is not None),
         "planning": {"cpu_ms": _ms(qs.get("planningCpuTime")), "steps": _steps(qs)},
         "rows_out": _count(qs.get("outputPositions")),
         "memory": {"peak_user_bytes": _bytes(qs.get("peakUserMemoryReservation")),
@@ -151,10 +158,13 @@ def query_profile(info: dict, wall_ms: float, version: str | None) -> dict:
     }
 
 
-def _phases(qs: dict, elapsed: float | None) -> dict:
+def _phases(qs: dict, elapsed: float | None, writes: bool) -> dict:
     """Trino's query states follow each other: queued, waiting for resources, dispatching, planning, starting,
     running, finishing. The analysis is not a state: it runs while the query is still queued, waiting or being
-    dispatched, so it is taken out of those three. `running` is the rest of the elapsed time."""
+    dispatched, so it is taken out of those three. `running` is the rest of the elapsed time.
+
+    A query is finishing until its transaction is committed and the client has fetched the last row. Trino has one
+    number for both: a SELECT has nothing to commit, and a statement that changes something returns one row."""
     analysis, planning = _ms(qs.get("analysisTime")), _ms(qs.get("planningTime"))
     starting, finishing = _ms(qs.get("startingTime")), _ms(qs.get("finishingTime"))
     before = total(_ms(qs.get(k)) for k in ("queuedTime", "resourceWaitingTime", "dispatchingTime"))
@@ -162,7 +172,7 @@ def _phases(qs: dict, elapsed: float | None) -> dict:
     known = [before, planning, finishing]
     running = None if elapsed is None or None in known else max(0.0, elapsed - sum(known) - (starting or 0))
     return {"queued": queued, "analysis": analysis, "planning": planning, "starting": starting, "running": running,
-            "finishing": finishing}
+            "finishing": finishing if writes else None, "result": None if writes else finishing}
 
 
 def _steps(qs: dict) -> list[dict] | None:
@@ -171,7 +181,7 @@ def _steps(qs: dict) -> list[dict] | None:
         return None
     steps = [{"name": str(r.get("rule")).rsplit(".", 1)[-1], "calls": _count(r.get("invocations")),
               "ms": (r.get("totalTime") or 0) / 1e6} for r in rules]
-    return sorted(steps, key=lambda s: -s["ms"])[:MAX_STEPS]
+    return sorted(steps, key=lambda s: -s["ms"])
 
 
 def _extra(qs: dict) -> dict:
@@ -267,8 +277,8 @@ class _Plan:
         except (ValueError, TypeError, AttributeError, RecursionError):
             self.nodes = {}
         self.estimates = (plan.get("statsAndCosts") or {}).get("stats") or {}
-        # plan node of the scan -> catalog.schema.table; the operator can name the filter above the scan instead
-        self.tables = {str(k): str(t["tableName"]).split(".", 2)[-1]
+        # plan node of the scan -> catalog.schema.table (a schema can be nested, `a.b`); the operator can name the filter above the scan instead
+        self.tables = {str(k): str(t["tableName"]).rsplit(".", 1)[-1]
                        for k, t in (stage.get("tables") or {}).items() if isinstance(t, dict) and t.get("tableName")}
         self.files = {str(i.get("planNodeId")): i.get("connectorInfo") for i in inputs
                       if str(i.get("fragmentId")) == _id(stage) and isinstance(i.get("connectorInfo"), dict)}
@@ -294,13 +304,18 @@ class _Plan:
     def keys(self, node_id: str, kind: str) -> list[str] | None:
         d = self.descriptor(node_id)
         if kind in ("join", "join_build"):
-            pairs = re.findall(rf"\(({_COLUMN}) = ({_COLUMN})\)", str(d.get("criteria") or ""))
+            pairs = re.findall(rf"(?:^|\()({_COLUMN}) = ({_COLUMN})(?:\)|$)", str(d.get("criteria") or ""))
             names = [n.strip('"') for pair in pairs for n in pair]
         elif kind == "local_exchange":
             names = _names(d.get("arguments"))
         else:
             names = [n for k in ("keys", "partitionBy", "orderBy") for n in _names(d.get(k))]
-        return list(dict.fromkeys(names))[:20] or None
+        return list(dict.fromkeys(names)) or None
+
+    def partial(self, node_id: str) -> bool:
+        """Whether every task does the node for its own rows only."""
+        return self.descriptor(node_id).get("type") in ("PARTIAL", "INTERMEDIATE") or \
+            str(self.nodes.get(node_id, {}).get("name")).endswith("Partial")
 
 
 def _key(op: dict) -> tuple:
@@ -316,9 +331,10 @@ def _operator_ms(op: dict, kind: str) -> float | None:
 
 
 def _parents(ops: list[dict]) -> dict[tuple, tuple | None]:
-    """Who takes the output of each operator. In a pipeline every operator feeds the next one. The last one of a
-    pipeline that does not leave the stage feeds the operator of the same plan node in another pipeline: the other end
-    of a local exchange, or the join that probes the table it built."""
+    """Who takes the output of each operator. In a pipeline every operator feeds the next one. A pipeline that does not
+    leave the stage feeds the operator of the same plan node in another pipeline: the other end of a local exchange, or
+    the join that probes the table it built. The operator that says so is not always the last one: a cross join
+    collects its dynamic filter after the build."""
     pipelines: dict[Any, list[dict]] = {}
     for op in sorted(ops, key=lambda o: (o.get("pipelineId") or 0, o.get("operatorId") or 0)):
         pipelines.setdefault(op.get("pipelineId"), []).append(op)
@@ -326,12 +342,9 @@ def _parents(ops: list[dict]) -> dict[tuple, tuple | None]:
     for chain in pipelines.values():
         for op, up in pairwise(chain):
             parents[_key(op)] = _key(up)
-        last = chain[-1]
-        ends = {"LocalExchangeSink": ("LocalExchangeSource", "LocalMergeSource"), "HashBuilder": ("LookupJoin",),
-                "SetBuilder": ("HashSemiJoin",), "NestedLoopBuild": ("NestedLoopJoin",),
-                "SpatialIndexBuilder": ("SpatialJoin",)}.get(_name(last), ())
-        parents[_key(last)] = next((_key(o) for o in ops if o.get("planNodeId") == last.get("planNodeId")
-                                    and _name(o) in ends), None)
+        parents[_key(chain[-1])] = next((_key(o) for end in reversed(chain) for o in ops
+                                         if o.get("planNodeId") == end.get("planNodeId")
+                                         and _name(o) in _OTHER_END.get(_name(end), ())), None)
     return parents
 
 
@@ -380,9 +393,37 @@ def _operators(stage: dict, plan: _Plan, workers: dict[str, str], cache_known: b
         if kind not in ("join_build", "exchange_send", "output") and name not in ("LocalExchangeSink", "DynamicFilterSource"):
             producer[node] = entry
         out.append(entry)
+    split = {str(o.get("planNodeId")) for o in ops if _name(o) == "LookupOuter"}   # two operators share the rows
     for node, entry in producer.items():
+        if node in split or plan.partial(node):
+            continue
         entry["estimated_rows_out"] = _count((plan.estimates.get(node) or {}).get("outputRowCount"))
     return out
+
+
+def _cache(o: dict, cache_known: bool) -> tuple[int | None, int | None, int | None]:
+    """Bytes of a task's scan from the cache, loaded into the cache, and from storage. The metrics do not say which cache
+    it was, and the two of Trino 484 differ:
+
+    - Alluxio reads everything through the cache. A miss counts as loaded only: storage = loaded.
+    - The memory cache (by default on the coordinator) takes no large files, which are then read without it and without
+      metrics. A miss counts as loaded and as cached: storage = loaded + (input - cached).
+
+    So `storage` is only given where it follows from the numbers, and None otherwise."""
+    size, metrics = _bytes(o.get("physicalInputDataSize")), o.get("connectorMetrics") or {}
+    hit, load = (_count(_metric(metrics, k)) for k in ("bytesReadFromCache", "bytesReadExternally"))
+    if hit is None or load is None:
+        # The Parquet and ORC readers pass on the metrics of the cache next to their own. Others (Avro) do not, so
+        # what they read can come from a cache.
+        reader = any(k.startswith(("ParquetReaderCompressionFormat_", "OrcReaderCompressionFormat_")) for k in metrics)
+        return (0, 0, size) if cache_known and (reader or not size) else (None, None, None)
+    if size is None or hit > size:   # a scan that was stopped early: the input was not counted to the end
+        return None, load, None
+    if hit == size:                  # the same for both
+        return hit, load, load
+    if cache_known and hit + load < size:   # Alluxio would have loaded at least what it did not have
+        return hit, load, load + size - hit
+    return hit, load, None
 
 
 def _scan(op: dict, stats: dict, plan: _Plan, parts: list[dict], cache_known: bool) -> dict:
@@ -394,16 +435,7 @@ def _scan(op: dict, stats: dict, plan: _Plan, parts: list[dict], cache_known: bo
         "dataManifests", "skippedDataManifests", "dataFiles", "positionalDeleteFiles", "equalityDeleteFiles",
         "deletionVectorFiles")}
     in_snapshot = (plan.files.get(source) or {}).get("totalDataFiles")
-    cached, loaded, from_storage = [], [], []
-    for o in parts:
-        hit, load = (_count(_metric(o.get("connectorMetrics"), k)) for k in ("bytesReadFromCache", "bytesReadExternally"))
-        if hit is None and load is None and cache_known:   # it did not read through the cache
-            hit, load, direct = 0, 0, _bytes(o.get("physicalInputDataSize"))
-        else:
-            direct = load
-        cached.append(hit)
-        loaded.append(load)
-        from_storage.append(direct)
+    cached, loaded, from_storage = zip(*(_cache(o, cache_known) for o in parts), strict=True) if parts else ((), (), ())
     return {
         "table": plan.tables.get(source),
         "io": {
