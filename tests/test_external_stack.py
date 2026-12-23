@@ -373,6 +373,51 @@ def test_ordinary_words_stay(external):
         assert stack.redact(text) == text
 
 
+@pytest.mark.parametrize("uri", ["http://iceberg", "http://iceberg/", "http://Iceberg/cat"])
+def test_a_host_of_one_word_hides_only_urls(external, uri):
+    """A service name on the default port is often also the name of a catalog, a field or a table."""
+    external(**AWS, LDBENCH_CATALOG_URI="https://cat.example.com", LDBENCH_CATALOG_URI_INTERNAL=uri)
+    r = {"iceberg": {"iceberg.metadata-cache.enabled": "false"}, "sql": "SELECT * FROM iceberg.tpch.region, iceberg",
+         "see": "https://iceberg.apache.org/spec and http://iceberg-docs/x", "plan": ["iceberg:tpch.region", "iceberg:8080"]}
+    assert stack.redact(r) == r
+    assert stack.redact(["http://iceberg/v1/config", "http://iceberg:80/v1", "Connect to iceberg:80 failed", "at HTTP://ICEBERG."]) \
+        == ["<catalog endpoint>/v1/config", "<catalog endpoint>:80/v1", "Connect to <catalog endpoint> failed",
+            "at <catalog endpoint>."]
+
+
+def test_field_names_are_not_places(external):
+    external(**AWS, **LONG, LDBENCH_WAREHOUSE_BUCKET="read-ahead", LDBENCH_CATALOG_URI="http://cat.internal")
+    r = stack.redact({"read-ahead": 1, "cat.internal": 2, "s3://read-ahead/x": 3, "of long-lived-secret": 4})
+    assert r == {"read-ahead": 1, "cat.internal": 2, "s3://<warehouse bucket>/x": 3, "of ***": 4}
+
+
+def test_bucket_named_by_a_storage_error(external):
+    """Request paths and the XML of an S3 error, for a bucket whose name could also be a word."""
+    external(LDBENCH_S3_ENDPOINT="https://s3.example.com", LDBENCH_WAREHOUSE_BUCKET="warehouse", LDBENCH_RAW_BUCKET="acmeraw", **LONG)
+    for text in ("GET /acmeraw/tpch?list-type=2 HTTP/1.1", "HEAD /acmeraw HTTP/1.1", '"path": "/acmeraw/tpch/x"', "/acmeraw?location",
+                 "<BucketName>acmeraw</BucketName>", "<Error><Bucket>acmeraw</Bucket>", "<Resource>/acmeraw</Resource>",
+                 "<Resource>/acmeraw/tpch/x</Resource>"):
+        assert stack.redact(text) == text.replace("acmeraw", "<raw bucket>")
+    assert stack.redact("PUT /warehouse/x HTTP/1.1") == "PUT /<warehouse bucket>/x HTTP/1.1"
+    for text in ("/data/acmeraw/x", "tpch/acmeraw/x", "https://example.org/acmeraw/x", "a/acmeraw", "/acmeraw.parquet", "/acmeraws/x",
+                 "/warehouse/tablespace/external/hive", "acmeraw", "<Name>acmeraw</Name>", "SELECT x /acmeraw FROM t"):
+        assert stack.redact(text) == text
+
+
+def test_a_large_result_is_looked_through_once_per_text(external, monkeypatch):
+    """A published result has millions of texts and is written several times."""
+    external(**AWS, **LONG)
+    seen = []
+
+    class Rule:
+        def sub(self, to, text):
+            seen.append(text)
+            return text.replace("acme-raw", to)
+    monkeypatch.setattr(stack, "_place_rules", lambda: [("acme-raw", Rule(), "<raw bucket>")])
+    r = stack.redact([{"operator": "TableScan", "from": "ACME-RAW", "to": "acme-raw"}] * 1000)
+    assert r == [{"operator": "TableScan", "from": "ACME-RAW", "to": "<raw bucket>"}] * 1000 and sorted(seen) == ["ACME-RAW", "acme-raw"]
+
+
 def test_local_results_are_not_rewritten(monkeypatch):
     monkeypatch.setattr(stack, "STACK", stack.StackInfo())
     r = {"ddl": "location = 's3://warehouse/x'", "endpoint": "http://storage:8333"}

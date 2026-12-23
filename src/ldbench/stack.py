@@ -14,6 +14,7 @@ import re
 import shutil
 import tarfile
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -174,32 +175,57 @@ def describe() -> dict:
     return {"storage": "S3-compatible (external)", "catalog": "external Iceberg REST catalog"}
 
 
-def _redactions() -> list[tuple[re.Pattern, str]]:
-    out = [(re.compile(re.escape(x)), "***") for x in
+# (text that every match contains, in lower case; what to find; its replacement)
+_Rule = tuple[str, re.Pattern, str]
+
+
+def _key_rules() -> list[_Rule]:
+    out = [(x.lower(), re.compile(re.escape(x)), "***") for x in
            (STACK.access_key, STACK.secret_key, STACK.session_token, STACK.engine_access_key, STACK.engine_secret_key)
            if x and len(x) >= 8]
     # keys ldbench does not know, of a role: in presigned URLs and in error messages
-    out += [(re.compile(r"(?i)(\bx-amz-(?:security-token|credential|signature)[\"']?(?:=|%3D|: ?)[\"']?)[^\s&\"',;<>]+"), r"\1***"),
-            (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{12,}\b"), "***")]
+    out.append(("x-amz-", re.compile(r"(?i)(\bx-amz-(?:security-token|credential|signature)[\"']?(?:=|%3D|: ?)[\"']?)"
+                                     r"[^\s&\"',;<>]+"), r"\1***"))
+    return out + [(k.lower(), re.compile(rf"\b{k}[A-Z0-9]{{12,}}\b"), "***") for k in ("AKIA", "ASIA")]
+
+
+def _place_rules() -> list[_Rule]:
+    out = []
     for label, urls in (("storage", (STACK.s3_endpoint_host, STACK.s3_endpoint_internal)),
                         ("catalog", (STACK.catalog_uri_host, STACK.catalog_uri_internal))):
+        to = f"<{label} endpoint>"
         for url in filter(None, dict.fromkeys(urls)):
             u = urlsplit(url if "://" in url else f"//{url}")
-            out.append((re.compile(re.escape(url.rstrip("/")), re.IGNORECASE), f"<{label} endpoint>"))
-            out.append((re.compile(rf"(?i)(?<![\w.-]){re.escape(u.netloc)}(?![\w-])"), f"<{label} endpoint>"))
-            if "." in (u.hostname or "") and not re.fullmatch(r"127\.[\d.]+", u.hostname):
-                out.append((re.compile(rf"(?i)(?<![\w-]){re.escape(u.hostname)}(?![\w-])"), f"<{label} endpoint>"))
-    for label, bucket in (("warehouse", STACK.warehouse_bucket), ("raw", STACK.raw_bucket)):
+            host, whole = u.hostname or "", url.rstrip("/")
+            if "." not in host and host == u.netloc.lower():
+                # one word without a port, e.g. `http://iceberg`: only in a URL or with the default port, because alone
+                # it is an ordinary word or the name of a catalog
+                end = r"(?![\w-]|\.\w)"
+                if "/" in whole:
+                    out.append((whole.lower(), re.compile(rf"(?i){re.escape(whole)}{end}"), to))
+                out += [(host, re.compile(rf"(?i)\bhttps?://{re.escape(host)}{end}"), to),
+                        (host, re.compile(rf"(?i)(?<![\w.-]){re.escape(host)}:(?:80|443)(?!\d)"), to)]
+                continue
+            out += [(whole.lower(), re.compile(re.escape(whole), re.IGNORECASE), to),
+                    (u.netloc.lower(), re.compile(rf"(?i)(?<![\w.-]){re.escape(u.netloc)}(?![\w-])"), to)]
+            if "." in host and not re.fullmatch(r"127\.[\d.]+", host):
+                out.append((host, re.compile(rf"(?i)(?<![\w-]){re.escape(host)}(?![\w-])"), to))
+    for label, bucket, default in (("warehouse", STACK.warehouse_bucket, StackInfo.warehouse_bucket),
+                                   ("raw", STACK.raw_bucket, StackInfo.raw_bucket)):
         # only where a bucket stands: its name may be an ordinary word of a query or a table name (not one with a dash)
-        b = re.escape(bucket) + r"(?![\w-]|\.\w)"
+        b, to = re.escape(bucket) + r"(?![\w-]|\.\w)", f"<{label} bucket>"
         before = (r"\bs3[an]?(?:://|%3A%2F%2F)", r":s3:::", r"<storage endpoint>/",
-                  r"\bs3[.-][\w.-]*amazonaws\.com(?:\.cn)?(?::\d+)?/", r"\bbucket(?:[ _]?name)?[\"': =]+")
-        out.append((re.compile(rf"(?i)({'|'.join(before)}){b}"), rf"\1<{label} bucket>"))
+                  r"\bs3[.-][\w.-]*amazonaws\.com(?:\.cn)?(?::\d+)?/", r"\bbucket(?:[ _]?name)?[\"': =]+",
+                  r"<bucket(?:name)?>", r"<resource>/", r"\b(?:GET|HEAD|PUT|POST|DELETE) /")
+        rules = [rf"(?i)({'|'.join(before)}){b}"]
+        if bucket != default:   # `/warehouse/...` is a folder on many systems, and the default name tells nothing
+            rules.append(rf"(?i)((?<![\w./:@%*-])/){re.escape(bucket)}(?=[/?])")
         if "-" in bucket:
-            out.append((re.compile(rf"(?i)(?<![\w.-]){b}"), f"<{label} bucket>"))
-        out.append((re.compile(rf"(?i)(?<![\w.-]){re.escape(bucket)}(?=\.(?:s3[.-]|<storage))"), f"<{label} bucket>"))
+            rules.append(rf"(?i)((?<![\w.-])){b}")
+        rules.append(rf"(?i)((?<![\w.-])){re.escape(bucket)}(?=\.(?:s3[.-]|<storage))")
+        out += [(bucket.lower(), re.compile(rule), rf"\1{to}") for rule in rules]
     # what is left with an account number: a role, a user, a KMS key, an access point
-    out.append((re.compile(r"\barn:aws[\w-]*:[\w-]+:[\w-]*:\d{12}:[^\s\"',)]+"), "<AWS resource>"))
+    out.append(("arn:aws", re.compile(r"\barn:aws[\w-]*:[\w-]+:[\w-]*:\d{12}:[^\s\"',)]+"), "<AWS resource>"))
     return out
 
 
@@ -207,20 +233,29 @@ def redact(obj: Any) -> Any:
     """A result without where the shared storage is: its endpoints, bucket names, the AWS identities that error
     messages name, and any key. Table definitions, catalog settings and engine errors contain them. The local
     stack's addresses are the same everywhere and stay."""
-    if not STACK.shared:
-        return obj
-    rules = _redactions()
+    return _without(obj, _key_rules(), _place_rules()) if STACK.shared else obj
+
+
+def _without(value: Any, keys: list[_Rule], places: list[_Rule]) -> Any:
+    """`value` with the rules applied to every text in it. The name of a field is not a place, unless it is a URL: a
+    host or a bucket may be called like a field. A result has millions of texts, most of them many times and without
+    any match, so each is looked at once, first for the text that a match would contain."""
+    @cache
+    def text(x: str, everything: bool) -> str:
+        low = x.lower()
+        for needle, rx, to in (*keys, *places) if everything else keys:
+            if needle in low:
+                x = rx.sub(to, x)
+        return x
 
     def clean(x: Any) -> Any:
         if isinstance(x, str):
-            for rx, to in rules:
-                x = rx.sub(to, x)
-            return x
+            return text(x, True)
         if isinstance(x, dict):
-            return {clean(k): clean(v) for k, v in x.items()}
+            return {text(k, "://" in k) if isinstance(k, str) else k: clean(v) for k, v in x.items()}
         return [clean(v) for v in x] if isinstance(x, (list, tuple)) else x
 
-    return clean(obj)
+    return clean(value)
 
 
 def stack_dir() -> Path:
