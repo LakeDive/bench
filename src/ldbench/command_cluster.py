@@ -77,6 +77,7 @@ def check(cluster: dict) -> None:
     for key in ("teardown_timeout", "max_lifetime"):
         if seconds(cluster.get(key), 1) <= 0:
             raise ValueError(f"cluster.{key} must be positive")
+    sizes(cluster, {})   # `workers` is a number
     run_id()
     run_end()
 
@@ -136,6 +137,8 @@ class Deployment:
         self._proc: subprocess.Popen | None = None
         self._record = home() / RECORDS / f"{self.run_id}-{self.id}.json"
         self._deployed = False                   # a deploy script was started: there may be something to remove
+        self.span: list[float] = []              # time.monotonic(): first script, last teardown
+        self.unused = False                      # torn down because the next configuration did not use it
 
     # ------------------------------------------------------------ deploy and restart
     def start(self, env: dict[str, str], label: str) -> None:
@@ -167,6 +170,7 @@ class Deployment:
             if starting:
                 if self._closing or _stopping:
                     raise RuntimeError("the run is stopping")
+                self.span = self.span or [time.monotonic()]
                 self._deployed = True
                 self._remember()
             with _output() as out:
@@ -251,6 +255,7 @@ class Deployment:
         except Exception as e:  # noqa: BLE001 - whatever happened, it is not known to be gone
             log.error("cluster teardown: %s", e)
             self.status = "failed"
+        self.span[1:] = [time.monotonic()]
         if self.status == "ok":
             self._record.unlink(missing_ok=True)
         elif self.status == "failed":
@@ -348,10 +353,23 @@ def _stop_group(pid: int, ended) -> None:
 
 
 # --------------------------------------------------------------------------- one run
+def sizes(cluster: dict, resources: dict) -> dict[str, str]:
+    """The size of the cluster and of each server, as the scripts get it."""
+    return {"LDBENCH_WORKERS": str(int(cluster.get("workers", 0))),
+            "LDBENCH_MEMORY": str(resources.get("memory", "")),
+            "LDBENCH_CPUS": str(resources.get("cpus", ""))}
+
+
+def _key(cluster: dict, env: dict[str, str]) -> str:
+    """Configurations with the same one can share a deployment, also those of different engines."""
+    return stable_hash([cluster, env["LDBENCH_WORKERS"], env["LDBENCH_MEMORY"], env["LDBENCH_CPUS"]])
+
+
 def start(cluster: dict, env: dict[str, str], label: str) -> Deployment:
-    """A deployment for one configuration: the kept one after a restart, else a new one. There is one at a time."""
+    """A deployment for one configuration: the kept one after a restart, else a new one. There is one at a
+    time. `env`: what the scripts get; the engine adds `sizes()` and its name as LDBENCH_ENGINE."""
     check(cluster)
-    key = stable_hash([cluster, env["LDBENCH_WORKERS"], env["LDBENCH_MEMORY"], env["LDBENCH_CPUS"]])
+    key = _key(cluster, env)
     live = [d for d in _deployments if d.status is None]
     for d in live:
         if d.key != key or time.time() > d.expires or not cluster.get("restart"):
@@ -363,6 +381,9 @@ def start(cluster: dict, env: dict[str, str], label: str) -> Deployment:
     if d is None:
         if run_end() <= time.time():
             raise RuntimeError("not deploying a cluster: the run was to be over by LDBENCH_EXPIRES_AT")
+        if any(x.unused and x.key == key for x in _deployments):
+            log.warning("deploying the same servers again: another configuration ran in between. "
+                        "`rounds: 1`, or a run for each, avoids that, but then the configurations do not alternate")
         d = Deployment(cluster, key)
         _deployments.append(d)
     try:
@@ -371,6 +392,29 @@ def start(cluster: dict, env: dict[str, str], label: str) -> Deployment:
         d.close()
         raise
     return d
+
+
+def tear_down_unused(cluster: dict | None, resources: dict) -> None:
+    """Before a configuration on `cluster`: tear down kept servers that it does not use. They would cost money
+    while something else is measured. After a failure, start() deploys nothing and finish() tries again."""
+    key = _key(cluster, sizes(cluster, resources)) if (cluster or {}).get("type") == "command" else None
+    for d in _deployments:
+        if d.status is None and d.key != key:
+            log.info("the next configuration does not use the servers of run %s (deployment %s)", d.run_id,
+                     d.id)
+            d.unused = True
+            d.close()
+
+
+def script_env() -> dict[str, str]:
+    """What the scripts of the newest deployment got."""
+    return _deployments[-1].env if _deployments else {}
+
+
+def spans() -> list[tuple[list[str], float, float]]:
+    """Of every deployment of this run: its configurations, when the deploy started, and when the teardown
+    ended, or now (time.monotonic())."""
+    return [(d.configurations, *[*d.span, time.monotonic()][:2]) for d in _deployments if d._deployed]
 
 
 def finish() -> list[dict]:
@@ -446,7 +490,7 @@ def notes(result: dict) -> list[str]:
             out += [(f"> **Warning:** the cluster teardown failed; servers of run `{d['run_id']}` may still be running "
                      f"(meant to end by {d['expires_at']})."), ""]
         if d["restarts"]:
-            out += [(f"> These configurations shared one deployment, with Trino restarted in between, instead of a "
+            out += [(f"> These configurations shared one deployment, with the engine restarted in between, instead of a "
                      f"fresh cluster each: {', '.join(d['configurations'])}."), ""]
     return out
 
