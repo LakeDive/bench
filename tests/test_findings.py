@@ -167,18 +167,43 @@ def _cache(size, stored) -> dict:
     return {"io": {"input_bytes": size, "cache_read_bytes": size, "cache_loaded_bytes": stored, "storage_bytes": stored}}
 
 
+def _little_work(*ops) -> dict:
+    return {**_ops(*ops), **_work(scheduled_ms=100, cpu_ms=100), **_split(50, 50)}
+
+
 def test_sending_the_result_is_a_phase_of_its_own():
     doc = _doc(**_phases(running=690))
     doc["phases_ms"] |= {"result": 300, "unaccounted": 0}
     assert [f["text"] for f in findings(doc)] == [
         "Sending the result to the client took 300 ms after the work was done (30% of the wall time)."]
-    doc["phases_ms"]["result"] = None
-    assert findings(doc) == []
+    for ms, found in ((200, ["phase"]), (199, []), (None, [])):
+        doc["phases_ms"]["result"] = ms
+        assert _rules(doc) == found
 
 
 @pytest.mark.parametrize(("rule", "part", "just", "not_quite"), [
     ("phase", lambda ms: {"wall_ms": 200, "engine_ms": 200, **_phases(queued=ms, running=200 - ms)}, 50, 49),
-    ("low_selectivity", lambda ms: _ops(_scan(rows=FEW, ms=ms)), 50, 49),
+    ("phase", lambda ms: _phases(queued=ms, running=990 - ms), 100, 99),
+    ("phase", lambda ms: _phases(starting=ms, running=990 - ms), 150, 149),
+    ("phase", lambda ms: _phases(finishing=ms, running=990 - ms), 150, 149),
+    ("phase", lambda ms: {"engine_ms": 1000 - ms, **_phases(running=1000 - ms)}, 200, 199),
+    ("phase", lambda ms: _phases(running=990 - ms), 200, 199),
+    ("planning", lambda ms: _phases(planning=ms, running=990 - ms), 250, 249),
+    ("expensive_operator", lambda ms: _ops(_scan(ms=ms)), 400, 399),
+    ("reading", lambda ms: {"io": {"read_ms": ms}}, 300, 299),
+    ("off_cpu", lambda ms: _work(cpu_ms=1000 - ms), 500, 499),
+    ("task_skew", lambda ms: _split(ms, 1000 - ms), 875, 874),
+    ("exchange", lambda ms: _ops(_scan(), {**SEND, "time": {"scheduled_ms": ms}}), 200, 199),
+    ("scan_waited", lambda ms: _ops(_scan(time={**WAIT, "blocked_ms": ms})), 1200, 1199),
+    ("delete_files", lambda n: _ops(_scan(files=(40, 40), scan={"delete_files": {"position": n}})), 40, 39),
+    ("delete_files", lambda n: _ops(_scan(files=(1, 1), scan={"delete_files": {"position": n}})), 10, 9),
+    # work: at least 5% of it, and at least 50 ms
+    ("low_selectivity", lambda ms: {**_ops(_scan(rows=FEW, ms=ms)), **_work(scheduled_ms=2000), **_split(1000, 1000)}, 100, 99),
+    ("low_selectivity", lambda ms: _little_work(_scan(rows=FEW, ms=ms)), 50, 49),
+    ("expensive_operator", lambda ms: _little_work(_scan(ms=ms)), 50, 49),
+    ("reading", lambda ms: {**_little_work(), "io": {"read_ms": ms}}, 50, 49),
+    ("join_growth", lambda ms: _little_work(_join((10**5, 10**7), ms=ms)), 50, 49),
+    ("estimate", lambda ms: _little_work(_scan(estimated_rows_out=1, ms=ms)), 50, 49),
     ("low_selectivity", lambda n: _ops(_scan(rows=(n, 1))), 10**6, 10**6 - 1),
     ("low_selectivity", lambda n: _ops(_scan(rows=(10**6, n))), 10**4, 10**4 + 1),
     ("join_growth", lambda n: _ops(_join((10**5, n))), 10**6, 10**6 - 1),
@@ -218,6 +243,15 @@ def test_the_order_is_by_time_and_without_a_time_last():
     doc = _doc(**_phases(queued=500, running=490), **_ops(_scan(ms=600)), **_split(500, 500, failed_tasks=1))
     # 60% of the work in 49% of the wall time ranks below half of the wall time
     assert _rules(doc) == ["phase", "expensive_operator", "failed_tasks"]
+    # failed tasks and spill are serious, also with little time or none: like a phase of 20%
+    for ms, first in ((201, "phase"), (199, "failed_tasks")):
+        assert _rules(_doc(**_phases(queued=ms, running=990 - ms), **_split(500, 500, failed_tasks=1)))[0] == first
+    doc = _doc(**_phases(planning=250, running=740), **_ops(_scan(rows=FEW, ms=60), _join(ms=50, spilled_bytes=9)),
+               **_split(500, 500, failed_tasks=1), spilled_bytes=9, storage=_requests())
+    assert _rules(doc) == ["planning", "spill", "failed_tasks", "low_selectivity", "small_requests"]
+    # not CPU time: true for most statements, so the last even with 90% of the work
+    doc = _doc(**_work(cpu_ms=100), **_ops(_scan(rows=FEW, ms=60)), storage=_requests())
+    assert _rules(doc) == ["low_selectivity", "small_requests", "off_cpu"]
     doc = _doc(**_phases(queued=150, running=840), **_ops(_scan(ms=600)))
     assert _rules(doc) == ["expensive_operator", "phase"]
     # blocked half of the lifetime of a stage that ran for a fifth of the wall time
@@ -225,9 +259,26 @@ def test_the_order_is_by_time_and_without_a_time_last():
     assert _rules(doc) == ["phase", "scan_waited"]
 
 
+def test_the_time_of_a_finding_says_whose_it_is():
+    doc = _doc(**_split(900, 100), **_ops(_scan(rows=FEW, ms=600), _join(ms=300, spilled_bytes=9)), spilled_bytes=9)
+    times = {f["rule"]: f["time"] for f in findings(doc)}
+    assert times == {
+        "task_skew": {"ms": 400, "kind": "scheduled", "share": 0.4, "of": "time.scheduled_ms", "what": "above the average task"},
+        "expensive_operator": {"ms": 600, "kind": "scheduled", "share": 0.6, "of": "time.scheduled_ms", "what": None},
+        "low_selectivity": {"ms": 600, "kind": "scheduled", "share": 0.6, "of": "time.scheduled_ms", "what": "the whole operator"},
+        "spill": {"ms": 300, "kind": "scheduled", "share": 0.3, "of": "time.scheduled_ms",
+                  "what": "the whole operator that spilled the most"}}
+
+
+def test_one_failed_task_is_one():
+    texts = [findings(_doc(**_split(500, 500, failed_tasks=n)))[0]["text"] for n in (1, 2)]
+    assert texts == ["1 task failed and was repeated or ended the query.",
+                     "2 tasks failed and were repeated or ended the query."]
+
+
 def test_a_rule_gives_its_most_expensive_cases_only():
-    doc = _doc(**_ops(*({**_join((10**5, 10**7), ms=ms), "id": f"1.{ms}"} for ms in (10, 50, 20, 40, 30))))
-    assert [f["operator"] for f in findings(doc) if f["rule"] == "join_growth"] == ["1.50", "1.40", "1.30"]
+    doc = _doc(**_ops(*({**_join((10**5, 10**7), ms=ms), "id": f"1.{ms}"} for ms in (60, 100, 70, 90, 80))))
+    assert [f["operator"] for f in findings(doc) if f["rule"] == "join_growth"] == ["1.100", "1.90", "1.80"]
 
 
 def _value(doc, path: str):

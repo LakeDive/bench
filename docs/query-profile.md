@@ -33,7 +33,7 @@ timed runs have. The timed numbers do not change. Files:
 
 ## Findings
 
-The site shows what stands out in a profile, most time first. The rules only read the common format, so every engine gets
+The site shows what stands out in a profile. The rules only read the common format, so every engine gets
 them; they and their thresholds are in [`findings.py`](../src/ldbench/findings.py). They are computed when the site is
 built and are not part of the document, so a better rule also reaches old results. They are next to the file in
 `profile.json`, as `findings`: the text, the time behind it, and the fields it was made from with their values.
@@ -46,11 +46,15 @@ built and are not part of the document, so a better rule also reaches old result
 | `scan_waited` | a scan was blocked for a large part of its stage |
 | `task_skew` | the slowest task of a stage took at least 1.75 times the average |
 | `exchange` | sending and receiving between stages took much of the scheduled time |
-| `spill`, `failed_tasks` | there were some |
+| `spill`, `failed_tasks` | data was spilled to disk; tasks failed |
 | `join_growth`, `estimate` | a join returned 10 times its input; a scan or join returned 10 times more or fewer rows than expected |
 | `low_selectivity`, `little_per_file`, `delete_files` | a scan kept at most 1% of many rows, read little from each of many files, or had to apply many delete files |
 | `cache_missed` | the file system cache was in use, but at least half of the bytes came from storage |
 | `small_requests`, `storage_pushback` | many small data requests; requests that were throttled or repeated |
+
+The order is by time. Failed tasks and spill are serious, so they rank at least like a phase with 20% of the wall time.
+`off_cpu` holds for most statements and points to no place in the plan, so it comes last. A phase or work of less than
+50 ms is not worth a finding; `cache_missed` goes by bytes, because read times can leave out the loading. `time.what` says whose time it is when that is more or less than what the text is about, e.g. the whole operator.
 
 A rule states what was measured and names no cause the profile does not show. It is silent when a field it needs is null.
 Findings overlap: never add up their times. A rule without a finding does not mean that all is well.
