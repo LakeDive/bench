@@ -23,7 +23,7 @@ request a benchmark of its change, read the verified results and plan diffs, and
 |---|---|
 | benchmark a Trino change on bench.lakedive.org | [request a benchmark](docs/getting-started.md), then [every option](docs/how-to.md) |
 | connect an AI agent | [AI agents](docs/ai-agents.md), all tools in [mcp/README.md](mcp/README.md) |
-| run LakeDive next to my own Trino, also without internet | [install](docs/install.md): Helm, Docker Compose or GitLab only |
+| run LakeDive next to my own Trino, also without internet | [install](docs/install.md): Helm, Docker Compose, GitLab only, or a private GitHub repository with the site behind your Cloudflare login |
 | upgrade my install | [upgrading](docs/upgrade.md) |
 | add a cluster, Trino user, variant or preset | [adding a profile](docs/profiles.md) |
 | know what the benchmarks, data and queries are | [benchmarks](docs/benchmarks.md) |
@@ -125,10 +125,10 @@ bench.lakedive.org) and **on-prem installs** next to a company's own Trino clust
 
 | part | what it does | hosted | on-prem |
 |---|---|---|---|
-| **Requests** | an issue form the bot reads (`request.py` validates every field) | issues on [LakeDive/bench](https://github.com/LakeDive/bench/issues) | issues in your own GitLab project, which the install creates and prepares (no fork of this repository) |
+| **Requests** | an issue form the bot reads (`request.py` validates every field) | issues on [LakeDive/bench](https://github.com/LakeDive/bench/issues) | issues in your own GitLab project, which the install creates and prepares (no fork of this repository); with GitHub, a workflow in your private repository |
 | **Runner** | `ldbench` (on-prem: in the `ghcr.io/lakedive/bench` image): gets the targets, the data and a Trino cluster, measures, reports | GitHub Actions on free runners (`gh-standard`, `gh-distributed`) or a Google Colab runtime (`colab-highmem`) | your CI runner, against your existing cluster (target `external`) or clusters it starts |
 | **Results** | one folder per run (`result.json.gz`, `summary.md`, load and profile files) on a `results` branch | `results` branch of this repository | `results` branch of your project |
-| **Site + MCP** | the React site (`web/bench`) built from the results branch, and the MCP server (`mcp/`) that lets agents open requests and read every run | bench.lakedive.org on Cloudflare Pages, MCP at `https://bench.lakedive.org/mcp` the same image, with Helm (`deploy/helm/lakedive-bench`) or Docker Compose on your own domain, or the site alone on GitLab Pages |
+| **Site + MCP** | the React site (`web/bench`) built from the results branch, and the MCP server (`mcp/`) that lets agents open requests and read every run | bench.lakedive.org on Cloudflare Pages, MCP at `https://bench.lakedive.org/mcp` | the same image, with Helm (`deploy/helm/lakedive-bench`) or Docker Compose on your own domain, or the site alone on GitLab Pages or, behind a login, on your own Cloudflare account |
 
 ### From request to results
 
@@ -156,6 +156,10 @@ bench.lakedive.org) and **on-prem installs** next to a company's own Trino clust
   commands with the new version.
 - **Everything runs inside.** Requests, runs, results, the site and the MCP server (with GitLab or GitHub SSO) all
   run in your own project and network.
+- **Or GitHub and Cloudflare.** `lakedive-bench init-onprem --provider github` writes two workflows for a private
+  repository: they run the benchmark, push it to that repository's `results` branch and deploy the site to your own
+  Cloudflare account. A Worker checks the Cloudflare Access login before every file and refuses everything when the
+  login is not set up.
 
 Setup: [install](docs/install.md) · [upgrading](docs/upgrade.md) · [adding a profile](docs/profiles.md).
 
@@ -371,6 +375,7 @@ ldbench report RESULT.json [OTHER.json ...] [--markdown summary.md] | report --w
 ldbench request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by the workflows
 ldbench profiles list|check
 ldbench publish RUN_DIR --results-repo PATH
+ldbench init-onprem --provider github ... | publish-github | private-site   # private GitHub install
 ldbench site build --results PATH --out _site
 ```
 

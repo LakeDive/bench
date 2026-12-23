@@ -204,11 +204,19 @@ export interface QueryHistorySeries {
   points: QueryHistoryPoint[];
 }
 
+export interface Forge {
+  provider: 'github' | 'gitlab';
+  repo_url: string;
+  new_issue?: string | null;
+  run_workflow?: string | null;
+}
+
 export interface SiteIndex {
   schema_version: number;
   generated_at: string;
   repo: string;
-  forge?: { provider: 'github' | 'gitlab'; repo_url: string; new_issue?: string | null };
+  /** Where this site's requests go. `run_workflow`: an install without an issue bot starts runs from this workflow. */
+  forge?: Forge;
   query_shards?: string[];
   stats: {
     runs: number;

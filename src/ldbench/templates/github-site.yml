@@ -1,0 +1,97 @@
+# The private site: built from the `results` branch and deployed to your own Cloudflare account, behind your
+# Cloudflare Access login. benchmark.yml calls it after every run; start it by hand after a change of settings.
+# Guide: https://github.com/LakeDive/bench/blob/main/docs/install.md#github-and-cloudflare
+#
+# Repository settings (Settings -> Secrets and variables -> Actions). A missing or wrong one stops the deploy.
+#   CLOUDFLARE_API_TOKEN      secret: may edit Workers, and Workers routes of the site's zone
+#   CLOUDFLARE_ACCOUNT_ID     variable
+#   LAKEDIVE_SITE_NAME        variable: name of the Worker, e.g. bench-private
+#   LAKEDIVE_SITE_DOMAIN      variable: address of the site, e.g. bench.example.com
+#   LAKEDIVE_ACCESS_TEAM      variable: your Access team domain, e.g. example.cloudflareaccess.com
+#   LAKEDIVE_ACCESS_AUD       variable: Application Audience (AUD) tag of the site's Access application
+name: site
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: false   # the deploy job says when it is missing
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: lakedive-site
+  cancel-in-progress: false
+
+jobs:
+  # Reads the results; has no Cloudflare credentials.
+  build:
+    runs-on: ubuntu-24.04
+    container: __LAKEDIVE_IMAGE__
+    permissions:
+      contents: read
+    steps:
+      - name: The repository must be private
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          [ "$PRIVATE" = "true" ] || { echo "::error::this repository is public, so the site's files would be too"; exit 1; }
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Build the site
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LDBENCH_PROFILES_DIR: profiles
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          LAKEDIVE_SITE_NAME: ${{ vars.LAKEDIVE_SITE_NAME }}
+          LAKEDIVE_SITE_DOMAIN: ${{ vars.LAKEDIVE_SITE_DOMAIN }}
+          LAKEDIVE_ACCESS_TEAM: ${{ vars.LAKEDIVE_ACCESS_TEAM }}
+          LAKEDIVE_ACCESS_AUD: ${{ vars.LAKEDIVE_ACCESS_AUD }}
+        run: ldbench private-site --out private-site
+      - uses: actions/upload-artifact@v4
+        with: {name: private-site, path: private-site/, retention-days: 3}
+
+  # The only job with the Cloudflare token. It runs nothing but wrangler, on the files built above.
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: private-site, path: private-site}
+      - uses: actions/setup-node@v4
+        with: {node-version: "22"}
+      - name: Install wrangler   # a step of its own: the install scripts of its packages never see the token
+        run: npm install --prefix "$RUNNER_TEMP/wrangler" --no-audit --no-fund wrangler@__WRANGLER_VERSION__
+      - name: Deploy to Cloudflare
+        working-directory: private-site
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::the secret CLOUDFLARE_API_TOKEN is not set"; exit 1; }
+          "$RUNNER_TEMP/wrangler/node_modules/.bin/wrangler" deploy
+      - name: Without a login the site must refuse
+        env:
+          SITE: ${{ vars.LAKEDIVE_SITE_DOMAIN }}
+        run: |
+          code=000
+          for _ in 1 2 3 4 5 6; do
+            sleep 10   # also gives the new version time to replace the previous one
+            code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "https://$SITE/data/index.json") || true
+            [ "$code" = "000" ] || break
+          done
+          case "$code" in
+            2??) echo "::error::https://$SITE answers without a login ($code)"; exit 1 ;;
+            302) ;;   # Cloudflare Access asks for the login
+            403) echo "::warning::https://$SITE is closed, but Cloudflare Access does not ask for a login there: check the domain of the Access application" ;;
+            503) echo "::warning::https://$SITE is closed because its login settings do not work; the Worker's log says why" ;;
+            000) echo "::warning::https://$SITE does not answer yet (a new domain needs a few minutes)" ;;
+            *) echo "::warning::https://$SITE gave an unexpected answer (HTTP $code): open it without a login and check that it refuses" ;;
+          esac
+          echo "Site: https://$SITE (without a login: HTTP $code)" >> "$GITHUB_STEP_SUMMARY"

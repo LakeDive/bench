@@ -2,6 +2,7 @@ import { ReactNode, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowRight, Bot, Check, Copy, ExternalLink, Sparkles, Terminal } from 'lucide-react';
 import { ProfileMeta, SiteIndex, SiteMeta } from '../types';
+import { siteForge } from '../forge';
 import { useJson } from '../utils';
 import { copyText, usePageTitle } from '../export';
 import { Button, PageHeader, SegmentedControl, Select, buttonClass, fieldClass } from '../ui/controls';
@@ -106,8 +107,33 @@ const REPLAY_DOCS = 'https://github.com/LakeDive/bench/blob/main/docs/how-to.md#
 
 /** The request page of every deployment (hosted or on-prem, GitHub or GitLab): every choice comes from the site's
  * meta.json (the deployment's reviewed profiles, presets, variants, load tests and replay tables), and the request is
- * opened as an issue where the deployment's bot validates and runs it. */
+ * opened as an issue where the deployment's bot validates and runs it. An install without an issue bot starts its
+ * runs from a workflow instead. */
 export function RequestPage() {
+  const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
+  const forge = siteForge(index);
+  return forge.run_workflow ? <RunFromWorkflow url={forge.run_workflow} /> : <RequestForm />;
+}
+
+function RunFromWorkflow({ url }: { url: string }) {
+  usePageTitle('Request a run');
+  return (
+    <div className="space-y-6 max-w-4xl">
+      <PageHeader
+        icon={<Sparkles />}
+        title="Request a run"
+        description="Runs of this site start from a workflow in its own GitHub repository. Press “Run workflow” there and fill in the fields; the run appears here when it has finished."
+        actions={
+          <a href={url} target="_blank" rel="noreferrer" className={buttonClass('primary', 'md')}>
+            <Sparkles className="w-3.5 h-3.5" /> Open the workflow <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+          </a>
+        }
+      />
+    </div>
+  );
+}
+
+function RequestForm() {
   usePageTitle('Request a run');
   const [searchParams] = useSearchParams();
   const { data: meta } = useJson<SiteMeta | null>('/data/meta.json', null);

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -768,7 +769,13 @@ def gitlab_ci_template(image: str) -> str:
               help="Directory to initialize.")
 def init_onprem(provider, profile, host, catalog, user, registry, version, image, out: Path) -> None:
     """Write the on-prem repository files into a directory, for GitHub or by hand (`setup` does it for GitLab)."""
+    from . import private_site
+
     image = image or f"{registry}/bench:{version}"
+    try:
+        github_files = private_site.workflows(image, profile) if provider == "github" else {}
+    except private_site.InstallError as e:
+        raise click.ClickException(str(e)) from None
     out.mkdir(parents=True, exist_ok=True)
     prof_dir = out / "profiles" / "clusters"
     prof_dir.mkdir(parents=True, exist_ok=True)
@@ -799,32 +806,47 @@ def init_onprem(provider, profile, host, catalog, user, registry, version, image
         )
         (out / ".gitlab-ci.yml").write_text(gitlab_ci_template(image))
     else:
-        (out / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
-        # the same request flow as the hosted workflows: inputs reach Python only through env and are validated there
-        (out / ".github" / "workflows" / "benchmark.yml").write_text(
-            "name: onprem-benchmark\non:\n  workflow_dispatch:\n    inputs:\n"
-            "      benchmark: {type: choice, options: [tpch, tpcds, clickbench, hierarchy, logistics], default: tpch}\n"
-            "      scale_factor: {type: choice, options: ['1', '10', '100'], default: '10'}\n"
-            "      preset: {type: choice, options: [quick, standard, thorough], default: standard}\n"
-            "      load_preset: {type: choice, options: ['no', quick, standard, capacity], default: 'no'}\n"
-            "      replay: {type: string, default: '', description: 'table=...; from=...; to=...; speed=1; filters'}\n"
-            "      run_labels: {type: string, default: ''}\n"
-            "      description: {type: string, required: true}\n"
-            "jobs:\n  run:\n    runs-on: onprem-runner\n"
-            f"    container: {image}\n"
-            "    env:\n      LDBENCH_PROFILES_DIR: ${{ github.workspace }}/profiles\n"
-            "      TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n"
-            f"      REQ_BASELINE: external\n      REQ_PROFILE: {profile}\n"
-            "      REQ_BENCHMARK: ${{ inputs.benchmark }}\n      REQ_SCALE_FACTOR: ${{ inputs.scale_factor }}\n"
-            "      REQ_PRESET: ${{ inputs.preset }}\n      REQ_LOAD_PRESET: ${{ inputs.load_preset }}\n"
-            "      REQ_REPLAY: ${{ inputs.replay }}\n      REQ_RUN_LABELS: ${{ inputs.run_labels }}\n"
-            "      REQ_DESCRIPTION: ${{ inputs.description }}\n"
-            "    steps:\n      - uses: actions/checkout@v4\n"
-            "      - run: ldbench request from-inputs --out request\n"
-            "      - run: ldbench request run request/request.json -o results\n"
-            "      - uses: actions/upload-artifact@v4\n        with: {name: results, path: results/}\n"
-        )
+        for path, text in github_files.items():
+            (out / path).parent.mkdir(parents=True, exist_ok=True)
+            (out / path).write_text(text)
     click.echo(f"Initialized on-prem {provider} repo in {out.resolve()} (profile: {profile}, image: {image})")
+    if provider == "github":
+        click.echo("Next: commit the files to a private repository, and set the secrets and variables listed at the top "
+                   "of .github/workflows/site.yml and benchmark.yml.")
+
+
+@main.command("publish-github")
+@click.argument("artifact", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--run-id", required=True, help="Run to publish: a folder of ARTIFACT.")
+def publish_github_cmd(artifact: Path, run_id: str) -> None:
+    """Push a run of a private GitHub install to its repository's results branch (used by its workflow; reads
+    GITHUB_REPOSITORY and GITHUB_TOKEN)."""
+    from . import private_site
+
+    try:
+        run_dir = private_site.publish(artifact, run_id)
+    except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as e:
+        raise click.ClickException(str(e)) from None
+    click.echo(f"published {run_dir.name}")
+
+
+@main.command("private-site")
+@click.option("--out", type=click.Path(path_type=Path), required=True, help="Folder to write (new or empty).")
+@click.option("--results", "results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None,
+              help="Checkout of the results branch [default: clone it from GITHUB_REPOSITORY].")
+@click.option("--site-dir", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="Built web/bench [default: the one in the image].")
+def private_site_cmd(out: Path, results_dir: Path | None, site_dir: Path | None) -> None:
+    """Build the login-protected site of a private GitHub install for `wrangler deploy`. Settings come from the
+    environment: CLOUDFLARE_ACCOUNT_ID, LAKEDIVE_SITE_NAME, LAKEDIVE_SITE_DOMAIN, LAKEDIVE_ACCESS_TEAM and
+    LAKEDIVE_ACCESS_AUD (docs/install.md)."""
+    from . import private_site
+
+    try:
+        count = private_site.build(out, os.environ, results_dir, site_dir)
+    except private_site.InstallError as e:
+        raise click.ClickException(str(e)) from None
+    click.echo(f"{count} files ready in {out}")
 
 
 @main.command("setup")
