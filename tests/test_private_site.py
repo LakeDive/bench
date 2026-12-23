@@ -148,7 +148,7 @@ def test_workflows_of_a_kubernetes_profile(tmp_path):
     assert res.exit_code == 0, res.output
     text = (tmp_path / ".github" / "workflows" / "benchmark.yml").read_text()
     flow = yaml.safe_load(text)
-    assert "TRINO_PASSWORD" not in text and "__" not in text
+    assert "TRINO_" not in text and "__" not in text
     form = flow[True]["workflow_dispatch"]["inputs"]   # yaml reads the key `on` as True
     assert form["baseline"]["default"] == "latest" and form["change"]["default"] == ""
     assert flow["jobs"]["run"]["env"] == {"LDBENCH_PROFILES_DIR": "profiles",

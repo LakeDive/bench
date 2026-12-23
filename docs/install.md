@@ -84,6 +84,8 @@ helm install bench lakedive-bench.tgz -n lakedive --create-namespace -f values.y
 ```
 
 **5. Add the Trino password** to the GitLab project: Settings → CI/CD → Variables, `TRINO_PASSWORD`, masked.
+For a [token](profiles.md#token-login) instead, set `trino.login: token` in the values file and add `TRINO_TOKEN`
+(`TRINO_LOGIN=token` for Docker Compose and `setup`, `--login token` for `init-onprem`).
 
 That's it. Open the site at your `url`, and open an issue with the **benchmark** template to try it
 ([how a request works](#how-a-request-works)).
@@ -168,7 +170,7 @@ deploy: without it, there is nothing to deploy.
 
 | name | kind | value |
 |---|---|---|
-| `TRINO_PASSWORD` | secret | password of the Trino user |
+| `TRINO_PASSWORD` | secret | password of the Trino user, or `TRINO_TOKEN` with its token |
 | `CLOUDFLARE_API_TOKEN` | secret | the token of step 4 |
 | `CLOUDFLARE_ACCOUNT_ID` | variable | your account ID |
 | `LAKEDIVE_SITE_NAME` | variable | name of the Worker, for example `bench-private`. A deploy replaces a Worker of that name, so pick a new one |

@@ -8,7 +8,7 @@ import re
 import shutil
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 import requests
 import trino
 
-from ... import command_cluster, images, kube, procs
+from ... import command_cluster, images, kube, login, procs
 from ...masking import mask_command, mask_manifests, mask_properties, mask_text
 from ...stack import NETWORK
 from ...util import StopWaiting, home, log, mirrored, run, runtime, wait_until
@@ -192,19 +192,25 @@ def _scan_metrics(qs: dict) -> dict[str, Any]:
 
 @dataclass
 class Access:
-    """How the harness reaches a cluster: the login (principal) and its password and TLS verification. Sessions
-    can run as another user than the principal (impersonation: Trino asks access control whether the principal
-    may act as that user)."""
+    """How the harness reaches a cluster: the login (principal) with its password or token, and TLS verification.
+    Sessions can run as another user than the principal (impersonation: Trino asks access control whether the
+    principal may act as that user)."""
 
     user: str = USER
-    password: str | None = None
+    password: str | None = field(default=None, repr=False)
     verify: bool | str = True
+    token: login.TokenAuth | None = None
 
-    def auth(self, principal: str | None = None):
-        return trino.auth.BasicAuthentication(principal or self.user, self.password) if self.password else None
+    def http_auth(self) -> tuple[str, str] | login.TokenAuth | None:
+        """The login for `requests`."""
+        return self.token or ((self.user, self.password) if self.password else None)
 
-    def http_auth(self) -> tuple[str, str] | None:
-        return (self.user, self.password) if self.password else None
+
+def connect_auth(user: str, password: str | None, token: login.TokenAuth | None) -> dict[str, Any]:
+    """The login as arguments of trino.dbapi.connect()."""
+    if token:
+        return token.connect_args()
+    return {"auth": trino.auth.BasicAuthentication(user, password) if password else None}
 
 
 @dataclass
@@ -228,24 +234,26 @@ class TrinoSession:
     def __init__(self, base_url: str, schema: str | None, session_properties: dict[str, Any], user: str = USER,
                  catalog: str | None = "iceberg", password: str | None = None, verify: bool | str = True,
                  principal: str | None = None, source: str | None = None, client_tags=None,
-                 client_info: str | None = None, timezone: str | None = None, query_info: bool = True):
-        """`principal`: who logs in (with `password`); default `user`. `query_info`: fetch /v1/query/{id} after
-        every statement for the engine statistics (one request per statement)."""
+                 client_info: str | None = None, timezone: str | None = None, query_info: bool = True,
+                 token: login.TokenAuth | None = None):
+        """`principal`: who logs in (with `password`); default `user`; with `token` the token says it.
+        `query_info`: fetch /v1/query/{id} after every statement for the engine statistics (one request per
+        statement)."""
         u = urlparse(base_url)
         self.base_url = base_url.rstrip("/")
         self.user = user
         self.principal = principal or user
         self.catalog = catalog
-        self.password = password
+        self.http_auth = Access(self.principal, password, verify, token).http_auth()
         self.verify = verify
         self.query_info = query_info
         self.last_info: dict = {}
         self._cursor = None
-        auth = trino.auth.BasicAuthentication(self.principal, password) if password else None
         headers = {"X-Trino-Client-Info": client_info} if client_info else None
         self.conn = trino.dbapi.connect(
             host=u.hostname, port=u.port or (443 if u.scheme == "https" else 80), http_scheme=u.scheme,
-            user=user, catalog=catalog, schema=schema, auth=auth, verify=verify,
+            user=user, catalog=catalog, schema=schema, verify=verify,
+            **connect_auth(self.principal, password, token),
             session_properties={k: str(v) for k, v in session_properties.items()},
             request_timeout=3600, source=source or "ldbench", client_tags=list(client_tags or []) or None,
             timezone=timezone, http_headers=headers,
@@ -255,9 +263,8 @@ class TrinoSession:
         if not query_id or not self.query_info:
             return {}
         try:
-            auth = (self.principal, self.password) if self.password else None
             r = requests.get(f"{self.base_url}/v1/query/{query_id}", headers={"X-Trino-User": self.user},
-                             auth=auth, verify=self.verify, timeout=30)
+                             auth=self.http_auth, verify=self.verify, timeout=30)
             return r.json() if r.ok else {}
         except (requests.RequestException, ValueError):
             return {}
@@ -307,9 +314,10 @@ class TrinoSession:
 def _cluster_info(base_url: str, user: str = USER, access: Access | None = None) -> dict:
     """Version and active nodes as reported by the running cluster."""
     access = access or Access(user)
-    info = requests.get(f"{base_url}/v1/info", timeout=5, verify=access.verify).json()
-    conn = trino.dbapi.connect(**_conn_args(base_url, access.user), auth=access.auth(), verify=access.verify,
-                               source="ldbench")
+    # Trino answers /v1/info without a login; a gateway in front of it may want the token
+    info = requests.get(f"{base_url}/v1/info", timeout=5, auth=access.token, verify=access.verify).json()
+    conn = trino.dbapi.connect(**_conn_args(base_url, access.user), verify=access.verify, source="ldbench",
+                               **connect_auth(access.user, access.password, access.token))
     cur = conn.cursor()
     cur.execute("SELECT node_id, coordinator, node_version FROM system.runtime.nodes WHERE state = 'active'")
     nodes = cur.fetchall()
@@ -336,13 +344,18 @@ def _conn_args(base_url: str, user: str) -> dict:
 
 
 def external_access(cluster: dict) -> Access:
-    """Login for a cluster section with `user`, `password_env` (the variable holding the password, never the
-    password itself) and `insecure` / LDBENCH_CA_BUNDLE for TLS."""
+    """Login for a cluster section with `user`, one of `password_env`, `token_env` and `token_file` (login.py: never
+    the secret itself) and `insecure` / LDBENCH_CA_BUNDLE for TLS."""
+    login.check({**cluster, "type": "external"})
     env_name = cluster.get("password_env")
-    password = cluster.get("password") or ((os.environ.get(env_name) or None) if env_name else None)
+    password = (os.environ.get(env_name) or None) if env_name else None
+    token = None
+    if cluster.get("token_env") or cluster.get("token_file"):
+        token = login.TokenAuth(cluster.get("url") or os.environ.get(cluster.get("url_env") or "TRINO_HOST", ""),
+                                env=cluster.get("token_env"), file=cluster.get("token_file"))
     verify: bool | str = True
     if "verify" in cluster:
-        return Access(user=str(cluster.get("user") or USER), password=password, verify=cluster["verify"])
+        return Access(str(cluster.get("user") or USER), password, cluster["verify"], token)
     if cluster.get("insecure"):
         verify = False
     else:
@@ -350,7 +363,7 @@ def external_access(cluster: dict) -> Access:
             if (os.environ.get(var) or "").strip():
                 verify = os.environ[var].strip()
                 break
-    return Access(user=str(cluster.get("user") or USER), password=password, verify=verify)
+    return Access(str(cluster.get("user") or USER), password, verify, token)
 
 
 class RunningTrino:
@@ -392,7 +405,7 @@ class RunningTrino:
         catalog = self.catalog if ident.catalog is None else (ident.catalog or None)
         schema = schema if ident.schema is None else (ident.schema or None)
         return TrinoSession(self.base_url, schema, session_properties, run_as,
-                            catalog=catalog, password=self.access.password,
+                            catalog=catalog, password=self.access.password, token=self.access.token,
                             verify=self.access.verify,
                             principal=self.access.user if (impersonate or self.access.password) else run_as,
                             source=ident.source, client_tags=ident.client_tags, client_info=ident.client_info,
@@ -485,13 +498,13 @@ class TrinoEngine:
         if not host:
             raise ValueError("an external cluster needs `url` (or `url_env`)")
         catalog = cluster.get("catalog") or "iceberg"
-        disc = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify)
+        disc = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify, token=acc.token)
         if disc.get("cluster_busy"):
             log.warning("the cluster reports %s running queries; timings may be noisy",
                         disc.get("running_queries_at_start"))
         for layout, schema in schemas.items():
             external.ensure_external_dataset(host, catalog, schema, bench, scale_factor, layout, disc, acc.user,
-                                             password=acc.password, verify=acc.verify,
+                                             password=acc.password, token=acc.token, verify=acc.verify,
                                              no_load=bool(cluster.get("no_load")),
                                              staging_uri=cluster.get("staging_uri")
                                              or os.environ.get("LDBENCH_STAGING_URI"),

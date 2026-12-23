@@ -39,6 +39,8 @@ on:
         required: false
       TRINO_PASSWORD:
         required: false
+      TRINO_TOKEN:
+        required: false
       LDBENCH_KUBECONFIG:
         required: false
       # per-run token for progress_url only (see the header); not a GitHub or cloud credential
@@ -116,8 +118,9 @@ jobs:
           # Colab profiles only: the owner's Google credentials for the Colab CLI (allocate, run, release)
           COLAB_ADC_JSON: ${{ inputs.remote == 'colab' && !inputs.untrusted && secrets.COLAB_ADC_JSON || '' }}
           LDBENCH_COLAB_RESOLVED: ${{ inputs.remote == 'colab' && 'request/resolved.json' || '' }}
-          # existing clusters only, and never to untrusted runs (profiles name it in cluster.password_env)
+          # existing clusters only, and never to untrusted runs (profiles name one in cluster.password_env / token_env)
           TRINO_PASSWORD: ${{ !inputs.untrusted && inputs.cluster_type == 'external' && secrets.TRINO_PASSWORD || '' }}
+          TRINO_TOKEN: ${{ !inputs.untrusted && inputs.cluster_type == 'external' && secrets.TRINO_TOKEN || '' }}
           # kubernetes profiles only, never to untrusted runs (profiles name it in cluster.kubeconfig_env)
           LDBENCH_KUBECONFIG: ${{ !inputs.untrusted && inputs.cluster_type == 'kubernetes' && secrets.LDBENCH_KUBECONFIG || '' }}
           LDBENCH_RESOLVED: ${{ inputs.cluster_type == 'kubernetes' && 'request/resolved.json' || '' }}

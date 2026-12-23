@@ -43,7 +43,7 @@ from typing import Any
 import sqlglot
 from sqlglot import exp
 
-from . import benchmarks, live, load, progress, runconfig, sqlgroups, stats
+from . import benchmarks, live, load, login, progress, runconfig, sqlgroups, stats
 from .engines.trino import Identity
 from .masking import mask_tree
 from .stack import mask_secrets
@@ -252,8 +252,8 @@ class ReplaySpec:
         src = d.get("source") or {}
         if isinstance(src, str):
             src = {"table": src}
-        if isinstance(src.get("cluster"), dict) and "password" in src["cluster"]:
-            raise ReplayError("replay.source.cluster: give `password_env`, never `password` (copied into results)")
+        if isinstance(src.get("cluster"), dict):
+            login.check({"type": "external", **src["cluster"]}, "replay.source.cluster")
         fmt = FORMATS.get(src.get("format", "lakedive-events"))
         if fmt is None:
             raise ReplayError(f"unknown source format {src.get('format')!r}; known: {', '.join(FORMATS)}")

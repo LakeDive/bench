@@ -15,7 +15,18 @@ from pathlib import Path
 import click
 import yaml
 
-from . import __version__, benchmarks, command_cluster, dataset, profiles, report, runconfig, site, stack
+from . import (
+    __version__,
+    benchmarks,
+    command_cluster,
+    dataset,
+    login,
+    profiles,
+    report,
+    runconfig,
+    site,
+    stack,
+)
 from .engines import get as get_engine
 from .engines import trino_only
 from .engines.base import PULLED_SPEC
@@ -877,19 +888,51 @@ def runs_annotate(run, notes, add_notes, labels, removed, attrs, removed_attrs, 
     click.echo(f"{path}: labels {a['labels']}, attributes {a.get('attributes', {})}, notes {a.get('notes', '')!r}")
 
 
+def login_options(f):
+    for opt in (
+        click.option("--token-file", type=click.Path(path_type=Path), default=None,
+                     help="File with a bearer token (JWT), read again for every request so it can be renewed."),
+        click.option("--token-env", default=None,
+                     help="Environment variable holding a bearer token (JWT), instead of a password."),
+        click.option("--password-env", default=None, show_default="TRINO_PASSWORD",
+                     help="Environment variable holding Basic Auth password (if set)."),
+    ):
+        f = opt(f)
+    return f
+
+
+def _login(url: str, password_env: str | None, token_env: str | None, token_file: Path | None) -> dict:
+    """The login keys of a cluster section."""
+    if token_env is None and token_file is None:
+        out = {"password_env": "TRINO_PASSWORD" if password_env is None else password_env}
+    else:
+        # abspath, not resolve(): a renewed Kubernetes token file is a symlink that moves
+        out = {"password_env": password_env, **({"token_env": token_env} if token_env is not None else {}),
+               **({"token_file": os.path.abspath(token_file)} if token_file is not None else {})}
+    try:
+        login.check({"type": "external", "url": url, **out}, "login")
+    except login.LoginError as e:
+        raise click.UsageError(str(e)) from None
+    return out
+
+
 @main.command("discover")
 @click.option("--host", required=True, help="Remote Trino coordinator URL, e.g. https://trino.internal:8443.")
 @click.option("--catalog", required=True, help="Target writable Trino catalog (Iceberg, Delta, Hive, etc.).")
 @click.option("--user", default="ldbench", show_default=True)
-@click.option("--password-env", default="TRINO_PASSWORD", show_default=True,
-              help="Environment variable holding Basic Auth password (if set).")
+@login_options
 @click.option("--insecure", is_flag=True, default=False, help="Skip TLS certificate verification.")
-def discover_cmd(host, catalog, user, password_env, insecure) -> None:
+def discover_cmd(host, catalog, user, password_env, token_env, token_file, insecure) -> None:
     """Auto-discover a remote Trino cluster's version, nodes, workers, connector, and hardware."""
     from . import external
+    from .engines.trino import external_access
 
-    pw = os.environ.get(password_env) or None
-    info = external.discover_cluster(host, catalog, user, password=pw, verify=external.resolve_verify(insecure))
+    try:
+        acc = external_access({"url": host, "user": user, "insecure": insecure,
+                               **_login(host, password_env, token_env, token_file)})
+    except login.LoginError as e:
+        raise click.ClickException(str(e)) from None
+    info = external.discover_cluster(host, catalog, acc.user, acc.password, verify=acc.verify, token=acc.token)
     click.echo(json.dumps(info, indent=2))
 
 
@@ -898,8 +941,7 @@ def discover_cmd(host, catalog, user, password_env, insecure) -> None:
 @click.option("--catalog", required=True, help="Target writable Trino catalog (Iceberg, Delta, Hive, etc.).")
 @click.option("--schema", default=None, help="Target schema (default: lakedive_<bench>_sf<sf>_<layout>).")
 @click.option("--user", default="ldbench", show_default=True)
-@click.option("--password-env", default="TRINO_PASSWORD", show_default=True,
-              help="Environment variable holding Basic Auth password (if set).")
+@login_options
 @click.option("--insecure", is_flag=True, default=False, help="Skip TLS certificate verification.")
 @click.option("--benchmark", "-b", default="tpch", show_default=True)
 @click.option("--sf", default="1", show_default=True)
@@ -918,8 +960,8 @@ def discover_cmd(host, catalog, user, password_env, insecure) -> None:
 @click.option("--output", "-o", type=click.Path(path_type=Path), default=Path("results"), show_default=True)
 @click.option("--results-repo", default=None, help="Remote GitHub or GitLab repo URL to push results to.")
 @click.option("--publish", is_flag=True, default=False, help="Opt-in: push result.json to --results-repo (results branch).")
-def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark, sf, layout, queries, match,
-                 warmup, repetitions, variants, no_load, staging_uri, staging_catalog, name, description,
+def external_cmd(host, catalog, schema, user, password_env, token_env, token_file, insecure, benchmark, sf, layout,
+                 queries, match, warmup, repetitions, variants, no_load, staging_uri, staging_catalog, name, description,
                  output, results_repo, publish) -> None:
     """Benchmark an existing remote/on-prem Trino cluster with auto-discovery and optional Git publish."""
     from . import external
@@ -928,12 +970,16 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
     if variants:
         extra = yaml.safe_load(Path(variants).read_text())
         vlist = extra["variants"] if isinstance(extra, dict) else extra
-    result_path = external.run_external(
-        host=host, catalog=catalog, benchmark_name=benchmark, sf=sf, layout=layout, schema=schema,
-        user=user, password_env=password_env, insecure=insecure, queries_spec=queries, match=match,
-        warmup=warmup, repetitions=repetitions, variants=vlist, no_load=no_load,
-        staging_uri=staging_uri, staging_catalog=staging_catalog, name=name, description=description, output=output,
-    )
+    keys = _login(host, password_env, token_env, token_file)
+    try:
+        result_path = external.run_external(
+            host=host, catalog=catalog, benchmark_name=benchmark, sf=sf, layout=layout, schema=schema,
+            user=user, **keys, insecure=insecure, queries_spec=queries, match=match,
+            warmup=warmup, repetitions=repetitions, variants=vlist, no_load=no_load,
+            staging_uri=staging_uri, staging_catalog=staging_catalog, name=name, description=description, output=output,
+        )
+    except login.LoginError as e:
+        raise click.ClickException(str(e)) from None
     _finish(result_path)
     if publish and results_repo:
         from .publishing import push_results
@@ -961,7 +1007,9 @@ def gitlab_ci_template(image: str, image_registry: str | None = None) -> str:
               help="Private registry prefix with the mirrored images (ldbench images mirror), e.g. "
                    "registry.internal/mirror.")
 @click.option("--catalog", default="iceberg", show_default=True, help="Target writable Trino catalog.")
-@click.option("--user", default="ldbench", show_default=True, help="Trino Basic Auth username.")
+@click.option("--user", default="ldbench", show_default=True, help="Trino user name.")
+@click.option("--login", "login_method", type=click.Choice(["password", "token"]), default="password", show_default=True,
+              help="The profile reads the secret TRINO_PASSWORD or TRINO_TOKEN (a bearer token).")
 @click.option("--registry", default="ghcr.io/lakedive", show_default=True,
               help="Where the LakeDive image is (your registry in an air-gapped network).")
 @click.option("--version", "version", default=f"v{__version__}", show_default=True,
@@ -970,8 +1018,8 @@ def gitlab_ci_template(image: str, image_registry: str | None = None) -> str:
               "(instead of --registry and --version).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("."), show_default=True,
               help="Directory to initialize.")
-def init_onprem(provider, profile, host, kubernetes_namespace, image_registry, catalog, user, registry, version, image,
-                out: Path) -> None:
+def init_onprem(provider, profile, host, kubernetes_namespace, image_registry, catalog, user, login_method, registry,
+                version, image, out: Path) -> None:
     """Write the on-prem repository files into a directory, for GitHub or by hand (`setup` does it for GitLab)."""
     from . import private_site
 
@@ -1022,7 +1070,7 @@ def init_onprem(provider, profile, host, kubernetes_namespace, image_registry, c
             f"  url: {host}\n"
             f"  catalog: {catalog}\n"
             f"  user: {user}\n"
-            f"  password_env: TRINO_PASSWORD\n"
+            f"  {login_method}_env: TRINO_{login_method.upper()}\n"
             f"resources: {{}}\n"
             f"scale_factors: {{tpch: [1, 10, 100], tpcds: [1, 10, 100]}}\n"
             f"max_targets: 1\n"
@@ -1095,12 +1143,15 @@ def private_site_cmd(out: Path, results_dir: Path | None, site_dir: Path | None)
 @click.option("--trino-user", envvar="TRINO_USER", default="ldbench", show_default=True)
 @click.option("--trino-password", envvar="TRINO_PASSWORD", default=None,
               help="Optional: set as the TRINO_PASSWORD CI/CD variable (else add it in GitLab).")
+@click.option("--trino-login", envvar="TRINO_LOGIN", type=click.Choice(["password", "token"]), default="password",
+              show_default=True, help="The first cluster profile reads the CI/CD variable TRINO_PASSWORD or TRINO_TOKEN "
+              "(a bearer token, which you add in GitLab).")
 @click.option("--profile", envvar="LAKEDIVE_PROFILE", default="trino", show_default=True,
               help="Name of the first cluster profile.")
 @click.option("--pages", is_flag=True, envvar="LAKEDIVE_PAGES",
               help="No server: publish the site with GitLab Pages (adds the site schedule).")
 def setup_cmd(gitlab_url, project, token, image, site_url, trino_url, trino_catalog, trino_user, trino_password,
-              profile, pages) -> None:
+              trino_login, profile, pages) -> None:
     """Prepare a GitLab project for the issue bot. Safe to run again: adds only what is missing, never changes
     your files, and updates the image variable (that is the whole upgrade)."""
     from . import onprem
@@ -1108,7 +1159,7 @@ def setup_cmd(gitlab_url, project, token, image, site_url, trino_url, trino_cata
     done = onprem.setup_gitlab(
         gitlab_url, project, token, image=image or onprem.default_image(), site_url=site_url, trino_url=trino_url,
         trino_catalog=trino_catalog, trino_user=trino_user, profile=profile, trino_password=trino_password or None,
-        progress=not pages, pages=pages)
+        progress=not pages, pages=pages, trino_login=trino_login)
     for item in done["created"]:
         click.echo(f"  + {item}")
     for item in done["kept"]:
@@ -1797,7 +1848,7 @@ def profiles_check(repo_root: Path) -> None:
     form = yaml.safe_load((repo_root / ".github/ISSUE_TEMPLATE/benchmark.yml").read_text())
     form_opts = {b["id"]: [o.split()[0] for o in b["attributes"].get("options", [])]
                  for b in form["body"] if b.get("type") == "dropdown"}
-    problems = []
+    problems = [x for p in profiles.clusters().values() for x in login.profile_problems(p)]
     for key, want in expected.items():
         if inputs[key].get("options") != want:
             problems.append(f"benchmark.yml input {key}: {inputs[key].get('options')} != {want}")

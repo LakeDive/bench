@@ -54,6 +54,8 @@ src/ldbench/
   load.py                concurrent executor (closed loop: users; open loop: replay), load mode, level summaries
   replay.py              audit-table window -> read-only jobs (filters, SQL check, impersonation), replay runs
   sqlgroups.py           literal-free SQL templates and per-group cost
+  login.py               login keys of a cluster section, bearer tokens (every request with a token goes through
+                         TokenAuth: bound to the cluster's address, cleaned out of responses)
   external.py            discovery and data loading of an existing cluster; runs through runner.measure_query
   dataset.py             generate / download raw Parquet -> staging -> Iceberg CTAS, empty tables, manifest
   hiergen.py loggen.py   data of the hierarchy and logistics benchmarks
@@ -170,7 +172,8 @@ its join count), `descriptions.yaml` (from the comments), `schema.yaml` (columns
 - `profiles/access/<name>.yaml`: `family` (what queries name in `requires:`), `engines`, and the Trino
   `access-control.properties` with `{opa_url}`.
 - Profiles of an existing cluster (`cluster.type: external`) run the target `external`; `password_env` names the
-  variable of the login's password (the workflow passes the `TRINO_PASSWORD` secret to trusted jobs only). A
+  variable of the login's password, `token_env` / `token_file` those of a bearer token (`login.py`; exactly one,
+  never the secret itself). The workflow passes the `TRINO_PASSWORD` and `TRINO_TOKEN` secrets to trusted jobs only. A
   `replay:` section (`tables`, `format`, `identity`, `timeout`, `drain_timeout`, `store_sql`, optional `cluster` of the
   audit table) lets requests replay those audit tables.
 - `profiles/load/<name>.yaml`: a load test requests can pick (`load_preset`): `users` levels, `duration`, `ramp`,

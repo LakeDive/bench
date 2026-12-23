@@ -41,7 +41,7 @@ from typing import Any
 
 import yaml
 
-from . import benchmarks, profiles, tags
+from . import benchmarks, login, profiles, tags
 from .engines import get as get_engine
 from .engines import trino_only
 
@@ -217,17 +217,11 @@ def check_cluster(engine, cluster: dict | None) -> None:
         raise ValueError(f"the engine {engine.name} does not support a {kind} cluster (cluster.type: {kind})")
 
 
-def _no_password(cluster: dict | None, where: str) -> None:
-    if isinstance(cluster, dict) and "password" in cluster:
-        raise ValueError(f"{where}: give `password_env` (the environment variable that holds the password), never "
-                         "`password`: run configs are copied into result.json")
-
-
 def from_dict(d: dict) -> RunConfig:
-    _no_password(d.get("cluster"), "cluster")
+    login.check(d.get("cluster"), "cluster")
     for t in d.get("targets") or []:
         if isinstance(t, dict):
-            _no_password(t.get("cluster"), f"target {t.get('name') or t.get('source')}")
+            login.check(t.get("cluster"), f"target {t.get('name') or t.get('source')}")
     bench = benchmarks.load(d.get("benchmark", "tpch"))
     sf = benchmarks.format_sf(d.get("scale_factor", 1))
     access = access_control_mode(d.get("access_control"))

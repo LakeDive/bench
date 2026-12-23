@@ -51,20 +51,22 @@ class InstallError(RuntimeError):
 
 
 # What a kubernetes profile changes in templates/github-benchmark.yml: ldbench deploys the targets, so the form names
-# them, and the measuring step gets the kubeconfig and the registry login instead of a Trino password.
+# them, and the measuring step gets the kubeconfig and the registry login instead of a Trino login.
 KUBERNETES = (
-    ("#   TRINO_PASSWORD   secret: password of the Trino user in profiles/clusters/*.yaml\n",
+    (("#   TRINO_PASSWORD   secret: password of the Trino user in profiles/clusters/*.yaml\n"
+      "#   TRINO_TOKEN      secret: or its bearer token, for a profile with token_env\n"),
      ("#   LDBENCH_KUBECONFIG   secret: the kubeconfig that deploy/kubernetes/access/grant.sh wrote\n"
       "#   DOCKER_AUTH_CONFIG   secret: login of your private registry (the JSON of a docker config.json)\n")),
     ("      description: {type: string, required: true}\n",
      ("      description: {type: string, required: true}\n"
       "      baseline: {type: string, default: latest, description: 'release, image:<ref> or latest'}\n"
       "      change: {type: string, default: '', description: 'second target (optional)'}\n")),
-    ("  # Measures. Has the Trino password and a read-only token;",
+    ("  # Measures. Has the Trino login and a read-only token;",
      "  # Measures. Has the kubeconfig, the registry login and a read-only token;"),
     ("          REQ_BASELINE: external\n",
      "          REQ_BASELINE: ${{ inputs.baseline }}\n          REQ_CHANGE: ${{ inputs.change }}\n"),
-    ("          TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n",
+    (("          TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n"
+      "          TRINO_TOKEN: ${{ secrets.TRINO_TOKEN }}\n"),
      ("          LDBENCH_KUBECONFIG: ${{ secrets.LDBENCH_KUBECONFIG }}\n"
       "          DOCKER_AUTH_CONFIG: ${{ secrets.DOCKER_AUTH_CONFIG }}\n"
       "          LDBENCH_NO_BUILDS: '1'   # code under test never builds next to the kubeconfig: image: targets\n")),
