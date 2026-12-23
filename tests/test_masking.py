@@ -38,13 +38,15 @@ def test_other_settings_stay_readable():
 
 def test_secrets_inside_values():
     for text in ("connection-url=jdbc:postgresql://db/x?user=a&password=s3cret&ssl=true",
-                 "uri=https://user:s3cret@host/path", "https://s3cret@host/x", "jdbc:oracle:thin:a/s3cret@host:1", "https://user:s3@cret@host/x",
+                 "uri=https://user:s3cret@host/path", "https://s3cret@host/x", "jdbc:oracle:thin:a/s3cret@host:1", "https://user:s3@cret@host/x", "mongodb://u:a/s3cret@h/db",
                  "curl -H 'Authorization: Bearer s3cret' x", "curl -H 'X-Trino: a' -u admin:s3cret", "got Bearer s3cret1",
                  "run --password s3cret --wait", 'x={\\"password\\": \\"s3cret\\", \\"b\\": 1}', 'a password="x s3cret" b',
                  "a password='x s3cret", "db.password=x s3cret", "Authorization: Basic s3cret",
 "-Djavax.net.ssl.trustStorePassword=s3cret",
                  "deploy.sh --set auth.password=s3cret --wait", 'x="AccountName=a;AccountKey=s3cret;"'):
         assert "s3cret" not in masking.mask_text(text) and "cret@" not in masking.mask_text(text), text
+    for text in ("s3://bucket/a@b", "https://host:8080/image@sha256:abc", "see https://host/a b@c"):   # no login
+        assert masking.mask_text(text) == text
     tree = {"args": ["--password", "s3cret", "--user", "a"], "env": [{"name": "API_KEY", "value": "s3cret"}],
             "extraManifests": [{"kind": "Secret", "data": {"x": "s3cret"}, "stringData": {"y": "s3cret"}}],
             "additionalConfigProperties": ["a.b=c", "x.shared-secret=s3cret"], "text": "a: b\npassword: s3cret\n"}
@@ -87,13 +89,22 @@ def test_commands_are_only_named():
 
 
 def test_long_values_are_masked_in_linear_time():
-    for text in ("a" * 200_000, "password" * 25_000, "a." * 100_000 + "=", "://" * 60_000, "a = " * 50_000, "\\" * 200_000,
+    for text in ("a" * 200_000, "password" * 25_000, "a." * 100_000 + "=", "://" * 60_000, "://a:b" * 30_000, "a = " * 50_000, "\\" * 200_000,
                  "password=\\\"" * 20_000, "bearer " * 30_000, " " * 200_000, "-" * 200_000, "BEGIN PRIVATE KEY-----" * 9000,
                  "-----BEGIN PRIVATE KEY-----" * 7000, "password='" * 20_000):
         started = time.monotonic()
         masking.mask_text(text)
         masking.mask_text("x=1\n" + text)
         assert time.monotonic() - started < 2, text[:30]
+
+
+def test_nested_yaml_aliases_do_not_stall():
+    text = "a0: &a0 [x, x, x, x, x, x, x, x, x]\n" + "".join(
+        f"a{i}: &a{i} [{', '.join([f'*a{i - 1}'] * 9)}]\n" for i in range(1, 9))
+    started = time.monotonic()
+    assert masking.mask_text(text + "password: s3cret\n") == text + "password: ***\n"
+    masking.mask_manifests(text)
+    assert time.monotonic() - started < 2
 
 
 def test_a_cluster_profile_uses_the_same_rule():
