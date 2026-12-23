@@ -157,8 +157,8 @@ interval excludes "no change":
   and, without an official answer, another number of rows or other values than the baseline. A wrong result fails also
   when the baseline's is wrong, so a build that gets one query wrong always fails.
 - Values are compared in any order when both results were stored (up to 1,000 rows) and the query has no `LIMIT`. Whole
-  numbers must be equal, but above 2^53 they are not stored exactly and may differ by 1e-9 of their value; columns with
-  fractions may differ by 0.01 or 1e-6 of their value.
+  numbers must be equal, columns with fractions may differ by 0.01 or 1e-6 of their value. From 2^53 on, numbers that
+  the result keeps as floats are not exact and may differ by 1e-9 of their value.
 - **Can't tell:** fewer than 3 measured runs on a side, missing runs (an interrupted run), a query or a metric that only
   one side or some of the runs have, values that are not numbers, a baseline that did not start, and a run where more than
   half of the planned queries could not be judged.
