@@ -107,13 +107,18 @@ def _peak_mem(summary: dict | None) -> float | None:
     return None
 
 
+def _is_trino(c: dict) -> bool:
+    """The release history is Trino's: its points are ordered by Trino's version number."""
+    return (c.get("engine") or "trino") == "trino"
+
+
 def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
     groups: dict[tuple, dict[int, dict]] = defaultdict(dict)
     meta: dict[tuple, dict] = {}
     for _, r in sorted(runs, key=lambda x: x[1]["started_at"]):
         b = r["benchmark"]
         for c in r["configurations"]:
-            if c.get("start_error") or c.get("variant") != "default":
+            if c.get("start_error") or c.get("variant") != "default" or not _is_trino(c):
                 continue
             layout = c.get("layout") or b["layout"]
             key = (r["machine"]["fingerprint"], b["name"], b["scale_factor"], layout)
@@ -336,6 +341,10 @@ def _community_entries(summaries: list[dict]) -> list[dict]:
 
 
 def _query_rows(r: dict, a: dict) -> list[dict]:
+    """One row per query and non-baseline configuration, listed across runs (Explore, the MCP server's
+    explore_query_changes). A run with a simulated storage delay is left out: only its own page can say what it is."""
+    if (r.get("settings") or {}).get("storage"):
+        return []
     rows = []
     base = a.get("baseline")
     bcfg = next((c for c in a["configs"] if c["id"] == base), None)
@@ -398,7 +407,7 @@ def _compact_result(r: dict, a: dict | None = None) -> dict:
     measured run arrays for client-side 95% bootstrap CIs; moves multi-MB plan texts to
     lazy per-query files under `runs/<run_id>/plans/<query>.json`.
     """
-    seen_sql: set[str] = set()
+    first_sql: dict[str, str] = {}
     compact_queries = []
     for q in r.get("queries") or []:
         qid = q.get("query") or ""
@@ -424,9 +433,11 @@ def _compact_result(r: dict, a: dict | None = None) -> dict:
             "error": q.get("error"),
             "summary": summary,
         }
-        if q.get("sql") and qid not in seen_sql:
+        if q.get("sql") is not None and q["sql"] != first_sql.get(qid):   # once, and where another engine ran another text
             entry["sql"] = q["sql"]
-            seen_sql.add(qid)
+            first_sql.setdefault(qid, q["sql"])
+        if q.get("translated"):
+            entry["translated"] = q["translated"]
         compact_queries.append(entry)
     return {
         "run_id": r.get("run_id"),
@@ -444,6 +455,9 @@ def _compact_result(r: dict, a: dict | None = None) -> dict:
         "visibility": r.get("visibility") or "public",
         "run_config": r.get("run_config"),
         "queries": compact_queries,
+        **({"engine_results": found} if (found := {
+            k: rows for k in ("difference", "not_compared")
+            if (rows := {q["query"]: q[k] for q in (a or {}).get("queries") or [] if q.get(k)})}) else {}),
     }
 
 
@@ -682,10 +696,11 @@ def _form_options() -> dict[str, list[str]]:
     return out
 
 
-def _forge(run_workflow: str | None = None) -> dict:
+def _forge(run_workflow: str | None = None, request_form: bool = False) -> dict:
     """Where requests are opened: provider (github | gitlab), repository URL and new-issue link for the site's
     request page (GitHub Actions and GitLab CI set these; LDBENCH_REPO_URL / LDBENCH_PROVIDER override).
-    `run_workflow`: a GitHub install without an issue bot, whose runs start from this workflow."""
+    `run_workflow`: a private GitHub install, whose runs start from this workflow; with `request_form` also from an
+    issue, at once when its author may start workflows."""
     if os.environ.get("CI_PROJECT_URL") or os.environ.get("LDBENCH_PROVIDER") == "gitlab":
         url = os.environ.get("LDBENCH_REPO_URL") or os.environ.get("CI_PROJECT_URL") or ""
         return {"provider": "gitlab", "repo_url": url,
@@ -693,6 +708,9 @@ def _forge(run_workflow: str | None = None) -> dict:
     server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
     repo = os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
     url = os.environ.get("LDBENCH_REPO_URL") or f"{server}/{repo}"
+    if run_workflow and request_form:
+        return {"provider": "github", "repo_url": url, "new_issue": f"{url}/issues/new?template=benchmark.yml",
+                "writers_start": True}
     if run_workflow:
         return {"provider": "github", "repo_url": url, "new_issue": None,
                 "run_workflow": f"{url}/actions/workflows/{run_workflow}"}
@@ -710,7 +728,7 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
         b = r["benchmark"]
         bname = b["name"]
         for c in r.get("configurations") or []:
-            if c.get("start_error") or c.get("variant") != "default":
+            if c.get("start_error") or c.get("variant") != "default" or not _is_trino(c):
                 continue
             if (c.get("source") or {}).get("kind") != "release" or c.get("version_number") is None:
                 continue
@@ -760,7 +778,8 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
         (hdir / f"{_safe_name(bname)}.json").write_text(json.dumps(payload, separators=(",", ":")))
 
 
-def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workflow: str | None = None) -> Path:
+def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workflow: str | None = None,
+               request_form: bool = False) -> Path:
     """Build pure JSON data files (no HTML) for the LakeDive web frontend."""
     repo = repo or os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
     runs = _runs(results_dir)
@@ -826,7 +845,7 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workfl
         "schema_version": 2,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "repo": repo,
-        "forge": _forge(run_workflow),
+        "forge": _forge(run_workflow, request_form),
         "stats": stats,
         "query_shards": sorted(q_by_bench.keys()),
         "endpoints": {

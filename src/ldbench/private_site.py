@@ -1,8 +1,9 @@
 """On-prem install in a private GitHub repository with its site on the install's own Cloudflare account.
 
-`lakedive-bench init-onprem --provider github` writes two workflows (templates/github-*.yml) that use the commands
-here, from the same image that runs the benchmark:
+`lakedive-bench init-onprem --provider github` writes the workflows and the request form (templates/github-*.yml). They
+use the commands here, from the same image that runs the benchmark:
 
+  private-request  checks who opened a request on the site's form, and what it asks for
   publish-github   adds a finished run to the repository's `results` branch
   private-site     builds the site from that branch into a folder `wrangler deploy` takes as it is
 
@@ -24,21 +25,31 @@ import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
+import requests
+
 from .onprem import APP, TEMPLATES
 from .util import log, read_json, result_file
 
 WRANGLER_VERSION = "4.177.0"
 COMPATIBILITY_DATE = "2026-12-01"
 RUN_WORKFLOW = "benchmark.yml"
+FILES = {
+    f".github/workflows/{RUN_WORKFLOW}": "github-benchmark.yml",
+    ".github/workflows/request.yml": "github-request.yml",
+    ".github/workflows/site.yml": "github-site.yml",
+    ".github/ISSUE_TEMPLATE/benchmark.yml": "github-issue-form.yml",
+}
 
 # https://developers.cloudflare.com/workers/platform/limits/#static-assets
 MAX_ASSET_BYTES = 25 * 2**20
 MAX_ASSETS_FREE = 20_000
 MAX_ASSETS = 100_000
 
+LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")   # no apps: their names end in [bot]
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{5,79}")
 PROFILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9./:_-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]*|@sha256:[0-9a-f]{64})")
+REGISTRY = re.compile(r"[A-Za-z0-9][A-Za-z0-9./:_-]*")
 HOSTNAME = re.compile(r"(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]")
 
 
@@ -49,20 +60,124 @@ class InstallError(RuntimeError):
 # ---------------------------------------------------------------- init-onprem --provider github
 
 
-def workflows(image: str, profile: str) -> dict[str, str]:
-    """The workflow files of a GitHub install: path in the repository -> content."""
+# What a kubernetes profile changes in templates/github-benchmark.yml: ldbench deploys the targets, so the form names
+# them, and the measuring step gets the kubeconfig and the registry login instead of a Trino login.
+KUBERNETES = (
+    (("#   TRINO_PASSWORD   secret: password of the Trino user in profiles/clusters/*.yaml\n"
+      "#   TRINO_TOKEN      secret: or its bearer token, for a profile with token_env\n"),
+     ("#   LDBENCH_KUBECONFIG   secret: the kubeconfig that deploy/kubernetes/access/grant.sh wrote\n"
+      "#   DOCKER_AUTH_CONFIG   secret: login of your private registry (the JSON of a docker config.json)\n")),
+    ("      description: {type: string, required: true}\n",
+     ("      description: {type: string, required: true}\n"
+      "      baseline: {type: string, default: latest, description: 'release, image:<ref> or latest'}\n"
+      "      change: {type: string, default: '', description: 'second target (optional)'}\n")),
+    ("  # Measures. Has the Trino login and a read-only token;",
+     "  # Measures. Has the kubeconfig, the registry login and a read-only token;"),
+    ("          REQ_BASELINE: external\n",
+     "          REQ_BASELINE: ${{ inputs.baseline }}\n          REQ_CHANGE: ${{ inputs.change }}\n"),
+    (("          TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n"
+      "          TRINO_TOKEN: ${{ secrets.TRINO_TOKEN }}\n"),
+     ("          LDBENCH_KUBECONFIG: ${{ secrets.LDBENCH_KUBECONFIG }}\n"
+      "          DOCKER_AUTH_CONFIG: ${{ secrets.DOCKER_AUTH_CONFIG }}\n"
+      "          LDBENCH_NO_BUILDS: '1'   # code under test never builds next to the kubeconfig: image: targets\n")),
+    ("        run: ldbench request run request/request.json -o results\n",
+     ("        # exec: a cancelled job signals only the step's shell, and that would not pass it on\n"
+      "        run: exec ldbench request run request/request.json -o results\n"
+      "      # a cancelled job has 10 seconds, too few to remove Trino: this ends the run if it is still going and\n"
+      "      # removes its Trino. It does nothing after a run that ended by itself\n"
+      "      - name: Remove what a cancelled run left in the namespace\n"
+      "        if: always()\n"
+      "        env:\n"
+      "          LDBENCH_KUBECONFIG: ${{ secrets.LDBENCH_KUBECONFIG }}\n"
+      "        run: ldbench request cleanup --stop\n")),
+)
+
+
+def workflows(image: str, profile: str, kubernetes: bool = False, image_registry: str | None = None) -> dict[str, str]:
+    """The files of a GitHub install under .github: path in the repository -> content."""
     if not IMAGE.fullmatch(image) or image.endswith(":latest"):
         raise InstallError(f"image {image!r}: name a release, e.g. ghcr.io/lakedive/bench:v1.2.3 (not latest)")
     if not PROFILE.fullmatch(profile):
         raise InstallError(f"profile {profile!r}: use letters, digits, '.', '_' and '-'")
+    if image_registry and not REGISTRY.fullmatch(image_registry):
+        raise InstallError(f"image registry {image_registry!r}: give a prefix, e.g. registry.internal/mirror")
+    changes = list(KUBERNETES) if kubernetes else []
+    if image_registry:
+        env = "      LDBENCH_PROFILES_DIR: profiles\n"
+        changes.append((env, f"{env}      LDBENCH_IMAGE_REGISTRY: {image_registry}\n"))
     out = {}
-    for name, template in ((RUN_WORKFLOW, "github-benchmark.yml"), ("site.yml", "github-site.yml")):
+    for name, template in FILES.items():
         text = (TEMPLATES / template).read_text()
         for key, value in (("__LAKEDIVE_IMAGE__", image), ("__PROFILE__", profile),
                            ("__WRANGLER_VERSION__", WRANGLER_VERSION)):
             text = text.replace(key, value)
-        out[f".github/workflows/{name}"] = text
+        for old, new in changes if name.endswith(f"workflows/{RUN_WORKFLOW}") else ():
+            if text.count(old) != 1:
+                raise RuntimeError(f"{template} no longer has exactly one {old.strip()!r}")
+            text = text.replace(old, new)
+        out[name] = text
     return out
+
+
+# ---------------------------------------------------------------- requests: issues opened with the site's form
+
+
+class GitHub:
+    """The API of the repository whose workflow is running, with the job's own token."""
+
+    def __init__(self, env: Mapping[str, str]):
+        self.repo = this_repository(env)[1]
+        self.base = (env.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/") + f"/repos/{self.repo}"
+        self.session = requests.Session()
+        self.session.headers.update({"Authorization": f"Bearer {env['GITHUB_TOKEN']}",
+                                     "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+
+    def permission(self, login: str) -> str:
+        """admin, write, read or none; "unknown" when GitHub does not say (then nobody may start anything)."""
+        try:
+            r = self.session.get(f"{self.base}/collaborators/{login}/permission", timeout=30, allow_redirects=False)
+            return str(r.json()["permission"]) if r.status_code == 200 else "unknown"
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            return "unknown"
+
+    def comment(self, issue: int, body: str) -> None:
+        self.session.post(f"{self.base}/issues/{issue}/comments", json={"body": body}, timeout=30,
+                          allow_redirects=False).raise_for_status()
+
+
+def may_start(event: Mapping, api: GitHub) -> str | None:
+    """Why the author of a new issue gets no run, or None. The rule is GitHub's own for `Run workflow`: write access.
+    It is asked now, for the person who opened the issue, so a label, an edit or another person's issue starts nothing."""
+    if event["repository"].get("private") is not True or event["repository"].get("full_name") != api.repo:
+        return "This repository is not private, so its results would be public."
+    if event.get("action") != "opened":
+        return "Only a new issue starts a run."
+    author, sender = event["issue"]["user"]["login"], event["sender"]["login"]
+    if author != sender:
+        return "The issue was not opened by its author."
+    if not LOGIN.fullmatch(author):
+        return "Only a person can start a run."
+    if api.permission(author) not in ("admin", "write"):
+        return ("Starting a run needs write access to this repository, as in Actions → benchmark → Run workflow. "
+                "Somebody who has it can open the same request.")
+    return None
+
+
+def issue_request(event: Mapping):
+    """The validated request in an issue whose author may start it."""
+    from . import request as rq
+
+    issue = event["issue"]
+    req = rq.parse_issue(issue.get("body") or "", issue.get("title"), issue["number"], issue["user"]["login"])
+    req.publish = True   # listed on the site, which only signed-in people can read
+    return req
+
+
+def comment(event: Mapping, api: GitHub, body: str) -> None:
+    try:
+        api.comment(event["issue"]["number"], body)
+    except requests.RequestException as e:   # the workflow's log has the same text
+        log.warning("could not comment on the issue: %s", type(e).__name__)
 
 
 # ---------------------------------------------------------------- the results branch
@@ -226,7 +341,9 @@ def build(out: Path, env: Mapping[str, str], results: Path | None = None, app: P
             results = Path(tmp) / "results"
             if not fetch_results(results):
                 log.info("no results branch yet: the site shows no runs until the first benchmark finishes")
-        site.build_data(results, public, env.get("GITHUB_REPOSITORY"), run_workflow=RUN_WORKFLOW)
+        # without the workflow that answers the form (say, issues are switched off), the site links to the runs' own
+        form = Path(".github/workflows/request.yml").is_file()
+        site.build_data(results, public, env.get("GITHUB_REPOSITORY"), run_workflow=RUN_WORKFLOW, request_form=form)
     count = check_assets(public)
     shutil.copy(TEMPLATES / "private-site" / "worker.mjs", out / "worker.mjs")
     shutil.copy(mcp, out / "mcp.mjs")

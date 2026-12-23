@@ -1,0 +1,75 @@
+# Runs requested with the form of the private site. The form opens a prefilled issue here, and submitting it is the
+# request. It starts at once when its author has write access to this repository, which is also what GitHub asks for
+# `Run workflow`. An issue of anybody else gets an answer and starts nothing; so do labels, edits and comments.
+#
+# `lakedive-bench init-onprem --provider github` wrote this file. Without it (say, issues are switched off), the site
+# links to the form of benchmark.yml instead.
+name: request
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    # an issue written with the form; every other issue is left alone
+    if: contains(github.event.issue.body, '### Cluster profile') && contains(github.event.issue.body, '### Baseline')
+    runs-on: ubuntu-24.04
+    container: __LAKEDIVE_IMAGE__
+    permissions:
+      contents: read
+      issues: write   # the answer
+    outputs:
+      status: ${{ steps.request.outputs.status }}
+      request: ${{ steps.request.outputs.request }}
+      runner: ${{ steps.request.outputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      # reads the issue from the event file and asks GitHub what its author may do; no text of it reaches a shell
+      - name: Check who asks and what for
+        id: request
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LDBENCH_OWN_PROFILES: '1'
+          LDBENCH_PROFILES_DIR: profiles
+        run: ldbench private-request --out request
+
+  run:
+    needs: check
+    if: needs.check.outputs.status == 'valid'
+    uses: ./.github/workflows/benchmark.yml
+    with:
+      request: ${{ needs.check.outputs.request }}
+      runner: ${{ needs.check.outputs.runner }}
+    permissions:   # the most that a job of benchmark.yml may ask for
+      contents: write
+    secrets: inherit   # each job of benchmark.yml names the ones it uses
+
+  report:
+    needs: [check, run]
+    if: always() && needs.check.outputs.status == 'valid'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Tell the author
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+          RESULT: ${{ needs.run.result }}
+          RUN_ID: ${{ needs.run.outputs.run_id }}
+          SITE: ${{ vars.LAKEDIVE_SITE_DOMAIN }}
+          WORKFLOW: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          text="The run ended: $RESULT ([workflow]($WORKFLOW))."
+          if [ -n "$SITE" ] && [[ "$RUN_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{5,79}$ ]]; then
+            text="$text Results: https://$SITE/runs/$RUN_ID"
+          fi
+          gh issue comment "$NUMBER" -R "$GITHUB_REPOSITORY" --body "$text"
