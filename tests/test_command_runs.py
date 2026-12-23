@@ -64,8 +64,9 @@ def main(*args: str) -> None:
         "tables": {"region": {"snapshot_id": 1, "rows": 5, "data_files": 1, "data_bytes": 1, "ddl": f"WITH (location = '{WHERE}')"}}}
     dataset.check_shared = lambda *a: None
 
-    def build(*a, cluster, **k):
-        command_cluster.start(cluster, {"LDBENCH_WORKERS": "0", "LDBENCH_MEMORY": "loader", "LDBENCH_CPUS": "",
+    def build(*a, cluster, resources=None, **k):
+        memory = (resources or {"memory": "10g"})["memory"]
+        command_cluster.start(cluster, {"LDBENCH_WORKERS": "0", "LDBENCH_MEMORY": memory, "LDBENCH_CPUS": "",
                                         "LDBENCH_LABEL": "loader", "LDBENCH_CONFIG_DIR": os.getcwd()}, "loader").release()
 
     dataset.build_many = build
@@ -101,10 +102,11 @@ KINDS = {
 }
 
 
-def _start(place: Path, kind: str = "benchmark", *args, **change) -> subprocess.Popen:
-    cluster = _cluster(url=(place / "url").read_text(), restart=None, **change)
+def _start(place: Path, kind: str = "benchmark", *args, memory="4g", **change) -> subprocess.Popen:
+    cluster = _cluster(**{"url": (place / "url").read_text(), "restart": None, **change})
     cluster["deploy"] += f"; : {WHERE}"
     cfg = {"benchmark": "tpch", "scale_factor": 1, "telemetry": False, "cluster": cluster,
+           "resources": {"memory": memory},
            "targets": [{"name": "a", "source": "484"}], **KINDS[kind]}
     (place / "run.yaml").write_text(yaml.safe_dump(cfg))
     code = f"import test_command_runs as t; t.main('run', 'run.yaml', '-o', 'results', *{args!r})"
@@ -151,6 +153,13 @@ def test_a_failed_teardown_of_the_loader_fails_the_job(place):
     code, out = _run(place, "benchmark", "--build-dataset", teardown=flaky, verify_teardown=None, teardown_attempts=1)
     assert code == 80, out
     assert _result(place)["deployments"][0]["teardown"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("memory,change,deploys", [("48g", {}, 1), ("4g", {}, 2), ("48g", {"loader": {"workers": 1}}, 2)])
+def test_the_loader_uses_the_servers_of_the_run(place, memory, change, deploys):
+    code, out = _run(place, "benchmark", "--build-dataset", memory=memory, restart="echo restart >> calls", **change)
+    assert code == 0, out
+    assert _calls(place).count("deploy") == deploys and not _alive(place)
 
 
 @pytest.mark.parametrize("kind", KINDS)

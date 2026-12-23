@@ -648,8 +648,10 @@ cluster:
 - **A dead machine** cannot clean up, so let the servers stop themselves at `LDBENCH_EXPIRES_AT`.
 - **One deployment for several configurations.** With `restart`, the servers stay for the next configuration with the
   same cluster and resources. The script gets the new variables, must replace the image and the configuration, and
-  return after the old Trino has stopped; ldbench checks that Trino is younger than the restart. Results are then not
-  from a fresh cluster each, and the summary says so.
+  return after the old Trino has stopped. ldbench checks that the coordinator is younger than the restart, but not the
+  workers: a script that leaves an old worker running would mix two configurations. Results are then not from a fresh
+  cluster each, and the summary says so. The dataset loader uses the same servers when they have at least 10 GB
+  (`resources.memory`) and the profile has no `loader` section, else servers of its own.
 
 [`deploy/aws-ec2-k3s/`](../deploy/aws-ec2-k3s/README.md) is an example for AWS. It has not been run on AWS yet.
 

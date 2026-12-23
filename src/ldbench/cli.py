@@ -406,6 +406,8 @@ def _measure(cfg, cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
         if build_dataset and (cfg.cluster or {}).get("type") != "external":   # existing clusters: runner.prepare
             loaders = {key: t.source for key in cfg.layouts if (t := cfg.dataset_loader(key))}
             on = {"cluster": cfg.cluster} if (cfg.cluster or {}).get("type") in ("command", "kubernetes") else {}
+            if command_cluster.can_load(cfg.cluster, cfg.resources):
+                on["resources"] = cfg.resources
             jobs.append(pool.submit(dataset.build_many, cfg.benchmark, cfg.scale_factor, cfg.layouts, loaders, **on))
         for j in jobs:
             j.result()

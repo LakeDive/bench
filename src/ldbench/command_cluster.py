@@ -75,6 +75,14 @@ def check(cluster: dict) -> None:
     run_id()
 
 
+def can_load(cluster: dict | None, resources: dict | None) -> bool:
+    """Whether the dataset loader can use the servers of the measurement, so that `restart` avoids a second set for it:
+    they have at least the loader's default memory of 10 GB, and the profile has no `loader` section."""
+    size = re.fullmatch(r"(\d+)g[bi]?", str((resources or {}).get("memory", "")).lower())
+    return (cluster or {}).get("type") == "command" and bool(cluster.get("restart")) and not cluster.get("loader") \
+        and size is not None and int(size[1]) >= 10
+
+
 def run_id() -> str:
     global _run_id
     given = os.environ.get("LDBENCH_RUN_ID", "").strip()
@@ -264,7 +272,8 @@ def _in_thread(fn) -> None:
     """Run it where the exception of a signal handler (always raised in the main thread) cannot cut it in half."""
     t = threading.Thread(target=fn, name="command-cluster")
     t.start()
-    t.join()
+    while t.is_alive():   # not one long join(): a signal just before it would only be handled when the script is done
+        t.join(0.5)
 
 
 def _outcome(code: int | None) -> str:

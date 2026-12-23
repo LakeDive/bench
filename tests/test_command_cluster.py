@@ -284,6 +284,15 @@ def test_a_signal_while_measuring(place, sig, code):
     assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
 
 
+def test_a_signal_that_does_not_wake_the_main_thread(place):
+    """As when it arrives just before the main thread starts to wait for the deploy script."""
+    body = ("threading.Thread(target=lambda: (time.sleep(1), signal.pthread_kill(threading.get_ident(), "
+            "signal.SIGTERM))).start(); work()")
+    p = _run(place, "import signal; " + body, f"deploy={SCRIPTS['deploy'] + '; sleep 100'!r}")
+    p.communicate(timeout=20)
+    assert p.returncode == 143 and _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
+
+
 def test_a_closed_terminal(place, monkeypatch):
     """The scripts cannot write to a terminal that is gone, and must do their work all the same."""
     monkeypatch.setenv("LDBENCH_HOME", str(place / "home"))
