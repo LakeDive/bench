@@ -4,6 +4,8 @@ Canonical queries are the official generator output (see scripts/generate-querie
 the source of truth. An engine whose ``sql_dialect`` is not Trino's gets them translated by SQLGlot. An engine
 may override a query only through a file in ``benchmarks/<name>/overrides/<engine>/[sf<N>/]<query>.sql`` that
 states its reason in a ``-- reason:`` header line; every override and translation is recorded in the results.
+A file with a ``-- not supported: <why>`` line instead, and no SQL, says that the engine cannot answer the query
+correctly in any form: the query is reported as an error with that text and never runs.
 """
 
 from __future__ import annotations
@@ -222,6 +224,10 @@ class Benchmark:
             for name, cand, shown in self._override_files(plugin, sf, qid_sql):
                 if cand.exists():
                     sql = cand.read_text()
+                    if why := re.findall(r"^--\s*not supported:\s*(.+)$", sql, re.MULTILINE):
+                        if _split_statements(sql):
+                            raise ValueError(f"override {cand} says `not supported` and must not have SQL")
+                        raise TranslationError(f"not supported by {name}: {' '.join(why)}")
                     reason = re.findall(r"^--\s*reason:\s*(.+)$", sql, re.MULTILINE)
                     if not reason:
                         raise ValueError(f"override {cand} must state a '-- reason:' header")

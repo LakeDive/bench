@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime as dt
 import decimal
+import fcntl
 import gzip
 import hashlib
 import json
@@ -55,6 +56,7 @@ SETTINGS: dict[str, Any] = {
 }
 MEMORY_SHARE = 0.8         # DuckDB's own default: 80% of the memory it sees; the rest is for what it does not count
 MEMORY_CHECK_S = 0.01
+SPILL_SHARE = 10           # default max_temp_directory_size, times the memory; DuckDB's is 90% of the free disk
 CANCEL_GRACE_S = 20        # a cancelled statement that still runs after this ends with its process
 WORKER = Path(__file__).with_name("worker.py")
 
@@ -151,13 +153,14 @@ class ProcessEnded(RuntimeError):
 class _Process:
     """worker.py with one DuckDB build. One thread asks at a time, except for cancel()."""
 
-    def __init__(self, build: Path, workdir: Path, memory_bytes: int | None):
+    def __init__(self, build: Path, workdir: Path, memory_bytes: int | None, spill_lock: int | None = None):
         # nothing of the harness's environment that DuckDB could use: no credentials, proxies or home directory
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ") if k in os.environ}
         with open(workdir / "duckdb.log", "ab") as err:
             self.proc = subprocess.Popen([sys.executable, "-I", "-S", str(WORKER), str(build / "site")],
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, cwd=workdir,
-                                         env={**env, "HOME": str(workdir)}, start_new_session=True)
+                                         env={**env, "HOME": str(workdir)}, start_new_session=True,
+                                         pass_fds=[] if spill_lock is None else [spill_lock])
         self._send_lock = threading.Lock()
         self._id = 0
         self._running: int | None = None
@@ -233,6 +236,35 @@ class _Process:
                 pass
 
 
+def _new_spill_directory() -> tuple[Path, int]:
+    """A directory for the temporary files of one DuckDB process and a file descriptor that locks it. The process
+    inherits the lock, so the directory is locked for as long as the process lives, even if ldbench is gone. Those
+    without a lock are left from a run that was killed, and are removed here."""
+    root = home() / "duckdb"
+    root.mkdir(parents=True, exist_ok=True)
+    guard = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX)   # nobody removes the new directory before it is locked
+        for old in root.glob("spill-*"):
+            try:
+                fd = os.open(old, os.O_RDONLY)
+            except FileNotFoundError:
+                continue   # another ldbench just removed its own
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(old, ignore_errors=True)
+            except BlockingIOError:
+                pass   # its process runs
+            finally:
+                os.close(fd)
+        path = Path(tempfile.mkdtemp(prefix="spill-", dir=root))
+        lock = os.open(path, os.O_RDONLY)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return path, lock
+    finally:
+        os.close(guard)
+
+
 def _memory_in_use(pid: int) -> int:
     try:
         with open(f"/proc/{pid}/status") as f:
@@ -284,6 +316,7 @@ class RunningDuckDB:
         self.target = target
         self.workdir, self.request, self.memory_bytes = workdir, request, memory_bytes
         self.process: _Process | None = None
+        self.spill: Path | None = None
         self.current: DuckDBSession | None = None   # the open session
         self.opened: DuckDBSession | None = None    # the session the process knows
         self.stopped = False
@@ -295,18 +328,30 @@ class RunningDuckDB:
         }
 
     def _start(self) -> dict:
-        shutil.rmtree(self.request["temp_directory"], ignore_errors=True)
-        self.process, self.opened = _Process(_build_dir(self.target.version), self.workdir, self.memory_bytes), None
+        self.spill, lock = _new_spill_directory()
         try:
-            return self.process.ask("start", **self.request)
+            self.process = _Process(_build_dir(self.target.version), self.workdir, self.memory_bytes, lock)
+        finally:
+            os.close(lock)   # the process has its own copy
+        self.opened = None
+        try:
+            return self.process.ask("start", **self.request, temp_directory=str(self.spill))
         except BaseException:
+            self._end()
+            raise
+
+    def _end(self) -> None:
+        if self.process:
             self.process.stop()
             self.process = None
-            raise
+        if self.spill:
+            shutil.rmtree(self.spill, ignore_errors=True)
 
     def ask(self, session: DuckDBSession, op: str, **message) -> dict:
         if self.stopped or session is not self.current:
             raise RuntimeError("the DuckDB session is closed")
+        if self.process and self.opened not in (None, session):
+            self._end()   # a process has one session: its settings are locked, and it may have left views
         if self.process is None:
             self._start()
         try:
@@ -317,8 +362,7 @@ class RunningDuckDB:
         except ProcessEnded as e:
             log.warning("%s; the next statement starts a new one", e)
             self.effective_config["restarts"].append(str(e))
-            self.process.stop()
-            self.process = None
+            self._end()
             raise
 
     def session(self, schema: str | None, session_properties: dict[str, Any],
@@ -336,10 +380,7 @@ class RunningDuckDB:
     def stop(self) -> None:
         self.stopped = True
         self.current = None
-        if self.process:
-            self.process.stop()
-            self.process = None
-        shutil.rmtree(self.request["temp_directory"], ignore_errors=True)
+        self._end()
 
 
 # ---------------------------------------------------------------- the engine
@@ -410,9 +451,10 @@ class DuckDBEngine:
         if not hasattr(os, "sched_setaffinity"):
             raise ValueError("DuckDB needs Linux here, for the limits of its process")
         settings = _checked_settings(overrides.get("config") or {})
-        defaults = {}
         memory, cpus = resources.get("memory"), resources.get("cpus")
         memory_bytes = _bytes(memory) if memory else None
+        machine = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        defaults: dict[str, Any] = {"max_temp_directory_size": f"{SPILL_SHARE * (memory_bytes or machine)}B"}
         if memory_bytes:
             defaults["memory_limit"] = f"{int(memory_bytes * MEMORY_SHARE)}B"
         cpu_ids = _cpus(cpus) if cpus else None
@@ -425,7 +467,6 @@ class DuckDBEngine:
             "cpus": cpu_ids, "extensions": _extension_files(_build_dir(target.version)), "defaults": defaults,
             "settings": settings, "report": [*SETTINGS, "TimeZone"],
             "allowed": [STACK.warehouse, STACK.catalog_uri_host.rstrip("/") + "/"],
-            "temp_directory": str(workdir / "duckdb-tmp"),
             "catalog": {"uri": STACK.catalog_uri_host, "s3_endpoint": STACK.s3_endpoint_host,
                         "access_key": STACK.access_key, "secret_key": STACK.secret_key, "region": STACK.region}}
         log.info("starting DuckDB %s", target.version)

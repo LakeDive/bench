@@ -13,6 +13,7 @@
     <div class="row small"><a href="result.json" id="rawlink">result.json</a></div>
   </div>
   <div id="warnings"></div>
+  {% for id, text in restarts %}<div class="banner"><b>{{ id }}</b>: {{ text }}</div>{% endfor %}
   <div id="verdict"></div>
 
   <h2>Configurations</h2>

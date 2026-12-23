@@ -451,6 +451,45 @@ def test_a_difference_in_a_query_with_a_limit_says_so(two_engines, acme, monkeyp
     assert "the query has a LIMIT" in q03 and "LIMIT" not in q06
 
 
+def test_restarts_of_every_round_are_kept_and_shown(two_engines, acme, monkeypatch, tmp_path):
+    started = []
+
+    def start(self, target, overrides, resources, **kw):
+        started.append(sys.modules["acme_engine"].Running(target, overrides))
+        started[-1].effective_config["restarts"] = []
+        return started[-1]
+
+    def answer(self, sql):
+        if len(started) != 2 and "l_quantity < 24" in sql:   # in rounds 1 and 3 of 3
+            self.effective_config["restarts"].append(f"crash <{len(started)}>")
+        return [("a", 0.125)], ["name", "value"]
+
+    monkeypatch.setattr(type(acme), "start", start)
+    monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer", answer)
+    res, _, summary, _ = two_engines(rounds=3, warmup=0, repetitions=1)
+    trino, ours = res["configurations"]
+    assert ours["effective_config"]["restarts"] == ["crash <1>", "crash <3>"]
+    assert "restarts" not in trino["effective_config"]
+    note = "the engine ended 2 times during the run and started again with cold caches: "
+    assert f"> **acme/default**: {note}crash <1>; crash <3>" in summary and summary.count("the engine ended") == 1
+    page = next((tmp_path / "out").glob("*/report.html")).read_text()
+    assert f'<div class="banner"><b>acme/default</b>: {note}crash &lt;1&gt;; crash &lt;3&gt;</div>' in page
+
+
+def test_an_override_can_say_that_the_engine_cannot_answer_the_query(two_engines, acme, monkeypatch, tmp_path):
+    monkeypatch.setattr(type(acme), "overrides_dir", tmp_path)
+    (tmp_path / "tpch").mkdir()
+    file = tmp_path / "tpch" / "q06.sql"
+    file.write_text("-- Acme and q06\n-- not supported: Acme rounds money\n")
+    res, *_ = two_engines(profile_mode=True, rounds=2)
+    q = {(r["config_id"], r["query"]): r for r in res["queries"]}
+    assert q["acme/default", "q06"]["error"] == "not supported by acme: Acme rounds money"
+    assert q["acme/default", "q06"]["executions"] == [] and q["acme/default", "q01"]["status"] == "ok"
+    file.write_text("-- not supported: Acme rounds money\nSELECT 1\n")
+    with pytest.raises(ValueError, match="must not have SQL"):
+        benchmarks.load("tpch").query("q06", "1", "acme")
+
+
 def test_a_query_that_cannot_be_translated_fails_alone(two_engines, monkeypatch):
     monkeypatch.setattr(benchmarks, "translate", _refuse("l_quantity < 24", benchmarks.translate))
     res, *_ = two_engines(profile_mode=True, rounds=2)

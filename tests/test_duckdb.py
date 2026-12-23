@@ -9,6 +9,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from decimal import Decimal
@@ -206,16 +207,25 @@ def test_overrides_only_where_the_translation_changes_the_query():
             if q.override:
                 found.setdefault(name, []).append(qid)
                 same = "\n".join(q.statements) == "\n".join(benchmarks._split_statements(q.canonical_sql))
-                assert same == ("exact division" in q.override["reason"])
-    assert found == {"tpcds": ["q21", "q34", "q47", "q57", "q73", "q78", "q83"], "clickbench": ["q28"],
-                     "logistics": ["i01", "i02", "i03", "i04"]}
+                assert same == ("canonical text as it is" in q.override["reason"])
+    assert found == {"tpcds": ["q21", "q34", "q47", "q57", "q73", "q78", "q83"], "clickbench": ["q28"]}
 
 
-def test_metadata_queries_with_wrong_answers_are_refused(start):
-    s = start().session(None, {})
+def test_queries_it_would_answer_wrongly_are_refused():
+    logistics = benchmarks.load("logistics")
     for qid in ("i01", "i02", "i03", "i04"):
-        with pytest.raises(RuntimeError, match="not supported: information_schema of DuckDB"):
-            s.execute(benchmarks.load("logistics").query(qid, "1", "duckdb").statements[0])
+        with pytest.raises(benchmarks.TranslationError, match="not supported by duckdb: .*schema"):
+            logistics.query(qid, "1", "duckdb")
+        assert logistics.query(qid, "1", "trino").override is None
+
+
+def test_q78_rounds_the_ratio_as_the_answers_do():
+    sql = benchmarks.load("tpcds").query("q78", "1", "duckdb").sql
+    ratio = next(line for line in sql.splitlines() if line.endswith(" ratio,")).removesuffix(" ratio,")
+    con = package.connect()
+    for sold, other, answer in ((23, 40, "0.58"), (1, 3, "0.33"), (2, 1, "2.00"), (1, 200, "0.01")):
+        (value,), = con.execute(f"SELECT {ratio} FROM (SELECT {sold} ss_qty, {other} ws_qty, NULL cs_qty)").fetchall()
+        assert f"{value:.2f}" == answer and abs(float(value) - float(answer)) < 1e-9
 
 
 def test_the_reasons_of_the_overrides_are_true():
@@ -259,16 +269,28 @@ def test_statistics_are_what_duckdb_reports_and_nothing_else(start):
     s = start(memory="500m").session(None, {})
     stats = s.execute("SELECT 1").engine_stats
     assert stats["planning_ms"] > 0 and stats["analysis_ms"] > 0 and stats["process_cpu_ms"] > 0
-    assert stats["scan_bytes_read_storage"] == 0
     # not reported, or reported with another meaning than Trino's
     assert not {"total_cpu_ms", "queued_ms", "physical_input_bytes", "physical_input_positions",
                 "peak_user_memory_reservation_bytes"} & set(stats)
+    # 2.x also counts the catalog's answers and the spill files
+    assert ("scan_bytes_read_storage" in stats) == VERSION.startswith("1.")
     if VERSION.startswith("2."):
         assert stats["spilled_bytes"] == 0
         stats = s.execute("SELECT sum(h) FROM (SELECT hash(i) h FROM range(50000000) t(i) ORDER BY h)").engine_stats
-        assert stats["spilled_bytes"] > 0 and "scan_bytes_read_storage" not in stats   # it would include the spill files
+        assert stats["spilled_bytes"] > 0
     # a statement without a profile does not get the numbers of the one before
     assert set(s.execute("CREATE VIEW v AS SELECT 1").engine_stats) == {"process_cpu_ms"}
+
+
+def test_statistics_of_duckdb_1():
+    class Con:
+        def get_profiling_information(self, format):
+            return json.dumps({"planner": 0.002, "cumulative_optimizer_timing": 0.003, "physical_planner": 0.001,
+                               "total_bytes_read": 77, "cpu_time": 9, "system_peak_buffer_memory": 5})
+
+    w = worker.Worker()
+    w.con, w.metrics = Con(), worker.METRICS_1
+    assert w._stats() == {"analysis_ms": 2, "planning_ms": 4, "scan_bytes_read_storage": 77}
 
 
 def test_the_process_has_the_cpus_and_the_threads_of_the_limit(start):
@@ -353,11 +375,16 @@ def test_one_session_at_a_time_and_none_after_stop(start):
     s = r.session(None, {})
     with pytest.raises(ValueError, match="one session at a time"):
         r.session(None, {})
+    s.execute("CREATE VIEW v AS SELECT 1")
     s.close()
     with pytest.raises(RuntimeError, match="closed"):
         s.execute("SELECT 1")
     other = r.session(None, {})
+    first = r.process.proc.pid
+    with pytest.raises(RuntimeError, match="v does not exist"):   # nothing is left of the first session
+        other.execute("SELECT * FROM v")
     pid = r.process.proc.pid
+    assert pid != first and not r.effective_config["restarts"]
     r.stop()
     with pytest.raises(RuntimeError, match="closed"):
         other.execute("SELECT 1")
@@ -368,10 +395,76 @@ def test_one_session_at_a_time_and_none_after_stop(start):
 
 @pytest.mark.parametrize("sql", ["SELECT * FROM read_text('/etc/hostname')", "COPY (SELECT 1) TO '/tmp/ldbench-x.csv'",
                                  "ATTACH '/tmp/ldbench-x.db'", "SET enable_external_access = true", "INSTALL spatial",
+                                 "SET http_proxy = 'example.com'", "SET SESSION http_proxy = 'example.com'",
+                                 "RESET http_proxy", "PRAGMA threads = 8", "SET lock_configuration = false",
                                  "LOAD '/tmp/ldbench-x.duckdb_extension'"])
 def test_sql_reaches_no_local_file_and_no_extension(sql, start):
-    with pytest.raises(RuntimeError, match="disabled (by|through) configuration|Cannot enable external access"):
+    with pytest.raises(RuntimeError, match="disabled (by|through) configuration|has been locked"):
         start().session(None, {}).execute(sql)
+
+
+def test_the_catalog_is_read_only_and_certificates_are_checked():
+    class Db:
+        def __init__(self):
+            self.statements = []
+
+        def execute(self, sql):
+            self.statements.append(sql)
+
+    catalog = {"uri": "https://example.com/catalog", "access_key": "a", "secret_key": "b", "region": "x"}
+    for scheme in ("http", "https"):
+        w = worker.Worker()
+        w.db = Db()
+        w._attach(**catalog, s3_endpoint=f"{scheme}://example.com")
+        verify, secret, attach = w.db.statements
+        assert attach.startswith("ATTACH ''") and attach.endswith("READ_ONLY)")
+        assert secret.startswith("CREATE SECRET") and f"USE_SSL {str(scheme == 'https').lower()}" in secret
+        assert verify == "SET enable_server_cert_verification = true"
+
+
+KILLED = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from ldbench.engines import duckdb as engine
+engine.home = lambda: Path(sys.argv[2])
+engine._build_dir = lambda version: Path(sys.argv[2]) / "build"
+workdir = Path(sys.argv[2]) / "killed"
+workdir.mkdir()
+target = engine.ResolvedTarget("duckdb", "x", None, "x", None)
+r = engine.RunningDuckDB(target, workdir, {}, {}, None)
+(r.spill / "duckdb_temp_storage-0.tmp").write_text("x")
+print(r.spill, r.process.proc.pid, flush=True)
+time.sleep(60)
+"""
+
+
+def test_spill_files_of_a_killed_run_are_removed_and_those_of_a_running_one_are_not(start, tmp_path):
+    running = start()
+    killed = subprocess.Popen([sys.executable, "-c", KILLED, str(Path(engine.__file__).parents[3]), str(tmp_path)],
+                              stdout=subprocess.PIPE, text=True)
+    path, pid = killed.stdout.readline().split()
+    third = start()   # both others run
+    assert Path(path).exists() and running.spill.exists()
+    killed.kill()
+    killed.wait()
+    while Path(f"/proc/{pid}").exists() and "Z" not in Path(f"/proc/{pid}/stat").read_text():
+        time.sleep(0.05)
+    assert Path(path, "duckdb_temp_storage-0.tmp").exists()
+    fourth = start()
+    assert not Path(path).exists() and all(r.spill.exists() for r in (running, third, fourth))
+    for r in (running, third, fourth):
+        r.stop()
+    assert not list((tmp_path / "duckdb").glob("spill-*"))
+
+
+def test_the_spill_limit_is_set_recorded_and_can_be_changed(start):
+    r = start(memory="300m")
+    assert r.effective_config["settings"]["max_temp_directory_size"] == "2.9 GiB"
+    settings = start(config={"max_temp_directory_size": "10MB"}, memory="300m")
+    assert settings.effective_config["settings"]["max_temp_directory_size"] == "9.5 MiB"
+    with pytest.raises(RuntimeError, match="max_temp_directory_size"):
+        settings.session(None, {}).execute("SELECT count(*) FROM (SELECT hash(i) h FROM range(50000000) t(i) ORDER BY h)")
 
 
 def test_the_process_ends_with_the_harness(start):

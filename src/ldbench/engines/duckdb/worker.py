@@ -16,7 +16,9 @@ import threading
 import time
 
 # Statistics that mean the same as a Trino statistic get its name; {name: (factor, metrics that are added up)}.
-# DuckDB counts the bytes it reads from storage, not those from its cache (Trino's physical_input_bytes has both).
+# DuckDB 1.x counts the bytes of data files that it reads from storage, not those from its cache (Trino's
+# physical_input_bytes has both). 2.x also counts the answers of the catalog and what it reads back from its spill
+# files, so its number is left out.
 # Its own `cpu_time` is left out (operator time, it includes waiting for storage), and so are the scanned rows
 # (counted differently in 1.5 and 2.0) and, in 1.5, the peak memory (of the process so far, not of the query).
 METRICS_1 = {"analysis_ms": (1000, ["planner"]),
@@ -24,7 +26,6 @@ METRICS_1 = {"analysis_ms": (1000, ["planner"]),
              "scan_bytes_read_storage": (1, ["total_bytes_read"])}
 METRICS_2 = {"analysis_ms": (1000, ["planner.total_time"]),
              "planning_ms": (1000, ["optimizer.total_time", "physical_planner.total_time"]),
-             "scan_bytes_read_storage": (1, ["io.total_bytes_read"]),
              "spilled_bytes": (1, ["system.total_bytes_spilled"]),
              "peak_buffer_memory_bytes": (1, ["system.peak_buffer_memory"])}
 
@@ -106,8 +107,8 @@ class Worker:
                 "WHERE loaded AND install_mode <> 'STATICALLY_LINKED' ORDER BY 1").fetchall()),
             "settings": {r[0]: r[1] for r in self.db.execute(
                 "SELECT name, value FROM duckdb_settings() ORDER BY 1").fetchall() if r[0] in (m.get("report") or [])}}
-        # from here on it reaches only the catalog, the bucket and the spill directory: no other file or address and
-        # no extension, whatever the SQL says; DuckDB does not let a statement turn this back
+        # from here on no statement reads a local file or loads an extension, and none can turn that back. It is no
+        # sandbox: CREATE SECRET still sends S3 requests to another address, and COPY writes to the bucket.
         self.db.execute(f"SET allowed_directories = [{', '.join(map(quote, m.get('allowed') or []))}]")
         self.db.execute("SET enable_external_access = false")
         return info
@@ -115,8 +116,7 @@ class Worker:
     def _attach(self, uri: str, s3_endpoint: str, access_key: str, secret_key: str, region: str) -> None:
         self.secret = secret_key
         scheme, _, host = s3_endpoint.partition("://")
-        if scheme == "https":
-            self.db.execute("SET enable_server_cert_verification = true")   # off by default
+        self.db.execute("SET enable_server_cert_verification = true")   # off by default
         try:
             self.db.execute(f"CREATE SECRET ldbench (TYPE s3, KEY_ID {quote(access_key)}, SECRET {quote(secret_key)}, "
                             f"REGION {quote(region)}, ENDPOINT {quote(host)}, URL_STYLE 'path', "
@@ -127,7 +127,6 @@ class Worker:
                         "ACCESS_DELEGATION_MODE 'none', READ_ONLY)")
 
     def open(self, m: dict) -> dict:
-        self.close(m)
         self.con = self.db.cursor()
         # views that a query creates go to the empty in-memory database; the tables come from the read-only catalog
         path = "memory.main" + (f",iceberg.{identifier(m['schema'])}" if m.get("schema") else "")
@@ -139,12 +138,7 @@ class Worker:
         else:
             self.con.execute("SET custom_profiling_settings = "
                              + quote(json.dumps({x.upper(): "true" for x in used})))
-        return {}
-
-    def close(self, m: dict) -> dict:
-        if self.con is not None:
-            self.con.close()
-            self.con = None
+        self.db.execute("SET lock_configuration = true")   # e.g. http_proxy; so a process has one session
         return {}
 
     def execute(self, m: dict) -> dict:
@@ -179,8 +173,6 @@ class Worker:
                 values.append(value)
             if all(isinstance(v, (int, float)) for v in values):
                 out[name] = sum(values) * factor
-        if out.get("spilled_bytes"):
-            out.pop("scan_bytes_read_storage", None)   # DuckDB 2.0 also counts what it reads back from its spill files
         return out
 
     def explain(self, m: dict) -> dict:
@@ -226,7 +218,7 @@ def main() -> None:
             if worker.running == m["id"] != worker.cancelled:
                 worker.cancelled = m["id"]
                 threading.Thread(target=worker.interrupt, args=(m["id"],), daemon=True).start()
-        elif m["op"] in ("start", "open", "close", "execute", "explain"):
+        elif m["op"] in ("start", "open", "execute", "explain"):
             worker.running = m["id"]
             requests.put(m)
     os._exit(0)   # also while a statement runs

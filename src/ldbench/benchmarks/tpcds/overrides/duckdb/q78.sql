@@ -1,5 +1,5 @@
 -- DuckDB override of q78 (canonical: queries/any/q78.sql)
--- reason: the TPC-DS answers assume exact division of integers, which is what / does in DuckDB (in Trino's dialect it truncates, so the translation is refused); DuckDB runs the canonical text as it is.
+-- reason: the TPC-DS answers assume exact division of integers, which is what / does in DuckDB (in Trino's dialect it truncates, so the translation is refused). Its result is a DOUBLE, and round() makes 0.57 of 23/40 = 0.575 where the answers have 0.58, so the quotient is cast to decimal before it is rounded.
 -- TPC-DS Q78: kit template query78.tpl with the specification's (v2.10.0, Appendix B) qualification substitution parameters
 -- tpcds-kit commit 5a3a81796992b725c2a8b216767e142609966752
 with ws as
@@ -40,7 +40,7 @@ ss as
    )
  select
 ss_sold_year, ss_item_sk, ss_customer_sk,
-round(ss_qty/(coalesce(ws_qty,0)+coalesce(cs_qty,0)),2) ratio,
+round(cast(ss_qty/(coalesce(ws_qty,0)+coalesce(cs_qty,0)) as decimal(18,6)),2) ratio,
 ss_qty store_qty, ss_wc store_wholesale_cost, ss_sp store_sales_price,
 coalesce(ws_qty,0)+coalesce(cs_qty,0) other_chan_qty,
 coalesce(ws_wc,0)+coalesce(cs_wc,0) other_chan_wholesale_cost,

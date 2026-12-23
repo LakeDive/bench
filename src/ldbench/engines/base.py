@@ -90,6 +90,8 @@ class RunningEngine(Protocol):
     # the key of the storage (stack.mask_secrets). The report compares `settings` ({name: value}) between
     # configurations; `client` says how the harness reaches the engine when that is not HTTP ("in-process"),
     # because wall time includes fetching the result.
+    # `restarts`: a list of texts, one for each time the engine ended and was started again between start() and stop()
+    # (a crash, too much memory); the engine adds to it, and the reports show it.
     # On an existing cluster: `cluster` {version, environment, workers, nodes, url}, for the version and the machine
     # of the run (target.version is only "external" there).
     effective_config: dict[str, Any]
