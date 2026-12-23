@@ -69,5 +69,8 @@ uv run ldbench compare 482 484 -b tpch --sf 100 --memory 48g --build-dataset \
   --cluster deploy/aws-ec2-k3s/profile.yaml
 ```
 
+Run it inside `tmux` (`sudo dnf install -y tmux`) or with `systemd-run`: Systems Manager ends an idle session after
+20 minutes by default, and a closed session stops the run and removes its servers.
+
 Then `loadgen.sh stop`, with the same `LDBENCH_RUN_ID`. The scripts need a Linux shell, version 2 of the AWS CLI and
 x86-64 servers.

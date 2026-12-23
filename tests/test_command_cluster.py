@@ -248,13 +248,14 @@ with cc.guard([c]):
 MEASURE = "d = work(); time.sleep(300)"
 
 
-def _run(where: Path, body: str = MEASURE, change: str = "") -> subprocess.Popen:
+def _run(where: Path, body: str = MEASURE, change: str = "", prefix=()) -> subprocess.Popen:
     code = DRIVER.format(tests=str(Path(__file__).parent), change=change, body=body)
-    return subprocess.Popen([sys.executable, "-c", code], cwd=where, stderr=subprocess.PIPE, text=True,
+    return subprocess.Popen([*prefix, sys.executable, "-c", code], cwd=where, stderr=subprocess.PIPE, text=True,
                             start_new_session=True)
 
 
-@pytest.mark.parametrize("sig,code", [(signal.SIGTERM, 143), (signal.SIGINT, -signal.SIGINT)])
+@pytest.mark.parametrize("sig,code", [(signal.SIGTERM, 143), (signal.SIGINT, -signal.SIGINT),
+                                      (signal.SIGHUP, 129), (signal.SIGQUIT, 131)])
 def test_a_signal_while_measuring(place, sig, code):
     p = _run(place)
     _wait((place / "measuring").exists)
@@ -264,12 +265,33 @@ def test_a_signal_while_measuring(place, sig, code):
     assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
 
 
+def test_a_closed_terminal(place, monkeypatch):
+    """The scripts cannot write to a terminal that is gone, and must do their work all the same."""
+    monkeypatch.setenv("LDBENCH_HOME", str(place / "home"))
+    code = DRIVER.format(tests=str(Path(__file__).parent), body=MEASURE,
+                         change=f"teardown='set -e; echo removing servers; ' + {SCRIPTS['teardown']!r}, "
+                                "teardown_attempts=1")
+    ours, theirs = os.openpty()
+    p = subprocess.Popen(["setsid", "--ctty", sys.executable, "-c", code], stdin=theirs, stdout=theirs, stderr=theirs)
+    os.close(theirs)
+    _wait((place / "measuring").exists)
+    os.close(ours)   # the kernel sends SIGHUP
+    assert p.wait(timeout=20) == 129
+    assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
+    assert "removing servers" in next((place / "home").glob("teardown-*.log")).read_text()
+
+
+def test_nohup_is_respected(place):
+    p = _run(place, "import signal; print(repr(signal.getsignal(signal.SIGHUP)), file=sys.stderr)", prefix=["nohup"])
+    assert "SIG_IGN" in p.communicate(timeout=20)[1]
+
+
 def test_more_signals_do_not_cut_the_teardown_short(place):
     p = _run(place, change=f"teardown='echo begin >> calls; sleep 1.5; ' + {SCRIPTS['teardown']!r}")
     _wait((place / "measuring").exists)
     os.killpg(p.pid, signal.SIGINT)   # Ctrl-C in a terminal: the whole foreground group
     _wait(lambda: "begin" in _calls(place))
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGINT):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         os.killpg(p.pid, sig)
         time.sleep(0.1)
     err = p.communicate(timeout=20)[1]

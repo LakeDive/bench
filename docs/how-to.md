@@ -633,8 +633,8 @@ cluster:
 | `LDBENCH_IMAGE`, `LDBENCH_VERSION`, `LDBENCH_LABEL` | the Trino image, its version, the configuration |
 | `LDBENCH_WORKERS`, `LDBENCH_MEMORY`, `LDBENCH_CPUS` | size of the cluster and of each server |
 
-- **Teardown.** It runs when a configuration is done, when a deploy fails or Trino does not get ready, and on SIGTERM
-  and SIGINT (a cancelled job, Ctrl-C), where a running deploy script is stopped first. More signals do not cut it
+- **Teardown.** It runs when a configuration is done, when a deploy fails or Trino does not get ready, and on SIGTERM,
+  SIGINT and SIGHUP (a cancelled job, Ctrl-C, a closed terminal), where a running deploy script is stopped first. More signals do not cut it
   short. It is tried again when it or `verify_teardown` fails. If it still fails, the log says so with the run id, no
   further cluster is deployed, and `deployments` in `result.json` and the summary record it.
 - **What ldbench cannot do.** A killed process or a dead machine runs no teardown. GitHub kills a cancelled job about

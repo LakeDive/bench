@@ -14,7 +14,7 @@
 
 Every script gets LDBENCH_RUN_ID (the caller's, else one per process), which it puts on everything it creates, and
 LDBENCH_EXPIRES_AT (UTC), after which others may remove it. A teardown runs once per deployment, whatever ends it: the
-end of the measurement, a failed deploy, SIGTERM or SIGINT. Nothing in this process helps against SIGKILL or a dead
+end of the measurement, a failed deploy, SIGTERM, SIGINT, or SIGHUP (a closed terminal). Nothing in this process helps against SIGKILL or a dead
 machine: that is what LDBENCH_EXPIRES_AT is for.
 
 The scripts run in sessions and threads of their own. A Ctrl-C in the terminal does not reach them, and the exception
@@ -35,14 +35,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .masking import mask_text
 from .telemetry import seconds
-from .util import log, stable_hash
+from .util import home, log, stable_hash
 
 # the scripts and their settings: not part of the machine class
 SETTINGS = ("deploy", "teardown", "verify_teardown", "restart", "teardown_attempts", "teardown_timeout",
             "max_lifetime")
 RETRY_PAUSE = 15.0   # seconds between two teardown attempts
 STOP_GRACE = 30.0    # seconds a deploy script gets to end after SIGTERM
+SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
 _RUN_ID = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")   # also a valid tag value and Kubernetes name
 
 _deployments: list[Deployment] = []
@@ -106,7 +108,8 @@ class Deployment:
         self.restarted_at = time.monotonic() if restart else None
         self.restarts += restart
         what = "restart" if restart else "deploy"
-        log.info("cluster %s (run %s, expires %s): %s", what, self.run_id, self.expires_at, self.cluster[what])
+        log.info("cluster %s (run %s, expires %s): %s", what, self.run_id, self.expires_at,
+                 mask_text(self.cluster[what]))
         out: list = []
         _in_thread(lambda: out.append(self._try_start(what)))
         if out[0]:
@@ -127,9 +130,14 @@ class Deployment:
                 if self._closing or _stopping:
                     raise RuntimeError("the run is stopping")
                 self._deployed = True
-            proc = subprocess.Popen(["bash", "-c", command], env={**os.environ, **self.env},
+            out = None
+            if _stopping == signal.SIGHUP:   # the terminal is gone: a script's first `echo` to it would fail
+                out = (home() / f"teardown-{self.run_id}.log").open("a")
+            proc = subprocess.Popen(["bash", "-c", command], env={**os.environ, **self.env}, stdout=out, stderr=out,
                                     stdin=subprocess.DEVNULL, start_new_session=True)
             self._proc = proc
+            if out:
+                out.close()
         try:
             return proc.wait(max(timeout, 1))
         except subprocess.TimeoutExpired:
@@ -192,7 +200,7 @@ class Deployment:
         timeout = seconds(self.cluster.get("teardown_timeout"), 900)
         attempts = int(self.cluster.get("teardown_attempts", 3))
         for n in range(1, attempts + 1):
-            log.info("cluster teardown (attempt %d of %d): %s", n, attempts, command)
+            log.info("cluster teardown (attempt %d of %d): %s", n, attempts, mask_text(command))
             code = self._script(command, timeout)
             checked = self._script(verify, timeout) if verify else None
             self.attempts.append({"exit_code": code, **({"verify_exit_code": checked} if verify else {})})
@@ -287,7 +295,7 @@ def notes(result: dict) -> list[str]:
 
 @contextmanager
 def guard(sections: list[dict]):
-    """While a run may deploy command clusters: SIGTERM and SIGINT start the teardown at once and end the run; more
+    """While a run may deploy command clusters: SIGNALS start the teardown at once and end the run; more
     signals do not cut it short. Leaving the block waits until every teardown is done."""
     global _guarded, _stopping
     if not any((cl or {}).get("type") == "command" for cl in sections):
@@ -321,7 +329,8 @@ def guard(sections: list[dict]):
     _deployments.clear()
     _guarded, _stopping = True, None
     watcher.start()
-    before = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGINT)} if main else {}
+    before = {s: signal.signal(s, stop) for s in SIGNALS     # nohup ignores SIGHUP on purpose
+              if s != signal.SIGHUP or signal.getsignal(s) != signal.SIG_IGN} if main else {}
     try:
         yield
     finally:
