@@ -670,7 +670,7 @@ def compare_entries(es: list[dict], min_change: float = 0.1) -> dict:
     """Every run (and configuration) against the first, level by level: each metric of COMPARE_METRICS with the
     values, the change and whether it is better; every resource group; the attributes and profile fields that
     differ; and the highlights (changes of at least `min_change`, largest first) that tell what happened. A level that
-    a restart of the engine disturbed says `not_comparable` and has values only."""
+    a restart of the engine or a query that did not stop disturbed says `not_comparable` and has values only."""
     base = es[0]
     out = {"baseline": base["label"], "others": []}
     for e in es[1:]:

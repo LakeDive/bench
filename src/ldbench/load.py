@@ -262,7 +262,8 @@ class Driver:
                 if x.late:
                     continue
                 x.late = True
-                ev = {k: v for k, v in x.ev.items() if v is not None}
+                # a copy: the query's own thread may still write to it
+                ev = {k: v for k, v in dict(x.ev).items() if v is not None}
                 ev.update({"status": "cancelled", "error": "still ran after it was cancelled", "end": round(now, 3),
                            "wall_ms": round((now - ev["start"]) * 1000, 1)})
                 given_up.append(ev)
