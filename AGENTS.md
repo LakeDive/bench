@@ -62,7 +62,8 @@ src/ldbench/
                          and CSV exports), results site (load runs in data/runs.json, runs/<id>/load.json + CSV)
   publishing.py          publish a run into the results branch (listed or unlisted): GitHub workflow and GitLab bot
   private_site.py        private GitHub install: its workflows (templates/github-*.yml), publish to its own results
-                         branch, the site as a Cloudflare Worker behind Access (templates/private-site/worker.mjs)
+                         branch, the site as a Cloudflare Worker behind Access (templates/private-site/worker.mjs),
+                         with the read-only `/mcp` (`siteMcp` in mcp/src/index.ts)
   sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
   stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack
   images.py procs.py     process runtime: images unpacked without docker, run as processes (no-container hosts)

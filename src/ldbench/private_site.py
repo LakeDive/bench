@@ -205,14 +205,17 @@ def check_assets(public: Path) -> int:
 
 
 def build(out: Path, env: Mapping[str, str], results: Path | None = None, app: Path | None = None) -> int:
-    """Write the deployable folder: worker.mjs, wrangler.json and public/ (the UI and the data). Returns the number
-    of files in public/."""
+    """Write the deployable folder: worker.mjs with its mcp.mjs, wrangler.json and public/ (the UI and the data).
+    Returns the number of files in public/."""
     from . import site
 
     s = settings(env)
     app = app or APP / "site"
     if not (app / "index.html").is_file():
         raise InstallError(f"no built site in {app}: run this from the LakeDive image")
+    mcp = APP / "mcp" / "dist" / "index.js"
+    if not mcp.is_file():
+        raise InstallError(f"no MCP server in {mcp}: run this from the LakeDive image")
     if out.exists() and any(out.iterdir()):
         raise InstallError(f"{out} is not empty")
     public = out / "public"
@@ -226,5 +229,6 @@ def build(out: Path, env: Mapping[str, str], results: Path | None = None, app: P
         site.build_data(results, public, env.get("GITHUB_REPOSITORY"), run_workflow=RUN_WORKFLOW)
     count = check_assets(public)
     shutil.copy(TEMPLATES / "private-site" / "worker.mjs", out / "worker.mjs")
+    shutil.copy(mcp, out / "mcp.mjs")
     (out / "wrangler.json").write_text(json.dumps(wrangler_config(s), indent=2) + "\n")
     return count
