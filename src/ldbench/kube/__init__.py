@@ -25,6 +25,7 @@ A cluster section (in a cluster profile, reviewed like every other one):
 
 Every configuration gets a fresh Helm release with ldbench's rendered files (config.properties, worker config,
 jvm.config, catalogs, access control, resource groups) as the pods' /etc/trino, as docker clusters mount them.
+Targets with their own cluster section can differ in workers, helm_values and loader; the rest belongs to the namespace.
 Images come from wherever the target says (official, LDBENCH_IMAGE_REGISTRY mirror, `image:` targets, the image
 cache); the chart is vendored, so nothing needs the internet. Not supported here: profile mode (it attaches to
 containers with docker).
@@ -35,10 +36,13 @@ from __future__ import annotations
 import atexit
 import copy
 import json
+import logging
+import math
 import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -94,7 +98,7 @@ def merge(base: dict, extra: dict | None) -> dict:
 
 
 _UNITS = {"": 1, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "Ki": 2**10, "Mi": 2**20, "Gi": 2**30,
-          "Ti": 2**40}
+          "Ti": 2**40, "P": 1e15, "Pi": 2**50}
 
 
 def quantity(q: str) -> float:
@@ -220,7 +224,9 @@ class Kube:
         self.stack_ready = False
         self.lock_timeout = float(cluster.get("lock_timeout", 4 * 3600))
         self._lock_owner: str | None = None
-        self._heartbeat = threading.Event()
+        self._confirmed = 0.0   # time.monotonic() of the last heartbeat that was written
+        self._lost: str | None = None   # why this run no longer owns the namespace
+        self._heartbeat = threading.Event()   # set: no more heartbeats
 
     def _kubeconfig(self) -> None:
         var = self.cluster.get("kubeconfig_env") or "LDBENCH_KUBECONFIG"
@@ -242,6 +248,8 @@ class Kube:
 
     def kubectl(self, *args: str, input: str | None = None, check: bool = True,
                 timeout: float | None = 600) -> subprocess.CompletedProcess:
+        if args[0] in ("apply", "delete"):
+            self._check_owner()
         cmd = ["kubectl", "--namespace", self.namespace, *args]
         log.debug("$ %s", " ".join(cmd))
         r = subprocess.run(cmd, check=False, input=input, text=True, capture_output=True, env=self._env(),
@@ -251,6 +259,7 @@ class Kube:
         return r
 
     def helm(self, *args: str, check: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess:
+        self._check_owner()
         cmd = ["helm", *args, "--namespace", self.namespace]
         log.debug("$ %s", " ".join(cmd))
         r = subprocess.run(cmd, check=False, text=True, capture_output=True, env=self._env(), timeout=timeout)
@@ -263,11 +272,13 @@ class Kube:
 
     def url(self, name: str, service: str, port: int) -> str:
         """How ldbench reaches a service of the namespace: a port-forward on 127.0.0.1, or the service name."""
+        self._check_owner()
         if self.access == "service":
             return f"http://{service}.{self.namespace}.svc:{port}"
         self.stop_forward(name)
         fw = _Forward(self, name, f"svc/{service}", port)
         self._forwards[name] = fw
+        self._check_owner()   # lost since the check above: _lose may have missed this forward
         return fw.start()
 
     def stop_forward(self, name: str) -> None:
@@ -277,54 +288,141 @@ class Kube:
 
     # ----------------------------------------------------------------- one run at a time per namespace
     LOCK = "ldbench-lock"
-    STALE = 600   # seconds without a heartbeat after which a lock counts as left by a killed run
+    STALE = 600     # seconds without a heartbeat after which a lock counts as left by a killed run
+    BEAT = 60       # seconds between heartbeats
+    GRACE = 60      # seconds a run that lost the namespace has to end
+    GIVE_UP = 420   # a run that could not write a heartbeat for this long stops, before others see a stale lock
 
     def acquire(self) -> None:
         """Wait until no other run uses the namespace, then hold it (a ConfigMap with a heartbeat): runs share one
-        release name, and every run removes what an earlier one left behind."""
+        release name, and every run removes what an earlier one left behind. Every change of an existing lock names
+        the version it was read at, so the API server lets only one of several waiting runs take it."""
         import uuid
 
         owner = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         deadline = time.monotonic() + self.lock_timeout
         waited = False
         while True:
-            now = str(int(time.time()))
+            started = time.monotonic()
             r = self.kubectl("create", "configmap", self.LOCK, f"--from-literal=owner={owner}",
-                             f"--from-literal=heartbeat={now}", check=False)
+                             f"--from-literal=heartbeat={int(time.time())}", check=False)
             if r.returncode == 0:
                 break
-            cur = self.kubectl("get", "configmap", self.LOCK, "-o", "json", check=False)
-            if cur.returncode == 0:
-                data = json.loads(cur.stdout).get("data") or {}
+            lock, err = self._read_lock()
+            if lock:
+                data = lock.get("data") or {}
+                holder = data.get("owner")
+                if holder == owner:   # the answer to an earlier request got lost, the request did not
+                    break
                 age = time.time() - float(data.get("heartbeat") or 0)
                 if age > self.STALE:
-                    log.warning("namespace %s: removing the lock of %s (no heartbeat for %.0f s)", self.namespace,
-                                data.get("owner"), age)
-                    self.kubectl("delete", "configmap", self.LOCK, check=False)
-                    continue
+                    if holder:   # a finished run leaves the lock without an owner
+                        log.warning("namespace %s: taking over the lock of %s (no heartbeat for %.0f s)",
+                                    self.namespace, holder, age)
+                    err = self._write_lock(lock, owner, int(time.time()))
+                    if err is None:
+                        break
+                    if "Conflict" in err or "NotFound" in err:
+                        continue   # another waiting run was faster: look again
+                    raise RuntimeError(f"cannot lock namespace {self.namespace}: {err}")
                 if not waited:
-                    log.info("namespace %s is used by another run (%s); waiting", self.namespace, data.get("owner"))
+                    log.info("namespace %s is used by another run (%s); waiting", self.namespace, holder)
                     waited = True
-            elif "NotFound" not in (cur.stderr or ""):
+            elif "NotFound" not in err:
                 raise RuntimeError(f"cannot lock namespace {self.namespace}: {(r.stderr or '').strip()}")
             if time.monotonic() > deadline:
                 raise RuntimeError(f"namespace {self.namespace} stayed in use for {self.lock_timeout:.0f} s")
             time.sleep(20)
+        self._confirmed = started
         self._lock_owner = owner
         threading.Thread(target=self._beat, name="ldbench-lock", daemon=True).start()
 
+    def _read_lock(self) -> tuple[dict | None, str]:
+        """The lock's ConfigMap, or None and kubectl's error."""
+        r = self.kubectl("get", "configmap", self.LOCK, "-o", "json", check=False, timeout=30)
+        return (json.loads(r.stdout), "") if r.returncode == 0 else (None, (r.stderr or "").strip())
+
+    def _write_lock(self, lock: dict, owner: str, heartbeat: int) -> str | None:
+        """Change the lock only if it is still as read (its resourceVersion); returns kubectl's error, None when it
+        is written."""
+        new = {"apiVersion": "v1", "kind": "ConfigMap",
+               "metadata": {"name": self.LOCK, "namespace": self.namespace,
+                            "resourceVersion": lock["metadata"]["resourceVersion"]},
+               "data": {"owner": owner, "heartbeat": str(heartbeat)}}
+        r = self.kubectl("replace", "-f", "-", input=json.dumps(new), check=False, timeout=30)
+        return None if r.returncode == 0 else (r.stderr or r.stdout or "").strip() or "kubectl replace failed"
+
     def _beat(self) -> None:
-        while not self._heartbeat.wait(60):
-            self.kubectl("patch", "configmap", self.LOCK, "--type=merge", "-p",
-                         json.dumps({"data": {"heartbeat": str(int(time.time()))}}), check=False)
+        wait = self.BEAT
+        while not self._heartbeat.wait(wait):
+            started = time.monotonic()
+            why = None
+            try:
+                why = self._renew()
+            except Exception as e:  # noqa: BLE001 - e.g. a timeout; tried again until GIVE_UP
+                why = str(e)
+            if self._heartbeat.is_set():   # the run ended meanwhile and gave the lock back
+                return
+            if self._lost:
+                self._stop_run()
+                return
+            if why is None:
+                self._confirmed, wait = started, self.BEAT
+                continue
+            log.debug("namespace %s: no heartbeat (%s)", self.namespace, why)
+            wait = min(5, self.BEAT)
+            if time.monotonic() - self._confirmed > self.GIVE_UP:
+                self._lost = f"no heartbeat could be written for {self.GIVE_UP} s ({why[-300:]})"
+                self._stop_run()
+                return
+
+    def _renew(self) -> str | None:
+        """Write a heartbeat if the lock is still this run's. None: written; else why not (_lost is set when another
+        run has the lock)."""
+        lock, err = self._read_lock()
+        if lock is None and "NotFound" not in err:
+            return err or "kubectl get failed"
+        holder = ((lock or {}).get("data") or {}).get("owner")
+        if lock is None or holder != self._lock_owner:
+            self._lost = f"another run took it over ({holder})" if holder else "its lock was removed"
+            return self._lost
+        return self._write_lock(lock, holder, int(time.time()))
+
+    def _check_owner(self) -> None:
+        """Refuse to touch the namespace once it may belong to another run."""
+        if self._lost:
+            raise RuntimeError(f"this run no longer owns namespace {self.namespace}: {self._lost}")
+        if self._lock_owner and time.monotonic() - self._confirmed > self.STALE:   # e.g. this machine was suspended
+            raise RuntimeError(f"this run may no longer own namespace {self.namespace}: its last heartbeat is more "
+                               f"than {self.STALE} s old")
+
+    def _stop_run(self) -> None:
+        """The namespace may be another run's now: cut the connections, so no statement of this run reaches the other
+        one's Trino, and end the run as a cancelled job ends. _check_owner keeps its cleanup away from the namespace."""
+        log.error("namespace %s: stopping this run, %s. What it deployed is left to the next run in the namespace",
+                  self.namespace, self._lost)
+        for name in list(self._forwards):
+            self.stop_forward(name)
+        sig = signal.SIGTERM if callable(signal.getsignal(signal.SIGTERM)) else signal.SIGINT
+        signal.pthread_kill(threading.main_thread().ident, sig)
+        if not self._heartbeat.wait(self.GRACE):   # set by close(): a worker thread (a dataset build) still runs
+            log.error("namespace %s: this run did not end within %s s; exiting", self.namespace, self.GRACE)
+            logging.shutdown()
+            os._exit(1)
 
     def release_lock(self) -> None:
         if not self._lock_owner:
             return
         self._heartbeat.set()
-        cur = self.kubectl("get", "configmap", self.LOCK, "-o", "json", check=False, timeout=60)
-        if cur.returncode == 0 and (json.loads(cur.stdout).get("data") or {}).get("owner") == self._lock_owner:
-            self.kubectl("delete", "configmap", self.LOCK, check=False, timeout=60)
+        try:
+            for _ in range(0 if self._lost else 2):   # the second time when a last heartbeat was being written
+                lock, _err = self._read_lock()
+                if not lock or (lock.get("data") or {}).get("owner") != self._lock_owner:
+                    break
+                if self._write_lock(lock, "", 0) is None:   # free, for the next run to take
+                    break
+        except subprocess.TimeoutExpired as e:
+            log.warning("namespace %s: could not give the lock back (%s)", self.namespace, e)
         self._lock_owner = None
 
     def close(self) -> None:
@@ -368,9 +466,12 @@ class Kube:
                     "spec": {"selector": {"app.kubernetes.io/name": name},
                              "ports": [{"name": "http", "port": port, "targetPort": port}]}}
 
+        # SeaweedFS stops at -volume.max volumes of 1 GiB: enough for the whole disk, plus volumes that are not full yet
+        volumes = max(200, math.ceil(quantity(storage_size) / 2**30) + 50)
         storage = {"name": "seaweedfs", "image": stack.SEAWEEDFS_IMAGE,
                    "args": ["server", "-dir=/data", "-ip=$(POD_IP)", "-ip.bind=0.0.0.0", "-s3", "-s3.port=8333",
-                            "-s3.config=/etc/seaweedfs/s3.json", "-volume.max=200", "-master.volumeSizeLimitMB=1024"],
+                            "-s3.config=/etc/seaweedfs/s3.json", f"-volume.max={volumes}",
+                            "-master.volumeSizeLimitMB=1024"],
                    "env": [{"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}}],
                    "ports": [{"containerPort": 8333}], "readinessProbe": {"tcpSocket": {"port": 8333}},
                    "resources": {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
@@ -548,6 +649,7 @@ class Kube:
                 log.error("%s last log lines:\n%s", pod, "\n".join(text.splitlines()[-40:]))
 
     def teardown_trino(self, workdir: Path) -> None:
+        self._check_owner()
         self.save_logs(workdir)
         self.stop_forward("trino")
         self.uninstall()
@@ -584,6 +686,7 @@ class Kube:
         return f"http://{OPA}:8181", self.url("opa", OPA, 8181) + "/metrics"
 
     def remove_opa(self, workdir: Path) -> None:
+        self._check_owner()
         r = self.kubectl("logs", f"deployment/{OPA}", "--tail", "20000", check=False)
         if r.returncode == 0:
             (workdir / f"{OPA}.log").write_text(r.stdout)
@@ -652,10 +755,39 @@ _sessions: dict[str, Kube] = {}
 _lock = threading.Lock()
 
 
+# settings of a namespace, with their defaults: the targets of a run share one release, stack and connection
+_SHARED = {"release": "ldbench", "access": "port-forward", "stack": {}, "image_pull_secrets": [],
+           "pod_security_context": "default", "chart": None, "startup_timeout": 900, "lock_timeout": 14400}
+
+
+def _refuse_mixed(a: dict, b: dict) -> None:
+    """Refuse what one run cannot do with two cluster sections, instead of ignoring one of them."""
+    def place(c: dict) -> tuple:
+        return c.get("namespace") or "ldbench", c.get("kubeconfig_env") or "LDBENCH_KUBECONFIG"
+
+    def stack_of(c: dict) -> dict:
+        spec = c.get("stack") or {}
+        spec = {"mode": spec} if isinstance(spec, str) else spec
+        return {"mode": "namespace", "storage": "50Gi", **{k: v for k, v in spec.items() if v is not None}}
+
+    if place(a) != place(b):
+        if {stack_of(a)["mode"], stack_of(b)["mode"]} != {"external"}:
+            raise ValueError("the kubernetes clusters of a run are in different namespaces, but each namespace has its "
+                             "own storage and catalog: use one namespace, or `stack: {mode: external}` in all of them")
+        return
+    differ = [k for k, default in _SHARED.items()
+              if (stack_of(a) != stack_of(b) if k == "stack" else (a.get(k) or default) != (b.get(k) or default))]
+    if differ:
+        raise ValueError(f"the kubernetes clusters of a run in namespace {place(a)[0]} differ in {', '.join(differ)}, "
+                         "which they share: only workers, helm_values and loader can differ")
+
+
 def get(cluster: dict) -> Kube:
     """The run's Kube for this cluster section (one per namespace and credential), closed when ldbench exits."""
-    key = json.dumps({k: cluster.get(k) for k in ("namespace", "kubeconfig_env", "access")}, sort_keys=True)
+    key = json.dumps([cluster.get("namespace") or "ldbench", cluster.get("kubeconfig_env") or "LDBENCH_KUBECONFIG"])
     with _lock:
+        for k in _sessions.values():
+            _refuse_mixed(k.cluster, cluster)
         if key not in _sessions:
             if not _sessions:
                 atexit.register(close_all)
@@ -667,8 +799,6 @@ def get(cluster: dict) -> Kube:
 def _exit_on_sigterm() -> None:
     """A cancelled CI job sends SIGTERM: unwind like Ctrl-C, so the release is uninstalled and the port-forwards
     stop (Python's default for SIGTERM skips both)."""
-    import signal
-
     if threading.current_thread() is not threading.main_thread():
         return
     if signal.getsignal(signal.SIGTERM) in (signal.SIG_DFL, None):

@@ -1,10 +1,19 @@
 """Kubernetes cluster type (ldbench.kube): Helm values with ldbench's files, the credential, the chart, images."""
 
+import io
+import json
 import os
+import re
+import signal
+import ssl
 import stat
+import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
+import requests
 
 from ldbench import images, kube, util
 
@@ -90,15 +99,117 @@ def test_mirror_and_registry_credentials(monkeypatch):
     assert util.mirrored("trinodb/trino") == "trinodb/trino"
     monkeypatch.setenv("DOCKER_AUTH_CONFIG", '{"auths": {"registry.internal:5000": {"auth": "dTpwOnc="}}}')
     assert images.credentials("registry.internal:5000") == ("u", "p:w")
+    assert images.credentials("registry-1.docker.io") is None
+    for key in ("https://index.docker.io/v1/", "docker.io"):   # what `docker login` writes, and the short form
+        monkeypatch.setenv("DOCKER_AUTH_CONFIG", json.dumps({"auths": {key: {"auth": "dTpwOnc="}}}))
+        assert images.credentials("registry-1.docker.io") == ("u", "p:w")
+        assert images.credentials("registry.internal:5000") is None
     assert images.credentials("other.io") is None
     assert images.split_ref("registry.internal:5000/mirror/trinodb/trino:484") == (
         "registry.internal:5000", "mirror/trinodb/trino", "484")
 
 
-def test_quota_is_checked_before_installing(monkeypatch):
-    import json
-    import subprocess
+def test_an_internal_ca_is_added_to_the_usual_ones(monkeypatch, tmp_path):
+    def trusted():
+        return {ca["serialNumber"] for ca in ssl.create_default_context(cafile=images._verify()).get_ca_certs()}
 
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("LDBENCH_CA_BUNDLE", raising=False)
+    assert images._verify() is True
+    end = "-----END CERTIFICATE-----"
+    public = Path(requests.certs.where()).read_text()
+    first, second = (c + end for c in public.split(end)[:2])
+    (tmp_path / "usual.pem").write_text(first)
+    (tmp_path / "internal.pem").write_text(second)
+    monkeypatch.setenv("LDBENCH_CA_BUNDLE", str(tmp_path / "internal.pem"))
+    assert len(trusted()) > 50   # the public CAs still count
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "usual.pem"))
+    assert len(trusted()) == 2
+    used = []
+
+    def send(self, request, verify=None, **kw):
+        used.append(verify)
+        r = requests.Response()
+        r.status_code, r._content = 200, b'{"tags": []}'
+        return r
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    images.list_tags("registry.internal/x")
+    assert used == [images._verify()]   # requests itself would take REQUESTS_CA_BUNDLE alone
+
+
+@pytest.mark.parametrize(("size", "volumes"), [("50Gi", 200), ("500Gi", 550), ("2Ti", 2098)])
+def test_the_whole_storage_volume_can_be_filled(monkeypatch, size, volumes):
+    objects = _kube(monkeypatch).stack_manifests(("a", "s"), size, None)
+    [pod] = [o["spec"]["template"]["spec"] for o in objects
+             if o["kind"] == "Deployment" and o["metadata"]["name"] == "storage"]
+    assert f"-volume.max={volumes}" in pod["containers"][0]["args"]
+    [disk] = [o for o in objects if o["metadata"]["name"] == "ldbench-storage"]
+    assert disk["spec"]["resources"]["requests"]["storage"] == size
+
+
+def test_targets_of_a_run_share_the_settings_of_a_namespace(monkeypatch):
+    monkeypatch.setattr(kube.shutil, "which", lambda t: f"/usr/bin/{t}")
+    monkeypatch.setattr(kube, "_sessions", {})
+    one = {"type": "kubernetes", "namespace": "bench", "workers": 1}
+    k = kube.get(one)
+    assert kube.get({**one, "workers": 4, "helm_values": {"a": 1}, "loader": {"workers": 0}, "access": "port-forward",
+                     "stack": {"mode": "namespace", "storage_class": None}, "chart": None}) is k
+    for other in ({"chart": "/charts/trino"}, {"release": "b"}, {"stack": {"storage": "1Ti"}}, {"access": "service"},
+                  {"pod_security_context": "none"}, {"image_pull_secrets": ["regcred"]}, {"startup_timeout": 60}):
+        with pytest.raises(ValueError, match=f"differ in {next(iter(other))}"):
+            kube.get({**one, **other})
+    with pytest.raises(ValueError, match="different namespaces"):
+        kube.get({**one, "namespace": "other"})   # its Trino could not reach the tables in `bench`
+    kube._sessions.clear()
+    shared = {**one, "stack": {"mode": "external"}}
+    assert kube.get(shared) is not kube.get({**shared, "namespace": "other"})
+
+
+def test_a_run_with_mixed_kubernetes_clusters_deploys_nothing(monkeypatch, tmp_path):
+    from ldbench import cli
+
+    monkeypatch.setattr(kube.shutil, "which", lambda t: f"/usr/bin/{t}")
+    monkeypatch.setattr(kube, "_sessions", {})
+    prepared = []
+    monkeypatch.setattr(kube, "prepare", prepared.append)
+    one = {"type": "kubernetes", "namespace": "bench"}
+    with pytest.raises(cli.click.ClickException, match="differ in chart"):
+        cli._execute({"benchmark": "tpch", "scale_factor": 1, "cluster": one,
+                      "targets": ["484", {"source": "483", "cluster": {**one, "chart": "/other"}}]}, tmp_path, False)
+    assert not prepared
+
+
+def test_a_run_whose_targets_all_name_a_kubernetes_cluster_needs_no_other(monkeypatch, tmp_path):
+    from ldbench import cli
+
+    monkeypatch.setattr(kube.shutil, "which", lambda t: f"/usr/bin/{t}")
+    monkeypatch.setattr(kube, "_sessions", {})
+    prepared, built = [], []
+    monkeypatch.setattr(kube, "prepare", prepared.append)
+    monkeypatch.setattr(cli, "get_engine", lambda name: type("E", (), {"resolve": staticmethod(lambda s: s)}))
+    monkeypatch.setattr(cli.dataset, "build_many", lambda *a, **kw: built.append(kw))
+
+    class Measuring(Exception):
+        pass
+
+    def measure(cfg, output):
+        raise Measuring
+
+    monkeypatch.setattr("ldbench.runner.run_benchmark", measure)
+    one, two = ({"type": "kubernetes", "namespace": "bench", "workers": n} for n in (1, 2))
+    run = {"benchmark": "tpch", "scale_factor": 1, "targets": [{"source": "484", "cluster": one},
+                                                               {"source": "483", "cluster": two}]}
+    with pytest.raises(Measuring):
+        cli._execute(run, tmp_path, True)
+    assert one in prepared and two in prepared and built == [{"cluster": one}]   # the loader runs there too
+    run["targets"].append({"source": "482"})   # this one is on docker
+    with pytest.raises(cli.click.ClickException, match="share one stack"):
+        cli._execute(run, tmp_path, True)
+
+
+def test_quota_is_checked_before_installing(monkeypatch):
     monkeypatch.delenv("LDBENCH_KUBECONFIG", raising=False)
     k = _kube(monkeypatch, namespace="bench")
     quota = {"items": [{"metadata": {"name": "ldbench"},
@@ -112,49 +223,191 @@ def test_quota_is_checked_before_installing(monkeypatch):
 
 
 class _FakeKubectl:
-    """kubectl create/get/delete of one ConfigMap, for the namespace lock."""
+    """The API server's side of one ConfigMap, for the namespace lock: every write gives it a new resourceVersion, and
+    a replace that names another version than the current one is a conflict. `before_write` runs once, between what a
+    run read and what it writes next."""
 
     def __init__(self):
-        self.cm = None
+        self.cm: dict | None = None
+        self.version = 0
+        self.before_write = None
+        self.down = False
+        self.changes: list[tuple] = []   # apply, delete and helm calls
 
-    def __call__(self, *args, check=True, **kw):
-        import json
-        import subprocess
+    def _write(self, data):
+        self.version += 1
+        self.cm = {"metadata": {"name": "ldbench-lock", "resourceVersion": str(self.version)}, "data": data}
 
+    @property
+    def owner(self):
+        return self.cm["data"]["owner"]
+
+    def __call__(self, *args, input=None, check=True, **kw):
+        def answer(code=0, out="", err=""):
+            if check and code:
+                raise RuntimeError(err)
+            return subprocess.CompletedProcess(args, code, out, err)
+
+        if self.down:
+            return answer(1, err="Unable to connect to the server")
         verb = args[0]
-        if verb == "create":
-            if self.cm is not None:
-                return subprocess.CompletedProcess(args, 1, "", "AlreadyExists")
-            self.cm = dict(a.split("=", 1)[1].split("=", 1) for a in args if a.startswith("--from-literal="))
-            return subprocess.CompletedProcess(args, 0, "", "")
         if verb == "get":
             if self.cm is None:
-                return subprocess.CompletedProcess(args, 1, "", "NotFound")
-            return subprocess.CompletedProcess(args, 0, json.dumps({"data": self.cm}), "")
-        if verb == "delete":
+                return answer(1, err="Error from server (NotFound): configmaps not found")
+            return answer(out=json.dumps(self.cm))
+        if verb in ("delete", "replace", "patch") and self.before_write:
+            hook, self.before_write = self.before_write, None
+            hook()
+        if verb == "create":
+            if self.cm is not None:
+                return answer(1, err="Error from server (AlreadyExists): configmaps already exists")
+            self._write(dict(a.split("=", 1)[1].split("=", 1) for a in args if a.startswith("--from-literal=")))
+        elif verb == "replace":
+            new = json.loads(input)
+            if self.cm is None:
+                return answer(1, err="Error from server (NotFound): configmaps not found")
+            if new["metadata"]["resourceVersion"] != self.cm["metadata"]["resourceVersion"]:
+                return answer(1, err="Error from server (Conflict): the object has been modified")
+            self._write(new["data"])
+        elif verb == "patch":
+            self._write({**self.cm["data"], **json.loads(args[-1])["data"]})
+        elif verb == "delete" and args[1:3] == ("configmap", "ldbench-lock"):
             self.cm = None
-        return subprocess.CompletedProcess(args, 0, "", "")
+        return answer()
+
+    def stale(self):
+        self._write({**self.cm["data"], "heartbeat": str(int(time.time()) - 3600)})
 
 
-def test_namespace_lock(monkeypatch):
-    import time
-
+@pytest.fixture
+def two_runs(monkeypatch):
+    """Two runs that want the same namespace, on a fake API server."""
     monkeypatch.delenv("LDBENCH_KUBECONFIG", raising=False)
-    fake = _FakeKubectl()
-    a, b = _kube(monkeypatch), _kube(monkeypatch, lock_timeout=0)
-    monkeypatch.setattr(a, "kubectl", fake)
-    monkeypatch.setattr(b, "kubectl", fake)
     monkeypatch.setattr(kube.time, "sleep", lambda s: None)
+    fake = _FakeKubectl()
+    runs = [_kube(monkeypatch), _kube(monkeypatch, lock_timeout=0)]
+    for k in runs:
+        monkeypatch.setattr(k, "kubectl", fake)
+    yield fake, *runs
+    for k in runs:
+        k._heartbeat.set()
+
+
+def test_namespace_lock(two_runs):
+    fake, a, b = two_runs
     a.acquire()
     with pytest.raises(RuntimeError, match="in use"):
         b.acquire()   # a live run holds it
-    fake.cm["heartbeat"] = str(int(time.time()) - 3600)   # its run was killed an hour ago
+    fake.stale()   # its run was killed an hour ago
     b.acquire()
-    assert fake.cm["owner"] == b._lock_owner
+    assert fake.owner == b._lock_owner
     a.release_lock()   # not a's lock any more: left alone
-    assert fake.cm is not None
+    assert fake.owner == b._lock_owner
     b.release_lock()
-    assert fake.cm is None
+    a.acquire()   # free at once, without waiting for the heartbeat to get old
+    assert fake.owner == a._lock_owner
+
+
+def test_one_of_two_waiting_runs_takes_a_stale_lock(two_runs, monkeypatch):
+    fake, a, b = two_runs
+    fake._write({"owner": "killed", "heartbeat": "1"})
+    fake.before_write = a.acquire   # b has read the stale lock; a, which read it too, is faster
+    with pytest.raises(RuntimeError, match="in use"):
+        b.acquire()
+    assert a._lock_owner and fake.owner == a._lock_owner and b._lock_owner is None
+
+
+def _run_until_stopped(k, monkeypatch, happens):
+    """`k` holds the lock and measures; `happens` to it. Returns how its main thread was stopped."""
+    monkeypatch.setattr(k, "BEAT", 0.05, raising=False)
+    before = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        kube._exit_on_sigterm()
+        k.acquire()
+        happens()
+        with pytest.raises(SystemExit) as stopped:
+            threading.Event().wait(10)   # the run, in its main thread
+        return stopped.value
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+def test_a_run_stops_when_another_one_took_its_lock(two_runs, monkeypatch):
+    fake, a, _ = two_runs
+    helm = []
+    monkeypatch.setattr(kube.subprocess, "run", lambda cmd, **kw: helm.append(cmd))
+
+    class Forward:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    a._forwards["trino"] = fw = Forward()
+
+    def taken():
+        fake.stale()
+        fake._write({"owner": "other", "heartbeat": str(int(time.time()))})
+
+    assert _run_until_stopped(a, monkeypatch, taken).code == 128 + signal.SIGTERM
+    assert fw.stopped and not a._forwards   # no statement of this run reaches the other run's Trino
+    for touch in (a.uninstall, lambda: a.teardown_trino(None), lambda: a.remove_opa(None),
+                  lambda: a.url("trino", "ldbench-trino", 8080), lambda: kube.Kube.kubectl(a, "delete", "deployment/x"),
+                  lambda: kube.Kube.kubectl(a, "apply", "-f", "-")):
+        with pytest.raises(RuntimeError, match="no longer owns"):
+            touch()
+    assert not helm   # neither helm nor kubectl was started
+    heartbeat = fake.cm["data"]
+    a.close()
+    assert fake.owner == "other" and fake.cm["data"] == heartbeat
+
+
+@pytest.mark.parametrize("ends", [True, False])
+def test_a_run_that_does_not_end_after_losing_its_lock_is_killed(two_runs, monkeypatch, ends):
+    fake, a, _ = two_runs
+    killed = threading.Event()
+    monkeypatch.setattr(kube.os, "_exit", lambda code: killed.set())
+    monkeypatch.setattr(kube.logging, "shutdown", lambda: None)
+    monkeypatch.setattr(a, "GRACE", 0.5)
+    _run_until_stopped(a, monkeypatch, lambda: fake._write({"owner": "other", "heartbeat": str(int(time.time()))}))
+    if ends:   # otherwise e.g. a thread still builds a dataset, through the other run's Trino
+        a.close()
+    assert killed.wait(1) is not ends
+
+
+def test_a_heartbeat_never_renews_the_lock_of_another_run(two_runs):
+    fake, a, b = two_runs
+    a.acquire()
+    fake.stale()
+    fake.before_write = b.acquire   # between a's look at the lock and its heartbeat
+    assert "Conflict" in a._renew()
+    assert fake.owner == b._lock_owner and a._lost is None
+    a._renew()
+    assert "another run took it over" in a._lost
+
+
+def test_a_run_stops_before_its_lock_looks_stale(two_runs, monkeypatch):
+    fake, a, _ = two_runs
+    monkeypatch.setattr(a, "GIVE_UP", 0.2)
+    _run_until_stopped(a, monkeypatch, lambda: setattr(fake, "down", True))
+    assert "no heartbeat could be written" in a._lost
+    k = kube.Kube   # ended before others take the lock, with two kubectl calls that hang
+    assert k.GIVE_UP + 2 * 30 + k.GRACE < k.STALE
+
+
+def test_a_failed_heartbeat_is_tried_again(two_runs, monkeypatch):
+    fake, a, _ = two_runs
+    monkeypatch.setattr(a, "BEAT", 0.02)
+    a.acquire()
+    fake.down = True
+    time_ = threading.Event()
+    time_.wait(0.1)
+    fake.down = False
+    version = fake.version
+    time_.wait(0.3)
+    assert a._lost is None and fake.version > version
+    a.release_lock()
+    assert fake.owner == ""
 
 
 def test_profile_stack_keeps_manifests_out_of_local_state(monkeypatch, tmp_path):
@@ -174,3 +427,46 @@ def test_profile_stack_keeps_manifests_out_of_local_state(monkeypatch, tmp_path)
 
     monkeypatch.setattr(stack, "s3_filesystem", lambda **kw: NoS3())
     assert dataset.get_manifest(ds) is None   # the namespace's stack does not have it
+
+
+@pytest.mark.parametrize("answer", [OSError("timed out"), b'{"id": 1'])
+def test_a_manifest_that_cannot_be_read_never_starts_a_rebuild(monkeypatch, tmp_path, answer):
+    from pyarrow import fs
+
+    from ldbench import dataset, stack
+
+    class S3:
+        def get_file_info(self, path):
+            if isinstance(answer, OSError):
+                raise answer
+            return fs.FileInfo(path, fs.FileType.File)
+
+        def open_input_stream(self, path):
+            return io.BytesIO(answer)
+
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path))
+    monkeypatch.setattr(stack, "MANIFESTS_IN_STACK", True)
+    monkeypatch.setattr(stack, "EXTERNAL", True)
+    monkeypatch.setattr(stack, "s3_filesystem", lambda **kw: S3())
+
+    class Building(Exception):
+        pass
+
+    def ensure_up():   # the first step of a build
+        raise Building
+
+    monkeypatch.setattr(stack, "ensure_up", ensure_up)
+    with pytest.raises(RuntimeError, match="nothing was changed"):
+        dataset.build("tpch", 1, "unpartitioned")
+    with pytest.raises(Building):
+        dataset.build("tpch", 1, "unpartitioned", force=True)   # asked for
+
+
+@pytest.mark.parametrize("name", ["Dockerfile", "Dockerfile.runner"])
+def test_images_get_the_tools_of_their_architecture(name):
+    text = (Path(__file__).parent.parent / name).read_text()
+    assert re.findall(r"^ARG TARGETARCH.*$", text, re.MULTILINE) == ["ARG TARGETARCH"]   # a default would hide BuildKit's value
+    urls = re.findall(r"^ARG (?:KUBECTL|HELM)_URL=(.*)$", text, re.MULTILINE)
+    assert len(urls) == 2 and all("${TARGETARCH:-amd64}" in u for u in urls)
+    comment = " ".join(re.findall(r"^#(.*)$", text, re.MULTILINE))
+    assert re.findall(r"(\S+) (?:KUBECTL|HELM)_URL=", comment) == ["--build-arg"] * 2

@@ -9,9 +9,9 @@ Trino then runs with the same JDK, jars, launcher and default configuration as i
 Pulled images are cached under $LDBENCH_HOME/images/<manifest digest>/ (rootfs/ + config.json).
 Docker Hub images are read through LDBENCH_REGISTRY_MIRROR first when it is set (e.g.
 mirror.gcr.io, which avoids Docker Hub's anonymous pull limit on shared cloud IPs). GHCR images
-use GITHUB_TOKEN when it is set (private packages such as the source build cache). Other registries (a private
-registry on-prem) use the login docker would use: DOCKER_AUTH_CONFIG (GitLab CI) or $DOCKER_CONFIG/config.json
-(`docker login`), `auths` entries only. TLS uses REQUESTS_CA_BUNDLE / LDBENCH_CA_BUNDLE for internal CAs;
+use GITHUB_TOKEN when it is set (private packages such as the source build cache). Docker Hub and other registries (a
+private one on-prem) use the login docker would use: DOCKER_AUTH_CONFIG (GitLab CI) or $DOCKER_CONFIG/config.json
+(`docker login`), `auths` entries only. TLS trusts the CAs of LDBENCH_CA_BUNDLE too;
 LDBENCH_INSECURE_REGISTRIES (host:port,...) lists registries spoken to over plain HTTP.
 """
 
@@ -31,7 +31,7 @@ from pathlib import Path
 
 import requests
 
-from .util import home, log
+from .util import home, log, sha256_text
 
 _INDEX_TYPES = ("application/vnd.oci.image.index.v1+json",
                 "application/vnd.docker.distribution.manifest.list.v2+json")
@@ -112,8 +112,12 @@ def credentials(host: str) -> tuple[str, str] | None:
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if host == "ghcr.io" and token:
         return (os.environ.get("GITHUB_ACTOR") or "ldbench", token)
+    if host == "registry-1.docker.io":   # `docker login` files Docker Hub as https://index.docker.io/v1/
+        host = "index.docker.io"
     for key, entry in _docker_auths().items():
         name = key.split("://", 1)[-1].split("/", 1)[0]
+        if name in ("docker.io", "registry-1.docker.io"):
+            name = "index.docker.io"
         if name == host and entry.get("auth"):
             user, _, password = base64.b64decode(entry["auth"]).decode().partition(":")
             return user, password
@@ -123,7 +127,23 @@ def credentials(host: str) -> tuple[str, str] | None:
 
 
 def _verify() -> bool | str:
-    return os.environ.get("LDBENCH_CA_BUNDLE") or os.environ.get("REQUESTS_CA_BUNDLE") or True
+    """The CAs of registries: the usual ones plus those of LDBENCH_CA_BUNDLE. A run can read from an internal and from
+    a public registry, and that bundle often holds only the internal CA."""
+    usual = os.environ.get("REQUESTS_CA_BUNDLE")
+    extra = os.environ.get("LDBENCH_CA_BUNDLE")
+    if not extra:
+        return usual or True
+    parts = [Path(usual or requests.certs.where()), Path(extra)]
+    if any(p.is_dir() for p in parts):   # a hashed directory cannot be joined
+        return extra
+    text = "\n".join(p.read_text() for p in parts)
+    both = home() / "cache" / f"ca-{sha256_text(text)[:16]}.pem"
+    if not both.exists():
+        both.parent.mkdir(parents=True, exist_ok=True)
+        tmp = both.with_suffix(f".{os.getpid()}-{threading.get_ident()}")
+        tmp.write_text(text)
+        tmp.replace(both)
+    return str(both)
 
 
 class _Registry:
@@ -132,7 +152,7 @@ class _Registry:
         self.base = f"{'http' if host in plain else 'https'}://{host}/v2/{repo}"   # plain HTTP only when listed
         self.host, self.repo = host, repo
         self.http = requests.Session()
-        self.http.verify = _verify()
+        self.verify = _verify()   # given with each request: requests prefers REQUESTS_CA_BUNDLE to a session's
         self.token: str | None = None
 
     def _auth(self, challenge: str) -> None:
@@ -147,7 +167,7 @@ class _Registry:
         if not realm:
             raise RuntimeError(f"{self.host}: unsupported auth challenge {challenge!r}")
         params.setdefault("scope", f"repository:{self.repo}:pull")
-        r = requests.get(realm, params=params, auth=auth, timeout=60, verify=_verify())
+        r = requests.get(realm, params=params, auth=auth, timeout=60, verify=self.verify)
         r.raise_for_status()
         body = r.json()
         self.token = body.get("token") or body.get("access_token")
@@ -157,7 +177,8 @@ class _Registry:
             headers = {"Accept": accept} if accept else {}
             if self.token:
                 headers["Authorization"] = f"Bearer {self.token}"
-            r = self.http.get(f"{self.base}/{path}", headers=headers, stream=stream, timeout=(30, 60))
+            r = self.http.get(f"{self.base}/{path}", headers=headers, stream=stream, timeout=(30, 60),
+                              verify=self.verify)
             # no token yet, or it expired (Docker Hub's last five minutes, shorter than a large pull)
             if r.status_code == 401 and "www-authenticate" in r.headers and attempt == 0:
                 self._auth(r.headers["www-authenticate"])

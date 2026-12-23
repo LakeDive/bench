@@ -460,7 +460,8 @@ point for `--cluster` on the command line. What a run does:
 
 1. **Lock.** A run holds the namespace (ConfigMap `ldbench-lock` with a heartbeat); a second run waits for it
    (`lock_timeout`, default 4 h). A lock without a heartbeat for 10 minutes was left by a killed run and is
-   taken over; what that run left (its release, its OPA) is removed.
+   taken over, by one waiting run only; what the killed run left (its release, its OPA) is removed. A run that
+   finds its lock taken, or cannot renew it for 7 minutes, stops and leaves the namespace alone.
 2. **Stack.** With `mode: namespace`, SeaweedFS and the Iceberg REST catalog run in the namespace on two
    PersistentVolumeClaims, with random S3 keys kept in a Secret; datasets stay there between runs. Dataset
    manifests are stored with the data, so a fresh runner reuses what an earlier one built.
