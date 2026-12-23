@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -446,10 +447,12 @@ def test_spill_files_of_a_killed_run_are_removed_and_those_of_a_running_one_are_
     path, pid = killed.stdout.readline().split()
     third = start()   # both others run
     assert Path(path).exists() and running.spill.exists()
+    duckdb = os.pidfd_open(int(pid))
     killed.kill()
     killed.wait()
-    while Path(f"/proc/{pid}").exists() and "Z" not in Path(f"/proc/{pid}/stat").read_text():
-        time.sleep(0.05)
+    # ends with its last thread; the state Z in /proc comes earlier, when other threads may still hold the lock
+    assert select.select([duckdb], [], [], 30)[0]
+    os.close(duckdb)
     assert Path(path, "duckdb_temp_storage-0.tmp").exists()
     fourth = start()
     assert not Path(path).exists() and all(r.spill.exists() for r in (running, third, fourth))
@@ -488,7 +491,8 @@ def test_the_process_gets_no_secret_it_does_not_need(start, monkeypatch):
 def test_errors_never_show_the_storage_secret():
     class Db:
         def execute(self, sql):
-            raise ValueError(f"syntax error: {sql}")
+            if "top-secret" in sql:
+                raise ValueError(f"syntax error: {sql}")
 
     w = worker.Worker()
     w.db = Db()
