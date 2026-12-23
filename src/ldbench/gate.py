@@ -181,12 +181,11 @@ def _same_rows(a: dict, b: dict) -> bool | None:
     A column with fractions may differ by the tolerance of the answer check, everything else must be equal. Results
     store integers as 2.0, so a column of whole numbers counts as integers, but only below 2^53: larger numbers are
     rounded, or are an average that already varies between runs of one build (by 2e-13 in ClickBench q03)."""
-    if a.get("fingerprint") == b.get("fingerprint"):
+    if a.get("fingerprint") and a["fingerprint"] == b.get("fingerprint"):
         return True
     rows, others = a.get("data") or [], b.get("data") or []
     if len(rows) != a["rows"] or len(others) != b["rows"]:
         return None   # the runner stores up to 1,000 rows
-
     if len({len(r) for r in (*rows, *others)}) != 1:
         return False
     fractions = [any(_number(v) and v != int(v) for v in column) for column in zip(*rows, *others)]

@@ -258,6 +258,8 @@ def test_the_same_values(base, change):
 def test_rows_that_were_not_stored_are_listed():
     code, reasons = answers([[1.0]], [[2.0]], rows=2000)
     assert code == 0 and "not stored" in reasons[0]
+    code, reasons = answers([[1.0]], [[2.0]], rows=2000, fingerprint=None)   # nothing to compare is not "the same"
+    assert code == 0 and "not stored" in reasons[0]
 
 
 def test_rows_that_differ_in_order_or_rounding_are_the_same():
