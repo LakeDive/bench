@@ -4,6 +4,7 @@ package from outside this repository."""
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -129,7 +130,8 @@ def test_every_query_translates_or_says_that_it_needs_an_override(acme, name):
         except benchmarks.TranslationError as e:
             assert "write an override" in str(e)
             refused.append(qid)
-    assert refused == (["i05", "i06"] if name == "logistics" else [])   # SHOW TABLES, SHOW COLUMNS
+    # SHOW TABLES, SHOW COLUMNS; regexp_replace(..., '$1')
+    assert refused == {"logistics": ["i05", "i06"], "clickbench": ["q28"]}.get(name, [])
 
 
 def test_what_a_dialect_cannot_express_is_refused_and_not_dropped():
@@ -137,6 +139,42 @@ def test_what_a_dialect_cannot_express_is_refused_and_not_dropped():
         benchmarks.translate("SELECT c FROM (SELECT 1) AS t (c)", "sqlite")
     with pytest.raises(benchmarks.TranslationError, match="Unknown dialect"):
         benchmarks.translate("SELECT 1", "no-such-dialect")
+
+
+@pytest.mark.parametrize(("sql", "message"), [
+    ("SELECT regexp_replace(a, 'x(.)', '$1') FROM t", "may refer to a group"),
+    ("SELECT regexp_replace(a, 'x(.)', b) FROM t", "may refer to a group"),
+    ("SELECT no_such_function(a) FROM t", "does not know the function no_such_function"),
+    ("SELECT a / b FROM t", "may divide integers"),                # the types are not known
+    ("SELECT s_store_sk / no_such_column FROM store", "may divide integers"),
+])
+def test_what_would_silently_change_a_query_is_refused(sql, message):
+    with pytest.raises(benchmarks.TranslationError, match=message):
+        benchmarks.translate(sql, "duckdb", "tpcds")
+
+
+@pytest.mark.parametrize(("division", "translated"), [
+    ("s_store_sk / 2", "(s_store_sk // 2)"),
+    ("s_store_sk / 2 / 3", "((s_store_sk // 2) // 3)"),
+    ("s_store_sk / 2 / 3.0", "(s_store_sk // 2) / 3.0"),
+    ("count(*) / 2", "(COUNT(*) // 2)"),
+    ("s_tax_precentage / 2", "s_tax_precentage / 2"),              # DECIMAL
+    ("CAST(s_store_sk AS DOUBLE) / 2", "CAST(s_store_sk AS DOUBLE) / 2"),
+])
+def test_integers_are_divided_as_in_trino(division, translated):
+    sql = f"SELECT {division} FROM store"
+    assert translated in re.sub(r"(?<=\() | (?=\))", "", " ".join(benchmarks.translate(sql, "duckdb", "tpcds").split()))
+    assert "//" not in benchmarks.translate(sql, "postgres", "tpcds")   # `/` truncates there too
+    if "//" in translated:
+        with pytest.raises(benchmarks.TranslationError, match="divides integers"):
+            benchmarks.translate(sql, "spark", "tpcds")   # not known to truncate
+
+
+def test_the_integer_division_of_tpcds_stays_one(acme):
+    tpcds = benchmarks.load("tpcds")
+    assert "hd_dep_count // household_demographics.hd_vehicle_count" in tpcds.query("q34", "1", "acme").sql
+    divided = {q for q in tpcds.queries if "//" in tpcds.query(q, "1", "acme").sql}
+    assert divided == {"q21", "q34", "q73", "q78", "q83"}
 
 
 def test_overrides_come_from_the_plugin_then_the_engine_then_the_dialect(acme, monkeypatch):
@@ -373,10 +411,10 @@ def test_a_difference_in_a_query_with_a_limit_says_so(two_engines, acme, monkeyp
 def test_a_query_that_cannot_be_translated_fails_alone(two_engines, monkeypatch):
     real = benchmarks.translate
 
-    def translate(sql, dialect):
+    def translate(sql, dialect, benchmark):
         if "l_quantity < 24" in sql:
             raise benchmarks.TranslationError("cannot translate to duckdb, write an override: x")
-        return real(sql, dialect)
+        return real(sql, dialect, benchmark)
 
     monkeypatch.setattr(benchmarks, "translate", translate)
     res, *_ = two_engines(profile_mode=True, rounds=2)
@@ -391,7 +429,7 @@ def test_a_setting_the_engine_does_not_have_is_a_start_error(two_engines):
 
 
 def test_the_core_cancels_a_query_of_an_engine_without_a_timeout_setting(two_engines, monkeypatch):
-    monkeypatch.setattr(benchmarks, "translate", lambda sql, dialect: "sleep" if "l_quantity < 24" in sql else sql)
+    monkeypatch.setattr(benchmarks, "translate", lambda sql, *_: "sleep" if "l_quantity < 24" in sql else sql)
     res, *_ = two_engines(timeout="200ms")
     q = {(r["config_id"], r["query"]): r for r in res["queries"]}
     assert q["acme/default", "q06"]["error"] == "cancelled: the query ran longer than 0.2 s"
