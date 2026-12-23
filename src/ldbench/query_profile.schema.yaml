@@ -1,6 +1,10 @@
 # JSON Schema of ldbench.query_profile/v1 (queryprofile.py checks it, docs/query-profile.md is made from the
 # descriptions with scripts/make_docs.py). Every property is required: what an engine does not report is null.
 # `x-null` says when null has another meaning than "not reported"; such a field is never listed in not_reported.
+# `x-drop`: text that breaks the `pattern` is left out by finish(), because it comes from the user's tables.
+# Published profiles are checked again whenever the site is built, so v1 may only grow: new fields that can be null (read()
+# adds them to older documents) and new values of an `enum`. Anything stricter needs a new version.
+# In a `pattern`, `$` is only the end (fastjsonschema replaces every one of them); the character is `\x24`.
 $schema: http://json-schema.org/draft-07/schema#
 title: ldbench.query_profile/v1
 type: object
@@ -8,7 +12,7 @@ additionalProperties: false
 required: [format, engine, query_id, statement, wall_ms, engine_ms, phases_ms, planning, time, rows_out,
            memory, spilled_bytes, io, storage, workers, stages, operators, exchanges, timeline, cut, not_reported, extra]
 properties:
-  format: {const: ldbench.query_profile/v1, description: "Name and version of this format. A change that breaks readers gets a new version."}
+  format: {const: ldbench.query_profile/v1, description: "Name and version of this format. Fields that can be null and new kinds may be added to a version; any other change gets a new one."}
   engine:
     description: "What ran the statement."
     type: object
@@ -16,8 +20,8 @@ properties:
     required: [name, version]
     properties:
       name: {type: string, maxLength: 100, description: "Engine name of the run config, e.g. `trino`."}
-      version: {$ref: "#/definitions/text", description: "Version the engine reports."}
-  query_id: {$ref: "#/definitions/text", description: "The engine's own id of this execution."}
+      version: {$ref: "#/definitions/label", description: "Version the engine reports."}
+  query_id: {$ref: "#/definitions/label", description: "The engine's own id of this execution."}
   statement:
     description: "Which statement of the query this is. A benchmark query can have several (`CREATE VIEW`, `SELECT`, `DROP VIEW`); the profile is of the `SELECT` that took the longest."
     type: object
@@ -32,16 +36,17 @@ properties:
     description: "**Wall time**, split into phases that follow each other. They add up to `wall_ms`."
     type: object
     additionalProperties: false
-    required: [queued, analysis, planning, starting, running, finishing, client, unaccounted]
+    required: [queued, analysis, planning, starting, running, finishing, result, client, unaccounted]
     properties:
       queued: {$ref: "#/definitions/ms", description: "Accepted, but neither analyzed nor planned yet: waiting in a queue, for a slot or for workers."}
       analysis: {$ref: "#/definitions/ms", description: "Parsing and resolving names and types."}
       planning: {$ref: "#/definitions/ms", description: "Making and optimizing the plan. Includes analysis when `analysis` is null and the engine has only one number."}
       starting: {$ref: "#/definitions/ms", description: "Scheduling the first tasks. Part of `running` when null."}
       running: {$ref: "#/definitions/ms", description: "Tasks run. Rows can already go to the client."}
-      finishing: {$ref: "#/definitions/ms", description: "After the last task, e.g. committing a write."}
+      finishing: {$ref: "#/definitions/ms", description: "Work after the last task, e.g. committing a write. Part of `result` when only that is reported."}
+      result: {$ref: "#/definitions/ms", description: "The tasks are done and the client still fetches rows. Part of `finishing` when only that is reported."}
       client: {$ref: "#/definitions/ms", description: "`wall_ms - engine_ms`: outside the engine, before it accepted the statement and after it was done."}
-      unaccounted: {type: number, description: "`wall_ms` minus all phases above. Also holds phases that are null. Slightly negative when the engine rounds its numbers."}
+      unaccounted: {type: number, description: "`wall_ms` minus all phases above. Also holds phases that are null. Slightly negative when the engine rounds its numbers; more than 5% of `wall_ms` and 50 ms below zero is refused."}
   planning:
     description: "Inside the planning phase."
     type: object
@@ -58,7 +63,7 @@ properties:
           additionalProperties: false
           required: [name, ms, calls]
           properties:
-            name: {type: string, maxLength: 200, description: "Name of the rule or step."}
+            name: {type: string, pattern: "^[A-Za-z][A-Za-z0-9_ \\x24()-]*$", maxLength: 200, description: "Name of the rule or step."}
             ms: {$ref: "#/definitions/ms", description: "**Wall time** over all calls."}
             calls: {$ref: "#/definitions/count", description: "How often it ran."}
   time:
@@ -129,7 +134,7 @@ properties:
   operators:
     type: ["array", "null"]
     maxItems: 3000
-    description: "Operators of all stages, as a flat list that forms one tree per stage through `parent`."
+    description: "Operators of all stages, as a flat list that forms trees through `parent`. Mostly one tree per stage, but a stage can have several operators without a parent (in Trino: a right or full join and `MERGE`, where the rows without a match leave the stage on a path of their own)."
     items: {$ref: "#/definitions/operator"}
   exchanges:
     type: ["array", "null"]
@@ -177,22 +182,31 @@ properties:
       additionalProperties: false
       required: [what, kept, total]
       properties:
-        what: {type: string, maxLength: 50, description: "The list, e.g. `operators` or `stages[].task_list`."}
+        what: {type: string, maxLength: 50, pattern: "^[a-z_]+(\\[\\])?(\\.[a-z_]+(\\[\\])?)*$", description: "The list, e.g. `operators` or `stages[].task_list`."}
         kept: {type: integer, minimum: 0, description: "Entries in this document."}
         total: {type: integer, minimum: 1, description: "Entries the engine reported."}
-  not_reported: {type: array, maxItems: 500, items: {type: string, maxLength: 200}, description: "Fields that are null everywhere in this profile because the engine does not report them, e.g. `operators[].time.cpu_ms`. A field inside a null object is not listed, only the object."}
+  not_reported: {type: array, maxItems: 500, items: {type: string, maxLength: 200, pattern: "^[a-z0-9_]+(\\[\\])?(\\.[a-z0-9_]+(\\[\\])?)*$"}, description: "Fields that are null everywhere in this profile because the engine does not report them, e.g. `operators[].time.cpu_ms`. A field inside a null object is not listed, only the object."}
   extra:
     type: object
-    description: "What one engine has and the format does not, under the engine's name: `extra.trino.…`. Readers that know the engine may show it; nothing may depend on it."
+    description: "What one engine has and the format does not, under the engine's name: `extra.trino.…`. Only numbers, true, false and null, in objects and lists, because nobody checks what a text says. Readers that know the engine may show it; nothing may depend on it."
     maxProperties: 1
-    additionalProperties: {type: object}
+    propertyNames: {pattern: "^[A-Za-z][A-Za-z0-9_-]{0,63}$"}
+    additionalProperties:
+      type: object
+      propertyNames: {pattern: "^[A-Za-z][A-Za-z0-9_]{0,63}$"}
+      additionalProperties: {$ref: "#/definitions/numbers"}
 
 definitions:
-  text: {type: ["string", "null"], maxLength: 300}
+  label: {type: ["string", "null"], maxLength: 100, pattern: "^[A-Za-z0-9 ._+*()-]+$"}   # `*`: a masked secret
+  numbers:
+    type: [number, boolean, "null", array, object]
+    items: {$ref: "#/definitions/numbers"}
+    propertyNames: {pattern: "^[A-Za-z][A-Za-z0-9_]{0,63}$"}
+    additionalProperties: {$ref: "#/definitions/numbers"}
   ms: {type: ["number", "null"], minimum: 0}
   count: {type: ["integer", "null"], minimum: 0}
   bytes: {type: ["integer", "null"], minimum: 0}
-  id: {type: string, pattern: "^[A-Za-z0-9._:-]{1,64}$"}
+  id: {type: string, pattern: "^[A-Za-z0-9_-]{1,64}(\\.[A-Za-z0-9_-]{1,64}){0,2}$"}   # no address, no long host name
   worker: {type: string, pattern: "^w[0-9]{1,5}$"}
   values: {type: ["array", "null"], maxItems: 1000, items: {type: number, minimum: 0}}
   time:
@@ -216,9 +230,9 @@ definitions:
       input_bytes: {$ref: "#/definitions/bytes", description: "Bytes of table data read, from storage or from the file system cache, as they are in the files (compressed)."}
       input_rows: {$ref: "#/definitions/count", description: "Rows read, before filters that the reader does not apply."}
       read_ms: {$ref: "#/definitions/ms", description: "Time in read calls, summed over units. Part of the scheduled time of the scans; overlaps with their CPU time."}
-      cache_read_bytes: {$ref: "#/definitions/bytes", description: "Part of `input_bytes` that the file system cache delivered. With some caches this includes what the cache had just loaded for the read, so it must not be added to `cache_loaded_bytes`."}
+      cache_read_bytes: {$ref: "#/definitions/bytes", description: "Part of `input_bytes` that the file system cache delivered, never more. With some caches this includes what the cache had just loaded for the read, so it must not be added to `cache_loaded_bytes`."}
       cache_loaded_bytes: {$ref: "#/definitions/bytes", description: "Read from storage to fill the cache. Can be more than was needed, because caches load whole files or pages."}
-      storage_bytes: {$ref: "#/definitions/bytes", description: "Bytes that came from storage for this statement. Null when the engine's numbers do not tell cache and storage apart."}
+      storage_bytes: {$ref: "#/definitions/bytes", description: "Bytes that came from storage for this statement. Null when the engine's numbers do not tell cache and storage apart, never a guess. When `storage.source` is `engine`, the bytes of its `GET` requests add up to it."}
       written_bytes: {$ref: "#/definitions/bytes", description: "Bytes of table data written."}
       written_rows: {$ref: "#/definitions/count", description: "Rows written."}
   stage:
@@ -265,11 +279,11 @@ definitions:
     properties:
       id: {$ref: "#/definitions/id", description: "Id in this profile, unique over all stages."}
       stage: {$ref: "#/definitions/id", description: "Stage it runs in."}
-      parent: {description: "Operator that takes its output, in the same stage.", x-null: "the top operator of its stage, or the engine does not say", oneOf: [{type: "null"}, {$ref: "#/definitions/id"}]}
+      parent: {description: "Operator that takes its output, in the same stage.", x-null: "its output leaves the stage, or the engine does not say", oneOf: [{type: "null"}, {$ref: "#/definitions/id"}]}
       from_stages: {type: ["array", "null"], maxItems: 1000, items: {$ref: "#/definitions/id"}, description: "Stages it receives data from.", x-null: "it does not read an exchange between stages"}
-      name: {type: string, minLength: 1, maxLength: 100, description: "The engine's name of the operator."}
+      name: {type: string, pattern: "^[A-Za-z][A-Za-z0-9_ \\x24()-]*$", maxLength: 100, description: "The engine's name of the operator, without its arguments."}
       kind: {enum: [scan, filter_project, join, join_build, aggregation, sort, top_n, window, limit, exchange_receive, exchange_send, local_exchange, write, output, other], description: "What it does, in words all engines share. `join` is the probe side when `join_build` is an operator of its own; `local_exchange` moves data between threads of one task; `output` hands the result to the client."}
-      plan_node: {$ref: "#/definitions/text", description: "Id of the plan node in the engine's plan text. Several operators can belong to one node."}
+      plan_node: {type: ["string", "null"], pattern: "^[A-Za-z0-9_-]{1,64}$", description: "Id of the plan node in the engine's plan text. Several operators can belong to one node."}
       units: {$ref: "#/definitions/count", description: "Units that ran it."}
       time:
         description: "Its share of the stage's time. Two operators of one unit can be blocked at the same moment, so blocked times must not be added up over operators."
@@ -294,7 +308,7 @@ definitions:
               max_worker: {$ref: "#/definitions/worker", description: "Where the slowest one ran."}
       rows_in: {$ref: "#/definitions/count", description: "Rows it got."}
       rows_out: {$ref: "#/definitions/count", description: "Rows it produced."}
-      estimated_rows_out: {$ref: "#/definitions/count", description: "Rows the optimizer expected of the plan node. On the operator that produces the node's rows only.", x-null: "no estimate, or another operator of the node has it"}
+      estimated_rows_out: {$ref: "#/definitions/count", description: "Rows the optimizer expected of the plan node. On the operator that produces all rows of the node only. Never on a step that works on a part of the data (partial aggregation, partial top N), where optimizers have no useful number.", x-null: "no estimate, or this operator does not produce all rows of the node"}
       bytes_in: {$ref: "#/definitions/bytes", description: "Bytes it got, in memory."}
       bytes_out: {$ref: "#/definitions/bytes", description: "Bytes it produced, in memory."}
       peak_memory_bytes: {$ref: "#/definitions/bytes", description: "Largest peak of one unit. Peaks of units need not be at the same moment."}
@@ -308,7 +322,7 @@ definitions:
         properties:
           type: {enum: [inner, left, right, full, semi, cross, other, null], description: "Join type."}
           distribution: {enum: [partitioned, broadcast, null], description: "`partitioned`: both sides are split by key. `broadcast`: every worker gets the whole build side."}
-      keys: {type: ["array", "null"], maxItems: 20, items: {type: string, maxLength: 100}, description: "Columns it joins, groups, sorts or partitions by: names only, never expressions or values.", x-null: "none, or not known"}
+      keys: {type: ["array", "null"], maxItems: 20, items: {type: string, maxLength: 128, pattern: "^[A-Za-z_][A-Za-z0-9_\\x24]*$", x-drop: true}, description: "Columns it joins, groups, sorts or partitions by: names only, never expressions or values. Names with other characters than letters, digits, `_` and `$` are left out.", x-null: "none, or not known"}
       scan:
         description: "What a table scan read."
         x-null: "no scan"
@@ -316,7 +330,7 @@ definitions:
         additionalProperties: false
         required: [table, io, planning_ms, manifests, files, row_groups, delete_files]
         properties:
-          table: {$ref: "#/definitions/text", description: "Table name without catalog and schema."}
+          table: {type: ["string", "null"], maxLength: 128, pattern: "^[A-Za-z0-9_\\x24-]+$", x-drop: true, description: "Table name without catalog and schema. Null when it has other characters than letters, digits, `_`, `$` and `-`."}
           io: {$ref: "#/definitions/io", description: "Its part of the statement's `io`."}
           planning_ms: {$ref: "#/definitions/ms", description: "**Wall time** of listing the files to read. Runs next to other work."}
           manifests: {$ref: "#/definitions/pruning", description: "Iceberg data manifests."}

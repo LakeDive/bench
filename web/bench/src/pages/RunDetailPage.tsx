@@ -384,6 +384,33 @@ function BenchmarkRunDetail() {
         </div>
       )}
 
+      {ready.engine_results && (
+        <div role="note" className="rounded-xl border border-warn/25 bg-warn/10 px-4 py-3 space-y-2 text-xs text-fg-2">
+          {(
+            [
+              ['Engines returned different results', ready.engine_results.difference],
+              ['Results of different engines not compared', ready.engine_results.not_compared],
+            ] as const
+          ).map(
+            ([title, found]) =>
+              found && (
+                <details key={title}>
+                  <summary className="cursor-pointer leading-relaxed">
+                    <span className="font-semibold text-warn">{title}:</span> {Object.keys(found).join(', ')}
+                  </summary>
+                  <ul className="mt-1 space-y-1 break-words">
+                    {Object.entries(found).map(([q, details]) => (
+                      <li key={q}>
+                        {q}: {details.join('; ')}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              ),
+          )}
+        </div>
+      )}
+
       {/* Header */}
       <div className="space-y-3">
         <Link

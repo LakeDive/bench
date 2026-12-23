@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tarfile
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
+from urllib.parse import quote, quote_plus
 
 import requests
 import yaml
@@ -74,11 +77,22 @@ def _from_env() -> StackInfo:
 STACK = _from_env()
 
 
+@cache
+def _secret_pattern(key: str) -> re.Pattern | None:
+    """The key as it is and URL-encoded. Shorter keys are not masked: they would hit ordinary words and numbers."""
+    if len(key) < 8:
+        return None
+    forms = {key, *(re.sub(r"%[0-9A-F]{2}", case, quoted) for quoted in (quote(key), quote(key, safe=""), quote_plus(key))
+                    for case in (lambda m: m[0], lambda m: m[0].lower()))}
+    return re.compile("|".join(map(re.escape, sorted(forms, key=len, reverse=True))))
+
+
 def mask_secrets(value):
     """`value` (a text, or JSON-like data) without the secret key of the storage, which an engine may repeat in an
     error, a plan or its settings. Mask before cutting a text, or a part of the key stays."""
     if isinstance(value, str):
-        return value.replace(STACK.secret_key, "***") if STACK.secret_key else value
+        pattern = _secret_pattern(STACK.secret_key)
+        return pattern.sub("***", value) if pattern else value
     if isinstance(value, dict):
         return {mask_secrets(k): mask_secrets(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
