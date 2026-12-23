@@ -13,6 +13,7 @@ export function CommunityPage() {
   usePageTitle('Community PRs');
   const { data: items, loading, error } = useJson<CommunityRun[]>('/data/community.json', []);
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
+  const forge = siteForge(index);
   const [params, setParams] = useSearchParams();
 
   const query = params.get('q') || '';
@@ -86,16 +87,16 @@ export function CommunityPage() {
         icon={<GitPullRequest />}
         title="Community improvements"
         description="Pull requests and community branches benchmarked against their merge base. Linked upstream PRs with passing tests and strong or interesting results are automatically ranked first."
-        actions={
+        actions={forge && (
           <a
-            href={newRequestUrl(siteForge(index))}
+            href={newRequestUrl(forge)}
             target="_blank"
             rel="noreferrer"
             className={buttonClass('primary')}
           >
             <Plus className="w-3.5 h-3.5" strokeWidth={2.5} /> Benchmark a PR or branch
           </a>
-        }
+        )}
       />
 
       {/* Filters */}

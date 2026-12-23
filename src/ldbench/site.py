@@ -842,8 +842,9 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
 
 
 def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workflow: str | None = None,
-               request_form: bool = False) -> Path:
-    """Build pure JSON data files (no HTML) for the LakeDive web frontend."""
+               request_form: bool = False, links: bool = True) -> Path:
+    """Build pure JSON data files (no HTML) for the LakeDive web frontend. Without `links` the site belongs to no
+    repository: it links to none and offers no requests."""
     repo = repo or os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
     runs = _runs(results_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -907,8 +908,8 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workfl
     (out / "data" / "index.json").write_text(json.dumps({
         "schema_version": 2,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "repo": repo,
-        "forge": _forge(run_workflow, request_form),
+        "repo": repo if links else None,
+        "forge": _forge(run_workflow, request_form) if links else None,
         "stats": stats,
         "query_shards": sorted(q_by_bench.keys()),
         "endpoints": {

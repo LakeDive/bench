@@ -13,6 +13,7 @@ import {
   Sparkles,
   XCircle,
 } from 'lucide-react';
+import { RequestLink } from '../components/RequestLink';
 import { useAuth } from '../auth';
 import { copyText, usePageTitle } from '../export';
 import { Badge, Button, PageHeader, buttonClass } from '../ui/controls';
@@ -141,9 +142,9 @@ export function MyRunsPage() {
           </>
         }
         actions={
-          <Link to="/request" className={buttonClass('primary', 'md')}>
+          <RequestLink className={buttonClass('primary', 'md')}>
             <Sparkles className="w-3.5 h-3.5" /> New benchmark request
-          </Link>
+          </RequestLink>
         }
       />
 
@@ -160,9 +161,9 @@ export function MyRunsPage() {
           <EmptyState
             title={`No benchmark requests found for @${user.login}`}
             action={
-              <Link to="/request" className={buttonClass('secondary', 'md')}>
+              <RequestLink className={buttonClass('secondary', 'md')}>
                 <Sparkles className="w-3.5 h-3.5" /> Request a benchmark
-              </Link>
+              </RequestLink>
             }
           >
             Submit a benchmark request via the builder or your MCP coding agent and it will appear here automatically.
