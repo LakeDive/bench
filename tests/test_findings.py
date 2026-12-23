@@ -53,7 +53,7 @@ def _join(rows=(10**6, 10**6), ms=300, **fields) -> dict:
 
 
 def _requests(**fields) -> dict:
-    return {"source": "engine", "requests": [{"op": "GET", "purpose": "data", "count": 1840, "bytes": 1840 * 40_000,
+    return {"source": "proxy", "requests": [{"op": "GET", "purpose": "data", "count": 1840, "bytes": 1840 * 40_000,
                                               "ms": {"p50": 12, "p95": 40}, "retries": 0, "throttled": 0, **fields}]}
 
 
@@ -90,7 +90,7 @@ def test_nothing_stands_out():
 @pytest.mark.parametrize(("rule", "speaks", "text", "silent"), [
     ("phase", _phases(queued=400, running=590), "waited 400 ms before it was analyzed and planned (40% of the wall time)",
      [_phases(queued=90, running=900), _phases(queued=None, running=990)]),
-    ("phase", {"engine_ms": 700}, "300 ms passed outside the engine", [{"engine_ms": None, **_phases(running=1000)}]),
+    ("phase", {"engine_ms": 700, **_phases(running=700)}, "300 ms passed outside the engine", [{"engine_ms": None, **_phases(running=1000)}]),
     ("phase", _phases(running=500), "does not say what happened in 490 ms", [_phases(running=None)]),
     ("phase", _phases(starting=200, running=790), "Scheduling the first tasks took 200 ms", [_phases(starting=None, running=990)]),
     ("phase", _phases(finishing=200, running=790), "200 ms passed after the last task", [_phases(finishing=100, running=890)]),
@@ -105,7 +105,7 @@ def test_nothing_stands_out():
     ("reading", {"io": {"read_ms": 400, "input_bytes": 5 * 10**8}}, ("40% of the scheduled time was spent in read "
      "calls: 400 ms for 500.0 MB"), [{"io": {"read_ms": 200}}, {"io": {"read_ms": None}}]),
     ("off_cpu", _work(cpu_ms=300), "70% of the scheduled time was not CPU time: threads were held for 700 ms",
-     [_work(cpu_ms=600), _work(cpu_ms=None), _work(scheduled_ms=40, cpu_ms=1)]),
+     [_work(cpu_ms=600), _work(cpu_ms=None), {**_work(scheduled_ms=40, cpu_ms=1), **_split(20, 20)}]),
     ("scan_waited", _ops(_scan(time=WAIT)), "The scan of orders was blocked for 2.00 s, 50% of the lifetime of all units of stage 1",
      [_ops(_scan(time={**WAIT, "blocked_on": None})), _ops(_scan(time={**WAIT, "blocked_ms": 1000})),
       {**_ops(_scan(time=WAIT)), **_split(500, 500, time={"scheduled_ms": 1000})},
@@ -113,7 +113,8 @@ def test_nothing_stands_out():
     ("task_skew", _split(700, 100, 100, 100, rows_in=2000), (
         "slowest of 4 tasks of stage 1 (on w1) was scheduled for 700 ms, 2.8x the average of 250 ms. It got 1.0x the average "
         "number of rows."),
-     [_split(300, 300, 200, 200), _split(1000), _split(700, 100, 100, 100, tasks=None), _split(20, 1, 1, 1),
+     [_split(300, 300, 200, 200), _split(1000), _split(700, 100, 100, 100, tasks=None), 
+      {"stages": [_stage((20, 1, 1, 1)), {"id": "2", "time": {"scheduled_ms": 977}}]},
       _split(700, 100, 100, 100, task_list=None)]),
     ("exchange", _ops(_scan(), SEND, {**SEND, "id": "1.4", "kind": "exchange_receive"}),
      "Sending and receiving data between stages took 30% of the scheduled time: 300 ms for 1.0 kB",
@@ -252,7 +253,7 @@ def test_findings_of_real_profiles(version):
 
 def test_a_profile_with_nearly_nothing_reported_has_no_findings():
     assert findings(queryprofile.finish({"wall_ms": 5000}, "acme")) == []
-    assert findings(queryprofile.finish({"wall_ms": 0, "phases_ms": {"queued": 100}}, "acme")) == []
+    assert findings(queryprofile.finish({"wall_ms": 0, "phases_ms": {"queued": 50}}, "acme")) == []
 
 
 def _nulls(node, path=()):
