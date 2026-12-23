@@ -8,6 +8,8 @@
 // was set up for and nothing else. (ctx.access is not available to Workers with static assets.)
 // Rules: https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/
 
+import { siteMcp } from './mcp.mjs'; // mcp/src/index.ts, copied here by `ldbench private-site`
+
 const TEAM_RX = /^https:\/\/[a-z0-9][a-z0-9-]*\.cloudflareaccess\.com$/;
 const AUD_RX = /^[0-9a-f]{64}$/;
 const MAX_TOKEN = 16 * 1024;
@@ -146,9 +148,18 @@ export default {
         ? text(403, 'This site is private. Sign in through Cloudflare Access to read it.')
         : text(503, 'This site is private and its login is not working. The Worker log says why.');
     }
+    const { origin, pathname } = new URL(request.url);
+    // The MCP server for AI agents reads the same files with the same login: Access signs an agent in (Managed OAuth)
+    // and adds the same token. A web page of another site must not use the visitor's login for it.
+    if (pathname === '/mcp') {
+      const from = request.headers.get('Origin');
+      if (from !== null && from !== origin) return text(403, 'Not for other web sites.');
+      const res = await siteMcp(request, env);
+      for (const [k, v] of Object.entries({ ...BASE_HEADERS, 'Cache-Control': 'no-store' })) res.headers.set(k, v);
+      return res;
+    }
     if (request.method !== 'GET' && request.method !== 'HEAD') return text(405, 'Read only.', { Allow: 'GET, HEAD' });
-    // No MCP server and no API here: say so instead of answering with the app's index.html.
-    const { pathname } = new URL(request.url);
+    // No API here: say so instead of answering with the app's index.html.
     if (/^\/(api|mcp)(\/|$)/.test(pathname)) return text(404, 'Not found.');
     const res = await env.ASSETS.fetch(request);
     const out = new Response(res.body, res);

@@ -48,6 +48,7 @@ import { ScatterCompareChart } from '../components/ScatterCompareChart';
 import { QueryDetail } from '../components/QueryDetail';
 import { computeConfigDiff, ConfigDiffPanel, DatasetPanel, MetricPicker } from '../components/RunMetaPanels';
 import { ProfilingPanel } from '../components/ProfilingPanel';
+import { SimulatedStorageNotice } from '../components/SimulatedStorageNotice';
 import { computeTagImpacts, TagBreakdown } from '../components/TagBreakdown';
 import { useChartTheme } from '../ui/chartTheme';
 import {
@@ -487,6 +488,8 @@ function BenchmarkRunDetail() {
           {ready.machine?.display && <div className="text-[11px] text-faint mt-1.5 break-words">{ready.machine.display}</div>}
         </PageHeader>
       </div>
+
+      <SimulatedStorageNotice res={ready} />
 
       {/* Verdict */}
       {primaryOther && (

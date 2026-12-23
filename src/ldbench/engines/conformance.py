@@ -14,9 +14,8 @@ from typing import Any
 
 import sqlglot
 
-from .. import queryprofile, validate
+from .. import queryprofile, stack, validate
 from ..benchmarks import CANONICAL_DIALECT, translate
-from ..stack import STACK
 from .base import CAPABILITIES, PULLED_SPEC, Engine
 
 TYPED = ("SELECT 7 AS an_int, CAST(12.34 AS DECIMAL(10, 2)) AS a_decimal, CAST(1.5 AS DOUBLE) AS a_double, "
@@ -114,7 +113,8 @@ def _resolve(engine: Engine, spec: str):
 
 def _effective_config(running) -> None:
     text = json.dumps(running.effective_config)   # stored in result.json and published
-    _expect(STACK.secret_key not in text, "effective_config contains the storage secret key; it is published")
+    _expect(not any(k in text for k in stack.secret_keys()),
+            "effective_config contains the storage secret key; it is published")
 
 
 def _typed_rows(session, sql: Callable[[str], str]) -> None:
@@ -175,7 +175,8 @@ def _query_profile(session, engine: Engine, statement: str) -> None:
     doc = queryprofile.finish(session.query_profile(statement), engine.name)
     _expect(doc["wall_ms"] > 0, f"wall_ms is {doc['wall_ms']!r}")
     _expect(doc["rows_out"] in (None, 3), f"rows_out is {doc['rows_out']!r} for a query that returns 3 rows")
-    _expect(STACK.secret_key not in json.dumps(doc), "the profile contains the storage secret key; it is published")
+    text = json.dumps(doc)
+    _expect(not any(k in text for k in stack.secret_keys()), "the profile contains the storage secret key; it is published")
 
 
 def _stop(running, external: bool) -> None:

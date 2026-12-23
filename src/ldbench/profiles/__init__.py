@@ -7,9 +7,11 @@ Requests from the GitHub/GitLab form or an issue can only pick names defined her
 * ``variants/<name>.yaml``  sets of settings to run every target with
 * ``access/<name>.yaml``    access control the engines run with (e.g. OPA with or without batch endpoints)
 * ``load/<name>.yaml``      concurrent-user load tests (user levels, duration per level)
+* ``storage/<name>.yaml``   how long a simulated object store takes to answer (storageproxy.py; run configs only)
 
 Set ``LDBENCH_PROFILES_DIR`` to overlay private on-prem profiles on top of the built-in ones
-without forking or modifying this repository (zero-conflict upstream upgrades).
+without forking or modifying this repository (zero-conflict upstream upgrades). With ``LDBENCH_OWN_PROFILES`` set,
+only the cluster profiles of that directory count: a private install must not offer the machines of the hosted service.
 """
 
 from __future__ import annotations
@@ -36,7 +38,7 @@ def _dirs() -> list[Path]:
 @cache
 def clusters() -> dict[str, dict]:
     out = {}
-    for base in _dirs():
+    for base in _dirs()[1:] if os.environ.get("LDBENCH_OWN_PROFILES") else _dirs():
         sub = base / "clusters"
         if not sub.is_dir():
             continue
@@ -98,6 +100,43 @@ def load_presets() -> dict[str, dict]:
                 raise ValueError(f"{p}: name must match the file name")
             out[d["name"]] = d
     return dict(sorted(out.items(), key=lambda kv: max(kv[1]["users"])))
+
+
+@cache
+def storage_delays() -> dict[str, dict]:
+    out = {}
+    for base in _dirs():
+        sub = base / "storage"
+        if not sub.is_dir():
+            continue
+        for p in sorted(sub.glob("*.yaml")):
+            out[p.stem] = _checked_delay(p, yaml.safe_load(p.read_text()))
+    return dict(sorted(out.items()))
+
+
+def _checked_delay(path: Path, d: dict) -> dict:
+    if d.get("name") != path.stem:
+        raise ValueError(f"{path}: name must match the file name")
+    if not str(d.get("source") or "").strip():
+        raise ValueError(f"{path}: say where the numbers come from (`source`)")
+    points = d.get("first_byte_ms") or {}
+    if not all(isinstance(x, (int, float)) for kv in points.items() for x in kv):
+        raise ValueError(f"{path}: first_byte_ms maps percentiles to milliseconds")
+    order = sorted(points)
+    values = [points[p] for p in order]
+    if len(order) < 2 or (order[0], order[-1]) != (0, 100) or values != sorted(values) or values[0] < 0:
+        raise ValueError(f"{path}: first_byte_ms needs percentiles from 0 to 100 with values that never decrease")
+    if not isinstance(d.get("bandwidth_mib_s"), (int, float)) or d["bandwidth_mib_s"] <= 0:
+        raise ValueError(f"{path}: bandwidth_mib_s must be above 0")
+    if not isinstance(d.get("seed"), int) or d["seed"] < 0:
+        raise ValueError(f"{path}: seed must be a whole number of at least 0")
+    return d
+
+
+def storage_delay(name: str) -> dict:
+    if name not in storage_delays():
+        raise ValueError(f"unknown storage delay {name!r}; available: {', '.join(storage_delays())}")
+    return storage_delays()[name]
 
 
 def access_control(name: str) -> dict:

@@ -41,7 +41,7 @@ Air-gapped: change `LAKEDIVE_IMAGE` in `.env` to the new tag first.
 `LAKEDIVE_IMAGE` CI/CD variable of the project (Settings → CI/CD → Variables).
 
 **GitHub and Cloudflare:** the workflows name the image. Write them again with the new version into an empty folder,
-and copy its `.github/workflows` over yours (or change the version in both files). The version must be newer than v0.3.0:
+and copy its `.github` (with `--aws` also `deploy`) over yours (or change the version in the workflows). The version must be newer than v0.3.0:
 
 ```bash
 docker run --rm -v "$PWD/new:/repo" ghcr.io/lakedive/bench:v0.3.0 \

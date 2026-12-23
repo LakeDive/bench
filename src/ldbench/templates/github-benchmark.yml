@@ -5,6 +5,7 @@
 # `lakedive-bench init-onprem --provider github` wrote this file; edit it as you like. Settings are described in
 # site.yml (the site) and below:
 #   TRINO_PASSWORD   secret: password of the Trino user in profiles/clusters/*.yaml
+#   TRINO_TOKEN      secret: or its bearer token, for a profile with token_env
 name: benchmark
 
 on:
@@ -17,6 +18,13 @@ on:
       replay: {type: string, default: '', description: 'table=...; from=...; to=...; speed=1; filters'}
       run_labels: {type: string, default: ''}
       description: {type: string, required: true}
+  # request.yml, for a request made with the form of the site
+  workflow_call:
+    inputs:
+      request: {type: string, required: true}
+      runner: {type: string, required: true}
+    outputs:
+      run_id: {value: "${{ jobs.run.outputs.run_id }}"}
 
 # each job asks for what it needs
 permissions: {}
@@ -26,15 +34,16 @@ defaults:
     shell: bash
 
 jobs:
-  # Measures. Has the Trino password and a read-only token; no other secret reaches this job.
+  # Measures. Has the Trino login and a read-only token; no other secret reaches this job.
   run:
-    runs-on: onprem-runner
+    runs-on: ${{ inputs.runner || 'onprem-runner' }}
     container: __LAKEDIVE_IMAGE__
     permissions:
       contents: read
     outputs:
       run_id: ${{ steps.bench.outputs.run_id }}
     env:
+      LDBENCH_OWN_PROFILES: '1'   # only the cluster profiles of this repository
       LDBENCH_PROFILES_DIR: profiles
     steps:
       - name: The repository must be private
@@ -47,6 +56,7 @@ jobs:
       # inputs reach the code only through the environment and are validated there
       - name: Check the request
         env:
+          REQ_JSON: ${{ inputs.request }}
           REQ_BASELINE: external
           REQ_PROFILE: __PROFILE__
           REQ_BENCHMARK: ${{ inputs.benchmark }}
@@ -57,11 +67,14 @@ jobs:
           REQ_RUN_LABELS: ${{ inputs.run_labels }}
           REQ_DESCRIPTION: ${{ inputs.description }}
           REQ_PUBLISH: "true"   # listed on the site, which only signed-in people can read
-        run: ldbench request from-inputs --out request
+        run: |
+          if [ -n "$REQ_JSON" ]; then ldbench request from-json --out request
+          else ldbench request from-inputs --out request; fi
       - name: Run
         id: bench
         env:
           TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}
+          TRINO_TOKEN: ${{ secrets.TRINO_TOKEN }}
         run: ldbench request run request/request.json -o results
       - uses: actions/upload-artifact@v4
         if: always()
@@ -70,6 +83,8 @@ jobs:
   # Adds the run to the results branch. The artifact is data: the run id and the files are checked before use.
   publish:
     needs: run
+    # also a run that failed after its results were written (the teardown of its cluster failed)
+    if: always() && (needs.run.result == 'success' || (needs.run.result == 'failure' && needs.run.outputs.run_id != ''))
     runs-on: ubuntu-24.04
     container: __LAKEDIVE_IMAGE__
     permissions:
@@ -88,7 +103,7 @@ jobs:
 
   site:
     needs: publish
-    if: vars.LAKEDIVE_SITE_DOMAIN != ''
+    if: always() && needs.publish.result == 'success' && vars.LAKEDIVE_SITE_DOMAIN != ''
     uses: ./.github/workflows/site.yml
     permissions:
       contents: read

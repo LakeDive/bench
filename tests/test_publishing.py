@@ -60,6 +60,14 @@ def test_a_run_stopped_while_it_was_profiled_is_published_without_profiles(tmp_p
     assert not caplog.text
 
 
+def test_a_run_stopped_while_its_requests_were_counted_says_so(tmp_path, caplog):
+    run_dir, r = _run(tmp_path)
+    (run_dir / "result.json").write_text(json.dumps({**r, "storage_requests_pending": True}))
+    dest, _ = publishing.publish_run(run_dir, tmp_path / "repo", unlisted=False)
+    assert read_json(dest / "result.json.gz") == {**r, "storage_requests_pending": True}
+    assert "were not counted" in caplog.text and "was not profiled" not in caplog.text
+
+
 def test_publish_refuses_files_over_githubs_limit(tmp_path, monkeypatch):
     run_dir, _ = _run(tmp_path)
     monkeypatch.setattr(publishing, "MAX_FILE_BYTES", 10)

@@ -36,8 +36,8 @@ const HEADINGS: Array<[string, string]> = [
   ['replay_speed', 'Replay speed'],
   ['replay_multiplier', 'Replay multiplier'],
   ['replay_identity', 'Replay identity'],
-  ['replay_source_from', 'Replay source'],
-  ['replay_client_tags_from', 'Replay client tags'],
+  ['replay_source_from', 'Replay source from'],
+  ['replay_client_tags_from', 'Replay client tags from'],
 ];
 
 const sfsOf = (p: ProfileMeta | undefined, bench: string): string[] => {
@@ -107,8 +107,8 @@ const REPLAY_DOCS = 'https://github.com/LakeDive/bench/blob/main/docs/how-to.md#
 
 /** The request page of every deployment (hosted or on-prem, GitHub or GitLab): every choice comes from the site's
  * meta.json (the deployment's reviewed profiles, presets, variants, load tests and replay tables), and the request is
- * opened as an issue where the deployment's bot validates and runs it. An install without an issue bot starts its
- * runs from a workflow instead. */
+ * opened as an issue where the deployment's bot validates and runs it. A private GitHub install without the request
+ * form starts its runs from a workflow instead. */
 export function RequestPage() {
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
   const forge = siteForge(index);
@@ -329,7 +329,7 @@ function RequestForm() {
       <PageHeader
         icon={<Sparkles />}
         title="Request a run"
-        description={`Benchmarks compare builds query by query, load tests run the queries with concurrent users, replays re-run a window of a cluster's own queries. The request opens as an issue on ${forge.repo_url.replace(/^https?:\/\//, '')}, where the bot validates it. ${forge.provider === 'gitlab' ? 'A maintainer approves it before it runs.' : 'On the free GitHub runners it starts automatically; other profiles wait for a maintainer.'}`}
+        description={`Benchmarks compare builds query by query, load tests run the queries with concurrent users, replays re-run a window of a cluster's own queries. The request opens as an issue on ${forge.repo_url.replace(/^https?:\/\//, '')}, where the bot validates it. ${forge.writers_start ? 'It starts at once if you have write access to that repository.' : forge.provider === 'gitlab' ? 'A maintainer approves it before it runs.' : 'On the free GitHub runners it starts automatically; other profiles wait for a maintainer.'}`}
       />
 
       <div className="ld-card divide-y divide-line">
@@ -658,10 +658,9 @@ function RequestForm() {
               <>
                 Opens the request as a prefilled {forge.provider === 'gitlab' ? 'GitLab' : 'GitHub'} issue: check it there and press{' '}
                 <b className="font-medium text-fg-2">Create</b>. A bot comments what will run,{' '}
-                {forge.provider === 'github' && prof?.auto_approve
-                  ? 'starts it on its own'
-                  : 'a maintainer approves it'}
-                , and the results are posted in the issue.{forge.provider === 'github' ? ' You need a GitHub account.' : ''}
+                {forge.writers_start
+                  ? 'it starts at once, and the issue links to the results. You need write access to the repository.'
+                  : `${forge.provider === 'github' && prof?.auto_approve ? 'starts it on its own' : 'a maintainer approves it'}, and the results are posted in the issue.${forge.provider === 'github' ? ' You need a GitHub account.' : ''}`}
               </>
             ) : (
               problems.map((p) => (
@@ -686,8 +685,9 @@ function RequestForm() {
       {!noReplayProfile && <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <CopyCard title="Run from your machine (CLI)" icon={<Terminal className="w-3.5 h-3.5 text-muted" />} text={cli}
           copied={copied === 'cli'} onCopy={() => copy('cli', cli)} />
-        <CopyCard title="Prompt for an AI agent (MCP)" icon={<Bot className="w-3.5 h-3.5 text-muted" />} text={mcpPrompt}
-          copied={copied === 'mcp'} onCopy={() => copy('mcp', mcpPrompt)} />
+        {/* the MCP server of a private GitHub install only reads */}
+        {!forge.writers_start && <CopyCard title="Prompt for an AI agent (MCP)" icon={<Bot className="w-3.5 h-3.5 text-muted" />} text={mcpPrompt}
+          copied={copied === 'mcp'} onCopy={() => copy('mcp', mcpPrompt)} />}
       </div>}
     </div>
   );

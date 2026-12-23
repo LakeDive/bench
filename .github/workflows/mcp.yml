@@ -33,6 +33,7 @@ jobs:
           node --disable-warning=ExperimentalWarning test/onprem.test.mjs
           node --disable-warning=ExperimentalWarning test/oauth.test.mjs
           node --disable-warning=ExperimentalWarning test/load.test.mjs
+          node --disable-warning=ExperimentalWarning test/private.test.mjs
           node --disable-warning=ExperimentalWarning test/profile.test.mjs
       - name: Deploy lakedive-mcp to Cloudflare Workers
         working-directory: mcp

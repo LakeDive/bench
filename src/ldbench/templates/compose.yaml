@@ -7,7 +7,8 @@
 #   BENCH_SITE_URL=http://bench.internal:8080 # where people open the site
 #   TRINO_URL=https://trino.internal:8443
 #   TRINO_USER=ldbench
-# Optional: LAKEDIVE_IMAGE (your registry), TRINO_CATALOG (iceberg), TRINO_PASSWORD, PORT (8080),
+# Optional: LAKEDIVE_IMAGE (your registry), TRINO_CATALOG (iceberg), TRINO_PASSWORD, TRINO_LOGIN (password, or
+# token: the CI/CD variable TRINO_TOKEN, which you add in GitLab), PORT (8080),
 # OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET and TOKEN_SECRET for sign-in with GitLab (AI agents over MCP).
 
 x-bench: &bench

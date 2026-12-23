@@ -25,6 +25,7 @@ import shutil
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from . import benchmarks, findings, profiles, queryprofile, replay, report, tags
 from .plans import query_plan_hash
@@ -342,6 +343,10 @@ def _community_entries(summaries: list[dict]) -> list[dict]:
 
 
 def _query_rows(r: dict, a: dict) -> list[dict]:
+    """One row per query and non-baseline configuration, listed across runs (Explore, the MCP server's
+    explore_query_changes). A run with a simulated storage delay is left out: only its own page can say what it is."""
+    if (r.get("settings") or {}).get("storage"):
+        return []
     rows = []
     base = a.get("baseline")
     bcfg = next((c for c in a["configs"] if c["id"] == base), None)
@@ -463,7 +468,7 @@ def _write_profile_assets(src_run_dir: Path, r: dict, out_run_dir: Path) -> None
     if not prof:
         return
     src_prof = src_run_dir / "profiles"
-    prof = _write_query_profiles(src_prof, prof, out_run_dir / "profiles")
+    prof = _write_query_profiles(src_prof, prof, out_run_dir / "profiles", r.get("storage_requests"))
     (out_run_dir / "profile.json").write_text(json.dumps(prof, separators=(",", ":")))
     if src_prof.is_dir():
         for html_file in src_prof.rglob("*.html"):
@@ -473,12 +478,13 @@ def _write_profile_assets(src_run_dir: Path, r: dict, out_run_dir: Path) -> None
             shutil.copy2(html_file, dst)
 
 
-def _write_query_profiles(src_prof: Path, prof: dict, out_prof: Path) -> dict:
+def _write_query_profiles(src_prof: Path, prof: dict, out_prof: Path, counted: dict | None = None) -> dict:
     """Every query profile of the run as plain JSON, so that a page loads the one it shows. The files come out of runs of
     code nobody reviewed: only valid documents are copied, and the returned `profile` section names no others. It also
-    gets the findings of each, computed here and not in the run, so that better rules reach old results."""
+    gets the findings of each, computed here and not in the run, so that better rules reach old results.
+    `counted`: the run's `storage_requests`; a profile gets those of its query."""
     prof = copy.deepcopy(prof)
-    for config in prof.values() if isinstance(prof, dict) else ():
+    for config_id, config in prof.items() if isinstance(prof, dict) else ():
         index = config.get("query_profiles") if isinstance(config, dict) else None
         if not isinstance(index, dict) or not isinstance(index.get("queries"), dict):
             continue
@@ -490,7 +496,7 @@ def _write_query_profiles(src_prof: Path, prof: dict, out_prof: Path) -> dict:
                 rel = src.relative_to(src_prof.resolve())   # ValueError: outside of the run
                 if not rel.name.endswith(".json.gz"):       # never served as anything but JSON
                     raise ValueError(f"{rel} is not a .json.gz file")
-                doc = queryprofile.read(src)
+                doc = _with_requests(queryprofile.read(src), counted, config_id, qid)
                 data = json.dumps(doc, separators=(",", ":"))
                 dst = out_prof / rel.with_suffix("")
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -502,6 +508,23 @@ def _write_query_profiles(src_prof: Path, prof: dict, out_prof: Path) -> dict:
             index["queries"][qid] = {**entry, "file": str(entry["file"]).removesuffix(".gz"), "bytes": len(data),
                                      "findings": _findings(qid, doc)}
     return prof
+
+
+def _with_requests(doc: dict, counted: Any, config_id: str, qid: str) -> dict:
+    """The profile with the requests that the storage proxy counted for its statement; unchanged when it did not, or when
+    what the run says about them is not valid. The sum of several statements is never shown as those of one."""
+    try:
+        of_query, statement = counted["configurations"][config_id]["queries"][qid], doc["statement"]
+        if statement["count"] == 1:
+            return queryprofile.add_storage(doc, of_query["storage"])
+        if len(of_query["statements"]) != statement["count"]:
+            return doc
+        return queryprofile.add_storage(doc, of_query["statements"][statement["index"] - 1])
+    except (KeyError, TypeError, IndexError):
+        return doc
+    except queryprofile.InvalidProfile as e:
+        log.warning("storage requests of query %s: %s", qid, e)
+        return doc
 
 
 def _findings(qid: str, doc: dict) -> list[dict] | None:
@@ -736,10 +759,11 @@ def _form_options() -> dict[str, list[str]]:
     return out
 
 
-def _forge(run_workflow: str | None = None) -> dict:
+def _forge(run_workflow: str | None = None, request_form: bool = False) -> dict:
     """Where requests are opened: provider (github | gitlab), repository URL and new-issue link for the site's
     request page (GitHub Actions and GitLab CI set these; LDBENCH_REPO_URL / LDBENCH_PROVIDER override).
-    `run_workflow`: a GitHub install without an issue bot, whose runs start from this workflow."""
+    `run_workflow`: a private GitHub install, whose runs start from this workflow; with `request_form` also from an
+    issue, at once when its author may start workflows."""
     if os.environ.get("CI_PROJECT_URL") or os.environ.get("LDBENCH_PROVIDER") == "gitlab":
         url = os.environ.get("LDBENCH_REPO_URL") or os.environ.get("CI_PROJECT_URL") or ""
         return {"provider": "gitlab", "repo_url": url,
@@ -747,6 +771,9 @@ def _forge(run_workflow: str | None = None) -> dict:
     server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
     repo = os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
     url = os.environ.get("LDBENCH_REPO_URL") or f"{server}/{repo}"
+    if run_workflow and request_form:
+        return {"provider": "github", "repo_url": url, "new_issue": f"{url}/issues/new?template=benchmark.yml",
+                "writers_start": True}
     if run_workflow:
         return {"provider": "github", "repo_url": url, "new_issue": None,
                 "run_workflow": f"{url}/actions/workflows/{run_workflow}"}
@@ -814,7 +841,8 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
         (hdir / f"{_safe_name(bname)}.json").write_text(json.dumps(payload, separators=(",", ":")))
 
 
-def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workflow: str | None = None) -> Path:
+def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workflow: str | None = None,
+               request_form: bool = False) -> Path:
     """Build pure JSON data files (no HTML) for the LakeDive web frontend."""
     repo = repo or os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
     runs = _runs(results_dir)
@@ -880,7 +908,7 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workfl
         "schema_version": 2,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "repo": repo,
-        "forge": _forge(run_workflow),
+        "forge": _forge(run_workflow, request_form),
         "stats": stats,
         "query_shards": sorted(q_by_bench.keys()),
         "endpoints": {

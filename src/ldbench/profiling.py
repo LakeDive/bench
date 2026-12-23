@@ -35,7 +35,7 @@ def _dirname(config_id: str) -> str:
 
 
 def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label: str, dest: Path) -> dict:
-    from .runner import open_configuration
+    from .runner import open_configuration, proxy_settings
 
     access = cfg.access_of(v)
     queries = []
@@ -47,7 +47,8 @@ def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label:
         if not q.requires or q.requires == access_family(access):
             queries.append(q)
     with open_configuration(label, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources, cfg.timeout,
-                            manifest["schema"], access, monitoring=True, label=label) as conf:
+                            manifest["schema"], access, monitoring=True, label=label,
+                            storage_proxy=proxy_settings(cfg)) as conf:
         if conf.supports("cpu_profile"):
             try:
                 out = conf.running.cpu_profile(queries, conf.session, dest)

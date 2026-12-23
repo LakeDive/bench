@@ -102,7 +102,8 @@ Records expire eight hours after registration. Where they live:
   OIDC tokens) differs from `GITLAB_URL`, set `GITLAB_OIDC_ISSUER` (`mcp.gitlabOidcIssuer`). The bot uses the same
   CA bundle (`LDBENCH_CA_BUNDLE`) for the server as for GitLab.
 
-`node test/progress.test.mjs` and `node test/onprem.test.mjs` (after compiling to `dist/`) test the API, the GitLab
+`node test/private.test.mjs` tests the read-only server of a private site on Cloudflare (`siteMcp`, no sign-in of its
+own: [install](../docs/install.md#connect-ai-agents)). `node test/progress.test.mjs` and `node test/onprem.test.mjs` (after compiling to `dist/`) test the API, the GitLab
 OIDC checks, the SQLite file and the Node server; `mcp.yml` runs them before deploying.
 
 ## Who uses the server (usage per user)

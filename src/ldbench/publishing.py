@@ -45,6 +45,9 @@ def publish_run(run_dir: Path, results_repo: Path, unlisted: bool) -> tuple[Path
     if src:
         data = read_json(src)
         pending = bool(data.get("profile_pending"))
+        if data.get("storage_requests_pending"):
+            log.warning("the storage requests of %s were not counted: publishing its measurements without them. If it "
+                        "still runs, publish it again when it is done", run_dir.name)
         if pending:
             log.warning("%s was not profiled to the end: publishing its measurements without profiles. If it still runs, "
                         "publish it again when it is done", run_dir.name)
@@ -70,9 +73,10 @@ def publish_run(run_dir: Path, results_repo: Path, unlisted: bool) -> tuple[Path
     return dest, token
 
 
-def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "results") -> str | None:
+def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "results", replace: bool = True) -> str | None:
     """Clone the results branch of `repo_url`, publish the run into it and push (retrying on concurrent pushes);
-    returns the share token of an unlisted run."""
+    returns the share token of an unlisted run. Without `replace`, a run that the branch has already may only be
+    published again unchanged, which does nothing."""
     with tempfile.TemporaryDirectory(prefix="lakedive-publish-") as tmp:
         dest = Path(tmp) / "repo"
         clone = run(["git", "clone", "--depth", "1", "--branch", branch, repo_url, str(dest)], capture=True,
@@ -81,7 +85,13 @@ def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "re
             run(["git", "init", "-q", str(dest)])
             run(["git", "-C", str(dest), "checkout", "-q", "--orphan", branch])
             run(["git", "-C", str(dest), "remote", "add", "origin", repo_url])
+        known = (dest / ("unlisted" if unlisted else "runs") / run_dir.name).exists()
         _, token = publish_run(run_dir, dest, unlisted)
+        if known and not replace:
+            if run(["git", "-C", str(dest), "status", "--porcelain"], capture=True).stdout.strip():
+                raise RuntimeError(f"{branch} already has a run {run_dir.name} with other content; it was not changed")
+            log.info("%s already has run %s", branch, run_dir.name)
+            return token
         run(["git", "-C", str(dest), "config", "user.name", "lakedive-bot"])
         run(["git", "-C", str(dest), "config", "user.email", "maintainers@lakedive.org"])
         run(["git", "-C", str(dest), "add", "-A"])
@@ -91,6 +101,10 @@ def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "re
                    check=False).returncode == 0:
                 log.info("published %s to %s (%s%s)", run_dir.name, repo_url, branch, ", unlisted" if unlisted else "")
                 return token
-            run(["git", "-C", str(dest), "pull", "--rebase", "origin", branch], capture=True, check=False)
+            if run(["git", "-C", str(dest), "pull", "--rebase", "origin", branch], capture=True,
+                   check=False).returncode != 0:
+                # e.g. another job published other content under this id. A rebase that stopped leaves HEAD on their
+                # commit: the next push would have nothing to push and look like a success
+                run(["git", "-C", str(dest), "rebase", "--abort"], capture=True, check=False)
             time.sleep(attempt * 3)
     raise RuntimeError(f"failed to push {run_dir.name} to {repo_url} ({branch})")

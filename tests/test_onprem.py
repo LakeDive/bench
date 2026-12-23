@@ -99,6 +99,16 @@ def test_setup_again_keeps_files_and_updates_the_image(monkeypatch):
     assert ("POST", "/projects") not in fake.calls
 
 
+def test_setup_with_a_token_login(monkeypatch):
+    fake = FakeGitLab()
+    done = _run(monkeypatch, fake, trino_login="token")
+    cluster = yaml.safe_load(fake.files["profiles/clusters/trino.yaml"])["cluster"]
+    assert cluster["token_env"] == "TRINO_TOKEN" and "password_env" not in cluster
+    assert "TRINO_TOKEN" in done["todo"][0]
+    fake.variables["TRINO_TOKEN"] = {"value": "t"}
+    assert _run(monkeypatch, fake, trino_login="token")["todo"] == []
+
+
 def test_setup_pages_adds_the_site_schedule(monkeypatch):
     fake = FakeGitLab(project_exists=True)
     _run(monkeypatch, fake, pages=True, progress=False)

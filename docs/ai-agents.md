@@ -5,6 +5,8 @@ verified results, compare query plans and find what got faster or slower.
 
 - Hosted: `https://bench.lakedive.org/mcp`, sign in with GitHub.
 - Your own install: `https://<your site>/mcp`, sign in with your GitLab ([install](install.md)).
+- Your private site on Cloudflare: `https://<your site>/mcp`, sign in with its Cloudflare login, read only
+  ([install](install.md#connect-ai-agents)).
 
 Your client opens the sign-in by itself the first time. Requests are opened under your own account, and you see
 only your own unpublished runs.
@@ -58,7 +60,7 @@ to flatter its change. Every tool and how sign-in works: [mcp/README.md](../mcp/
 
 ## On your own install
 
-Agents need sign-in with GitLab, which you turn on once: create a GitLab OAuth application (Admin → Applications,
+With GitLab, agents need sign-in, which you turn on once: create a GitLab OAuth application (Admin → Applications,
 or the group's Settings → Applications) with the redirect URI `https://<your site>/callback` and the scopes `api`
 and `read_user`. Then set `oauth.clientId` and `oauth.clientSecret` in the Helm values (or `OAUTH_CLIENT_ID` and
 `OAUTH_CLIENT_SECRET` in the Compose `.env`, with `TOKEN_SECRET` set to a random string such as the output of

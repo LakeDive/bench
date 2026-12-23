@@ -8,6 +8,7 @@ import { useJson } from '../utils';
 import { useNoIndex, usePageTitle } from '../export';
 import { Badge, buttonClass, MonoId, PageHeader, SegmentedControl, Select, shortId } from '../ui/controls';
 import { EmptyState, ErrorState, Skeleton } from '../ui/states';
+import { SimulatedStorageNotice } from '../components/SimulatedStorageNotice';
 import { Findings, Phases, Side, Work } from '../components/profile/Overview';
 import { Stages } from '../components/profile/Stages';
 import { OperatorChanges, Operators } from '../components/profile/Operators';
@@ -220,6 +221,7 @@ export function QueryProfilePage() {
           </div>
         )}
       </div>
+      <SimulatedStorageNotice res={run} />
       {loading || (error && runLoading) ? (
         <Loading />
       ) : error && (runError || run?.has_profile) ? (
