@@ -443,7 +443,8 @@ def test_untrusted_runs_never_get_the_kubeconfig():
         assert s["env"]["LDBENCH_KUBECONFIG"] == ("${{ !inputs.untrusted && inputs.cluster_type == 'kubernetes' && "
                                                   "secrets.LDBENCH_KUBECONFIG || '' }}")
         assert json.dumps(s).count("KUBECONFIG") == 2
-    assert steps[1]["if"] == "always() && inputs.cluster_type == 'kubernetes' && !inputs.untrusted"
+    assert steps[1]["if"] == ("always() && (inputs.cluster_type == 'kubernetes' || inputs.cluster_type == 'command') && "
+                              "!inputs.untrusted")
     assert steps[1]["run"] == "uv run ldbench request cleanup --stop"
     assert steps[0]["run"].startswith("exec uv run ldbench request run ")
     # the caller passes the untrusted flag for every request nobody approved

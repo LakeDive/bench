@@ -400,6 +400,7 @@ src/ldbench/
   stats.py report/ site.py  statistics, reports, results site
 scripts/                  query generation from the official tools, overrides, docs
 deploy/kubernetes/        service account grant for a Kubernetes namespace (cluster type kubernetes)
+deploy/aws-ec2-k3s/       example scripts for temporary servers on AWS (cluster type command; not run on AWS yet)
 deploy/helm/              the Helm chart of on-prem installs (also inside the image: `lakedive-bench chart`)
 Dockerfile                the one on-prem image: runner, site, MCP server, chart, Compose file
 docs/                     the docs (also rendered at bench.lakedive.org/docs), benchmarks, funding, plans

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import __version__, benchmarks, dataset, machine, progress, runconfig, stack, validate
+from . import __version__, benchmarks, command_cluster, dataset, machine, progress, runconfig, stack, validate
 from .engines import get as get_engine
 from .engines.base import ResolvedTarget
 from .masking import mask_text, mask_tree
@@ -136,7 +136,10 @@ def _capture_plan(session, q: benchmarks.Query) -> dict | None:
 
 
 def _dataset_summary(manifest: dict) -> dict:
-    return dict(manifest)  # includes SHOW CREATE TABLE per table, so the applied layout is visible
+    out = dict(manifest)  # includes SHOW CREATE TABLE per table, so the applied layout is visible
+    if stack.STACK.shared and "stack" in out:   # older manifests name the local stack's images whatever they ran on
+        out["stack"] = stack.describe()
+    return out
 
 
 # ---------------------------------------------------------------- one configuration (shared by every run kind)
@@ -306,6 +309,7 @@ def prepare(cfg: RunConfig) -> tuple[benchmarks.Benchmark, dict[str, ResolvedTar
         if not manifests[lay]:
             raise RuntimeError(f"dataset {ds.key} is not built; run `ldbench dataset build --benchmark "
                                f"{bench.name} --sf {cfg.scale_factor} --layout {ds.layout}` first")
+        dataset.check_shared(ds, manifests[lay], bench)
     stack.ensure_up()
     return bench, resolved, manifests
 
@@ -358,8 +362,8 @@ def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
     return machine.describe(topology={
         "profile": cfg.raw.get("profile"),
         "cluster": mask_tree({k: v for k, v in cfg.cluster.items()
-                              if k not in ("deploy", "teardown", "url", "password")}),
-        "resources": cfg.resources})
+                              if k not in (*command_cluster.SETTINGS, "url", "password")}),
+        "resources": cfg.resources, **({"stack": stack.describe()} if stack.STACK.shared else {})})
 
 
 def _planned_queries(cfg: RunConfig, bench: benchmarks.Benchmark, t: TargetSpec, v: Variant) -> list[str]:
@@ -477,8 +481,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         results["telemetry"] = telemetry
     if cfg.raw.get("annotations"):
         results["annotations"] = mask_tree(cfg.raw["annotations"])
-    out = output_dir / run_id / "result.json"
-    write_json(out, results)
+    out, results = write_result(output_dir, results)
     if profile is not None:
         from .profiling import write_markdown
 
@@ -486,5 +489,18 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
             log.info("profile summary written to %s", write_markdown(results, out.parent))
         except Exception:  # noqa: BLE001 - profiling never fails the run
             log.error("profile summary failed:\n%s", traceback.format_exc())
-    log.info("results written to %s", out)
     return out
+
+
+def write_result(output_dir: Path, results: dict) -> tuple[Path, dict]:
+    """The end of every kind of run (benchmark, load, replay): tear down what is left, record it, and write the
+    result without the storage's addresses and keys. Returns its path and what was written."""
+    out = output_dir / results["run_id"] / "result.json"
+    write_json(out, stack.redact(results))   # first, in case this process is killed during a long teardown
+    deployments = command_cluster.finish()
+    if deployments:
+        results = {**results, "deployments": deployments}
+    results = stack.redact(results)
+    write_json(out, results)
+    log.info("results written to %s", out)
+    return out, results

@@ -15,8 +15,11 @@ import json
 import re
 import shutil
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -78,9 +81,10 @@ def get_manifest(ds: DatasetId) -> dict | None:
     """The manifest of a built dataset, None if it is not built. One that cannot be read is an error, not "not built":
     building starts with dropping the tables. The local stack keeps manifests in
     $LDBENCH_HOME/state; a stack chosen by the cluster profile (Kubernetes namespace) only next to its data; an
-    external stack from the environment in both (local first, as before)."""
+    external stack from the environment in both. There the one next to the data counts; a local one (built before
+    ldbench kept both, or by another stack of this workspace) only when the catalog has exactly its tables."""
     p = manifest_path(ds)
-    if not stack.MANIFESTS_IN_STACK and p.exists():
+    if not stack.MANIFESTS_IN_STACK and not stack.STACK.shared and p.exists():
         return read_json(p)
     if stack.EXTERNAL:
         try:
@@ -93,7 +97,52 @@ def get_manifest(ds: DatasetId) -> dict | None:
                                "built; nothing was changed. If it keeps failing, check the endpoint and the key (it "
                                "needs to list the bucket: without that, S3 answers a missing file with 'access "
                                f"denied'), or rebuild it with `ldbench dataset build --force`: {e}") from e
+        if stack.STACK.shared and p.exists():
+            manifest = read_json(p)
+            why = _changed_tables(ds, manifest)
+            if not why:
+                return manifest
+            log.info("ignoring the local manifest of %s, it is not about this stack: %s", ds.key, why)
     return None
+
+
+def _differs(manifest: dict, ds: DatasetId, bench: benchmarks.Benchmark, layout: benchmarks.Layout) -> str | None:
+    """What of a built dataset is not what this version of ldbench would build."""
+    if manifest.get("layout") != layout.as_dict() or manifest.get("generator") != bench.generator:
+        return "it was built with a different layout or generator definition"
+    if stack.STACK.shared and (manifest.get("id") != ds.schema or not manifest.get("tables")):
+        return "its manifest describes another dataset or no tables"
+    return None
+
+
+def _changed_tables(ds: DatasetId, manifest: dict) -> str | None:
+    """The first table that is not at the snapshot the manifest names, asked from the external catalog itself."""
+    stack.ensure_up()
+    base = stack.STACK.catalog_uri_host.rstrip("/")
+    r = requests.get(f"{base}/v1/config", timeout=30)
+    r.raise_for_status()
+    prefix = {**(r.json().get("defaults") or {}), **(r.json().get("overrides") or {})}.get("prefix")
+    root = f"{base}/v1/" + (f"{quote(prefix, safe='/')}/" if prefix else "")
+    for table, built in manifest["tables"].items():
+        r = requests.get(f"{root}namespaces/{quote(ds.schema)}/tables/{quote(table)}", timeout=60)
+        if not r.ok and r.status_code != 404:
+            raise RuntimeError(f"cannot check table {ds.schema}.{table} in the external catalog: HTTP {r.status_code}")
+        found = (r.json().get("metadata") or {}).get("current-snapshot-id") if r.ok else None
+        if str(found) != str(built.get("snapshot_id")):
+            return (f"table {ds.schema}.{table} was built as snapshot {built.get('snapshot_id')}, the catalog has "
+                    + ("no such table" if r.status_code == 404 else f"snapshot {found}"))
+    return None
+
+
+def check_shared(ds: DatasetId, manifest: dict, bench: benchmarks.Benchmark) -> None:
+    """On an external stack others can change tables: stop unless the dataset is what this ldbench builds and its
+    tables are still the ones the manifest describes. Does nothing for stacks ldbench owns."""
+    if not stack.STACK.shared:
+        return
+    why = _differs(manifest, ds, bench, bench.layout(ds.layout)) or _changed_tables(ds, manifest)
+    if why:
+        raise RuntimeError(f"dataset {ds.key} on the external stack does not match: {why}. Nothing was changed; if "
+                           "the tables are yours, replace them with `ldbench dataset build --force`")
 
 
 def list_manifests() -> list[dict]:
@@ -190,6 +239,37 @@ def _table_props(tl: benchmarks.TableLayout) -> list[str]:
     return props
 
 
+@contextmanager
+def _raw_prefix(benchmark: str, sf: str, keep: bool):
+    """Where the raw files go in the storage. The loader reads and ldbench deletes them by directory, so on a shared
+    stack every build has one of its own, gone at the end: another build may load the same benchmark at the same time."""
+    prefix = f"{stack.STACK.raw_bucket}/{benchmark}/sf{benchmarks.format_sf(sf)}"
+    if not stack.STACK.shared:   # an interrupted build's files are reused; _build() deletes them
+        yield prefix
+        return
+    prefix += f"-{uuid.uuid4().hex[:12]}"
+    try:
+        yield prefix
+    finally:
+        try:
+            s3 = stack.s3_filesystem()
+            if not keep and s3.get_file_info(prefix).type == pafs.FileType.Directory:
+                s3.delete_dir(prefix)
+        except OSError as e:   # not worth losing a loaded dataset for
+            log.warning("could not delete the raw files in s3://%s, please do: %s", prefix, e)
+
+
+def _check_no_tables(q, ds: DatasetId, bench: benchmarks.Benchmark) -> None:
+    """Tables without a manifest belong to someone else, or to a build that did not finish."""
+    if not any(r[0] == ds.schema for r in q("SHOW SCHEMAS FROM iceberg").rows):
+        return
+    found = sorted({r[0] for r in q(f"SHOW TABLES FROM iceberg.{ds.schema}").rows} & set(bench.tables))
+    if found:
+        raise RuntimeError(f"iceberg.{ds.schema} already has tables ({', '.join(found[:5])}) but no manifest says "
+                           "ldbench built them; nothing was changed. If they are yours, replace them with `ldbench "
+                           "dataset build --force`")
+
+
 def build_many(benchmark: str, sf: str, layouts: list[str | None], loaders: dict[str, str] | None = None,
                **kw) -> list[dict]:
     """Build several datasets of one benchmark and scale factor from the same raw data. `layouts` are layout
@@ -197,16 +277,23 @@ def build_many(benchmark: str, sf: str, layouts: list[str | None], loaders: dict
     keep = kw.pop("keep_raw", False)
     loaders = loaders or {}
     out = []
-    for i, key in enumerate(layouts):
-        layout = key.partition("@")[0] if key else key
-        extra = {"loader": loaders[key], "tag_writer": True} if key in loaders else {}
-        out.append(build(benchmark, sf, layout, keep_raw=keep or i < len(layouts) - 1, **kw, **extra))
+    with _raw_prefix(benchmark, sf, keep) as raw_prefix:
+        for i, key in enumerate(layouts):
+            layout = key.partition("@")[0] if key else key
+            extra = {"loader": loaders[key], "tag_writer": True} if key in loaders else {}
+            out.append(_build(raw_prefix, benchmark, sf, layout, keep_raw=keep or i < len(layouts) - 1, **kw, **extra))
     return out
 
 
-def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFAULT_LOADER,
-          force: bool = False, keep_raw: bool = False, resources: dict | None = None,
-          tag_writer: bool = False, cluster: dict | None = None) -> dict:
+def build(benchmark: str, sf: str, layout: str | None = None, *, keep_raw: bool = False, **kw) -> dict:
+    """Build one dataset, unless it is there. Options: see _build."""
+    with _raw_prefix(benchmark, sf, keep_raw) as raw_prefix:
+        return _build(raw_prefix, benchmark, sf, layout, keep_raw=keep_raw, **kw)
+
+
+def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, loader: str = DEFAULT_LOADER,
+           force: bool = False, keep_raw: bool = False, resources: dict | None = None,
+           tag_writer: bool = False, cluster: dict | None = None) -> dict:
     """`tag_writer`: the dataset is a separate copy identified by the loader build (DatasetId.writer), for
     comparing what different engine builds write; otherwise it is the shared dataset of the pinned loader.
     `cluster`: where the loader runs (default: docker on this host). `command` and `kubernetes` clusters load their
@@ -227,7 +314,8 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
     ds = DatasetId(bench.name, sf, lay.name, writer_tag(target) if target else "")
     existing = None if force else get_manifest(ds)   # asked to rebuild: also when the manifest is damaged
     if existing:
-        if existing.get("layout") == lay.as_dict() and existing.get("generator") == bench.generator:
+        check_shared(ds, existing, bench)
+        if not _differs(existing, ds, bench, lay):
             log.info("dataset %s already built", ds.key)
             return existing
         log.info("dataset %s was built with a different layout or generator definition; rebuilding", ds.key)
@@ -236,13 +324,14 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
     stack.ensure_up()
     local = generate(bench, sf, home() / "data" / bench.name / f"sf{sf}")
     s3 = stack.s3_filesystem()
-    raw_prefix = f"{stack.STACK.raw_bucket}/{bench.name}/sf{sf}"
     schemas: dict[str, pa.Schema] = {}
+    generated: dict[str, int] = {}
     for table in bench.tables:
         files = sorted((local / table).glob("*.parquet"))
         if not files:
             raise RuntimeError(f"no raw data for {table} in {local / table}")
         schemas[table] = pq.read_schema(files[0])
+        generated[table] = sum(pq.read_metadata(f).num_rows for f in files)
         for src in files:
             dst = f"{raw_prefix}/{table}/{src.name}"
             if s3.get_file_info(dst).type != pafs.FileType.File:
@@ -261,7 +350,11 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
     try:
         sess = running.session("default", {})
         q = sess.execute
-        staging = f"staging.{ds.schema}"
+        if stack.STACK.shared and not force:
+            _check_no_tables(q, ds, bench)
+        # of this build alone on a shared stack: the staging catalog keeps its schemas in the raw bucket
+        build_id = raw_prefix.partition(f"/sf{sf}-")[2]
+        staging = f"staging.{ds.schema}" + (f"_{build_id}" if build_id else "")
         q(f"CREATE SCHEMA IF NOT EXISTS {staging} WITH (location = 's3://{raw_prefix}/')")
         if force:
             for table in bench.tables:
@@ -291,10 +384,9 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
             if lay.analyze or tl.analyze:
                 q(f"ANALYZE iceberg.{ds.schema}.{table}")
             load_s = time.time() - t0
-            expected = q(f"SELECT count(*) FROM {staging}.{table}").rows[0][0]
             actual = q(f"SELECT count(*) FROM iceberg.{ds.schema}.{table}").rows[0][0]
-            if expected != actual:
-                raise RuntimeError(f"{table}: loaded {actual} rows, expected {expected}")
+            if actual != generated[table]:   # not a count of the staging table: that reads the same files again
+                raise RuntimeError(f"{table}: loaded {actual} rows, the generated files have {generated[table]}")
             files = q(f'SELECT count(*), sum(file_size_in_bytes) FROM iceberg.{ds.schema}."{table}$files"').rows[0]
             snap = q(f'SELECT snapshot_id FROM iceberg.{ds.schema}."{table}$snapshots" '
                      "ORDER BY committed_at DESC LIMIT 1").rows[0][0]
@@ -321,7 +413,8 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
         running.stop()
 
     if not keep_raw:
-        s3.delete_dir(raw_prefix)
+        if not stack.STACK.shared:
+            s3.delete_dir(raw_prefix)
         shutil.rmtree(local, ignore_errors=True)
 
     manifest = {
@@ -335,7 +428,7 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
         "loader": {"spec": target.spec, "version": target.version, "image": target.image,
                    "source": target.source},
         "writer": ds.writer,
-        "stack": {"storage_image": stack.SEAWEEDFS_IMAGE, "catalog_image": stack.REST_CATALOG_IMAGE},
+        "stack": stack.describe(),
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "build_seconds": round(time.time() - started, 1),
         "tables": tables,

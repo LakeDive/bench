@@ -715,12 +715,13 @@ def _config_dict(d: dict) -> dict:
 def run_replay(cfg_dict: dict, output: Path) -> Path:
     from . import runner
     from .engines import get as get_engine
-    from .util import write_json
 
     d = _config_dict(cfg_dict)
     spec = ReplaySpec.from_dict(d.get("replay") or {})
     if not spec.table:
         raise ReplayError("replay.source.table is required")
+    if (spec.source_cluster or {}).get("type", "external") != "external":
+        raise ReplayError("replay.source.cluster must be an external cluster")
     cfg = runconfig.from_dict(d)
     started = time.time()
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started)) + "-" + stable_hash([cfg.raw, started], 6)
@@ -829,10 +830,7 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
         results["sql_templates"] = window.templates
     if window and spec.store_sql == "text":
         results["sql_text"] = window.texts
-    out_path = output / run_id / "result.json"
-    write_json(out_path, results)
-    log.info("results written to %s", out_path)
-    return out_path
+    return runner.write_result(output, results)[0]
 
 
 def plan(cfg_dict: dict) -> dict:

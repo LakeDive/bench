@@ -513,7 +513,6 @@ def user_streams(jobs: list[Job], users: int, seed: int, mix: dict[str, float], 
 
 def run_load(cfg_dict: dict, output: Path) -> Path:
     from . import runner
-    from .util import write_json
 
     cfg = runconfig.from_dict(cfg_dict)
     spec = LoadSpec.from_dict(cfg.raw.get("load") or {})
@@ -612,7 +611,4 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
         "queries": [],
         "sql_sha256": {qid: sha256_text(bench.query(qid, cfg.scale_factor).sql)[:16] for qid in cfg.queries},
     }
-    out_path = output / run_id / "result.json"
-    write_json(out_path, results)
-    log.info("results written to %s", out_path)
-    return out_path
+    return runner.write_result(output, results)[0]
