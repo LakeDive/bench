@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import __version__, benchmarks, dataset, machine, progress, runconfig, stack, validate
+from . import __version__, benchmarks, command_cluster, dataset, machine, progress, runconfig, stack, validate
 from .engines import get as get_engine
 from .engines.base import ResolvedTarget
 from .plans import plan_hash
@@ -360,7 +360,7 @@ def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
                 "profile": cfg.raw.get("profile") or f"external-{env}", "external": True}
     return machine.describe(topology={
         "profile": cfg.raw.get("profile"),
-        "cluster": {k: v for k, v in cfg.cluster.items() if k not in ("deploy", "teardown", "url", "password")},
+        "cluster": {k: v for k, v in cfg.cluster.items() if k not in (*command_cluster.SETTINGS, "url", "password")},
         "resources": cfg.resources, **({"stack": stack.describe()} if stack.STACK.shared else {})})
 
 
@@ -452,6 +452,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         prog.phase("profiling")
         profile = run_profile_pass(cfg, bench, resolved, manifests, output_dir / run_id)
 
+    deployments = command_cluster.finish()
     results = {
         "schema_version": RESULTS_SCHEMA_VERSION,
         "run_id": run_id,
@@ -475,6 +476,8 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
     }
     if profile is not None:
         results["profile"] = profile
+    if deployments:
+        results["deployments"] = deployments
     if telemetry:
         results["telemetry"] = telemetry
     if cfg.raw.get("annotations"):

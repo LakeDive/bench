@@ -10,7 +10,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from .. import benchmarks, stats
+from .. import benchmarks, command_cluster, stats
 from .. import manifest as feature_manifest
 from ..plans import query_plan_hash
 from ..util import read_json
@@ -285,6 +285,7 @@ def markdown(result: dict, a: dict) -> str:
     if not result.get("comparable", True):
         lines += [("> **Warning:** these results come from different machines or datasets; "
                   "timings are not comparable."), ""]
+    lines += command_cluster.notes(result)
     lines += [("| configuration | target | total (common queries) | vs baseline (geomean) | CPU "
                "| CPU vs baseline (geomean) | ok | errors | wrong results | validated |"),
               "|---|---|---|---|---|---|---|---|---|---|"]

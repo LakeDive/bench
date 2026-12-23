@@ -583,6 +583,48 @@ do not change; with `--warmup 0` the first execution is still one of the measure
 
 Tested with an external SeaweedFS and Iceberg REST catalog, not on AWS itself.
 
+## Servers that your own scripts start
+
+With `cluster.type: command`, a cluster profile names scripts that start Trino on your infrastructure (cloud servers,
+Terraform, Ansible) and remove it again. A request can only pick the profile, never a script, and such a profile always
+needs a maintainer's approval.
+
+```yaml
+cluster:
+  type: command
+  workers: 2
+  url: http://trino.example.com:8080   # or the deploy script writes it to $LDBENCH_CONFIG_DIR/coordinator-url
+  deploy: ./deploy.sh
+  teardown: ./teardown.sh              # must also succeed when nothing is there (any more)
+  verify_teardown: ./verify.sh         # optional: exit code 0 only when nothing is left
+  restart: ./restart.sh                # optional: one deployment for several configurations
+  teardown_attempts: 3                 # the default, like the two below
+  teardown_timeout: 15m                # for each script of one attempt
+  max_lifetime: 6h                     # from the deploy to LDBENCH_EXPIRES_AT
+```
+
+| variable | what the scripts get |
+|---|---|
+| `LDBENCH_RUN_ID` | the id to tag everything with. Set it yourself to know it in advance, else ldbench makes one per process |
+| `LDBENCH_EXPIRES_AT` | UTC time (`2026-01-31T18:00:00Z`) after which the servers may be removed by anybody |
+| `LDBENCH_CONFIG_DIR` | folder with the rendered `config.properties`, `worker-config.properties`, `jvm.config` and `catalog/` |
+| `LDBENCH_IMAGE`, `LDBENCH_VERSION`, `LDBENCH_LABEL` | the Trino image, its version, the configuration |
+| `LDBENCH_WORKERS`, `LDBENCH_MEMORY`, `LDBENCH_CPUS` | size of the cluster and of each server |
+
+- **Teardown.** It runs when a configuration is done, when a deploy fails or Trino does not get ready, and on SIGTERM
+  and SIGINT (a cancelled job, Ctrl-C), where a running deploy script is stopped first. More signals do not cut it
+  short. It is tried again when it or `verify_teardown` fails. If it still fails, the log says so with the run id, no
+  further cluster is deployed, and `deployments` in `result.json` and the summary record it.
+- **What ldbench cannot do.** A killed process or a dead machine runs no teardown. GitHub kills a cancelled job about
+  10 seconds after the first signal. So let the servers stop themselves at `LDBENCH_EXPIRES_AT`, and in a workflow set
+  `LDBENCH_RUN_ID` for the job and run the teardown script again in a step with `if: always()`.
+- **One deployment for several configurations.** With `restart`, the servers stay for the next configuration with the
+  same cluster and resources. The script gets the new variables, must replace the image and the configuration, and
+  return after the old Trino has stopped; ldbench checks that Trino is younger than the restart. Results are then not
+  from a fresh cluster each, and the summary says so.
+
+[`deploy/aws-ec2-k3s/`](../deploy/aws-ec2-k3s/README.md) is an example for AWS. It has not been run on AWS yet.
+
 ## Running on Google Colab
 
 The `colab-highmem` profile runs the measurements on a Google Colab runtime instead of the GitHub

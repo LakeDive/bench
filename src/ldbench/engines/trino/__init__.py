@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,7 +16,7 @@ from urllib.parse import urlparse
 import requests
 import trino
 
-from ... import images, kube, procs
+from ... import command_cluster, images, kube, procs
 from ...stack import NETWORK
 from ...util import StopWaiting, home, log, mirrored, run, runtime, wait_until
 from ..base import ResolvedTarget, StatementResult
@@ -320,6 +319,15 @@ def _cluster_info(base_url: str, user: str = USER, access: Access | None = None)
             "node_versions": sorted({n[2] for n in nodes})}
 
 
+def _check_restarted(base_url: str, elapsed: float) -> None:
+    """Without this, a restart command that does nothing would measure the previous configuration again."""
+    uptime = _duration_ms(requests.get(f"{base_url}/v1/info", timeout=5).json().get("uptime"))
+    if uptime is None or uptime / 1000 > elapsed:
+        raise RuntimeError("the cluster's restart command did not restart Trino: it must return after the old "
+                           f"coordinator stopped (uptime {uptime and round(uptime / 1000)} s, restart began "
+                           f"{elapsed:.0f} s ago)")
+
+
 def _conn_args(base_url: str, user: str) -> dict:
     u = urlparse(base_url)
     return {"host": u.hostname, "port": u.port or (443 if u.scheme == "https" else 80),
@@ -346,21 +354,19 @@ def external_access(cluster: dict) -> Access:
 
 class RunningTrino:
     def __init__(self, target: ResolvedTarget, effective_config: dict[str, Any], workdir: Path,
-                 base_url: str, containers: list[str], teardown: str | None = None, env: dict | None = None,
-                 access: Access | None = None, catalog: str = "iceberg"):
+                 base_url: str, containers: list[str], access: Access | None = None,
+                 catalog: str = "iceberg"):
         self.target = target
         self.effective_config = effective_config
         self.workdir = workdir
         self.base_url = base_url
         self.containers = containers
-        self.teardown = teardown
-        self.env = env or {}
         self.access = access or Access()   # login of the harness (external clusters: from the cluster section)
         self.catalog = catalog             # default catalog of sessions
         self.side_containers: list[str] = []   # e.g. the OPA server, removed with the cluster
         self.opa_metrics_url: str | None = None  # OPA's Prometheus endpoint on the host, set with access control
         self.processes: list[str] = []   # process runtime: names of procs.start() processes, stopped with the cluster
-        self.on_stop: list[Callable[[], None]] = []   # e.g. a Kubernetes release to uninstall
+        self.on_stop: list[Callable[[], None]] = []   # e.g. a Kubernetes release to uninstall, a teardown script
 
     def opa_request_count(self) -> int | None:
         """Policy queries OPA has answered so far (its v1/data requests), None without OPA or when unreadable.
@@ -399,9 +405,6 @@ class RunningTrino:
             procs.stop(name)
             if procs.log_path(name).exists():
                 shutil.copy(procs.log_path(name), self.workdir / f"{name}.log")
-        if self.teardown:
-            log.info("cluster teardown: %s", self.teardown)
-            run(["bash", "-c", self.teardown], env=self.env, check=False)
         for fn in self.on_stop:
             try:
                 fn()
@@ -441,7 +444,7 @@ class TrinoEngine:
     * ``command``: your own infrastructure. ``deploy`` is a shell command that must bring up
       the given image with the rendered configuration (see the LDBENCH_* environment
       variables) and ``url`` is the coordinator URL; ``teardown`` runs at the end. Use it
-      with Helm, Terraform, Ansible, etc. (example: deploy/kubernetes/).
+      with Helm, Terraform, Ansible, etc. (command_cluster.py; example: deploy/aws-ec2-k3s/).
     * ``external``: an already running cluster at ``url``. Nothing is deployed and no
       configuration can be applied; the reported version must match the target.
     """
@@ -454,7 +457,7 @@ class TrinoEngine:
     def _render(self, target: ResolvedTarget, overrides: dict, catalogs, workdir: Path, workers: int,
                 process: bool = False, read_with_images: bool = False):
         """`read_with_images`: read the image's defaults from the registry (no docker here) without the
-        process runtime's own settings (a Kubernetes cluster from a runner without docker)."""
+        process runtime's own settings (a Kubernetes or command cluster from a runner without docker)."""
         if process or read_with_images:
             img = images.pull(target.image)
             image_cfg = img.read("/etc/trino/config.properties") or ""
@@ -616,11 +619,11 @@ class TrinoEngine:
 
         config_props, catalog_props, applied, image_jvm = self._render(
             target, overrides, catalogs, workdir, workers, process=ctype == "process",
-            read_with_images=ctype == "kubernetes" and runtime() == "process")
+            read_with_images=ctype in ("kubernetes", "command") and runtime() == "process")
         if ctype == "command" and not (workdir / "jvm.config").exists():
             (workdir / "jvm.config").write_text(image_jvm)   # the deployer gets the effective JVM options too
         access_props: dict[str, str] = {}
-        on_stop: list[Callable[[], None]] = []   # cleanups of what was started so far (Kubernetes)
+        on_stop: list[Callable[[], None]] = []   # cleanups of what was started so far (Kubernetes, command)
         (workdir / "access-control.properties").unlink(missing_ok=True)
         groups = overrides.get("resource_groups")
         for f in ("resource-groups.json", "resource-groups.properties"):
@@ -655,8 +658,8 @@ class TrinoEngine:
         containers: list[str] = []
         processes: list[str] = []
         jvm_extra: list[str] = []
-        teardown, env = None, {}
         deployment: dict | None = None
+        deployed: command_cluster.Deployment | None = None
         if ctype == "process":
             base_url = f"http://127.0.0.1:{HOST_PORT}"
             jvm_extra = self._start_process(target, workdir, resources, bool(access_props))
@@ -693,21 +696,15 @@ class TrinoEngine:
                 containers.append(n)
             log.info("starting Trino %s (%s): coordinator + %d worker(s)", target.version, target.image, workers)
         elif ctype == "command":
-            base_url = cluster["url"].rstrip("/")
+            base_url = ""   # known after the deploy
             env = {"LDBENCH_IMAGE": target.image, "LDBENCH_VERSION": target.version,
                    "LDBENCH_WORKERS": str(workers), "LDBENCH_CONFIG_DIR": str(workdir),
                    "LDBENCH_LABEL": label, "LDBENCH_MEMORY": str(resources.get("memory", "")),
                    "LDBENCH_CPUS": str(resources.get("cpus", ""))}
-            teardown = cluster.get("teardown")
-            (workdir / "deployment.yaml").unlink(missing_ok=True)
-            log.info("cluster deploy: %s", cluster["deploy"])
-            try:
-                run(["bash", "-c", cluster["deploy"]], env=env)
-            except subprocess.CalledProcessError:
-                if teardown:   # a half-deployed cluster (e.g. pods that never got ready) is not left behind
-                    log.info("cluster teardown after a failed deploy: %s", teardown)
-                    run(["bash", "-c", teardown], env=env, check=False)
-                raise
+            for f in ("deployment.yaml", "coordinator-url"):   # written by the deploy script
+                (workdir / f).unlink(missing_ok=True)
+            deployed = command_cluster.start(cluster, env, label)
+            on_stop.append(deployed.release)
         elif ctype == "kubernetes":
             k = kube.get(cluster)
             on_stop.insert(0, lambda: k.teardown_trino(workdir))
@@ -755,21 +752,27 @@ class TrinoEngine:
             return not info["starting"] and info["nodes"] >= workers + 1
 
         try:
+            if deployed:
+                base_url = deployed.url()
             wait_until(ready, float(cluster.get("startup_timeout", 300)), interval=2,
                        what=f"Trino {target.version} with {workers} worker(s)")
+            if deployed and deployed.restarted_at:
+                _check_restarted(base_url, time.monotonic() - deployed.restarted_at)
+            info = _cluster_info(base_url)
         except BaseException:   # a cancelled job (SIGTERM -> SystemExit) stops the cluster too
             for c in containers:
                 log.error("%s last log lines:\n%s", c, run(["docker", "logs", "--tail", "40", c], capture=True,
                                                              check=False).stdout)
             if processes:
                 log.error("Trino last log lines:\n%s", procs.tail(CONTAINER, 40))
-            failed = RunningTrino(target, {}, workdir, base_url, containers, teardown, env)
+            if deployed:   # not kept for the next configuration
+                deployed.close()
+            failed = RunningTrino(target, {}, workdir, base_url, containers)
             failed.on_stop = on_stop
             failed.side_containers = [OPA_CONTAINER] if access_props and ctype == "docker" else []
             failed.processes = processes + ([OPA_CONTAINER] if access_props and ctype == "process" else [])
             failed.stop()
             raise
-        info = _cluster_info(base_url)
         effective = {
             "config.properties": config_props,
             "jvm.config": [ln for ln in image_jvm.splitlines() if ln.strip()] + jvm_extra,
@@ -778,7 +781,7 @@ class TrinoEngine:
             "resources": resources,
             "cluster": {"type": ctype, "workers": info["workers"], "nodes": info["nodes"],
                         "node_versions": info["node_versions"],
-                        **({"url": base_url} if ctype in ("command", "external") else {})},
+                        **({"url": base_url} if cluster.get("url") and ctype in ("command", "external") else {})},
         }
         if groups:
             effective["resource-groups.json"] = groups
@@ -788,17 +791,18 @@ class TrinoEngine:
                                            "policy": Path(access_control.get("policy") or DEFAULT_POLICY).name}
         if ctype == "command":
             effective["cluster"]["deploy"] = cluster["deploy"]
-            deployed = workdir / "deployment.yaml"
-            if deployed.exists():
+            effective["cluster"]["restarted"] = bool(deployed.restarted_at)   # shares a deployment, see `deployments`
+            applied_yaml = workdir / "deployment.yaml"
+            if applied_yaml.exists():
                 # what the deploy script actually applied (e.g. Helm values: heap, resources)
-                effective["deployment"] = deployed.read_text()
+                effective["deployment"] = applied_yaml.read_text()
         if ctype == "kubernetes":
             k = kube.get(cluster)
             effective["cluster"].update({"namespace": k.namespace, "release": k.release, "access": k.access,
                                          "chart": k._chart_args()[0].rsplit("/", 1)[-1],
                                          "placement": k.placement()})   # pod -> node
             effective["deployment"] = deployment   # the Helm values, secrets masked
-        running = RunningTrino(target, effective, workdir, base_url, containers, teardown, env)
+        running = RunningTrino(target, effective, workdir, base_url, containers)
         running.on_stop = on_stop
         running.processes = processes + ([OPA_CONTAINER] if access_props and ctype == "process" else [])
         if access_props and ctype == "docker":

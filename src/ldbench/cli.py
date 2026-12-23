@@ -14,7 +14,7 @@ from pathlib import Path
 import click
 import yaml
 
-from . import __version__, benchmarks, dataset, profiles, report, runconfig, site, stack
+from . import __version__, benchmarks, command_cluster, dataset, profiles, report, runconfig, site, stack
 from .engines import get as get_engine
 from .engines.trino import target as trino_target
 
@@ -84,8 +84,11 @@ def dataset_build(benchmark, sf, layout, loader, loader_memory, force, keep_raw,
             from . import kube
 
             kube.prepare(cluster)
-    m = dataset.build(benchmark, sf, layout, loader=loader, force=force, keep_raw=keep_raw,
-                      resources={"memory": loader_memory}, cluster=cluster)
+    with command_cluster.guard([cluster]):
+        m = dataset.build(benchmark, sf, layout, loader=loader, force=force, keep_raw=keep_raw,
+                          resources={"memory": loader_memory}, cluster=cluster)
+    if any(d["teardown"]["status"] == "failed" for d in command_cluster.finish()):   # there is no result to say it
+        raise click.ClickException(f"{m['id']} is built, but the cluster teardown failed (see the log)")
     click.echo(f"{m['id']}: {sum(t['rows'] for t in m['tables'].values()):,} rows")
 
 
@@ -303,8 +306,6 @@ def _finish(result_path: Path) -> None:
 
 def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     """Run a run config (benchmark, load or replay, on any cluster type); returns its result.json."""
-    from . import runner
-
     try:
         if cfg_dict.get("replay"):
             from . import progress, replay
@@ -319,9 +320,11 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
             from . import load as load_mod
 
             load_mod.LoadSpec.from_dict(cfg_dict["load"])
+        sections = [cfg.cluster or {"type": "docker"}, *(t.cluster for t in cfg.targets if t.cluster)]
+        for cl in sections:
+            command_cluster.check(cl)
     except ValueError as e:   # a config problem (run config, load, replay): a message, not a traceback
         raise click.ClickException(str(e)) from e
-    sections = [cfg.cluster or {"type": "docker"}, *(t.cluster for t in cfg.targets if t.cluster)]
     kinds = {cl.get("type", "docker") for cl in sections}
     if "kubernetes" in kinds:   # its stack must be known before datasets are looked up
         if kinds - {"kubernetes"}:
@@ -336,6 +339,11 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
                 kube.prepare(cl)
         except ValueError as e:
             raise click.ClickException(str(e)) from e
+    with command_cluster.guard(sections):
+        return _measure(cfg, cfg_dict, output, build_dataset)
+
+
+def _measure(cfg, cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     # Preparation (pulling or building every target, building datasets) runs in parallel; it
     # finishes before the first measurement, so it cannot affect the results.
     # Source builds need most of the CPU and memory, so they run alone and one at a time;
@@ -343,7 +351,7 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     import re as _re
     from concurrent.futures import ThreadPoolExecutor
 
-    from . import progress
+    from . import progress, runner
 
     progress.get().phase("preparing", "targets and datasets")
 

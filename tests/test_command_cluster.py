@@ -1,0 +1,404 @@
+"""Clusters deployed by scripts (`cluster.type: command`): real scripts, real processes, real signals."""
+
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+from click.testing import CliRunner
+
+from ldbench import cli, profiles, request
+from ldbench import command_cluster as cc
+from ldbench.engines import trino
+from ldbench.engines.base import ResolvedTarget
+
+# "servers" are sleep processes; each script notes that it ran, with the id and the expiry it got
+SCRIPTS = {
+    "deploy": 'echo "deploy $LDBENCH_RUN_ID $LDBENCH_EXPIRES_AT" >> calls; sleep 300 & echo $! >> servers',
+    "restart": 'echo "restart $LDBENCH_RUN_ID $LDBENCH_LABEL" >> calls',
+    "teardown": ('echo "teardown $LDBENCH_RUN_ID $LDBENCH_EXPIRES_AT" >> calls; touch servers; '
+                 'for p in $(cat servers); do kill $p 2>/dev/null; done; sleep 0.2'),
+    "verify_teardown": ('echo "verify $LDBENCH_RUN_ID $LDBENCH_EXPIRES_AT" >> calls; touch servers; '
+                        'for p in $(cat servers); do if grep -qsE "^State:.[^Z]" /proc/$p/status; then exit 1; fi; done'),
+}
+
+
+@pytest.fixture
+def place(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("LDBENCH_RUN_ID", raising=False)
+    monkeypatch.setattr(cc, "RETRY_PAUSE", 0.05)
+    monkeypatch.setattr(cc, "STOP_GRACE", 1.0)
+    monkeypatch.setattr(cc, "_run_id", None)
+    cc._deployments.clear()
+    yield tmp_path
+    for pid in _lines(tmp_path / "servers"):
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    cc._deployments.clear()
+
+
+def _lines(path: Path) -> list[str]:
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def _calls(where: Path) -> list[str]:
+    return [line.split()[0] for line in _lines(where / "calls")]
+
+
+def _alive(where: Path) -> list[str]:
+    """Servers that still run (a zombie does not)."""
+    out = []
+    for pid in _lines(where / "servers"):
+        stat = Path(f"/proc/{pid}/stat")
+        try:
+            if stat.read_text().rsplit(")", 1)[1].split()[0] != "Z":
+                out.append(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    return out
+
+
+def _cluster(**change) -> dict:
+    c = {"type": "command", "url": "http://trino.example.com:8080", **SCRIPTS, **change}
+    return {k: v for k, v in c.items() if v is not None}
+
+
+def _env(label="a/default") -> dict:
+    return {"LDBENCH_WORKERS": "2", "LDBENCH_MEMORY": "4g", "LDBENCH_CPUS": "", "LDBENCH_LABEL": label,
+            "LDBENCH_CONFIG_DIR": os.getcwd()}
+
+
+def _wait(condition, timeout=15):
+    end = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.02)
+
+
+# ---------------------------------------------------------------- teardown
+def test_id_and_expiry_reach_every_script(place, monkeypatch):
+    monkeypatch.setenv("LDBENCH_RUN_ID", "job-17-1")
+    before = time.time()
+    d = cc.start(_cluster(restart=None, max_lifetime="2h"), _env(), "a/default")
+    assert _alive(place)
+    d.release()
+    assert not _alive(place) and _calls(place) == ["deploy", "teardown", "verify"]
+    assert {line.split(" ", 1)[1] for line in _lines(place / "calls")} == {f"job-17-1 {d.expires_at}"}
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", d.expires_at)
+    assert before + 7200 <= d.expires <= time.time() + 7200
+    d.close()
+    assert len(cc.finish()) == 1 and _calls(place).count("teardown") == 1   # once, whoever asks
+    assert d.record()["teardown"] == {"status": "ok", "attempts": [{"exit_code": 0, "verify_exit_code": 0}],
+                                      "verified": True}
+
+
+def test_generated_id_is_one_per_process(place):
+    assert cc.run_id() == cc.run_id() and cc._RUN_ID.fullmatch(cc.run_id())
+
+
+@pytest.mark.parametrize("bad", ["Upper", "a b", "$(id)", "-x", "x-", "a" * 64, "a\nb"])
+def test_bad_run_id_is_refused(place, monkeypatch, bad):
+    monkeypatch.setenv("LDBENCH_RUN_ID", bad)
+    with pytest.raises(ValueError, match="LDBENCH_RUN_ID"):
+        cc.start(_cluster(), _env(), "a")
+    assert _calls(place) == []
+
+
+def test_teardown_is_retried(place):
+    flaky = f'if [ ! -e tried ]; then touch tried; echo teardown >> calls; exit 7; fi; {SCRIPTS["teardown"]}'
+    d = cc.start(_cluster(teardown=flaky), _env(), "a")
+    d.close()
+    assert d.status == "ok" and not _alive(place)
+    assert [a["exit_code"] for a in d.attempts] == [7, 0]
+
+
+def test_failed_teardown_is_reported_and_stops_further_deploys(place, caplog):
+    d = cc.start(_cluster(teardown="exit 3", verify_teardown=None, teardown_attempts=2), _env(), "a")
+    d.close()
+    assert d.record()["teardown"] == {"status": "failed", "attempts": [{"exit_code": 3}] * 2, "verified": None}
+    assert "CLUSTER TEARDOWN FAILED" in caplog.text and d.run_id in caplog.text
+    with pytest.raises(RuntimeError, match="not deploying another cluster"):
+        cc.start(_cluster(), _env(), "b")
+    assert _calls(place) == ["deploy"]
+    assert d.run_id in cc.notes({"deployments": cc.finish()})[0]
+
+
+def test_verify_finds_what_a_teardown_left(place):
+    d = cc.start(_cluster(teardown="true", teardown_attempts=2), _env(), "a")
+    d.close()
+    assert d.status == "failed" and d.record()["teardown"]["verified"] is False
+    assert d.attempts == [{"exit_code": 0, "verify_exit_code": 1}] * 2
+
+
+def test_hanging_teardown_is_stopped_with_its_children(place):
+    d = cc.start(_cluster(teardown="trap '' TERM; sleep 300 & echo $! >> servers; wait; sleep 300",
+                          verify_teardown=None, teardown_attempts=1, teardown_timeout="300ms"), _env(), "a")
+    d.close()
+    assert d.attempts == [{"exit_code": None}] and d.status == "failed"
+    _wait(lambda: len(_alive(place)) == 1)   # only the deployed server; the teardown's own child is gone
+
+
+def test_no_teardown_is_not_called_ok(place):
+    d = cc.start(_cluster(teardown=None, verify_teardown=None, restart=None), _env(), "a")
+    d.close()
+    assert d.record()["teardown"] == {"status": "not_configured", "attempts": [], "verified": None}
+
+
+def test_failed_deploy_is_torn_down(place):
+    with pytest.raises(RuntimeError, match="deploy command failed with exit code 5"):
+        cc.start(_cluster(deploy=SCRIPTS["deploy"] + "; exit 5"), _env(), "a")
+    assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
+
+
+def test_deploy_ends_with_the_lifetime(place):
+    with pytest.raises(RuntimeError, match="max_lifetime"):
+        cc.start(_cluster(deploy=SCRIPTS["deploy"] + "; sleep 300", max_lifetime="1s"), _env(), "a")
+    assert "teardown" in _calls(place) and not _alive(place)
+
+
+@pytest.mark.parametrize("change,message", [
+    ({"deploy": None}, "needs `deploy`"), ({"teardown": None}, "needs `teardown`"),
+    ({"teardown_attempts": 0}, "teardown_attempts"), ({"max_lifetime": "soon"}, "not a duration"),
+    ({"teardown_timeout": 0}, "must be positive")])
+def test_unusable_sections_are_refused(place, change, message):
+    with pytest.raises(ValueError, match=message):
+        cc.check(_cluster(**change))
+
+
+def test_dataset_build_fails_when_its_cluster_stays(place, monkeypatch):
+    c = _cluster(teardown="exit 3", verify_teardown=None, restart=None, teardown_attempts=1)
+    Path("cluster.yaml").write_text(yaml.safe_dump({"cluster": c}))
+
+    def build(*args, cluster, **kw):
+        cc.start(cluster, _env(), "loader").release()
+        return {"id": "tpch_sf1", "tables": {}}
+
+    monkeypatch.setattr(cli.dataset, "build", build)
+    r = CliRunner().invoke(cli.main, ["dataset", "build", "--cluster", "cluster.yaml"])
+    assert r.exit_code != 0 and "teardown failed" in r.output
+
+
+# ---------------------------------------------------------------- one deployment for several configurations
+def test_reuse_with_a_restart(place):
+    c = _cluster()
+    with cc.guard([c]):
+        cc.start(c, _env("a"), "a").release()
+        assert _alive(place)
+        cc.start(c, _env("b"), "b").release()
+        assert _calls(place) == ["deploy", "restart"] and _lines(place / "calls")[1].endswith(" b")
+        other = {**_env("c"), "LDBENCH_MEMORY": "8g"}   # not the same servers: gone before the next deploy
+        cc.start(c, other, "c").release()
+        assert _calls(place)[2:] == ["teardown", "verify", "deploy"]
+        records = cc.finish()
+        assert not _alive(place)
+    assert [(r["configurations"], r["restarts"]) for r in records] == [(["a", "b"], 1), (["c"], 0)]
+    assert "a, b" in cc.notes({"deployments": records})[0]
+    assert _calls(place).count("teardown") == 2
+
+
+def test_no_reuse_without_a_guard_or_after_a_failed_restart(place):
+    c = _cluster(restart="exit 4")
+    cc.start(c, _env(), "a").release()
+    assert not _alive(place)
+    with cc.guard([c]):
+        cc.start(c, _env(), "a").release()
+        with pytest.raises(RuntimeError, match="restart command failed with exit code 4"):
+            cc.start(c, _env(), "b")
+        assert not _alive(place)
+        cc.start(c, _env(), "c")
+        assert _calls(place)[-1] == "deploy"
+    assert not _alive(place)
+
+
+def test_expired_deployment_is_not_reused(place):
+    c = _cluster()
+    with cc.guard([c]):
+        d = cc.start(c, _env(), "a")
+        d.release()
+        d.expires = time.time() - 1
+        assert cc.start(c, _env(), "b") is not d
+
+
+# ---------------------------------------------------------------- signals
+DRIVER = """
+import logging, os, sys, threading, time
+logging.basicConfig(level=logging.INFO)
+from ldbench import command_cluster as cc
+sys.path.insert(0, {tests!r})
+import test_command_cluster as t
+cc.RETRY_PAUSE = 0.05
+cc.STOP_GRACE = 1.0
+c = t._cluster({change})
+def work():
+    d = cc.start(c, t._env(), "a")
+    open("measuring", "w").close()
+    return d
+with cc.guard([c]):
+    {body}
+"""
+MEASURE = "d = work(); time.sleep(300)"
+
+
+def _run(where: Path, body: str = MEASURE, change: str = "") -> subprocess.Popen:
+    code = DRIVER.format(tests=str(Path(__file__).parent), change=change, body=body)
+    return subprocess.Popen([sys.executable, "-c", code], cwd=where, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+
+
+@pytest.mark.parametrize("sig,code", [(signal.SIGTERM, 143), (signal.SIGINT, -signal.SIGINT)])
+def test_a_signal_while_measuring(place, sig, code):
+    p = _run(place)
+    _wait((place / "measuring").exists)
+    p.send_signal(sig)
+    err = p.communicate(timeout=20)[1]
+    assert p.returncode == code, err
+    assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
+
+
+def test_more_signals_do_not_cut_the_teardown_short(place):
+    p = _run(place, change=f"teardown='echo begin >> calls; sleep 1.5; ' + {SCRIPTS['teardown']!r}")
+    _wait((place / "measuring").exists)
+    os.killpg(p.pid, signal.SIGINT)   # Ctrl-C in a terminal: the whole foreground group
+    _wait(lambda: "begin" in _calls(place))
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGINT):
+        os.killpg(p.pid, sig)
+        time.sleep(0.1)
+    err = p.communicate(timeout=20)[1]
+    assert _calls(place) == ["deploy", "begin", "teardown", "verify"] and not _alive(place)
+    assert "already stopping" in err
+
+
+@pytest.mark.parametrize("body", [
+    MEASURE,
+    # the dataset loader deploys in a thread of the pool while the main thread waits for it
+    "from concurrent.futures import ThreadPoolExecutor\n    with ThreadPoolExecutor(1) as p: p.submit(work).result()"])
+def test_a_signal_during_the_deploy(place, body):
+    p = _run(place, body, change=f"deploy={SCRIPTS['deploy']!r} + '; sleep 300'")
+    _wait(lambda: _alive(place))
+    p.send_signal(signal.SIGTERM)
+    err = p.communicate(timeout=20)[1]
+    assert p.returncode == 143, err
+    assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
+    assert not (place / "measuring").exists()
+
+
+def test_a_signal_during_the_last_teardown(place):
+    p = _run(place, "work()", change=f"teardown='echo begin >> calls; sleep 1; ' + {SCRIPTS['teardown']!r}")
+    _wait(lambda: "begin" in _calls(place))
+    p.send_signal(signal.SIGTERM)
+    p.communicate(timeout=20)
+    assert p.returncode == 143
+    assert _calls(place) == ["deploy", "begin", "teardown", "verify"] and not _alive(place)
+
+
+def test_no_deploy_after_a_signal(place):
+    p = _run(place, "work().close()\n    try: open('idle', 'w').close(); time.sleep(300)\n"
+             "    except SystemExit: work()")
+    _wait((place / "idle").exists)
+    p.send_signal(signal.SIGTERM)
+    err = p.communicate(timeout=20)[1]
+    assert "the run is stopping" in err and _calls(place) == ["deploy", "teardown", "verify"]
+
+
+def test_other_clusters_keep_their_signal_handling(place):
+    before = signal.getsignal(signal.SIGTERM), threading.active_count()
+    with cc.guard([{"type": "docker"}, None]):
+        assert (signal.getsignal(signal.SIGTERM), threading.active_count()) == before
+    with cc.guard([_cluster()]):
+        assert signal.getsignal(signal.SIGTERM) != before[0]
+    assert (signal.getsignal(signal.SIGTERM), threading.active_count()) == before
+
+
+# ---------------------------------------------------------------- the engine
+@pytest.fixture
+def engine(place, monkeypatch):
+    """The Trino engine without an image: only the deploy side is real."""
+    monkeypatch.setenv("LDBENCH_HOME", str(place / "home"))
+    monkeypatch.setattr(trino.TrinoEngine, "_render", lambda *a, **k: ({}, {}, [], "-Xmx1G"))
+    state = {"info": {"starting": False, "nodes": 3, "workers": 2, "node_versions": ["484"], "version": "484",
+                      "environment": "x"}, "urls": [], "uptime": "0.00s"}
+
+    def info(url, *a, **k):
+        state["urls"].append(url)
+        if isinstance(state["info"], Exception):
+            raise state["info"]
+        return state["info"]
+
+    class Response:
+        def json(self):
+            return {"uptime": state["uptime"]}
+
+    monkeypatch.setattr(trino, "_cluster_info", info)
+    monkeypatch.setattr(trino.requests, "get", lambda *a, **k: Response())
+    state["start"] = lambda cluster, label="a": trino.ENGINE.start(
+        ResolvedTarget("trino", "484", "trinodb/trino:484", "484", 484, {}), {}, {"memory": "4g"}, label=label,
+        cluster={**cluster, "workers": 2})
+    return state
+
+
+def test_engine_deploys_and_tears_down(place, engine):
+    r = engine["start"](_cluster())
+    assert _alive(place) and engine["urls"][-1] == "http://trino.example.com:8080"
+    assert r.effective_config["cluster"]["restarted"] is False
+    r.stop()
+    assert not _alive(place)
+
+
+def test_engine_uses_the_address_the_deploy_script_found(place, engine):
+    write = "; echo http://10.0.0.7:8080 > $LDBENCH_CONFIG_DIR/coordinator-url"
+    r = engine["start"](_cluster(url=None, deploy=SCRIPTS["deploy"] + write))
+    assert r.base_url == "http://10.0.0.7:8080" and "10.0.0.7" not in str(r.effective_config["cluster"].get("url"))
+    r.stop()
+    for bad in ("", "; echo file:///etc/passwd > $LDBENCH_CONFIG_DIR/coordinator-url",
+                "; echo http://user:pw@10.0.0.7 > $LDBENCH_CONFIG_DIR/coordinator-url"):
+        with pytest.raises(RuntimeError, match="coordinator-url"):
+            engine["start"](_cluster(url=None, deploy=SCRIPTS["deploy"] + bad))
+        assert not _alive(place)
+
+
+def test_engine_tears_down_when_trino_never_gets_ready(place, engine):
+    engine["info"] = OSError("connection refused")
+    c = _cluster(startup_timeout=0.1)
+    with cc.guard([c]):
+        with pytest.raises(TimeoutError):
+            engine["start"](c)
+        assert not _alive(place)   # although it could be reused
+
+
+def test_engine_notices_a_restart_that_did_nothing(place, engine):
+    c = _cluster()
+    with cc.guard([c]):
+        engine["start"](c).stop()
+        r = engine["start"](c, "b")
+        assert r.effective_config["cluster"]["restarted"] is True
+        r.stop()
+        for uptime in ("12.00m", None):
+            engine["uptime"] = uptime
+            engine["start"](c, "fresh").stop() if not _alive(place) else None
+            with pytest.raises(RuntimeError, match="did not restart Trino"):
+                engine["start"](c, "c")
+            assert not _alive(place)
+
+
+# ---------------------------------------------------------------- where scripts come from
+def test_command_profiles_never_start_without_a_maintainer(tmp_path, monkeypatch):
+    """Requests name a reviewed profile; its scripts are not theirs to give, and it is never auto-approved."""
+    (tmp_path / "clusters").mkdir()
+    (tmp_path / "clusters" / "own-servers.yaml").write_text(
+        "name: own-servers\ntitle: x\nstatus: available\nrunner: ubuntu-latest\nauto_approve: true\n"
+        "cluster: {type: command, url: 'http://trino.example.com:8080', deploy: ./deploy.sh, teardown: ./teardown.sh}\n"
+        "resources: {memory: 4g}\nscale_factors: {tpch: [1]}\nmax_targets: 2\n")
+    monkeypatch.setenv("LDBENCH_PROFILES_DIR", str(tmp_path))
+    if hasattr(profiles.cluster, "cache_clear"):
+        profiles.cluster.cache_clear()
+    req = request.validate(request.Request(targets=["484"], profile="own-servers", benchmark="tpch", scale_factor="1"))
+    assert request.auto_approve_blocker(req)

@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .. import attributes, clusterprofile, stats, telemetry
+from .. import attributes, clusterprofile, command_cluster, stats, telemetry
 from ..util import read_json, result_file
 from . import config_diff, fmt_bytes, fmt_ms
 
@@ -851,6 +851,7 @@ def markdown(results: list[dict]) -> str:
     wids = {r.get("workload_id") for r in results}
     if len(wids) > 1:
         lines += ["> **Warning:** these runs have different workloads; levels are not comparable.", ""]
+    lines += [line for r in results for line in command_cluster.notes(r)]
     for e in es:
         missing = (e.get("config") or {}).get("overrides_not_applied")
         meta = [f"Trino {e['version']}" if e.get("version") else None,

@@ -1,0 +1,341 @@
+"""Clusters that a profile's own scripts deploy (`cluster.type: command`), and how they always go away again.
+
+    cluster:
+      type: command
+      workers: 2
+      url: http://trino.example.com:8080     # or the deploy script writes it to $LDBENCH_CONFIG_DIR/coordinator-url
+      deploy: ./deploy.sh
+      teardown: ./teardown.sh                # must succeed when there is nothing (left) to remove
+      verify_teardown: ./verify.sh           # optional: exits with 0 only when nothing is left
+      restart: ./restart.sh                  # optional: one deployment serves several configurations
+      teardown_attempts: 3
+      teardown_timeout: 15m                  # of each script of one attempt
+      max_lifetime: 6h                       # from the start of a deployment to LDBENCH_EXPIRES_AT
+
+Every script gets LDBENCH_RUN_ID (the caller's, else one per process), which it puts on everything it creates, and
+LDBENCH_EXPIRES_AT (UTC), after which others may remove it. A teardown runs once per deployment, whatever ends it: the
+end of the measurement, a failed deploy, SIGTERM or SIGINT. Nothing in this process helps against SIGKILL or a dead
+machine: that is what LDBENCH_EXPIRES_AT is for.
+
+The scripts run in sessions and threads of their own. A Ctrl-C in the terminal does not reach them, and the exception
+a signal raises in the main thread cannot interrupt their bookkeeping.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import signal
+import subprocess
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from .telemetry import seconds
+from .util import log, stable_hash
+
+# the scripts and their settings: not part of the machine class
+SETTINGS = ("deploy", "teardown", "verify_teardown", "restart", "teardown_attempts", "teardown_timeout",
+            "max_lifetime")
+RETRY_PAUSE = 15.0   # seconds between two teardown attempts
+STOP_GRACE = 30.0    # seconds a deploy script gets to end after SIGTERM
+_RUN_ID = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")   # also a valid tag value and Kubernetes name
+
+_deployments: list[Deployment] = []
+_guarded = False                    # a guard() is active: it closes what is kept for reuse
+_stopping: int | None = None        # the signal that ends this run: no more deploys
+_run_id: str | None = None
+
+
+def check(cluster: dict) -> None:
+    """ValueError for a command cluster section that cannot work, before anything is deployed."""
+    if (cluster or {}).get("type") != "command":
+        return
+    if not cluster.get("deploy"):
+        raise ValueError("a command cluster needs `deploy`")
+    for key in ("verify_teardown", "restart"):
+        if cluster.get(key) and not cluster.get("teardown"):
+            raise ValueError(f"cluster.{key} needs `teardown`")
+    if not 1 <= int(cluster.get("teardown_attempts", 3)) <= 10:
+        raise ValueError("cluster.teardown_attempts must be 1 to 10")
+    for key in ("teardown_timeout", "max_lifetime"):
+        if seconds(cluster.get(key), 1) <= 0:
+            raise ValueError(f"cluster.{key} must be positive")
+    run_id()
+
+
+def run_id() -> str:
+    global _run_id
+    given = os.environ.get("LDBENCH_RUN_ID", "").strip()
+    if given:
+        if not _RUN_ID.fullmatch(given):
+            raise ValueError("LDBENCH_RUN_ID may have up to 63 lower-case letters, digits and dashes, and starts and "
+                             f"ends with a letter or digit: {given[:80]!r}")
+        return given
+    _run_id = _run_id or f"ldb-{time.strftime('%Y%m%d%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
+    return _run_id
+
+
+class Deployment:
+    def __init__(self, cluster: dict, key: str):
+        self.cluster, self.key, self.run_id = cluster, key, run_id()
+        self.expires = time.time() + seconds(cluster.get("max_lifetime"), 6 * 3600)
+        self.expires_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.expires))
+        self.env: dict[str, str] = {}
+        self.configurations: list[str] = []
+        self.restarted_at: float | None = None   # when the restart for the current configuration began
+        self.restarts = 0
+        self.attempts: list[dict] = []
+        self.status: str | None = None           # of the teardown: ok, failed, not_configured
+        self._start_lock = threading.Lock()      # both are only taken in this module's threads, which no signal
+        self._close_lock = threading.Lock()      # handler interrupts
+        self._closing = False
+        self._proc: subprocess.Popen | None = None
+        self._deployed = False                   # a deploy script was started: there may be something to remove
+
+    # ------------------------------------------------------------ deploy and restart
+    def start(self, env: dict[str, str], label: str) -> None:
+        """Deploy, or restart for the next configuration."""
+        restart = self._deployed
+        self.env = {**env, "LDBENCH_RUN_ID": self.run_id, "LDBENCH_EXPIRES_AT": self.expires_at}
+        self.configurations.append(label)
+        self.restarted_at = time.monotonic() if restart else None
+        self.restarts += restart
+        what = "restart" if restart else "deploy"
+        log.info("cluster %s (run %s, expires %s): %s", what, self.run_id, self.expires_at, self.cluster[what])
+        out: list = []
+        _in_thread(lambda: out.append(self._try_start(what)))
+        if out[0]:
+            raise RuntimeError(f"the cluster's {what} command {out[0]}")
+
+    def _try_start(self, what: str) -> str | None:
+        try:
+            code = self._script(self.cluster[what], self.expires - time.time(), starting=True)
+        except Exception as e:  # noqa: BLE001 - reported by the caller's thread
+            return f"failed: {e}"
+        return None if code == 0 else "ran until the cluster's max_lifetime" if code is None else \
+            f"failed with exit code {code}"
+
+    def _script(self, command: str, timeout: float, starting: bool = False) -> int | None:
+        """Exit code, None after a timeout (the script and its children are gone then)."""
+        with self._start_lock:
+            if starting:
+                if self._closing or _stopping:
+                    raise RuntimeError("the run is stopping")
+                self._deployed = True
+            proc = subprocess.Popen(["bash", "-c", command], env={**os.environ, **self.env},
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            self._proc = proc
+        try:
+            return proc.wait(max(timeout, 1))
+        except subprocess.TimeoutExpired:
+            _stop_group(proc)
+            return None
+
+    def url(self) -> str:
+        """The coordinator: `url` of the profile, or what the deploy script found out."""
+        if self.cluster.get("url"):
+            return self.cluster["url"].rstrip("/")
+        path = Path(self.env["LDBENCH_CONFIG_DIR"]) / "coordinator-url"
+        url = path.read_text().strip() if path.exists() else ""
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+            raise RuntimeError("the cluster section has no `url` and the deploy command wrote no http(s) address to "
+                               "$LDBENCH_CONFIG_DIR/coordinator-url")
+        return url.rstrip("/")
+
+    # ------------------------------------------------------------ teardown
+    def close(self) -> None:
+        """Tear down, once, or wait for the teardown that runs."""
+        if self.status is None:
+            _in_thread(self._teardown)
+
+    def release(self) -> None:
+        """The configuration is done. The deployment stays for the next one if it can be restarted and a guard
+        will close it."""
+        if not (self.cluster.get("restart") and _guarded and not _stopping):
+            self.close()
+
+    def _teardown(self) -> None:
+        with self._close_lock:
+            if self.status is None:
+                self._teardown_once()
+
+    def _teardown_once(self) -> None:
+        try:
+            with self._start_lock:
+                self._closing = True
+                proc = self._proc
+            if proc and proc.poll() is None:
+                log.warning("stopping the running deploy or restart command first")
+                _stop_group(proc)
+            command = self.cluster.get("teardown")
+            if not self._deployed:
+                self.status = "ok"
+            elif not command:
+                self.status = "not_configured"
+            else:
+                self._tear_down(command)
+        except Exception as e:  # noqa: BLE001 - whatever happened, it is not known to be gone
+            log.error("cluster teardown: %s", e)
+            self.status = "failed"
+        if self.status == "failed":
+            log.error("CLUSTER TEARDOWN FAILED: servers of run %s may still be running and cost money. Remove what "
+                      "carries this run id; it was meant to end by %s", self.run_id, self.expires_at)
+
+    def _tear_down(self, command: str) -> None:
+        verify = self.cluster.get("verify_teardown")
+        timeout = seconds(self.cluster.get("teardown_timeout"), 900)
+        attempts = int(self.cluster.get("teardown_attempts", 3))
+        for n in range(1, attempts + 1):
+            log.info("cluster teardown (attempt %d of %d): %s", n, attempts, command)
+            code = self._script(command, timeout)
+            checked = self._script(verify, timeout) if verify else None
+            self.attempts.append({"exit_code": code, **({"verify_exit_code": checked} if verify else {})})
+            if code == 0 and (not verify or checked == 0):
+                self.status = "ok"
+                log.info("cluster of run %s is torn down%s", self.run_id, " and nothing is left" if verify else "")
+                return
+            log.error("cluster teardown attempt %d of %d failed: teardown %s%s", n, attempts, _outcome(code),
+                      f", verify_teardown {_outcome(checked)}" if verify else "")
+            if n < attempts:
+                time.sleep(RETRY_PAUSE)
+        self.status = "failed"
+
+    def record(self) -> dict[str, Any]:
+        """For result.json. An exit code of null: the script was stopped after its timeout. `verified` is null
+        when the profile has no verify_teardown."""
+        verified = None
+        if self.cluster.get("verify_teardown") and self.attempts:
+            verified = self.attempts[-1]["verify_exit_code"] == 0
+        return {"run_id": self.run_id, "expires_at": self.expires_at, "configurations": self.configurations,
+                "restarts": self.restarts,
+                "teardown": {"status": self.status, "attempts": self.attempts, "verified": verified}}
+
+
+def _in_thread(fn) -> None:
+    """Run it where the exception of a signal handler (always raised in the main thread) cannot cut it in half."""
+    t = threading.Thread(target=fn, name="command-cluster")
+    t.start()
+    t.join()
+
+
+def _outcome(code: int | None) -> str:
+    return "timed out" if code is None else f"exit code {code}"
+
+
+def _stop_group(proc: subprocess.Popen) -> None:
+    """End a script and everything it started (SIGKILL also when the script itself is gone: a child may not be)."""
+    for sig, wait in ((signal.SIGTERM, STOP_GRACE), (signal.SIGKILL, 10)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(wait)
+        except subprocess.TimeoutExpired:
+            continue
+
+
+# --------------------------------------------------------------------------- one run
+def start(cluster: dict, env: dict[str, str], label: str) -> Deployment:
+    """A deployment for one configuration: the kept one after a restart, else a new one. There is one at a time."""
+    check(cluster)
+    key = stable_hash([cluster, env["LDBENCH_WORKERS"], env["LDBENCH_MEMORY"], env["LDBENCH_CPUS"]])
+    live = [d for d in _deployments if d.status is None]
+    for d in live:
+        if d.key != key or time.time() > d.expires or not cluster.get("restart"):
+            d.close()
+    failed = next((d for d in _deployments if d.status == "failed"), None)
+    if failed:
+        raise RuntimeError(f"not deploying another cluster: the teardown of run {failed.run_id} failed before")
+    d = next((d for d in live if d.status is None), None)
+    if d is None:
+        d = Deployment(cluster, key)
+        _deployments.append(d)
+    try:
+        d.start(env, label)
+    except BaseException:   # a half-deployed cluster is not left behind
+        d.close()
+        raise
+    return d
+
+
+def finish() -> list[dict]:
+    """Close what is left; the records of all deployments of this run."""
+    for d in _deployments:
+        d.close()
+    return [d.record() for d in _deployments if d._deployed]
+
+
+def notes(result: dict) -> list[str]:
+    """What a reader of the summary must know about the deployments of a result."""
+    out = []
+    for d in result.get("deployments") or []:
+        if d["teardown"]["status"] == "failed":
+            out += [(f"> **Warning:** the cluster teardown failed; servers of run `{d['run_id']}` may still be running "
+                     f"(meant to end by {d['expires_at']})."), ""]
+        if d["restarts"]:
+            out += [(f"> These configurations shared one deployment, with Trino restarted in between, instead of a "
+                     f"fresh cluster each: {', '.join(d['configurations'])}."), ""]
+    return out
+
+
+@contextmanager
+def guard(sections: list[dict]):
+    """While a run may deploy command clusters: SIGTERM and SIGINT start the teardown at once and end the run; more
+    signals do not cut it short. Leaving the block waits until every teardown is done."""
+    global _guarded, _stopping
+    if not any((cl or {}).get("type") == "command" for cl in sections):
+        yield
+        return
+    for cl in sections:
+        check(cl)
+
+    def stop(signum, frame):
+        global _stopping
+        name = signal.Signals(signum).name
+        if _stopping:
+            log.warning("%s: already stopping, waiting for the cluster teardown", name)
+            return
+        _stopping = signum
+        log.warning("%s: tearing the cluster down, then exiting", name)
+        wake.set()
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    def tear_down_on_signal():   # at once, however long the main thread takes to unwind
+        wake.wait()
+        if _stopping:
+            for d in _deployments:
+                d.close()
+
+    wake = threading.Event()
+    watcher = threading.Thread(target=tear_down_on_signal, name="cluster-signals")
+    main = threading.current_thread() is threading.main_thread()
+    _deployments.clear()
+    _guarded, _stopping = True, None
+    watcher.start()
+    before = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGINT)} if main else {}
+    try:
+        yield
+    finally:
+        interrupted = None
+        while True:   # a first signal that arrives only now must not end the wait
+            try:
+                finish()
+                wake.set()
+                watcher.join()
+                break
+            except (KeyboardInterrupt, SystemExit) as e:
+                interrupted = e
+        _guarded = False
+        for s, handler in before.items():
+            signal.signal(s, handler)
+        if interrupted:
+            raise interrupted

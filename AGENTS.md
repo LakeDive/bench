@@ -68,6 +68,7 @@ src/ldbench/
                          credentials, what results may show of it)
   kube/                  cluster type kubernetes: Helm release per configuration, namespace stack, OPA, port-forwards;
                          charts/ holds the vendored Trino chart
+  command_cluster.py     cluster type command: deploy, restart and teardown scripts of a profile, signals, retries
   images.py procs.py     process runtime: images unpacked without docker, run as processes (no-container hosts)
   colab.py               run a request on a Google Colab runtime (Colab CLI) and fetch the results
   engines/base.py        engine plugin protocol
@@ -80,6 +81,7 @@ scripts/                 make_docs.py, make_generated_schemas.py, query generati
 .github/workflows/       ci, benchmark (+ bench-job), issue-benchmark, issue-jmh, sweep, by-tag, jmh, release-watch,
                          site, source-build
 deploy/kubernetes/       access/ (grant.sh, rbac.yaml: the namespace service account), cluster.yaml (example)
+deploy/aws-ec2-k3s/      example scripts and profile template of a command cluster on AWS (not run on AWS yet)
 docs/                    how-to.md, install.md, upgrade.md, profiles.md, ai-agents.md, benchmarks.md (generated),
                          funding.md, research-and-plan.md; the site's /docs renders the ones listed in
                          web/bench/src/docs/pages.ts
@@ -205,6 +207,7 @@ access control and JMH are Trino-only.
 | a window of a cluster's queries | a request with **Replay audit table** on a profile with `replay:`; `ldbench replay plan` / `run --profile` |
 | runs of the same work side by side | site: Runs of this workload; `ldbench report --workload <id> [--label L]`; MCP `compare_configs` |
 | a Kubernetes namespace someone granted | `deploy/kubernetes/access/grant.sh` (admin), a profile with `cluster.type: kubernetes` or `--cluster deploy/kubernetes/cluster.yaml`; docs/how-to.md "Running on Kubernetes" |
+| servers that your own scripts start | a profile with `cluster.type: command`; docs/how-to.md "Servers that your own scripts start" |
 | on-prem / air-gapped | `ldbench images mirror`, `LDBENCH_IMAGE_REGISTRY`, `ldbench init-onprem --kubernetes-namespace`; docs/install.md |
 | raw data for your own analysis | `load.json` and `*.csv` next to `result.json` (`ldbench runs export`); MCP `get_run_summary` |
 
@@ -299,6 +302,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   includes web identity.
 - **An external stack is someone else's** (`stack.STACK.shared`): never drop, rebuild or delete there without
   `--force`, and pass results through `stack.redact` before writing them.
+- **Command clusters and signals.** Python raises a signal's exception in the main thread, between any two steps, so
+  the scripts and their bookkeeping run in threads (`command_cluster._in_thread`) and in sessions of their own (a
+  terminal's Ctrl-C goes to the whole foreground group). Keep it that way: otherwise a cancelled run can lose the
+  servers it just started.
 - **Stack chosen at run time.** A kubernetes profile picks the stack after import (`stack.configure`), so code must
   read `stack.STACK` / `stack.EXTERNAL` when it runs, never `from .stack import STACK`.
 - **Parameters of the trino client.** `cursor.execute(sql, params)` binds `?` in text order; in a query that
