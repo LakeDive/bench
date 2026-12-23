@@ -234,6 +234,9 @@ def up() -> None:
 
 
 def down() -> None:
+    from . import storageproxy
+
+    storageproxy.stop()   # before the storage and, with Docker, the network it is in
     if runtime() == "process":
         from . import procs
 

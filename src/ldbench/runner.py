@@ -82,17 +82,22 @@ class QueryRecord:
 # Errors that only mean "the cluster is still settling" (seen right after startup on some
 # versions); the statement is retried and the attempt is not measured.
 TRANSIENT_ERRORS = ("NO_NODES_AVAILABLE",)
+TRANSIENT_ATTEMPTS, TRANSIENT_PAUSE = 6, 5
+
+
+def is_transient(e: Exception) -> bool:
+    return any(t in str(e) for t in TRANSIENT_ERRORS)
 
 
 def _execute_statement(session, stmt: str):
-    for attempt in range(6):
+    for attempt in range(TRANSIENT_ATTEMPTS):
         try:
             return session.execute(stmt)
         except Exception as e:
-            if attempt == 5 or not any(t in str(e) for t in TRANSIENT_ERRORS):
+            if attempt == TRANSIENT_ATTEMPTS - 1 or not is_transient(e):
                 raise
             log.info("transient error (%s), retrying", str(e)[:120])
-            time.sleep(5)
+            time.sleep(TRANSIENT_PAUSE)
 
 
 def _execute_query(session, q: benchmarks.Query) -> tuple[float, dict, list[list[tuple]], list[str]]:
@@ -507,7 +512,9 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
     if profile is not None:
         results["profile"] = profile
     if cfg.storage_delay:
-        results["settings"]["storage"] = storage_settings(cfg)
+        from . import storageproxy
+
+        results["settings"]["storage"] = {**storage_settings(cfg), "proxy": storageproxy.IMAGE}
     if storage_requests is not None:
         results["storage_requests"] = storage_requests
     if telemetry:

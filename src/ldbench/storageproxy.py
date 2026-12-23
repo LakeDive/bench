@@ -11,8 +11,8 @@ to the storage directly.
   its timings are never put next to timings without the delay.
 
 The proxy is HAProxy: it forwards signed requests unchanged and streams bodies, and its limit is far above the local
-storage's (docs/how-to.md has the measurements). It writes one JSON line per request, without header values or query
-values, because those can hold credentials.
+storage's (docs/how-to.md has the measurements). It writes one JSON line per request, without the query and
+without headers that can hold credentials.
 """
 
 from __future__ import annotations
@@ -32,7 +32,8 @@ from urllib.parse import unquote
 from . import images, procs, profiles, stack
 from .util import StopWaiting, home, log, run, runtime, wait_until
 
-IMAGE = os.environ.get("LDBENCH_STORAGE_PROXY_IMAGE", "haproxy:3.2.29-alpine")
+IMAGE = os.environ.get("LDBENCH_STORAGE_PROXY_IMAGE",
+                       "haproxy:3.2.29-alpine@sha256:b0277d2d1dd31051fc74fe5f81b3ed1c9df10046b43a5ec3cf7eb3ce1e7a7d62")
 NAME = "ldbench-storage-proxy"
 PROCESS_PORT = 18334
 TEMPLATES = Path(__file__).with_name("templates")
@@ -42,11 +43,10 @@ BANDWIDTH_PERIOD_MS = 25   # HAProxy applies the limit per period; shorter ones 
 
 _LOG_FORMAT = (
     "%{+json}o "
-    "%(start)[request_date(us)] %(first)[var(txn.first)] %(end)[date(0,us)] %(method)HM "
-    "%(path)[var(txn.path)] %(args)[var(txn.args)] %(range)[capture.req.hdr(0)] "
+    "%(start)[request_date(us)] %(end)[date(0,us)] %(method)HM %(path)[var(txn.path)] "
     "%(content_range)[capture.res.hdr(0)] %(length)[capture.res.hdr(1)] %(status)ST %(term)ts "
     "%(sent)B %(head)[var(txn.head)] %(received)U %(received_head)[var(txn.received_head)] "
-    "%(received_length)[capture.req.hdr(1)]"
+    "%(received_length)[capture.req.hdr(0)]"
 )
 _DELAY_LINES = """\
   http-request set-var(txn.range) req.hdr(range)
@@ -89,7 +89,8 @@ class Proxy:
 
     def requests(self, timeout: float = 30) -> list[dict]:
         """The requests logged since the last call. Waits until none is in progress and HAProxy has logged as many as
-        it received, so a lost log line is an error and never a lower count."""
+        it received, so a lost log line is an error and never a lower count. Only this call fails for it: the next one
+        starts from there."""
         deadline = time.monotonic() + timeout
         out: list[dict] = []
         while True:
@@ -104,7 +105,10 @@ class Proxy:
                 self._lines += len(out)
                 return out
             if time.monotonic() > deadline:
-                raise RuntimeError(f"storage proxy: {received} requests received, {self._lines + len(out)} logged, "
+                logged = self._lines + len(out)
+                # requests in progress still get their line; with none, the missing lines never come
+                self._lines = logged if running else received
+                raise RuntimeError(f"storage proxy: {received} requests received, {logged} logged, "
                                    f"{running} in progress after {timeout:.0f} s")
             time.sleep(0.02)
 
@@ -177,14 +181,15 @@ def _start(storage: str | None, count: bool, delay: dict | None, seed: int, cont
     try:
         wait_until(ready, 60, interval=0.2, what="storage proxy")
     except Exception:
-        _stop()
+        stop()
         raise
     log.info("storage proxy %s -> %s%s", proxy.endpoint, storage,
              f", simulated delay {delay['name']} (seed {seed})" if delay else "")
     return proxy
 
 
-def _stop() -> None:
+def stop() -> None:
+    """Stop the proxy, also one that an interrupted run left behind."""
     if runtime() == "process":
         procs.stop(NAME)
     else:
@@ -204,7 +209,7 @@ def running(delay: str | None = None, round_: int = 0, count: bool = False, stor
             with stack.s3_through(proxy.endpoint):
                 yield proxy
         finally:
-            _stop()
+            stop()
     finally:
         shutil.rmtree(control_dir, ignore_errors=True)
 
@@ -290,7 +295,8 @@ def purpose(r: dict, layouts: ParquetLayouts) -> str:
       indexes and, in small files, data;
     - `index` is known for Parquet only (column, offset and bloom filter indexes);
     - HEAD on a data file is `data`, also when the engine wants the size to find the footer;
-    - an equality delete file is `data` unless its writer marked it (Iceberg's own writers do)."""
+    - an equality delete file is `data` unless its writer marked it (Iceberg's own writers do);
+    - ORC files are not looked into: their delete files are `data` unless the name says it."""
     op = operation(r)
     if op in ("PUT", "POST", "DELETE"):
         return "write"
@@ -356,34 +362,52 @@ def section(requests: list[dict], layouts: ParquetLayouts) -> dict:
 
 
 # ---------------------------------------------------------------- the counting pass
+def _counted(proxy: Proxy, session, q) -> tuple[list[dict], bool]:
+    """The requests of one execution of a query, and whether a statement had to be repeated. The requests of an attempt
+    that failed because the cluster is still settling are thrown away, not added to those of the next one."""
+    from .runner import TRANSIENT_ATTEMPTS, TRANSIENT_PAUSE, is_transient
+
+    out, repeated = [], False
+    for stmt in q.statements:
+        for attempt in range(TRANSIENT_ATTEMPTS):
+            try:
+                session.execute(stmt)
+                break
+            except Exception as e:
+                if attempt == TRANSIENT_ATTEMPTS - 1 or not is_transient(e):
+                    raise
+                log.info("transient error (%s), counting this statement again", str(e)[:120])
+                time.sleep(TRANSIENT_PAUSE)
+                proxy.requests()
+                repeated = True
+        out += proxy.requests()
+    return out, repeated
+
+
 def _count_configuration(cfg, bench, t, v, manifest: dict, target, config_id: str) -> dict:
     from .runconfig import access_family
-    from .runner import _execute_query, open_configuration
+    from .runner import open_configuration
 
-    res: dict[str, Any] = {"queries": {}, "between_queries": 0, "unreadable_footers": 0}
+    res: dict[str, Any] = {"queries": {}, "unreadable_footers": 0}
     collected: dict[str, dict[str, list[dict]]] = {}
     with open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources, cfg.timeout,
                             manifest["schema"], cfg.access_of(v), label=f"storage-{config_id}",
                             storage_proxy={"delay": cfg.storage_delay, "count": True}) as conf:
         proxy = conf.storage_proxy
-        proxy.requests()   # cluster start
         for qid in cfg.queries:
             q = bench.query(qid, cfg.scale_factor, t.engine)
             if q.requires and q.requires != access_family(cfg.access_of(v)):
                 continue
             try:
                 session = conf.session(q.user)
-                res["between_queries"] += len(proxy.requests())
-                counted = []
-                for _ in range(cfg.warmup + 1):   # the last one has the same cache state as the measured executions
-                    _execute_query(session, q)
-                    counted.append(proxy.requests())
-                collected[qid] = {"storage": counted[-1]}
-                if cfg.warmup:
-                    collected[qid]["first_execution"] = counted[0]
-            except Exception as e:  # noqa: BLE001
+                proxy.requests()   # what belongs to no query: the cluster's start, an execution that failed before
+                counted = [_counted(proxy, session, q) for _ in range(cfg.warmup + 1)]
+                # the last one has the same cache state as the measured executions
+                collected[qid] = {"storage": counted[-1][0]}
+                if cfg.warmup and not counted[0][1]:   # a repeated one is not the first: the caches are no longer cold
+                    collected[qid]["first_execution"] = counted[0][0]
+            except Exception as e:  # noqa: BLE001 - the other queries keep their counts
                 res["queries"][qid] = {"error": str(e)[:500]}
-                proxy.requests()
     layouts = ParquetLayouts()
     for qid, kinds in collected.items():
         res["queries"][qid] = {kind: section(requests, layouts) for kind, requests in kinds.items()}

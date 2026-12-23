@@ -3,6 +3,7 @@ downloads the images) HAProxy in front of a real SeaweedFS."""
 
 import base64
 import datetime as dt
+import functools
 import hashlib
 import hmac
 import json
@@ -12,6 +13,8 @@ import socket
 import threading
 import time
 import zlib
+from contextlib import contextmanager
+from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
 
 import pyarrow as pa
@@ -20,7 +23,7 @@ import pytest
 import requests
 from pyarrow import fs
 
-from ldbench import images, machine, procs, profiles, report, runconfig, site, stack
+from ldbench import images, machine, procs, profiles, report, runconfig, runner, site, stack
 from ldbench import storageproxy as sp
 from ldbench.engines.trino import config as trino_config
 
@@ -28,8 +31,8 @@ T = "/warehouse/ns/orders-1a"
 
 
 def req(method="GET", path=T + "/data/a.parquet", span=None, **kw):
-    return {"start": 1_000_000, "first": 1_005_000, "end": 1_010_000, "method": method, "path": path, "args": "",
-            "range": "", "content_range": f"bytes {span[0]}-{span[1]}/{span[2]}" if span else "", "length": "",
+    return {"start": 1_000_000, "end": 1_010_000, "method": method, "path": path,
+            "content_range": f"bytes {span[0]}-{span[1]}/{span[2]}" if span else "", "length": "",
             "status": 206 if span else 200, "term": "--", "sent": 0, "head": 0, "received": 0, "received_head": 0,
             "received_length": "", **kw}
 
@@ -151,6 +154,136 @@ def test_a_lost_log_line_is_an_error_not_a_lower_count(tmp_path):
     proxy._state = lambda: (2, 0)
     with pytest.raises(RuntimeError, match="2 requests received, 1 logged"):
         proxy.requests(timeout=0.1)
+    assert proxy.requests(timeout=0.1) == []   # the line is lost for good; later queries are still counted
+    with open(log_file, "a") as f:
+        f.write(json.dumps(req("HEAD")) + "\n")
+    proxy._state = lambda: (3, 0)
+    assert [r["method"] for r in proxy.requests(timeout=0.1)] == ["HEAD"]
+
+
+def test_a_request_that_ends_after_the_timeout_is_not_missed(tmp_path):
+    log_file = tmp_path / "log"
+    log_file.write_text(json.dumps(req()) + "\n")
+    proxy = sp.Proxy("http://x", log_file, tmp_path / "s")
+    proxy._state = lambda: (2, 1)
+    with pytest.raises(RuntimeError, match="1 in progress"):
+        proxy.requests(timeout=0.1)
+    with open(log_file, "a") as f:
+        f.write(json.dumps(req("HEAD")) + "\n")
+    proxy._state = lambda: (2, 0)
+    assert [r["method"] for r in proxy.requests(timeout=0.1)] == ["HEAD"]
+
+
+class _Counting:
+    """A session and a proxy log: executing a statement logs as many reads as `reads` says next. An exception in `reads`
+    logs one read and then fails; None logs a request that HAProxy received but whose line is lost."""
+
+    def __init__(self, tmp_path, reads):
+        self.log, self.reads, self.received = tmp_path / "log", {k: iter(v) for k, v in reads.items()}, 0
+        self.log.write_text("")
+        self.storage_proxy = sp.Proxy("http://x", self.log, tmp_path / "s")
+        self.storage_proxy._state = lambda: (self.received, 0)
+        self.storage_proxy.requests = functools.partial(self.storage_proxy.requests, timeout=0.05)
+
+    def session(self, user):
+        return self
+
+    def execute(self, stmt):
+        n = next(self.reads[stmt])
+        count = n if isinstance(n, int) else 1
+        self.received += count
+        if n is not None:
+            with open(self.log, "a") as f:
+                f.write((json.dumps(req(path=T + "/metadata/m.avro", length="1")) + "\n") * count)
+        if isinstance(n, Exception):
+            raise n
+
+
+def _count(monkeypatch, tmp_path, reads, warmup):
+    seen = []
+
+    @contextmanager
+    def opened(config_id, *args, **kw):
+        seen.append((config_id, kw["storage_proxy"]))
+        if config_id == "bad/default":
+            raise RuntimeError("no start")
+        yield _Counting(tmp_path, reads)
+
+    monkeypatch.setattr(runner, "open_configuration", opened)
+    monkeypatch.setattr(runner, "TRANSIENT_PAUSE", 0)
+    cfg = _run_config(storage_requests=True, warmup=warmup, targets=[
+        {"name": "t", "source": "484"}, {"name": "bad", "source": "483"}])
+    cfg.queries = list(reads)
+    bench = SimpleNamespace(query=lambda qid, sf, engine: SimpleNamespace(requires=None, user=None, statements=[qid]))
+    layout = cfg.layouts[0]
+    out = sp.run_count_pass(cfg, bench, {"t": None, "bad": None}, {layout: {"schema": "s"}})
+    assert seen == [("t/default", {"delay": None, "count": True}), ("bad/default", {"delay": None, "count": True})]
+    assert out["configurations"]["bad/default"] == {"error": "no start"}   # and the other configuration is counted
+    assert out["proxy"] == sp.IMAGE
+    conf = out["configurations"]["t/default"]
+    return {q: r if "error" in r else {k: sum(x["count"] for x in v["requests"]) for k, v in r.items()}
+            for q, r in conf["queries"].items()}
+
+
+def test_the_counting_pass(monkeypatch, tmp_path):
+    settling = RuntimeError("NO_NODES_AVAILABLE: no nodes")
+    counts = _count(monkeypatch, tmp_path, {
+        "cold": [9, 5, 2],
+        "settling": [settling, 7, 4, 3],     # the failed attempt is not counted, and what follows is not a cold start
+        "settling-later": [8, 4, settling, 3],
+        "fails": [6, RuntimeError("syntax")],
+        "lost": [6, None],
+        "after": [4, 0, 0]}, warmup=2)
+    assert counts["cold"] == {"first_execution": 9, "storage": 2}
+    assert counts["settling"] == {"storage": 3}
+    assert counts["settling-later"] == {"first_execution": 8, "storage": 3}
+    assert counts["fails"] == {"error": "syntax"}
+    assert re.search(r"(\d+) requests received, \d+ logged", counts["lost"]["error"])
+    assert counts["after"] == {"first_execution": 4, "storage": 0}   # the failures before did not end the pass
+
+
+def test_without_warmup_there_is_one_execution(monkeypatch, tmp_path):
+    assert _count(monkeypatch, tmp_path, {"q": [9]}, warmup=0) == {"q": {"storage": 9}}
+
+
+def test_in_docker_the_proxy_has_no_port_on_the_host(monkeypatch, tmp_path):
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(stdout="true\n", stderr="")
+
+    monkeypatch.setattr(sp, "run", run)
+    monkeypatch.setattr(sp, "runtime", lambda: "docker")
+    monkeypatch.setattr(sp, "home", lambda: tmp_path)
+    monkeypatch.setattr(sp.Proxy, "_state", lambda self: (0, 0))
+    with sp.running("s3-standard", 2, count=True) as proxy:
+        assert trino_config.placeholders()["s3_endpoint"] == proxy.endpoint == f"http://{sp.NAME}:8333"
+        assert proxy.log_file == tmp_path / "storage-proxy" / "requests.log"
+        [start] = [c for c in calls if c[:2] == ["docker", "run"]]
+        control = proxy.control.parent
+        config = (tmp_path / "storage-proxy" / "haproxy.cfg").read_text()
+    assert start == ["docker", "run", "-d", "--name", sp.NAME, "--hostname", sp.NAME, "--network", stack.NETWORK,
+                     "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{tmp_path}/storage-proxy:/proxy",
+                     "-v", f"{control}:/control", "--entrypoint", "sh", sp.IMAGE, "-c",
+                     "exec haproxy -f /proxy/haproxy.cfg >> /proxy/requests.log"]
+    assert re.search(r"@sha256:[0-9a-f]{64}$", sp.IMAGE)
+    assert f"server storage {stack.STACK.s3_endpoint_internal.removeprefix('http://')}\n" in config
+    assert 'stats socket "/control/control.sock"' in config and "bind :8333\n" in config
+    assert 'lua-load "/proxy/delay.lua" 3 ' in config and (tmp_path / "storage-proxy" / "delay.lua").exists()
+    assert calls[-1] == ["docker", "rm", "-f", sp.NAME] and not control.exists()
+
+
+@pytest.mark.parametrize("runtime", ["process", "docker"])
+def test_stack_down_stops_a_proxy_that_was_left_behind(monkeypatch, tmp_path, runtime):
+    stopped = []
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path))
+    for module in (sp, stack):
+        monkeypatch.setattr(module, "runtime", lambda: runtime)
+    monkeypatch.setattr(procs, "stop", lambda name, **kw: stopped.append(name))
+    monkeypatch.setattr(sp, "run", lambda cmd, **kw: stopped.append(cmd[-1]))
+    stack.down()
+    assert stopped[0] == sp.NAME
 
 
 # ---------------------------------------------------------------- configuration
@@ -465,25 +598,28 @@ def test_a_client_that_goes_away_is_counted_with_what_it_got(storage):
 def test_delays_follow_the_profile_and_the_seed(storage):
     s3 = _s3(storage)
     with s3.open_output_stream("test/slow") as f:
-        f.write(bytes(8 << 20))
+        f.write(bytes(16 << 20))
 
     def first_bytes(round_):
         with sp.running("s3-standard", round_, count=True, storage=storage) as proxy:
             session = requests.Session()
             url = proxy.endpoint + "/test/slow"
+            first = []
             for i in range(120):
-                h = signed("GET", url, {"range": f"bytes={i}-{i}"})
-                assert session.get(url, headers=h, timeout=30).status_code == 206
-            large = call(proxy, "GET", "/test/slow")
-            assert len(large.content) == 8 << 20
+                r = session.get(url, headers=signed("GET", url, {"range": f"bytes={i}-{i}"}), timeout=30)
+                assert r.status_code == 206
+                first.append(r.elapsed.total_seconds() * 1000)   # until the response headers
+            assert len(call(proxy, "GET", "/test/slow").content) == 16 << 20
+            assert call(proxy, "PUT", "/test/slow-upload", body=bytes(16 << 20)).status_code == 200
             rs = proxy.requests()
-        return [(r["first"] - r["start"]) / 1000 for r in rs[:-1]], (rs[-1]["end"] - rs[-1]["first"]) / 1000
+        return first, [(r["end"] - r["start"]) / 1000 for r in rs[-2:]]
 
-    one, transfer = first_bytes(0)
+    one, transfers = first_bytes(0)
     again, _ = first_bytes(0)
     other, _ = first_bytes(1)
     close = [abs(a - b) < 5 for a, b in zip(one, again)]
     assert sum(close) >= 110                                                  # same seed, same delays
     assert sum(abs(a - b) < 5 for a, b in zip(one, other)) < 80
     assert 11 <= min(one) and 25 <= sorted(one)[60] <= 42                     # the profile's minimum and its median, 32
-    assert 150 <= transfer <= 260                                             # 8 MiB at 50 MiB/s: 160 ms
+    for ms in transfers:                                                      # down and up, 16 MiB at 50 MiB/s: 320 ms
+        assert 320 <= ms <= 620                                               # plus the first byte

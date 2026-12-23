@@ -152,8 +152,10 @@ The local storage answers in about a millisecond, a cloud object store in tens o
 doubles the number of small reads looks free locally. An optional proxy between Trino and the local storage shows it,
 in two independent ways. Both are off by default, and then no request passes through a proxy.
 
-They are options of the command line and of run configs, not of hosted requests, and need the local storage and a
-cluster that ldbench starts on this machine.
+They are options of `ldbench compare`, `ldbench sweep` and run configs, not of hosted requests, and need the local
+storage and a cluster that ldbench starts on this machine. Load tests and replays refuse them. In the Docker runtime
+ldbench reads the proxy's counters through a socket in a mounted folder; Docker Desktop for macOS may not support that
+(not tested).
 
 ### Count the requests of every query
 
@@ -169,6 +171,7 @@ proxy, one query at a time. `summary.md` lists the requests per query and `resul
   so this can be an empty list: it was measured and nothing was read from storage. To see every read, compare with a
   variant that sets `iceberg.metadata-cache.enabled: "false"` for the `iceberg` catalog (checked with Trino 484).
 - `first_execution`: the first execution of the query on that cluster. Its caches hold what the queries before it left.
+  It is missing without warmups, and when Trino was still starting and the execution had to be repeated.
 
 Both have one entry per operation and purpose: `{"op": "GET", "purpose": "footer", "count": 40, "bytes": 2621440,
 "ms": {"p50": 1.8, "p95": 4.1}, "retries": null, "throttled": 0}`. `ms` runs from the arrival of the request to the
@@ -181,7 +184,7 @@ always `null`: a proxy sees that a request comes again, not why.
 | `footer` | a Parquet or ORC read that includes the end of the file or lies in the footer. Engines read a fixed size there, which can include indexes or data |
 | `index` | a Parquet read between the column data and the footer, or between row groups: page indexes and bloom filters |
 | `data` | every other read of a data file, also a small file read in one request with its footer, and `HEAD` on a data file |
-| `delete_file` | position deletes (by their columns), files that name their delete type, `*-deletes.*`, deletion vectors (`.puffin`). An equality delete file without such a mark counts as `data` |
+| `delete_file` | position deletes (by their columns), files that name their delete type, `*-deletes.*`, deletion vectors (`.puffin`). An equality delete file without such a mark counts as `data`, and so does every ORC delete file not named like that, because only Parquet files are looked into |
 | `write` | `PUT`, `POST` and `DELETE` |
 | `other` | `LIST`, statistics files and everything else |
 
@@ -199,11 +202,13 @@ The whole run, timed executions included, goes through the proxy, which delays t
 limits the bandwidth of every request. The numbers come from a reviewed file in `src/ldbench/profiles/storage/`.
 `s3-standard` has a median of 32 ms and 50 MiB/s per request, from
 [published measurements of S3](https://vldb.org/pvldb/vol16/p2769-durner.pdf). ldbench did not measure them; the file
-says how they were read and where they are optimistic. Equal requests get equal delays in every configuration of a
+says how they were read. The model is too fast for medium reads: for 1 to 4 MiB it gives about half of the total time
+that the paper measured, and a third to a quarter of the time to the first byte. Equal requests get equal delays in every configuration of a
 round (fixed seed, plus the round number).
 
-Such a run is marked as simulated in `result.json` (`settings.storage`), the report and the site, and it counts as a
-different machine, so its timings never join a history or comparison with undelayed runs unnoticed. Data that Trino has
+Such a run is marked as simulated in `result.json` (`settings.storage`), the report (also a merged one) and the site,
+and it counts as a different machine, so its timings never join a history of undelayed runs. The site's list of single
+query changes (Explore) leaves it out. Data that Trino has
 in its cache is not delayed, as in production. The delay does not include throttling, connection setup or TLS.
 
 ### What the proxy costs
