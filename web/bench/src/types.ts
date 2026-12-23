@@ -209,13 +209,16 @@ export interface Forge {
   repo_url: string;
   new_issue?: string | null;
   run_workflow?: string | null;
+  writers_start?: boolean;
 }
 
 export interface SiteIndex {
   schema_version: number;
   generated_at: string;
   repo: string;
-  /** Where this site's requests go. `run_workflow`: an install without an issue bot starts runs from this workflow. */
+  /** Where this site's requests go. `run_workflow`: a private GitHub install without the request
+   * form starts runs from this workflow. `writers_start`: with the form, a request starts at once when its author has
+   * write access to the repository, and otherwise not at all. */
   forge?: Forge;
   query_shards?: string[];
   stats: {
@@ -279,12 +282,21 @@ export interface ConfigDiffRow {
   values: Record<string, string | null | undefined>;
 }
 
+/** A run whose S3 responses were delayed on purpose (storage proxy); absent on every other run. */
+export interface SimulatedStorage {
+  simulated: true;
+  delay: string;
+  first_byte_ms: Record<string, number>;
+  bandwidth_mib_s: number;
+  source: string;
+}
+
 export interface RawResult {
   run_id: string;
   name: string;
   started_at: string;
   duration_seconds?: number | null;
-  settings?: { repetitions?: number; warmup?: number; rounds?: number } | null;
+  settings?: { repetitions?: number; warmup?: number; rounds?: number; storage?: SimulatedStorage | null } | null;
   benchmark: { name: string; title: string; scale_factor: string | number; layout: string };
   machine: { display: string; fingerprint: string; profile?: string | null };
   dataset?: DatasetInfo | null;

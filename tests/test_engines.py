@@ -18,7 +18,10 @@ from click.testing import CliRunner
 
 from ldbench import (
     benchmarks,
+    command_cluster,
     engines,
+    kube,
+    load,
     profiling,
     queryprofile,
     report,
@@ -26,6 +29,7 @@ from ldbench import (
     runner,
     site,
     stack,
+    storageproxy,
     validate,
 )
 from ldbench import request as rq
@@ -71,7 +75,7 @@ def test_a_plugin_cannot_replace_a_built_in_engine(acme):
 
 
 def test_without_the_package_the_engine_does_not_exist():
-    assert engines.available() == ["trino"]
+    assert engines.available() == ["duckdb", "trino"]
     with pytest.raises(ValueError, match="unknown engine 'acme'"):
         engines.get("acme")
 
@@ -490,6 +494,32 @@ def test_the_measurements_are_written_before_anything_is_profiled(two_engines, t
     assert not seen and "profile_pending" not in res
 
 
+def test_the_measurements_are_written_before_the_requests_are_counted(two_engines, tmp_path, monkeypatch):
+    seen = []
+
+    def look(result):   # an engine can hang here for ever
+        newest = max((tmp_path / "out").glob("*/result.json"), key=lambda p: p.stat().st_mtime_ns)
+        seen.append(json.loads(newest.read_text()))
+        return result
+
+    counted = {"configurations": {"base/default": {"error": stack.STACK.secret_key}}}
+    monkeypatch.setattr(storageproxy, "run_count_pass", lambda *args: look(counted))
+    monkeypatch.setattr(profiling, "run_profile_pass", lambda *args: look({}))
+    res, *_ = two_engines(storage_requests=True, profile_mode=True, targets=[{"name": "base", "source": "484"}])
+    before_counting, before_profiling = seen
+    assert before_counting["queries"] == res["queries"] and "storage_requests" not in before_counting
+    assert before_counting["profile_pending"] is before_profiling["profile_pending"] is True
+    assert before_counting["storage_requests_pending"] is True and "storage_requests_pending" not in {**before_profiling, **res}
+    assert "stopped before they were counted" in report.markdown(before_counting, report.analyze(before_counting))
+    masked = {"configurations": {"base/default": {"error": "***"}}}
+    assert before_profiling["storage_requests"] == res["storage_requests"] == masked
+    assert "profile_pending" not in res and res["profile"] == {}
+    seen.clear()
+    res, *_ = two_engines(storage_requests=True, targets=[{"name": "base", "source": "484"}])
+    assert seen[0]["storage_requests_pending"] is True and "profile_pending" not in seen[0]
+    assert "storage_requests_pending" not in res
+
+
 def test_a_failed_cpu_profile_does_not_cost_the_query_profiles(two_engines, monkeypatch):
     def cpu_profile(self, queries, sessions, dest):
         raise RuntimeError("no profiler here")
@@ -570,6 +600,45 @@ def test_a_difference_in_a_query_with_a_limit_says_so(two_engines, acme, monkeyp
     _, _, summary, _ = two_engines(queries="q03,q06")
     q03, q06 = (next(ln for ln in summary.splitlines() if ln.startswith(f"- {q},")) for q in ("q03", "q06"))
     assert "the query has a LIMIT" in q03 and "LIMIT" not in q06
+
+
+def test_restarts_of_every_round_are_kept_and_shown(two_engines, acme, monkeypatch, tmp_path):
+    started = []
+
+    def start(self, target, overrides, resources, **kw):
+        started.append(sys.modules["acme_engine"].Running(target, overrides))
+        started[-1].effective_config["restarts"] = []
+        return started[-1]
+
+    def answer(self, sql):
+        if len(started) != 2 and "l_quantity < 24" in sql:   # in rounds 1 and 3 of 3
+            self.effective_config["restarts"].append(f"crash <{len(started)}>")
+        return [("a", 0.125)], ["name", "value"]
+
+    monkeypatch.setattr(type(acme), "start", start)
+    monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer", answer)
+    res, _, summary, _ = two_engines(rounds=3, warmup=0, repetitions=1)
+    trino, ours = res["configurations"]
+    assert ours["effective_config"]["restarts"] == ["crash <1>", "crash <3>"]
+    assert "restarts" not in trino["effective_config"]
+    note = "the engine ended 2 times during the run and started again with cold caches: "
+    assert f"> **acme/default**: {note}crash <1>; crash <3>" in summary and summary.count("the engine ended") == 1
+    page = next((tmp_path / "out").glob("*/report.html")).read_text()
+    assert f'<div class="banner"><b>acme/default</b>: {note}crash &lt;1&gt;; crash &lt;3&gt;</div>' in page
+
+
+def test_an_override_can_say_that_the_engine_cannot_answer_the_query(two_engines, acme, monkeypatch, tmp_path):
+    monkeypatch.setattr(type(acme), "overrides_dir", tmp_path)
+    (tmp_path / "tpch").mkdir()
+    file = tmp_path / "tpch" / "q06.sql"
+    file.write_text("-- Acme and q06\n-- not supported: Acme rounds money\n")
+    res, *_ = two_engines(profile_mode=True, rounds=2)
+    q = {(r["config_id"], r["query"]): r for r in res["queries"]}
+    assert q["acme/default", "q06"]["error"] == "not supported by acme: Acme rounds money"
+    assert q["acme/default", "q06"]["executions"] == [] and q["acme/default", "q01"]["status"] == "ok"
+    file.write_text("-- not supported: Acme rounds money\nSELECT 1\n")
+    with pytest.raises(ValueError, match="must not have SQL"):
+        benchmarks.load("tpch").query("q06", "1", "acme")
 
 
 def test_a_query_that_cannot_be_translated_fails_alone(two_engines, monkeypatch):
@@ -668,12 +737,43 @@ def test_the_storage_key_is_masked_wherever_an_engine_repeats_it(two_engines, ac
     ("ab/cd+ef gh", "k=ab%2fcd%2bef%20gh&", "k=***&"),
     ("ab/cd+ef gh", "k=ab/cd%2Bef%20gh&", "k=***&"),
     ("ab/cd+ef gh", "k=ab%2Fcd%2Bef+gh&", "k=***&"),
+    ("ab/cd+ef gh", "k=ab%252Fcd%252Bef%2520gh&", "k=***&"),
+    ("ab/cd+ef gh", r"k=ab\/cd\u002Bef gh&", "k=***&"),
+    ("ab/cd+ef gh", "k=ab/cd-ef gh&", "k=ab/cd-ef gh&"),
+    ("ab/cd+ef gh", "k=AB/CD+EF GH&", "k=AB/CD+EF GH&"),
     ("short", "a short text", "a short text"),
     ("", "a text", "a text"),
 ])
 def test_which_forms_of_the_storage_key_are_masked(monkeypatch, key, text, masked):
     monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, secret_key=key))
     assert stack.mask_secrets({"a": [text]}) == {"a": [masked]}
+
+
+@pytest.mark.parametrize("key", ['ab"cd\\ef/gh+1234', '"\\\\"/x1234=', "sch\u00fcssel=/12", "/+=-_.~$&!"])
+def test_the_storage_key_is_masked_inside_json(monkeypatch, key):
+    """An engine's error or plan can be JSON, also with JSON in it."""
+    monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, secret_key=key))
+    text, masked = json.dumps({"k": key, "n": 1}), json.dumps({"k": "***", "n": 1})
+    assert stack.mask_secrets(text.replace("/", "\\/")) == masked
+    for _ in range(3):
+        assert stack.mask_secrets(text) == masked
+        text, masked = json.dumps(text), json.dumps(masked)
+
+
+def test_a_repeated_statement_does_not_log_the_storage_key(monkeypatch, caplog):
+    key = "ab/cd+ef-1234"
+    monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, secret_key=key))
+    monkeypatch.setattr(runner.time, "sleep", lambda s: None)
+    errors = [RuntimeError(f"NO_NODES_AVAILABLE {'x' * 95}{key}")]
+
+    class Session:
+        def execute(self, sql):
+            if errors:
+                raise errors.pop()
+            return "rows"
+    with caplog.at_level("INFO"):
+        assert runner._execute_statement(Session(), "SELECT 1") == "rows"
+    assert "transient error (NO_NODES" in caplog.text and "ab/" not in caplog.text
 
 
 def test_a_start_error_does_not_show_the_storage_key(two_engines, acme, monkeypatch, caplog):
@@ -952,3 +1052,75 @@ def test_results_of_separate_runs_are_compared_from_the_kept_rows(tmp_path, othe
     assert (row["results_differ"], "not_compared" in row) == (differ, unknown)
     assert ("not compared:** q01" in (tmp_path / "s.md").read_text()) == unknown
     assert not row["cells"]["r1:t/default"]["plan_changed"]   # plans of two engines are not one changed plan
+
+
+# ---------------------------------------------------------------- external stacks, Kubernetes and command clusters
+SHARED = {"shared": True, "access_key": "AKIALONGLIVED", "secret_key": "harness-secret", "session_token": "harness-token",
+          "engine_access_key": "AKIAENGINEKEY", "engine_secret_key": "engine-secret",
+          "s3_endpoint_host": "https://minio.example.com:9000", "s3_endpoint_internal": "https://minio.example.com:9000"}
+
+
+def _raise_text(text: str):
+    raise RuntimeError(text)
+
+
+@pytest.mark.parametrize("hidden", ["harness-secret", "harness-token", "engine-secret", "https://minio.example.com:9000"])
+def test_an_error_is_masked_before_it_is_cut(two_engines, acme, monkeypatch, hidden):
+    real = runner.prepare
+
+    def prepare(cfg):   # the dataset is a local one
+        out = real(cfg)
+        monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, **SHARED))
+        return out
+
+    monkeypatch.setattr(runner, "prepare", prepare)
+    monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer", lambda self, sql: _raise_text("x" * 1994 + hidden))
+    res, *_ = two_engines()
+    q = next(q for q in res["queries"] if q["config_id"] == "acme/default")
+    assert q["error"].strip("x") in ("***", "<stora"), q["error"][-20:]
+
+
+def test_a_start_error_is_masked_by_name_and_by_the_keys_of_the_storage(two_engines, acme, monkeypatch, caplog):
+    """The name rule (masking.py) and the keys (stack.mask_secrets) find different things."""
+    monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: _raise_text(
+        f"key {stack.STACK.secret_key}, url jdbc:x?password=hunter22"))
+    res, *_ = two_engines()
+    assert res["configurations"][1]["start_error"] == "key ***, url jdbc:x?password=***"
+    assert "hunter22" not in caplog.text and stack.STACK.secret_key not in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["kubernetes", "command"])
+def test_a_cluster_an_engine_cannot_be_deployed_on_is_refused_before_anything_starts(acme, kind):
+    cluster = {"type": kind, "deploy": "x"}
+    with pytest.raises(ValueError, match=f"acme does not support a {kind} cluster"):
+        runconfig.from_dict(_cfg(cluster=cluster))
+    cfg = _cfg()
+    cfg["targets"][1]["cluster"] = cluster
+    with pytest.raises(ValueError, match=f"acme does not support a {kind} cluster"):
+        runconfig.from_dict(cfg)
+    trino = [t for t in _cfg()["targets"] if t.get("engine") != "acme"]
+    assert runconfig.from_dict({**_cfg(cluster=cluster), "targets": trino}).cluster == cluster
+
+
+@pytest.mark.parametrize("kind", ["kubernetes", "command"])
+def test_engines_check_on_a_cluster_with_its_own_way_to_start(monkeypatch, tmp_path, kind):
+    """Kubernetes: the stack of the namespace, not one here. Command: a teardown that also a signal starts."""
+    seen = []
+    monkeypatch.setattr(stack, "ensure_up", lambda: seen.append("stack here"))
+    monkeypatch.setattr(kube, "get", lambda cluster: None)
+    monkeypatch.setattr(kube, "prepare", lambda cluster: seen.append("stack there"))
+    monkeypatch.setattr(conformance, "check", lambda *a, **kw: seen.append(command_cluster._guarded) or True)
+    (tmp_path / "c.yaml").write_text(json.dumps({"cluster": {"type": kind, "deploy": "x"}}))
+    out = CliRunner().invoke(main, ["engines", "check", "trino", "--cluster", str(tmp_path / "c.yaml")])
+    assert out.exit_code == 0, out.output
+    assert seen == (["stack there", False] if kind == "kubernetes" else ["stack here", True])
+
+
+def test_the_check_of_the_effective_config_without_a_key(monkeypatch):
+    """With the AWS credential chain ldbench knows no key."""
+    monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, secret_key=""))
+    conformance._effective_config(type("R", (), {"effective_config": {"a": 1}}))
+
+
+def test_a_failed_query_of_a_load_test_is_masked_before_its_error_is_cut():
+    assert load._short_error(RuntimeError("x" * 295 + stack.STACK.secret_key))[0].endswith("x***")
