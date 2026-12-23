@@ -95,6 +95,11 @@ def test_mirror_and_registry_credentials(monkeypatch):
     assert util.mirrored("trinodb/trino") == "trinodb/trino"
     monkeypatch.setenv("DOCKER_AUTH_CONFIG", '{"auths": {"registry.internal:5000": {"auth": "dTpwOnc="}}}')
     assert images.credentials("registry.internal:5000") == ("u", "p:w")
+    assert images.credentials("registry-1.docker.io") is None
+    for key in ("https://index.docker.io/v1/", "docker.io"):   # what `docker login` writes, and the short form
+        monkeypatch.setenv("DOCKER_AUTH_CONFIG", json.dumps({"auths": {key: {"auth": "dTpwOnc="}}}))
+        assert images.credentials("registry-1.docker.io") == ("u", "p:w")
+        assert images.credentials("registry.internal:5000") is None
     assert images.credentials("other.io") is None
     assert images.split_ref("registry.internal:5000/mirror/trinodb/trino:484") == (
         "registry.internal:5000", "mirror/trinodb/trino", "484")

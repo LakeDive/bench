@@ -112,8 +112,12 @@ def credentials(host: str) -> tuple[str, str] | None:
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if host == "ghcr.io" and token:
         return (os.environ.get("GITHUB_ACTOR") or "ldbench", token)
+    if host == "registry-1.docker.io":   # `docker login` files Docker Hub as https://index.docker.io/v1/
+        host = "index.docker.io"
     for key, entry in _docker_auths().items():
         name = key.split("://", 1)[-1].split("/", 1)[0]
+        if name in ("docker.io", "registry-1.docker.io"):
+            name = "index.docker.io"
         if name == host and entry.get("auth"):
             user, _, password = base64.b64decode(entry["auth"]).decode().partition(":")
             return user, password
