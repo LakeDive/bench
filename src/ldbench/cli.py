@@ -361,6 +361,10 @@ _compare_options = [
     click.option("--name", default=None),
     click.option("--access-control", default="none", show_default=True,
                  help="Access control profile (profiles/access/: opa, opa-batched); runs the queries that need it."),
+]
+
+# compare and sweep only: a load test runs many queries at a time
+_storage_options = [
     click.option("--storage-requests", is_flag=True,
                  help="Also count S3 requests per query, in a separate untimed pass behind the storage proxy."),
     click.option("--storage-delay", default=None,
@@ -389,7 +393,7 @@ def compare_cmd(targets, kind, output, queries, match, warmup, repetitions, roun
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 
-for _opt in reversed(_compare_options):
+for _opt in reversed(_compare_options + _storage_options):
     compare_cmd = _opt(compare_cmd)
 
 
@@ -411,7 +415,7 @@ def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rou
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 
-for _opt in reversed(_compare_options):
+for _opt in reversed(_compare_options + _storage_options):
     sweep_cmd = _opt(sweep_cmd)
 
 
@@ -489,7 +493,7 @@ def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, quer
     interval = kw.pop("telemetry_interval")
     d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"], kw["variants"],
                       kw["name"] or f"load {' vs '.join(targets)}", "load", kw["workers"], kw["cluster_file"])
-    _apply_compare_options(d, kw)
+    d["access_control"] = kw["access_control"]
     d["timeout"] = timeout
     d["telemetry"] = {"interval": interval}
     d["annotations"] = ann

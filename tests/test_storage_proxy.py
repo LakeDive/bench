@@ -20,7 +20,7 @@ import pytest
 import requests
 from pyarrow import fs
 
-from ldbench import images, machine, procs, profiles, runconfig, stack
+from ldbench import images, machine, procs, profiles, report, runconfig, site, stack
 from ldbench import storageproxy as sp
 from ldbench.engines.trino import config as trino_config
 
@@ -199,8 +199,8 @@ def test_run_config():
     assert (cfg.storage_requests, cfg.storage_delay) == (False, None)
     cfg = _run_config(storage_requests=True, storage_delay="s3-standard")
     assert (cfg.storage_requests, cfg.storage_delay) == (True, "s3-standard")
-    _run_config(load={"users": "1"}, storage_delay="s3-standard")
     for bad in ({"storage_delay": "../x"}, {"storage_requests": True, "load": {"users": "1"}},
+                {"storage_delay": "s3-standard", "load": {"users": "1"}},
                 {"storage_delay": "s3-standard", "replay": {"x": 1}},
                 {"storage_requests": True, "cluster": {"type": "external"}},
                 {"storage_delay": "s3-standard", "targets": [{"source": "484", "cluster": {"type": "command"}}]}):
@@ -217,8 +217,55 @@ def test_the_summary_shows_the_requests_and_the_simulation():
     assert "| q01 | a/default | first | 3 (GET data 3) | 2.00 MB |" in text
     assert "| q01 | a/default | after warmup | 0 | 0.00 MB |" in text
     assert "failed: x\\|y z" in text and "failed: no start" in text
-    assert sp.markdown({}) == [] and sp.simulated_notice({"settings": {}}) is None
-    assert "s3-standard" in sp.simulated_notice({"settings": {"storage": sp.described("s3-standard")}})
+    assert sp.markdown({}) == []
+
+
+def _result(run_id, delay=None):
+    """A small result.json, simulated or not."""
+    storage = sp.described(delay) if delay else None
+    execution = {"ok": True, "wall_ms": 10.0, "stats": {}}
+    row = {"op": "GET", "purpose": "data", "count": 3, "bytes": 2_000_000}
+    return {
+        "run_id": run_id, "name": run_id, "started_at": "2026-01-01T00:00:00Z", "run_config": {},
+        "benchmark": {"name": "tpch", "title": "TPC-H", "scale_factor": "1", "layout": "unpartitioned"},
+        "settings": {"repetitions": 1, "warmup": 0, "rounds": 1, **({"storage": storage} if delay else {})},
+        "machine": machine.describe(topology={"cluster": {"type": "docker"}}, storage=storage),
+        "configurations": [{"id": c, "target": c, "variant": "default", "target_spec": c} for c in ("a", "b")],
+        "queries": [{"config_id": c, "query": "q01", "status": "ok", "executions": [execution],
+                     "summary": {"wall_ms": {"median": 10.0, "min": 10.0, "max": 10.0}}} for c in ("a", "b")],
+        "storage_requests": {"simulated_delay": delay, "configurations": {
+            "a": {"queries": {"q01": {"storage": {"requests": [row]}}}}}}}
+
+
+@pytest.mark.parametrize("order", [(None, "s3-standard"), ("s3-standard", None)])
+def test_a_merged_report_marks_the_simulated_configurations(tmp_path, order):
+    paths = []
+    for name, delay in zip(("one-1", "two-2"), order):
+        paths.append(tmp_path / f"{name}.json")
+        paths[-1].write_text(json.dumps(_result(name, delay)))
+    merged = report.load_results(paths)
+    a = report.analyze(merged)
+    text = report.markdown(merged, a)
+    slow = "one" if order[0] else "two"
+    normal = "two" if order[0] else "one"
+    [notice] = sp.simulated_notices(merged)
+    assert f"in {slow}:a, {slow}:b:" in notice and notice in text and normal not in notice
+    assert report.payload(merged, a)["meta"]["simulated"] == [notice]
+    machines = next(ln for ln in text.splitlines() if "Machine:" in ln)
+    assert machines.count(" · docker") == 2
+    assert machines.count("SIMULATED") == 1
+    assert f"| q01 | {slow}:a (simulated delay s3-standard) | after warmup | 3 " in text   # both runs' counts are there
+    assert f"| q01 | {normal}:a | after warmup | 3 " in text
+
+
+def test_a_single_report_and_the_site(tmp_path):
+    slow, normal = _result("one-1", "s3-standard"), _result("two-2")
+    [notice] = sp.simulated_notices(slow)
+    assert notice.startswith("Simulated storage: ") and sp.simulated_notices(normal) == []
+    assert "imulated" not in report.markdown(normal, report.analyze(normal))
+    # lists of single queries across runs have no place for the notice
+    assert len(site._query_rows(normal, report.analyze(normal))) == 1
+    assert site._query_rows(slow, report.analyze(slow)) == []
 
 
 def test_a_simulated_run_is_another_machine():

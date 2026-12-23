@@ -523,7 +523,7 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
     wid = workload_id("load", {"benchmark": bench.name, "sf": cfg.scale_factor, "layouts": cfg.layouts,
                                "queries": cfg.queries, "mix": spec.mix, "users": spec.users,
                                "duration": spec.duration, "ramp": spec.ramp, "think": spec.think_time,
-                               "seed": spec.seed, **({"storage": cfg.storage_delay} if cfg.storage_delay else {})})
+                               "seed": spec.seed})
     for t, v in cfg.configurations():   # a mix that selects nothing fails before any cluster starts
         user_streams(_load_jobs(bench, cfg.scale_factor, cfg.queries, t.engine, cfg.access_of(v)), 1, spec.seed,
                      spec.mix, bench.name, bench.subsets, length=1)
@@ -550,7 +550,7 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
             try:
                 with runner.open_configuration(config_id, t, v, resolved[t.name], bench, t.cluster or cfg.cluster,
                                                cfg.resources, cfg.timeout, manifests[lay]["schema"], mode, layout=lay,
-                                               telemetry=tele, storage_proxy=runner.proxy_settings(cfg, rnd),
+                                               telemetry=tele,
                                                cluster_profile={"annotations": cfg.raw.get("annotations")}) as conf:
                     configurations[config_id] = conf.record
                     out = per_config.setdefault(config_id, {"levels": [], "events": [], "warmup_errors": {}})
@@ -601,8 +601,7 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
         "benchmark": {"name": bench.name, "title": bench.title, "scale_factor": cfg.scale_factor,
                       "layout": ", ".join(cfg.layouts), "layouts": cfg.layouts},
         "settings": {"warmup": spec.warmup, "repetitions": 0, "rounds": cfg.rounds, "timeout": cfg.timeout,
-                     "resources": cfg.resources, "cluster": cfg.cluster, "queries": cfg.queries,
-                     **({"storage": runner.storage_settings(cfg)} if cfg.storage_delay else {})},
+                     "resources": cfg.resources, "cluster": cfg.cluster, "queries": cfg.queries},
         "run_config": {**cfg.raw, "kind": "load"},
         "workload_id": wid,
         "load": {**spec.__dict__, "queries": [j for j in cfg.queries]},

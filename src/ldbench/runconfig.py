@@ -220,9 +220,9 @@ def _storage_delay(d: dict) -> str | None:
     if stack.EXTERNAL or kinds - {"docker", "process"}:
         raise ValueError("storage_requests and storage_delay need the local storage and a cluster that ldbench starts "
                          "on this machine (docker or process)")
-    if d.get("replay") or (d.get("load") and d.get("storage_requests")):
-        raise ValueError("storage_requests counts one query at a time, and neither it nor storage_delay works with a "
-                         "replay; a load test can use storage_delay only")
+    if d.get("replay") or d.get("load"):
+        raise ValueError("storage_requests and storage_delay do not work with load tests and replays: they need one "
+                         "query at a time")
     if delay:
         profiles.storage_delay(delay)   # raises for unknown names
     return delay

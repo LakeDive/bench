@@ -415,6 +415,8 @@ def markdown(results: dict) -> list[str]:
     pass_ = results.get("storage_requests") or {}
     rows = []
     for cid, conf in (pass_.get("configurations") or {}).items():
+        delay = conf.get("simulated_delay") or pass_.get("simulated_delay")
+        cid += f" (simulated delay {delay})" if delay else ""
         if conf.get("error"):
             rows.append(f"| all | {cid} | failed: {_line(conf['error'])} | | |")
         for qid, q in (conf.get("queries") or {}).items():
@@ -430,9 +432,8 @@ def markdown(results: dict) -> list[str]:
                             f" | {sum(r['bytes'] for r in reqs) / 1e6:,.2f} MB |")
     if not rows:
         return []
-    delay = f", with the simulated delay {pass_['simulated_delay']}" if pass_.get("simulated_delay") else ""
     return ["<details><summary>Storage requests per query</summary>", "",
-            (f"Counted by the storage proxy in a separate, untimed pass, one query at a time{delay}. After warmup an "
+            ("Counted by the storage proxy in a separate, untimed pass, one query at a time. After warmup an "
              "engine can answer from its own caches without a request."), "",
             "| query | configuration | execution | requests | bytes |", "|---|---|---|---|---|", *rows, "", "</details>", ""]
 
@@ -441,11 +442,19 @@ def _line(text: str) -> str:
     return " ".join(str(text).split())[:150].replace("|", "\\|")
 
 
-def simulated_notice(results: dict) -> str | None:
-    """What a reader must know before looking at the timings of a run with a simulated storage delay."""
-    s = (results.get("settings") or {}).get("storage") or {}
-    if not s.get("simulated"):
-        return None
-    return (f"Simulated storage: a proxy delayed every S3 response like the profile {s['delay']} (first byte "
-            f"{s['first_byte_ms'].get('50', '?')} ms at the median, {s['bandwidth_mib_s']} MiB/s per request, from "
-            f"{s['source']}). Do not compare these timings with runs that have no simulated delay.")
+def simulated_notices(results: dict) -> list[str]:
+    """What a reader must know before looking at timings with a simulated storage delay: one notice per delay. In a merged
+    report every configuration has the `storage` settings of its own run, and the notice names the configurations."""
+    delayed: dict[str, tuple[dict, list[str]]] = {}
+    whole = (results.get("settings") or {}).get("storage")
+    for c in results.get("configurations") or []:
+        s = whole or c.get("storage")
+        if s:
+            delayed.setdefault(json.dumps(s, sort_keys=True), (s, []))[1].append(c["id"])
+    out = []
+    for s, ids in delayed.values():
+        which = "" if whole else f" in {', '.join(ids)}"
+        out.append(f"Simulated storage{which}: a proxy delayed every S3 response like the profile {s['delay']} (first byte "
+                   f"{s['first_byte_ms'].get('50', '?')} ms at the median, {s['bandwidth_mib_s']} MiB/s per request, from "
+                   f"{s['source']}). Do not compare these timings with runs that have no simulated delay.")
+    return out
