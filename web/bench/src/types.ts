@@ -291,11 +291,26 @@ export interface SimulatedStorage {
   source: string;
 }
 
+/** Seconds per part; the parts add up to `seconds`. */
+export interface TimeParts {
+  seconds: number;
+  parts: Record<string, number>;
+}
+
+/** Where the time of a run went; older results have none. */
+export interface TimeUse extends TimeParts {
+  configurations: Array<TimeParts & { id: string; round: number }>;
+  deployments?: Array<{ configurations: string[]; seconds: number }>;
+  up_seconds: number;
+  busy_share?: number;
+}
+
 export interface RawResult {
   run_id: string;
   name: string;
   started_at: string;
   duration_seconds?: number | null;
+  time_use?: TimeUse;
   settings?: { repetitions?: number; warmup?: number; rounds?: number; storage?: SimulatedStorage | null } | null;
   benchmark: { name: string; title: string; scale_factor: string | number; layout: string };
   machine: { display: string; fingerprint: string; profile?: string | null };

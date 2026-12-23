@@ -77,6 +77,11 @@ LOADS["/runs/engines/load.json"] = { kind: "load", workload_id: "load-1",
     { label: "acme/default", run_id: "engines", config_id: "acme/default", engine: "acme", client: "in-process", version: "1.2", levels: [users("u1", { qps: 4, between_ms: 0.1 }), users("u2", { qps: 9, between_ms: 0.1, disturbed: why })] },
   ] };
 LOADS["/runs/acme/load.json"] = { ...LOADS["/runs/engines/load.json"], entries: [{ ...LOADS["/runs/engines/load.json"].entries[1], run_id: "acme" }] };
+// a benchmark run has no load.json; results of older versions have no time_use
+const timeUse = { seconds: 9, parts: { configurations: 9 }, configurations: [], up_seconds: 9, busy_share: 0.8 };
+const bench = { run_id: "bench", started_at: "2026-12-13T18:22:00Z", benchmark: { name: "tpch" }, configurations: [], queries: [] };
+LOADS["/runs/bench/result.json"] = { ...bench, time_use: timeUse };
+LOADS["/runs/old/result.json"] = { ...bench, run_id: "old" };
 const fetched = [];
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init = {}) => {
@@ -117,6 +122,8 @@ check("sections offer queries", tools.get_run_summary.inputSchema.properties.sec
 fetched.length = 0;
 const one = await tool("get_run_summary", { run_id: "on" });
 check("get_run_summary reads load.json, not result.json", !one.error && fetched.includes("/runs/on/load.json") && !fetched.some((p) => p.endsWith("result.json")));
+const [timed, old] = [await tool("get_run_summary", { run_id: "bench" }), await tool("get_run_summary", { run_id: "old" })];
+check("get_run_summary has time_use", timed.data?.time_use?.busy_share === 0.8 && old.data && !("time_use" in old.data));
 const e = one.data.entries[0];
 check("attributes, notes and replay window", e.attributes.cache === "on" && e.notes === "Alluxio cache on" && e.replay_window.from.startsWith("2026-12-13T18:22"));
 check("level window and speed", e.levels[1].speed === 2 && e.levels[0].window_to.startsWith("2026-12-13T18:23"));

@@ -264,6 +264,7 @@ interface RawResult {
   name: string;
   started_at?: string;
   duration_seconds?: number | null;
+  time_use?: Record<string, unknown>;
   settings?: { repetitions?: number; warmup?: number; rounds?: number } | null;
   benchmark?: { name: string; title: string; scale_factor: string | number; layout: string };
   machine?: { display: string; fingerprint: string; profile?: string | null };
@@ -2161,6 +2162,7 @@ async function handleToolCall(
       name: data.name,
       started_at: data.started_at,
       duration_seconds: data.duration_seconds,
+      ...(data.time_use ? { time_use: data.time_use } : {}),
       settings: data.settings,
       benchmark: data.benchmark,
       machine: data.machine,

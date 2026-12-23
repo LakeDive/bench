@@ -46,7 +46,7 @@ import { copyText, downloadCsv, useNoIndex, usePageTitle } from '../export';
 import { ChangeChart } from '../components/ChangeChart';
 import { ScatterCompareChart } from '../components/ScatterCompareChart';
 import { QueryDetail } from '../components/QueryDetail';
-import { computeConfigDiff, ConfigDiffPanel, DatasetPanel, MetricPicker } from '../components/RunMetaPanels';
+import { computeConfigDiff, ConfigDiffPanel, DatasetPanel, MetricPicker, TimeUsePanel } from '../components/RunMetaPanels';
 import { ProfilingPanel } from '../components/ProfilingPanel';
 import { SimulatedStorageNotice } from '../components/SimulatedStorageNotice';
 import { computeTagImpacts, TagBreakdown } from '../components/TagBreakdown';
@@ -994,6 +994,7 @@ function BenchmarkRunDetail() {
       <ProfilingPanel runId={ready.run_id} basePath={basePath || undefined} hasProfile={ready.has_profile} />
       <ConfigDiffPanel rows={configDiffRows} columns={configs.map((c) => c.id)} />
       <DatasetPanel result={ready} />
+      <TimeUsePanel result={ready} />
     </div>
   );
 }
