@@ -12,10 +12,13 @@ import os
 import re
 import socket
 import statistics
+import subprocess
+import sys
 import threading
 import time
 import zlib
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
 
@@ -25,8 +28,9 @@ import pytest
 import requests
 from pyarrow import fs
 
-from ldbench import images, machine, procs, profiles, report, runconfig, runner, site, stack
+from ldbench import benchmarks, images, machine, procs, profiles, report, runconfig, runner, site, stack
 from ldbench import storageproxy as sp
+from ldbench.engines import get as get_engine
 from ldbench.engines.trino import config as trino_config
 
 T = "/warehouse/ns/orders-1a"
@@ -244,6 +248,14 @@ def test_the_counting_pass(monkeypatch, tmp_path):
     assert counts["after"] == {"first_execution": 4, "storage": 0}   # the failures before did not end the pass
 
 
+def test_a_repeated_statement_does_not_log_a_key_of_the_storage(monkeypatch, tmp_path, caplog):
+    key = "ab/cd+ef-1234"
+    monkeypatch.setattr(stack, "STACK", replace(stack.STACK, secret_key=key))
+    with caplog.at_level("INFO"):
+        _count(monkeypatch, tmp_path, {"q": [RuntimeError(f"NO_NODES_AVAILABLE {'x' * 95}{key}"), 1]}, warmup=0)
+    assert "transient error (NO_NODES" in caplog.text and "ab/" not in caplog.text
+
+
 def test_without_warmup_there_is_one_execution(monkeypatch, tmp_path):
     assert _count(monkeypatch, tmp_path, {"q": [9]}, warmup=0) == {"q": {"storage": 9}}
 
@@ -341,6 +353,55 @@ def test_run_config():
                 {"storage_delay": "s3-standard", "targets": [{"source": "484", "cluster": {"type": "command"}}]}):
         with pytest.raises(ValueError, match="storage"):
             _run_config(**bad)
+
+
+@pytest.mark.parametrize("setting", [{"storage_requests": True}, {"storage_delay": "s3-standard"}])
+def test_an_engine_that_would_read_past_the_proxy_is_refused(monkeypatch, setting):
+    """Its count would be zero and its delay none, for a reason nobody sees."""
+    monkeypatch.setattr(get_engine("trino"), "capabilities", get_engine("trino").capabilities - {"storage_proxy"})
+    assert _run_config().queries == ["q01"]
+    with pytest.raises(ValueError, match="engine trino"):
+        _run_config(**setting)
+
+
+def test_what_the_counting_pass_records_of_a_failure(monkeypatch, tmp_path):
+    """A query the engine has no SQL for is left out; the storage's key is masked before the error is cut."""
+    key = "Q7" * 30
+    monkeypatch.setattr(stack, "STACK", replace(stack.STACK, secret_key=key))
+
+    def sql(qid, sf, engine):
+        if qid == "untranslated":
+            raise benchmarks.TranslationError("write an override")
+        return SimpleNamespace(requires=None, user=None, statements=[qid])
+
+    @contextmanager
+    def opened(config_id, *args, **kw):
+        if config_id == "bad/default":
+            raise RuntimeError("x" * 1470 + key)
+        yield _Counting(tmp_path, {"fails": [RuntimeError("x" * 470 + key)]})
+
+    monkeypatch.setattr(runner, "open_configuration", opened)
+    cfg = _run_config(storage_requests=True, targets=[{"name": "t", "source": "484"}, {"name": "bad", "source": "483"}])
+    cfg.queries = ["untranslated", "fails"]
+    out = sp.run_count_pass(cfg, SimpleNamespace(query=sql), {"t": None, "bad": None},
+                            {cfg.layouts[0]: {"schema": "s"}})["configurations"]
+    assert out["t/default"]["queries"] == {"fails": {"error": "x" * 470 + "***"}}
+    assert out["bad/default"] == {"error": "x" * 1470 + "***"}
+
+
+def test_a_private_registry_also_has_the_proxy():
+    """`images mirror` copies it by tag (docker cannot tag or push a digest), and a run then pulls it from there."""
+    def ldbench(*args, **env):
+        base = {k: v for k, v in os.environ.items() if not k.startswith("LDBENCH_")}
+        return subprocess.run([sys.executable, "-m", "ldbench.cli", *args], env={**base, **env}, capture_output=True,
+                              text=True, check=True).stdout
+
+    prefix = "registry.example.com/mirror"
+    commands = ldbench("images", "mirror", "--to", prefix, "--trino", "484", "--dry-run").splitlines()
+    pushed = [x.split()[-1] for x in commands if x.startswith("docker push")]
+    listed = [x.split(" -> ")[1] for x in ldbench("images", "list", "--trino", "484", LDBENCH_IMAGE_REGISTRY=prefix).splitlines()]
+    assert set(listed) == set(pushed) and f"{prefix}/{sp.TAG}" in pushed and "@" not in "".join(pushed)
+    assert re.search(r"-> haproxy:\S+@sha256:[0-9a-f]{64}", ldbench("images", "list"))   # else by digest
 
 
 def test_the_summary_shows_the_requests_and_the_simulation():

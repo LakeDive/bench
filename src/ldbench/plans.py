@@ -1,27 +1,29 @@
-"""Plan normalization, so that "plan changed" means the plan itself changed."""
+"""Plan records: the text, a hash that tells "plan changed", and the joins. How a plan is normalized is the
+engine's business (normalize_plan)."""
 
 from __future__ import annotations
 
-import re
-
+from .engines.base import Engine
 from .util import sha256_text
 
 
-def normalize_plan(text: str) -> str:
-    lines = [ln for ln in text.splitlines()
-             if "Estimates:" not in ln and not ln.startswith("Trino version:")]
-    # Trino symbol names carry generated numeric suffixes (sum_123); they change without the
-    # plan shape changing.
-    return re.sub(r"\b([a-z_]+)_\d+\b", r"\1", "\n".join(lines))
-
-
-def plan_hash(text: str) -> str:
-    return sha256_text(normalize_plan(text))[:16]
+def plan_record(engine: Engine, text: str) -> dict:
+    normalize, joins = getattr(engine, "normalize_plan", None), getattr(engine, "plan_joins", None)
+    out = {"hash": sha256_text(normalize(text) if normalize else text)[:16], "text": text}
+    if joins:
+        out["joins"] = joins(text)
+    if engine.name != "trino":
+        out["engine"] = engine.name
+    return out
 
 
 def query_plan_hash(q: dict) -> str | None:
-    """Hash of a result record's plan, recomputed from the text when it is available."""
+    """Hash of a result record's plan. Trino plans are hashed again from the text when it is available, so that old
+    results follow the current normalization; other engines' plans keep the hash of the run (the plugin that wrote
+    them need not be installed where the report is made)."""
     plan = q.get("plan") or {}
-    if plan.get("text"):
-        return plan_hash(plan["text"])
+    if plan.get("text") and not plan.get("engine"):
+        from .engines.trino.plans import normalize_plan
+
+        return sha256_text(normalize_plan(plan["text"]))[:16]
     return plan.get("hash")

@@ -1,12 +1,8 @@
 """Profile mode: one more pass per configuration after the timed measurements, so timings are
 unaffected, recording where the time and memory go.
 
-Per configuration a fresh cluster (with an extra `jmx` catalog) runs every query three times:
-
-1. warmup, not recorded (JIT and caches, like the measured runs' warmup);
-2. with async-profiler in CPU mode, recording per query the operator summary (query info),
-   GC, allocation and S3 request deltas (JMX, summed over nodes), wall and CPU time;
-3. with async-profiler in allocation mode.
+Per configuration a fresh cluster runs every query again under the engine's profiler (its `cpu_profile` hook; for
+Trino engines/trino/profiler.py). An engine without the capability is recorded as not supported.
 
 Output: results/<run>/profiles/<configuration>/{cpu,alloc}.collapsed (merged over nodes) and
 flame graphs (one per node), a `profile` section in result.json and results/<run>/profile.md.
@@ -16,15 +12,14 @@ A failure of any part is recorded and never fails the run.
 from __future__ import annotations
 
 import re
-import time
 import traceback
 from pathlib import Path
 from typing import Any
 
 from . import benchmarks
-from .engines.trino import extract_stats
-from .engines.trino.profiler import AsyncProfiler, JmxCounters, operator_summary
+from .engines import get as get_engine
 from .runconfig import RunConfig, access_family
+from .stack import mask_secrets
 from .util import log
 
 TOP_FRAMES = 30
@@ -36,95 +31,22 @@ def _dirname(config_id: str) -> str:
     return "/".join(re.sub(r"[^A-Za-z0-9._-]+", "_", p) for p in config_id.split("/"))
 
 
-def _profile_queries(sessions, bench, cfg: RunConfig, engine: str, counters, record: bool,
-                     access: str | None = None) -> dict[str, dict]:
-    """`sessions(user)`: the session that runs a query as `user` (None: the harness user)."""
-    out: dict[str, dict] = {}
-    before = counters.snapshot() if counters and record else {}
-    for qid in cfg.queries:
-        q = bench.query(qid, cfg.scale_factor, engine)
-        if q.requires and q.requires != access_family(access):
-            continue
-        session = sessions(q.user)
-        t0 = time.perf_counter()
-        infos, error = [], None
-        try:
-            for stmt in q.statements:
-                session.execute(stmt, fetch=False)
-                infos.append(getattr(session, "last_info", {}) or {})
-        except Exception as e:  # noqa: BLE001
-            error = str(e)[:500]
-        if not record:
-            continue
-        wall = (time.perf_counter() - t0) * 1000
-        rec: dict[str, Any] = {"wall_ms": round(wall, 1), "query_ids": [i.get("queryId") for i in infos]}
-        if error:
-            rec["error"] = error
-        stats = [extract_stats(i) for i in infos]
-        for k in ("total_cpu_ms", "total_blocked_ms", "physical_input_bytes", "peak_user_memory_reservation_bytes"):
-            vals = [s[k] for s in stats if isinstance(s.get(k), (int, float))]
-            if vals:
-                rec[k] = round(sum(vals), 1)
-        rec["operators"] = operator_summary(infos)
-        if counters:
-            after = counters.snapshot()
-            rec["counters"] = counters.delta(before, after)
-            before = after
-        out[qid] = rec
-    return out
-
-
 def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label: str, dest: Path) -> dict:
     from .runner import open_configuration, proxy_settings
 
-    res: dict[str, Any] = {"errors": []}
+    access = cfg.access_of(v)
+    queries = []
+    for qid in cfg.queries:
+        try:
+            q = bench.query(qid, cfg.scale_factor, t.engine)
+        except benchmarks.TranslationError:
+            continue   # the measured runs report it
+        if not q.requires or q.requires == access_family(access):
+            queries.append(q)
     with open_configuration(label, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources, cfg.timeout,
-                            manifest["schema"], cfg.access_of(v), catalogs=("iceberg", "jmx"), label=label,
+                            manifest["schema"], access, monitoring=True, label=label,
                             storage_proxy=proxy_settings(cfg)) as conf:
-        _profile_with(conf, cfg, bench, t, v, res, dest)
-    return res
-
-
-def _profile_with(conf, cfg: RunConfig, bench, t, v, res: dict, dest: Path) -> None:
-    running = conf.running
-    session = conf.session()
-    sessions = conf.session
-    profiler = None
-    try:
-        try:
-            counters = JmxCounters(session)
-            res["jmx_tables"] = counters.tables
-        except Exception as e:  # noqa: BLE001
-            counters = None
-            res["errors"].append(f"jmx: {str(e)[:300]}")
-        _profile_queries(sessions, bench, cfg, t.engine, None, record=False, access=cfg.access_of(v))
-        try:
-            profiler = AsyncProfiler(running.containers) if running.containers else None
-        except Exception as e:  # noqa: BLE001
-            res["errors"].append(f"async-profiler: {str(e)[:300]}")
-        files: list[Path] = []
-        for mode in ("cpu", "alloc"):
-            started = False
-            if profiler:
-                try:
-                    res[f"{mode}_event"] = profiler.start(mode)
-                    started = True
-                except Exception as e:  # noqa: BLE001
-                    res["errors"].append(f"async-profiler {mode}: {str(e)[:300]}")
-            t0 = time.perf_counter()
-            queries = _profile_queries(sessions, bench, cfg, t.engine, counters, record=mode == "cpu",
-                                       access=cfg.access_of(v))
-            res[f"{mode}_pass_seconds"] = round(time.perf_counter() - t0, 1)
-            if mode == "cpu":
-                res["queries"] = queries
-            if started:
-                files += profiler.stop(dest, mode)
-        if counters and counters.errors:
-            res["errors"] += counters.errors
-        res["files"] = [f.name for f in files]
-    finally:
-        if profiler:
-            profiler.close()
+        return conf.running.cpu_profile(queries, conf.session, dest)
 
 
 def run_profile_pass(cfg: RunConfig, bench: benchmarks.Benchmark, resolved: dict, manifests: dict,
@@ -134,6 +56,9 @@ def run_profile_pass(cfg: RunConfig, bench: benchmarks.Benchmark, resolved: dict
     multi_layout = len(cfg.layouts) > 1
     for (t, v), lay in ((tv, lay) for tv in cfg.configurations() for lay in cfg.layouts):
         config_id = f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "")
+        if "cpu_profile" not in get_engine(t.engine).capabilities:
+            out[config_id] = {"errors": [], "not_supported": f"engine {t.engine} has no profiler"}
+            continue
         dest = run_dir / "profiles" / _dirname(config_id)
         log.info("profile pass: %s", config_id)
         try:
@@ -141,8 +66,9 @@ def run_profile_pass(cfg: RunConfig, bench: benchmarks.Benchmark, resolved: dict
                                                     f"profile-{config_id}", dest)
             out[config_id]["dir"] = str(dest.relative_to(run_dir))
         except Exception:  # noqa: BLE001 - profiling never fails the run
-            log.error("profile pass of %s failed:\n%s", config_id, traceback.format_exc())
-            out[config_id] = {"errors": [traceback.format_exc()[-1500:]]}
+            error = mask_secrets(traceback.format_exc())
+            log.error("profile pass of %s failed:\n%s", config_id, error)
+            out[config_id] = {"errors": [error[-1500:]]}
     return out
 
 
@@ -231,8 +157,9 @@ def write_markdown(results: dict, run_dir: Path) -> Path:
     lines += ["| configuration | CPU event | CPU pass | files | problems |", "|---|---|---:|---|---|"]
     for c in configs:
         p = profile[c]
+        problems = [*filter(None, [p.get("not_supported")]), *map(_short, p.get("errors", []))]
         lines.append(f"| {_md(c)} | {p.get('cpu_event', 'n/a')} | {p.get('cpu_pass_seconds', '?')} s | "
-                     f"`{p.get('dir', '')}` | {_md('; '.join(_short(e) for e in p.get('errors', [])))} |")
+                     f"`{p.get('dir', '')}` | {_md('; '.join(problems))} |")
     lines.append("")
 
     queries = list(dict.fromkeys(q for c in configs for q in (profile[c].get("queries") or {})))
@@ -257,7 +184,8 @@ def write_markdown(results: dict, run_dir: Path) -> Path:
                             for o in r.get("operators", [])[:4])
             gc = f"{int(k.get('gc_count', 0))} / {k.get('gc_time_ms', 0):.0f}" if counted["gc"] else "n/a"
             jit = f"{k.get('jit_time_ms', 0):.0f} ms" if counted["jit"] else "n/a"
-            lines.append(f"| {_md(c)} | {r['wall_ms']:.0f} ms | {r.get('total_cpu_ms', 0):.0f} ms | {gc} | {jit} | "
+            cpu = f"{r['total_cpu_ms']:.0f} ms" if r.get("total_cpu_ms") is not None else "n/a"
+            lines.append(f"| {_md(c)} | {r['wall_ms']:.0f} ms | {cpu} | {gc} | {jit} | "
                          f"{_fmt_bytes(k.get('allocated_bytes')) if counted['alloc'] else 'n/a'} | {_s3_calls(k)} | "
                          f"{_md(ops)}{' **error**' if r.get('error') else ''} |")
         lines.append("")

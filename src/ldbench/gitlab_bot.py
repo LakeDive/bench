@@ -22,8 +22,9 @@ from urllib.parse import quote
 
 import requests
 
-from . import progress
+from . import progress, stack
 from . import request as rq
+from .masking import mask_text
 from .util import log
 
 MARKER = "<!-- ldbench-request -->"
@@ -212,11 +213,13 @@ def handle_issue(gl: GitLabClient, issue: dict, output: Path, results_repo: str 
         server = _progress_server(iid, gl.verify)   # the same TLS settings as for GitLab (internal CA, --insecure)
         reporter = progress.Reporter(server[0], server[1], verify=gl.verify) if server else None
         progress.reset(progress.Progress(progress_file, reporter=reporter))
-        conclusion = "failure"
+        conclusion, failed = "failure", ""
         try:
             with ProgressNote(gl, iid, progress_file, os.environ.get("CI_JOB_URL")):
                 run_dir = _cli.run_request(req_file, output)   # the same entry point as the GitHub workflow
             conclusion = "success"
+        except _cli.TeardownFailed as e:   # measured: publish it, but the request did not end well
+            run_dir, failed = e.run_dir, f"\n\n### ❌ {e.message}"
         finally:
             progress.reset()
             if reporter:
@@ -229,9 +232,14 @@ def handle_issue(gl: GitLabClient, issue: dict, output: Path, results_repo: str 
                 link = (f"\n\n**Report:** {site_url.rstrip('/')}/runs/{run_dir.name}" if should_publish
                         else f"\n\n**Unlisted report (share link):** {site_url.rstrip('/')}/u/{token}")
         summary = (run_dir / "summary.md").read_text() if (run_dir / "summary.md").exists() else "Run completed."
-        gl.add_comment(iid, f"<!-- ldbench-result -->\n{summary}{link}")
-        gl.update_issue(iid, add_labels=["benchmark: done"], remove_labels=["benchmark: running"], state_event="close")
+        gl.add_comment(iid, f"<!-- ldbench-result -->\n{summary}{link}{failed}")
+        if failed:
+            gl.update_issue(iid, add_labels=["benchmark: failed"], remove_labels=["benchmark: running"])
+        else:
+            gl.update_issue(iid, add_labels=["benchmark: done"], remove_labels=["benchmark: running"],
+                            state_event="close")
     except Exception as e:  # noqa: BLE001
-        log.error("GitLab issue #%d failed: %s", iid, e)
-        gl.add_comment(iid, f"<!-- ldbench-result -->\n### ❌ Benchmark failed\n\n```\n{str(e)[:1500]}\n```")
+        error = mask_text(stack.mask_secrets(str(e)))
+        log.error("GitLab issue #%d failed: %s", iid, error)
+        gl.add_comment(iid, f"<!-- ldbench-result -->\n### ❌ Benchmark failed\n\n```\n{error[:1500]}\n```")
         gl.update_issue(iid, add_labels=["benchmark: failed"], remove_labels=["benchmark: running"])

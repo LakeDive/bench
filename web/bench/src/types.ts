@@ -247,6 +247,7 @@ export interface RawQueryEntry {
   has_plan?: boolean;
   plan?: string | null;
   sql?: string | null;
+  translated?: { from: string; to: string; by: string } | null;
   error?: string | null;
   summary?: Record<string, RawQueryMetric>;
 }
@@ -308,6 +309,8 @@ export interface RawResult {
     effective_config?: Record<string, unknown>;
   }>;
   config_diff?: ConfigDiffRow[];
+  /** Runs with several engines: query id -> where their results differ, or why they were not compared. */
+  engine_results?: { difference?: Record<string, string[]>; not_compared?: Record<string, string[]> };
   has_profile?: boolean;
   visibility?: string;
   queries: RawQueryEntry[];

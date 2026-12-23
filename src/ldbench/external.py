@@ -17,7 +17,8 @@ from urllib.parse import urlparse
 import requests
 import trino
 
-from . import benchmarks, dataset, runner
+from . import benchmarks, dataset, login, runner
+from .engines.trino import connect_auth
 from .util import log
 
 
@@ -33,15 +34,14 @@ def resolve_verify(insecure: bool = False) -> bool | str:
 
 
 def _trino_connect(host: str, user: str, password: str | None = None, catalog: str | None = None,
-                   schema: str | None = None, verify: bool | str = True):
+                   schema: str | None = None, verify: bool | str = True, token: login.TokenAuth | None = None):
     u = urlparse(host)
-    auth = trino.auth.BasicAuthentication(user, password) if password else None
     kw: dict[str, Any] = {
         "host": u.hostname,
         "port": u.port or (443 if u.scheme == "https" else 80),
         "http_scheme": u.scheme or "http",
         "user": user,
-        "auth": auth,
+        **connect_auth(user, password, token),
         "verify": verify,
         "request_timeout": 3600,
     }
@@ -53,10 +53,10 @@ def _trino_connect(host: str, user: str, password: str | None = None, catalog: s
 
 
 def discover_cluster(host: str, catalog: str, user: str, password: str | None = None,
-                     verify: bool | str = True) -> dict[str, Any]:
+                     verify: bool | str = True, token: login.TokenAuth | None = None) -> dict[str, Any]:
     """Auto-discover remote Trino cluster version, nodes, connector, JMX hardware, and busy status."""
     base = host.rstrip("/")
-    auth = (user, password) if password else None
+    auth = token or ((user, password) if password else None)
     headers = {"X-Trino-User": user}
 
     info: dict[str, Any] = {}
@@ -74,7 +74,7 @@ def discover_cluster(host: str, catalog: str, user: str, password: str | None = 
     except requests.RequestException:
         pass
 
-    conn = _trino_connect(base, user, password, verify=verify)
+    conn = _trino_connect(base, user, password, verify=verify, token=token)
     cur = conn.cursor()
 
     # Nodes & workers
@@ -205,7 +205,7 @@ def ensure_external_dataset(host: str, catalog: str, schema: str, bench: benchma
                             layout_name: str, discovery: dict[str, Any], user: str,
                             password: str | None = None, verify: bool | str = True,
                             no_load: bool = False, staging_uri: str | None = None,
-                            staging_catalog: str | None = None) -> None:
+                            staging_catalog: str | None = None, token: login.TokenAuth | None = None) -> None:
     """Load benchmark tables into <catalog>.<schema>.
 
     Priority for 100% hosted-identical data fidelity:
@@ -216,7 +216,7 @@ def ensure_external_dataset(host: str, catalog: str, schema: str, bench: benchma
     3. Fallback for TPC-H / TPC-DS when no staging URI is given: in-Trino CTAS from built-in
        `tpch` / `tpcds` catalogs (zero external storage required).
     """
-    conn = _trino_connect(host, user, password, catalog=catalog, verify=verify)
+    conn = _trino_connect(host, user, password, catalog=catalog, verify=verify, token=token)
     cur = conn.cursor()
     cur.execute(f"SHOW SCHEMAS FROM {catalog}")
     existing_schemas = {str(r[0]).lower() for r in cur.fetchall()}
@@ -317,11 +317,14 @@ def run_external(
     name: str | None = None,
     description: str | None = None,
     output: Path = Path("results"),
+    token_env: str | None = None,
+    token_file: str | None = None,
 ) -> Path:
     """`ldbench external`: a benchmark run on an existing cluster, as a run config with `cluster.type: external`
     through the same runner as every other run (runner.prepare loads the tables if they are missing)."""
     cluster = {"type": "external", "url": host.rstrip("/"), "catalog": catalog, "user": user,
                "password_env": password_env, "insecure": insecure, "no_load": no_load,
+               **({"token_env": token_env} if token_env else {}), **({"token_file": token_file} if token_file else {}),
                **({"schema": schema} if schema else {}),
                **({"staging_uri": staging_uri, "staging_catalog": staging_catalog} if staging_uri else {})}
     d: dict[str, Any] = {"name": name, "kind": "external", "description": description, "benchmark": benchmark_name,

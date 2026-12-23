@@ -5,6 +5,7 @@
 # `lakedive-bench init-onprem --provider github` wrote this file; edit it as you like. Settings are described in
 # site.yml (the site) and below:
 #   TRINO_PASSWORD   secret: password of the Trino user in profiles/clusters/*.yaml
+#   TRINO_TOKEN      secret: or its bearer token, for a profile with token_env
 name: benchmark
 
 on:
@@ -26,7 +27,7 @@ defaults:
     shell: bash
 
 jobs:
-  # Measures. Has the Trino password and a read-only token; no other secret reaches this job.
+  # Measures. Has the Trino login and a read-only token; no other secret reaches this job.
   run:
     runs-on: onprem-runner
     container: __LAKEDIVE_IMAGE__
@@ -62,6 +63,7 @@ jobs:
         id: bench
         env:
           TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}
+          TRINO_TOKEN: ${{ secrets.TRINO_TOKEN }}
         run: ldbench request run request/request.json -o results
       - uses: actions/upload-artifact@v4
         if: always()
@@ -70,6 +72,8 @@ jobs:
   # Adds the run to the results branch. The artifact is data: the run id and the files are checked before use.
   publish:
     needs: run
+    # also a run that failed after its results were written (the teardown of its cluster failed)
+    if: always() && (needs.run.result == 'success' || (needs.run.result == 'failure' && needs.run.outputs.run_id != ''))
     runs-on: ubuntu-24.04
     container: __LAKEDIVE_IMAGE__
     permissions:
@@ -88,7 +92,7 @@ jobs:
 
   site:
     needs: publish
-    if: vars.LAKEDIVE_SITE_DOMAIN != ''
+    if: always() && needs.publish.result == 'success' && vars.LAKEDIVE_SITE_DOMAIN != ''
     uses: ./.github/workflows/site.yml
     permissions:
       contents: read

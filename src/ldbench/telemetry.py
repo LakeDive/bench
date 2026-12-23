@@ -27,10 +27,11 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from .stack import mask_secrets
 from .util import log
 
 SOURCE = "ldbench-telemetry"
-_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
+_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 # jmx tables (lower-case names, as the jmx connector shows them) and what a sample takes from them
 QUERY_MANAGER = "trino.execution:name=querymanager"
@@ -71,7 +72,7 @@ def seconds(value: Any, default: float = 5.0) -> float:
         return default
     if isinstance(value, (int, float)):
         return float(value)
-    m = re.fullmatch(r"\s*([\d.]+)\s*(ms|s|m|h)?\s*", str(value))
+    m = re.fullmatch(r"\s*([\d.]+)\s*(ms|s|m|h|d)?\s*", str(value))
     if not m:
         raise ValueError(f"not a duration: {value!r} (e.g. 5s, 500ms, 2m)")
     return float(m.group(1)) * _UNITS[m.group(2) or "s"]
@@ -149,6 +150,7 @@ class Sampler:
 
     # ------------------------------------------------------------ sampling
     def _error(self, msg: str) -> None:
+        msg = mask_secrets(msg)
         if len(self.errors) < 50:
             self.errors.append(msg[:300])
         log.debug("telemetry: %s", msg)
@@ -161,7 +163,7 @@ class Sampler:
         try:
             _, rows = self._rows("SELECT table_name FROM jmx.information_schema.tables WHERE table_schema = 'current'")
         except Exception as e:  # noqa: BLE001
-            self.missing.append(f"jmx catalog ({str(e)[:120]})")
+            self.missing.append(f"jmx catalog ({mask_secrets(str(e))[:120]})")
             return
         names = {r[0] for r in rows}
         for key, want in (("query_manager", [QUERY_MANAGER]), ("cluster_memory", [CLUSTER_MEMORY]),

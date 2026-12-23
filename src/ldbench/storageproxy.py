@@ -29,11 +29,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from . import images, procs, profiles, stack
-from .util import StopWaiting, home, log, run, runtime, wait_until
+from . import benchmarks, images, procs, profiles, stack
+from .util import StopWaiting, home, log, mirrored, run, runtime, wait_until
 
-IMAGE = os.environ.get("LDBENCH_STORAGE_PROXY_IMAGE",
-                       "haproxy:3.2.29-alpine@sha256:b0277d2d1dd31051fc74fe5f81b3ed1c9df10046b43a5ec3cf7eb3ce1e7a7d62")
+TAG = "haproxy:3.2.29-alpine"
+# a private registry has the tag only: `ldbench images mirror` pushes the image of one platform, which has another digest
+IMAGE = os.environ.get("LDBENCH_STORAGE_PROXY_IMAGE") or (
+    mirrored(TAG) if mirrored(TAG) != TAG else
+    f"{TAG}@sha256:b0277d2d1dd31051fc74fe5f81b3ed1c9df10046b43a5ec3cf7eb3ce1e7a7d62")
 NAME = "ldbench-storage-proxy"
 PROCESS_PORT = 18334
 TEMPLATES = Path(__file__).with_name("templates")
@@ -376,7 +379,7 @@ def _counted(proxy: Proxy, session, q) -> tuple[list[dict], bool]:
             except Exception as e:
                 if attempt == TRANSIENT_ATTEMPTS - 1 or not is_transient(e):
                     raise
-                log.info("transient error (%s), counting this statement again", str(e)[:120])
+                log.info("transient error (%s), counting this statement again", stack.mask_secrets(str(e))[:120])
                 time.sleep(TRANSIENT_PAUSE)
                 proxy.requests()
                 repeated = True
@@ -395,7 +398,10 @@ def _count_configuration(cfg, bench, t, v, manifest: dict, target, config_id: st
                             storage_proxy={"delay": cfg.storage_delay, "count": True}) as conf:
         proxy = conf.storage_proxy
         for qid in cfg.queries:
-            q = bench.query(qid, cfg.scale_factor, t.engine)
+            try:
+                q = bench.query(qid, cfg.scale_factor, t.engine)
+            except benchmarks.TranslationError:
+                continue   # the measured runs report it
             if q.requires and q.requires != access_family(cfg.access_of(v)):
                 continue
             try:
@@ -407,7 +413,7 @@ def _count_configuration(cfg, bench, t, v, manifest: dict, target, config_id: st
                 if cfg.warmup and not counted[0][1]:   # a repeated one is not the first: the caches are no longer cold
                     collected[qid]["first_execution"] = counted[0][0]
             except Exception as e:  # noqa: BLE001 - the other queries keep their counts
-                res["queries"][qid] = {"error": str(e)[:500]}
+                res["queries"][qid] = {"error": stack.mask_secrets(str(e))[:500]}
     layouts = ParquetLayouts()
     for qid, kinds in collected.items():
         res["queries"][qid] = {kind: section(requests, layouts) for kind, requests in kinds.items()}
@@ -429,8 +435,9 @@ def run_count_pass(cfg, bench, resolved: dict, manifests: dict) -> dict:
             out["configurations"][config_id] = _count_configuration(cfg, bench, t, v, manifests[lay], resolved[t.name],
                                                                     config_id)
         except Exception as e:  # noqa: BLE001
-            log.error("counting storage requests of %s failed:\n%s", config_id, traceback.format_exc())
-            out["configurations"][config_id] = {"error": str(e)[:1500]}
+            log.error("counting storage requests of %s failed:\n%s", config_id,
+                      stack.mask_secrets(traceback.format_exc()))
+            out["configurations"][config_id] = {"error": stack.mask_secrets(str(e))[:1500]}
     return out
 
 

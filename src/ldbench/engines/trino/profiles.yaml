@@ -6,8 +6,11 @@
 # (485-SNAPSHOT counts as 485). Later matching entries override earlier ones. Run configs
 # can add or remove (null) properties on top, per target and per variant.
 #
-# Placeholders: {s3_endpoint} {s3_access_key} {s3_secret_key} {s3_region} {catalog_uri}
-#               {warehouse} {raw_bucket}
+# Placeholders: {s3_endpoint} {s3_access_key} {s3_secret_key} {s3_region} {s3_region_without_endpoint}
+#               {s3_path_style} {s3_tls} {catalog_uri} {warehouse} {raw_bucket}
+# A property whose placeholder is empty is left out. That is how AWS S3 (no endpoint) and the AWS credential
+# chain (no keys) are configured in every version: Trino then uses the SDK's default chain (environment, web
+# identity, profile, container or instance role). No version has a property for a session token.
 
 # The Iceberg REST catalog type first appears in the Trino 405 documentation.
 min_version: 405
@@ -26,15 +29,16 @@ catalogs:
           hive.s3.endpoint: "{s3_endpoint}"
           hive.s3.aws-access-key: "{s3_access_key}"
           hive.s3.aws-secret-key: "{s3_secret_key}"
-          hive.s3.path-style-access: "true"
-          hive.s3.ssl.enabled: "false"
+          hive.s3.path-style-access: "{s3_path_style}"
+          hive.s3.ssl.enabled: "{s3_tls}"
+          hive.s3.region: "{s3_region_without_endpoint}"
       # Native S3 file system. Required since 458 (legacy deactivated by default).
       - versions: ">=440,<481"
         properties: &native_s3
           fs.native-s3.enabled: "true"
           s3.endpoint: "{s3_endpoint}"
           s3.region: "{s3_region}"
-          s3.path-style-access: "true"
+          s3.path-style-access: "{s3_path_style}"
           s3.aws-access-key: "{s3_access_key}"
           s3.aws-secret-key: "{s3_secret_key}"
       # 481 renamed fs.native-s3.enabled to fs.s3.enabled and removed legacy S3 support.
@@ -56,8 +60,9 @@ catalogs:
           hive.s3.endpoint: "{s3_endpoint}"
           hive.s3.aws-access-key: "{s3_access_key}"
           hive.s3.aws-secret-key: "{s3_secret_key}"
-          hive.s3.path-style-access: "true"
-          hive.s3.ssl.enabled: "false"
+          hive.s3.path-style-access: "{s3_path_style}"
+          hive.s3.ssl.enabled: "{s3_tls}"
+          hive.s3.region: "{s3_region_without_endpoint}"
       - versions: ">=440,<481"
         properties: *native_s3
       - versions: ">=481"

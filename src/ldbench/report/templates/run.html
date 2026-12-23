@@ -264,7 +264,7 @@ function cellHtml(q, c) {
   if (cell.status !== 'ok') return `<td class="num"><span class="pill err" title="${esc(cell.error || '')}">${esc(cell.status)}</span></td>`;
   const v = cell.values[mk.key], r = ratio(q, c.id, mk.key);
   const badges = [cell.validation === 'match' ? '<span class="pill ok" title="matches the official TPC answer">✓ answer</span>' : cell.validation === 'mismatch' ? '<span class="pill err">✗ answer</span>' : '',
-    cell.plan_changed ? '<span class="pill warn">plan changed</span>' : '', cell.override ? `<span class="pill" title="${esc(cell.override)}">override</span>` : ''].join(' ');
+    cell.plan_changed ? '<span class="pill warn">plan changed</span>' : '', cell.override ? `<span class="pill" title="${esc(cell.override)}">override</span>` : '', cell.translated ? `<span class="pill" title="${esc(cell.translated)}">translated</span>` : ''].join(' ');
   return `<td class="num">${fmt(v?.median, mk.kind)}${v && v.cv ? ` <span class="ci">±${(v.cv * 100).toFixed(0)}%</span>` : ''}`
     + (c.id !== state.ref ? `<br>${delta(r?.ratio, r?.significant)}${r && r.low !== null ? ` <span class="ci">[${((r.low - 1) * 100).toFixed(0)}, ${((r.high - 1) * 100).toFixed(0)}]</span>` : ''}` : '')
     + `<div class="tiny">${badges}</div></td>`;
@@ -295,21 +295,27 @@ function openQuery(qid) {
       return `<td class="num">${fmt(v?.median, x.kind)}${c.id !== state.ref ? '<br>' + delta(r?.ratio, r?.significant) : ''}<div class="ci">${v ? fmt(v.min, x.kind) + ' – ' + fmt(v.max, x.kind) : ''}</div></td>`; }).join('')}</tr>`;
   }).join('');
   const status = D.configs.map(c => { const s = q.cells[c.id]; if (!s) return '';
-    return `<div class="small"><span class="dot" style="background:${color[c.id]}"></span><b>${esc(c.id)}</b>: ${esc(s.status)}${s.validation ? ` · answer ${esc(s.validation)}` : ''}${s.validation_detail ? ` (${esc(s.validation_detail)})` : ''} · ${s.rows ?? '–'} rows · plan <code>${esc(s.plan_hash || '–')}</code>${s.override ? ` · override: ${esc(s.override)}` : ''}${s.error ? `<pre>${esc(s.error)}</pre>` : ''}</div>`; }).join('');
+    return `<div class="small"><span class="dot" style="background:${color[c.id]}"></span><b>${esc(c.id)}</b>: ${esc(s.status)}${s.validation ? ` · answer ${esc(s.validation)}` : ''}${s.validation_detail ? ` (${esc(s.validation_detail)})` : ''} · ${s.rows ?? '–'} rows · plan <code>${esc(s.plan_hash || '–')}</code>${s.override ? ` · override: ${esc(s.override)}` : ''}${s.translated ? ` · SQL translated ${esc(s.translated)}` : ''}${s.error ? `<pre>${esc(s.error)}</pre>` : ''}</div>`; }).join('');
   const cmp = state.cmp || state.ref;
   const pa = D.plans[qid]?.[state.ref] || '', pb = D.plans[qid]?.[cmp] || '';
   let planHtml = '<div class="muted small">no plan captured</div>';
   if (pa && cmp !== state.ref) { const [x, y] = diffLines(pa, pb);
     planHtml = `<div class="grid g2"><div><div class="small"><b>${esc(state.ref)}</b></div><pre>${x}</pre></div><div><div class="small"><b>${esc(cmp)}</b></div><pre>${y}</pre></div></div>`;
   } else if (pa) planHtml = `<pre>${esc(pa)}</pre>`;
+  const notes = [...(q.difference || []).map(d => `results differ: ${d}`), ...(q.not_compared || []).map(d => `not compared: ${d}`)];
+  const engines = D.engine_rules ? `${notes.map(n => `<div class="small">${esc(n)}</div>`).join('')}<div class="tiny muted">Results of different engines: ${esc(D.engine_rules)}.</div>` : '';
+  const same = D.configs.filter(c => q.cells[c.id] && q.cells[c.id].sql === undefined), other = D.configs.filter(c => q.cells[c.id]?.sql);
+  const sql = !other.length ? `<h2>SQL</h2><pre>${esc(q.sql || '')}</pre>`
+    : `<h2>SQL <span class="hint">${esc(same.map(c => c.id).join(', '))}</span></h2><pre>${esc(q.sql || '')}</pre>`
+      + other.map(c => `<h2>SQL <span class="hint">${esc(c.id)}${q.cells[c.id].translated ? ', translated ' + esc(q.cells[c.id].translated) : ''}</span></h2><pre>${esc(q.cells[c.id].sql)}</pre>`).join('');
   document.getElementById('dBody').innerHTML = `
     ${q.about ? `<div class="card flat" style="margin-bottom:10px"><b>What it does:</b> ${esc(q.about)}</div>` : ''}
-    <div class="card flat">${status}</div>
+    <div class="card flat">${status}${engines}</div>
     <h2>Runs <span class="hint">every measured execution (${esc(M[state.metric].label)})</span></h2><div class="card"><div class="chart" id="runsChart" style="height:240px"></div></div>
     <h2>All metrics <span class="hint">median, change vs baseline, min – max</span></h2>
     <table class="t"><thead><tr><th>metric</th>${D.configs.map(c => `<th class="num"><span class="dot" style="background:${color[c.id]}"></span>${esc(c.id)}</th>`).join('')}</tr></thead><tbody>${metricsRows}</tbody></table>
     <h2>Plan <span class="hint">${cmp !== state.ref ? 'lines only in one plan are highlighted' : ''}</span></h2>${planHtml}
-    <h2>SQL</h2><pre>${esc(q.sql || '')}</pre>`;
+    ${sql}`;
   const mk = M[state.metric];
   BL.chart(document.getElementById('runsChart'), {type: 'scatter', data: {datasets: D.configs.map((c, i) => ({label: label(c),
       data: (q.cells[c.id]?.values?.[mk.key]?.runs || []).map((v, j) => ({x: i + 1 + (j - 2) * 0.05, y: v})), backgroundColor: color[c.id], pointRadius: 5}))},
