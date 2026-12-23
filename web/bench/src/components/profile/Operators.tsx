@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { matchOperators, OperatorGroup, shortName } from '../../operatorMatch';
 import { ProfileOperator, QueryProfile, sum } from '../../queryProfile';
 import { SegmentedControl } from '../../ui/controls';
 import { Side } from './Overview';
@@ -9,7 +10,6 @@ interface Row {
   depth: number;
 }
 
-const shortName = (name: string) => name.replace(/Operator$/, '');
 const cost = (o: ProfileOperator) => o.time.scheduled_ms ?? o.time.cpu_ms ?? 0;
 
 /** What an operator works on: its table, how it joins, its columns. */
@@ -167,92 +167,92 @@ export function Operators({ profile }: { profile: QueryProfile }) {
 
 /* ------------------------------------------------------------------ two profiles */
 
-interface Group {
-  key: string;
-  name: string;
-  about: string;
-  a: ProfileOperator[];
-  b: ProfileOperator[];
-}
+const CHANGES = 'Operators, the largest difference first';
 
-/** Operators of two plans side by side: those that do the same thing to the same columns together. Plans differ, so ids
- *  mean nothing. Scheduled and CPU time add up over operators, blocked time does not. */
+/** Operators of two plans side by side. Scheduled and CPU time add up over operators, blocked time does not. */
 export function OperatorChanges({ sides }: { sides: [Side, Side] }) {
-  const rows = useMemo(() => {
-    const groups = new Map<string, Group>();
-    sides.forEach((s, i) => {
-      for (const o of s.profile.operators || []) {
-        const about = subject({ ...o, from_stages: null });
-        const key = `${o.kind}|${o.name}|${about}`;
-        const g = groups.get(key) || { key, name: shortName(o.name), about, a: [], b: [] };
-        (i ? g.b : g.a).push(o);
-        groups.set(key, g);
-      }
-    });
-    const scheduled = (ops: ProfileOperator[]) => (ops.length ? sum(ops.map((o) => o.time.scheduled_ms)) : 0);
-    return [...groups.values()]
-      .map((g) => ({ ...g, ta: scheduled(g.a), tb: scheduled(g.b) }))
-      .map((g) => ({ ...g, diff: g.ta != null && g.tb != null ? g.tb - g.ta : null }))
-      .filter((g) => g.diff !== 0)
-      .sort((x, y) => Math.abs(y.diff ?? 0) - Math.abs(x.diff ?? 0));
-  }, [sides]);
-  if (!rows.some((r) => r.diff != null)) return null;
-  type R = (typeof rows)[number];
-  const max = Math.max(...rows.map((r) => Math.abs(r.diff ?? 0)));
-  const side = (ops: (r: R) => ProfileOperator[], time: (r: R) => number | null) => (r: R) =>
-    ops(r).length ? <Value v={time(r)} fmt={ms} /> : <span className="text-faint">not in the plan</span>;
+  const [a, b] = sides.map((s) => s.profile);
+  const match = useMemo(() => matchOperators(a, b), [a, b]);
+  if (!match?.time) {
+    const silent = sides.filter((s) => !s.profile.operators);
+    return (
+      <Section title={CHANGES}>
+        <p className="text-xs text-muted">
+          {silent.length
+            ? `${silent.map((s) => `${s.profile.engine.name || 'The engine'} (${s.tag})`).join(' and ')} does not report its operators, so they cannot be compared.`
+            : 'The two profiles report no time of their operators in common, so they cannot be compared.'}
+        </p>
+      </Section>
+    );
+  }
+  const rows = match.groups.filter((g) => g.diff !== 0 || g.distribution);
+  if (!rows.length) return null;
+  const label = match.time === 'cpu_ms' ? 'CPU' : 'Scheduled';
+  const sameEngine = a.engine.name === b.engine.name;
+  const max = Math.max(...rows.map((r) => Math.abs(r.diff ?? 0)), 0.001);
+  const cut = (p: QueryProfile) => p.cut.some((c) => c.what === 'operators' || c.what === 'stages');
+  const side = (p: QueryProfile, of: (g: OperatorGroup) => ProfileOperator[], time: (g: OperatorGroup) => number | null) => (g: OperatorGroup) =>
+    of(g).length ? (
+      <Value v={time(g)} fmt={ms} />
+    ) : (
+      <span className="text-faint">{cut(p) ? 'not in the profile' : sameEngine ? 'not in the plan' : 'no match'}</span>
+    );
   const rowsOf = (ops: ProfileOperator[]) => sum(ops.map((o) => o.rows_out));
-  const cut = sides.some((s) => s.profile.cut.some((c) => c.what === 'operators' || c.what === 'stages'));
-  const columns: Column<R>[] = [
+  const columns: Column<OperatorGroup>[] = [
     {
       label: 'Operator',
       left: true,
-      cell: (r) => (
+      cell: (g) => (
         <div className="min-w-[9rem] max-w-[11rem] sm:min-w-[12rem] sm:max-w-[26rem]">
-          <span className="font-medium text-fg break-all">{r.name}</span>
-          {r.a.length > 1 || r.b.length > 1 ? <span className="ml-1.5 text-faint">{`${r.a.length} / ${r.b.length}`}</span> : null}
-          {r.about && (
-            <div className="text-[11px] text-muted truncate" title={r.about}>
-              {r.about}
+          <span className="font-medium text-fg break-all">{g.name}</span>
+          {g.a.length > 1 || g.b.length > 1 ? (
+            <span className="ml-1.5 text-faint" title="Operators taken together in A and B">{`${g.a.length} / ${g.b.length}`}</span>
+          ) : null}
+          {g.about && (
+            <div className="text-[11px] text-muted truncate" title={g.about}>
+              {g.about}
             </div>
           )}
+          {g.distribution && <div className="text-[11px] text-warn">{g.distribution.join(' → ')}</div>}
         </div>
       ),
     },
-    { label: 'Scheduled A', cell: side((r) => r.a, (r) => r.ta) },
-    { label: 'Scheduled B', cell: side((r) => r.b, (r) => r.tb) },
+    { label: `${label} A`, cell: side(a, (g) => g.a, (g) => g.ta) },
+    { label: `${label} B`, cell: side(b, (g) => g.b, (g) => g.tb) },
     {
       label: 'B minus A',
-      cell: (r) =>
-        r.diff == null ? (
+      cell: ({ diff }) =>
+        diff == null ? (
           <Value v={null} fmt={ms} />
         ) : (
           <span className="inline-flex items-center justify-end gap-2">
             <span className="relative w-20 h-1.5 rounded-full bg-raised-2 overflow-hidden" aria-hidden>
               <span
-                className={`absolute inset-y-0 ${r.diff > 0 ? 'left-1/2 bg-bad' : 'right-1/2 bg-good'}`}
-                style={{ width: `${(Math.abs(r.diff) / max) * 50}%` }}
+                className={`absolute inset-y-0 ${diff > 0 ? 'left-1/2 bg-bad' : 'right-1/2 bg-good'}`}
+                style={{ width: `${(Math.abs(diff) / max) * 50}%` }}
               />
             </span>
-            <span className="min-w-[4rem] text-fg">{`${r.diff > 0 ? '+' : ''}${ms(r.diff)}`}</span>
+            <span className="min-w-[4rem] text-fg">{`${diff > 0 ? '+' : ''}${ms(diff)}`}</span>
           </span>
         ),
     },
-    { label: 'Rows out A', value: (r) => rowsOf(r.a), cell: (r) => <Value v={rowsOf(r.a)} fmt={count} /> },
-    { label: 'Rows out B', value: (r) => rowsOf(r.b), cell: (r) => <Value v={rowsOf(r.b)} fmt={count} /> },
+    { label: 'Rows out A', value: (g) => rowsOf(g.a), cell: (g) => <Value v={rowsOf(g.a)} fmt={count} /> },
+    { label: 'Rows out B', value: (g) => rowsOf(g.b), cell: (g) => <Value v={rowsOf(g.b)} fmt={count} /> },
   ];
   return (
     <Section
-      title="Operators, the largest difference first"
+      title={CHANGES}
       note={
         <>
-          <SideTag tag="A" /> against <SideTag tag="B" />, scheduled time. Operators of the same kind on the same table and columns are
-          taken together. One execution each: small differences are noise.
-          {cut && ' Some operators are missing in these profiles because of their size.'}
+          <SideTag tag="A" /> against <SideTag tag="B" />, {label === 'CPU' ? 'CPU time' : 'scheduled time'}. Operators of the same kind on
+          the same table and columns are taken together; numbers that engines append to column names do not count. One execution each:
+          small differences are noise.
+          {(cut(a) || cut(b)) && ' Some operators are missing in these profiles because of their size.'}
+          {!sameEngine && ' The engines differ, so operators are matched by what they do, not by name.'}
         </>
       }
     >
-      <DataTable rows={rows} columns={columns} rowKey={(r) => r.key} what="operators" />
+      <DataTable rows={rows} columns={columns} rowKey={(g) => g.key} what="operators" />
     </Section>
   );
 }

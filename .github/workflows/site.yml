@@ -41,7 +41,7 @@ jobs:
           cache-dependency-path: web/bench/package-lock.json
       - name: Build LakeDive Bench React app
         working-directory: web/bench
-        run: npm ci && npm run build
+        run: npm ci && npm test && npm run build
       - uses: actions/upload-artifact@v4
         with: {name: bench-site, path: web/bench/dist}
       - uses: actions/upload-pages-artifact@v3

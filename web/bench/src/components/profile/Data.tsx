@@ -157,10 +157,11 @@ function flows(exchanges: ProfileExchange[]): Flow[] {
 /** Who sent how much to whom. Engines that count only at the receiver leave the sender open. */
 function WorkerMap({ exchanges, workers }: { exchanges: ProfileExchange[]; workers: ProfileWorker[] }) {
   const cells = useMemo(() => {
-    const out = new Map<string, number>();
+    const out = new Map<string, number | null>(); // null: something was sent, but not all of it was counted
     for (const e of exchanges) {
       const key = `${e.from_worker ?? '?'}>${e.to_worker ?? '?'}`;
-      out.set(key, (out.get(key) ?? 0) + (e.wire_bytes ?? 0));
+      const before = out.has(key) ? out.get(key)! : 0;
+      out.set(key, before == null || e.wire_bytes == null ? null : before + e.wire_bytes);
     }
     return out;
   }, [exchanges]);
@@ -169,7 +170,7 @@ function WorkerMap({ exchanges, workers }: { exchanges: ProfileExchange[]; worke
   const has = (test: (e: ProfileExchange) => boolean) => exchanges.some(test);
   const from = [...ids.filter((id) => has((e) => e.from_worker === id)), ...(has((e) => e.from_worker == null) ? ['?'] : [])];
   const to = [...ids.filter((id) => has((e) => e.to_worker === id)), ...(has((e) => e.to_worker == null) ? ['?'] : [])];
-  const max = Math.max(...cells.values(), 1);
+  const max = Math.max(...[...cells.values()].map((v) => v ?? 0), 1);
   if (workers.length < 2 || !cells.size) return null;
   return (
     <div className="space-y-2 min-w-0">
@@ -203,7 +204,7 @@ function WorkerMap({ exchanges, workers }: { exchanges: ProfileExchange[]; worke
                       title={f === t && f !== '?' ? 'Stayed on the same machine' : undefined}
                       style={v ? { backgroundColor: `color-mix(in oklab, var(--ld-accent) ${Math.round(6 + 34 * (v / max))}%, transparent)` } : undefined}
                     >
-                      {v == null ? <span className="text-faint">–</span> : bytes(v)}
+                      {v === undefined ? '' : <Value v={v} fmt={bytes} />}
                     </td>
                   );
                 })}

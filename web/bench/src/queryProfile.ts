@@ -169,7 +169,7 @@ export interface QueryProfile {
 export interface Finding {
   rule: string;
   text: string;
-  time: { ms: number; kind: 'wall' | 'scheduled' | 'blocked'; share: number; of: string } | null;
+  time: { ms: number; kind: 'wall' | 'scheduled' | 'blocked'; share: number; of: string; what?: string | null } | null;
   stage: string | null;
   operator: string | null;
   numbers: Record<string, number>;

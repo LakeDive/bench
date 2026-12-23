@@ -145,7 +145,7 @@ export function QueryProfilePage() {
   const [params, setParams] = useSearchParams();
   const basePath = token ? `/u/${encodeURIComponent(token)}` : `/runs/${encodeURIComponent(runId)}`;
   const { data: index, loading, error } = useProfileIndex(basePath);
-  const { data: run } = useJson<RawResult | null>(`${basePath}/result.json`, null);
+  const { data: run, loading: runLoading, error: runError } = useJson<RawResult | null>(`${basePath}/result.json`, null);
   const { data: meta } = useJson<SiteMeta | null>('/data/meta.json', null);
   const navigate = useNavigate();
   usePageTitle(`${query} query profile`);
@@ -196,7 +196,7 @@ export function QueryProfilePage() {
                 <option key={q}>{q}</option>
               ))}
             </Select>
-            <Select value={a} aria-label="Configuration" onChange={(e) => set({ c: e.target.value })} className="min-w-0 max-w-full sm:max-w-[22rem]">
+            <Select value={a} aria-label="Configuration" onChange={(e) => set({ c: e.target.value, ...(e.target.value === b ? { vs: '' } : {}) })} className="min-w-0 max-w-full sm:max-w-[22rem]">
               {!configs.includes(a) && <option value={a}>{a || 'Choose a configuration'}</option>}
               {configs.map((c) => (
                 <option key={c} value={c}>
@@ -220,8 +220,12 @@ export function QueryProfilePage() {
           </div>
         )}
       </div>
-      {loading ? (
+      {loading || (error && runLoading) ? (
         <Loading />
+      ) : error && (runError || run?.has_profile) ? (
+        <div className="ld-card">
+          <ErrorState title={runError ? 'Could not load this run' : 'Could not load the query profiles of this run'} detail={error} />
+        </div>
       ) : error || !index || !queries.length ? (
         <div className="ld-card">
           <EmptyState title="This run has no query profiles" icon={<Gauge className="w-5 h-5" />}>

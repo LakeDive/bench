@@ -16,7 +16,10 @@ export interface Side {
 
 /* ------------------------------------------------------------------ findings */
 
-const TIME_OF: Record<string, string> = { wall: 'of wall time', scheduled: 'of scheduled time', blocked: 'of its stage, blocked' };
+const TIME_OF: Record<string, string> = { wall: 'of wall time', scheduled: 'of scheduled time', blocked: 'of the lifetime of its stage' };
+
+/** Unit of a field by its name, e.g. `phases_ms.running`, `planning.steps[Prune].ms`, `storage.requests[GET data].ms.p50`. */
+const formatOf = (field: string) => (/(^phases_ms\.\w+|[._]ms|\.ms\.p\d+)$/.test(field) ? ms : /bytes$/.test(field) ? bytes : count);
 
 function FindingRow({ f }: { f: Finding }) {
   const [open, setOpen] = useState(false);
@@ -30,6 +33,7 @@ function FindingRow({ f }: { f: Finding }) {
           {f.time && (
             <Badge tone={f.time.kind === 'wall' ? 'accent' : 'neutral'} className="align-middle">
               {pct(f.time.share)} {TIME_OF[f.time.kind] || ''}
+              {f.time.what && `: ${f.time.what}`}
             </Badge>
           )}
         </span>
@@ -39,7 +43,7 @@ function FindingRow({ f }: { f: Finding }) {
           {Object.entries(f.numbers).map(([field, v]) => (
             <div key={field} className="contents">
               <dt className="font-mono text-muted break-all">{field}</dt>
-              <dd className="text-right tabular-nums text-fg">{/_ms$|p50$/.test(field) ? ms(v) : /bytes$/.test(field) ? bytes(v) : count(v)}</dd>
+              <dd className="text-right tabular-nums text-fg">{formatOf(field)(v)}</dd>
             </div>
           ))}
         </dl>
@@ -52,7 +56,7 @@ export function Findings({ sides }: { sides: Side[] }) {
   return (
     <Section
       title="What stands out"
-      note="Simple rules over the numbers of this one execution, most time first. They overlap, so their times do not add up, and they name no cause the profile does not show."
+      note="Simple rules over the numbers of this one execution, in general most time first. They overlap, so their times do not add up, and they name no cause the profile does not show."
     >
       <div className={`grid gap-5 ${sides.length > 1 ? 'lg:grid-cols-2' : ''}`}>
         {sides.map((s) => (
@@ -237,6 +241,7 @@ export function Work({ sides }: { sides: Side[] }) {
     ['Unaccounted', hatch(muted), (t) => t.unaccounted_ms ?? 0],
   ];
   const known = sides.filter((s) => (s.profile.time.total_ms ?? 0) > 0 && s.profile.time.cpu_ms != null);
+  const longest = Math.max(...known.map((s) => s.profile.time.total_ms!));
   return (
     <Section
       title="Work of all tasks"
@@ -248,7 +253,7 @@ export function Work({ sides }: { sides: Side[] }) {
             <div key={s.tag} className="flex items-center gap-2.5">
               {sides.length > 1 && <SideTag tag={s.tag} />}
               <SplitBar
-                whole={s.profile.time.total_ms!}
+                whole={longest}
                 fmt={ms}
                 segments={parts.map(([label, color, value]) => ({ label, color, value: value(s.profile.time) }))}
               />
