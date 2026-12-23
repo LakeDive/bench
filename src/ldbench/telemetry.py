@@ -27,6 +27,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from .stack import mask_secrets
 from .util import log
 
 SOURCE = "ldbench-telemetry"
@@ -149,6 +150,7 @@ class Sampler:
 
     # ------------------------------------------------------------ sampling
     def _error(self, msg: str) -> None:
+        msg = mask_secrets(msg)
         if len(self.errors) < 50:
             self.errors.append(msg[:300])
         log.debug("telemetry: %s", msg)
@@ -161,7 +163,7 @@ class Sampler:
         try:
             _, rows = self._rows("SELECT table_name FROM jmx.information_schema.tables WHERE table_schema = 'current'")
         except Exception as e:  # noqa: BLE001
-            self.missing.append(f"jmx catalog ({str(e)[:120]})")
+            self.missing.append(f"jmx catalog ({mask_secrets(str(e))[:120]})")
             return
         names = {r[0] for r in rows}
         for key, want in (("query_manager", [QUERY_MANAGER]), ("cluster_memory", [CLUSTER_MEMORY]),

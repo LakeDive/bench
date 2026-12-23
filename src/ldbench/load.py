@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any
 
 from . import benchmarks, live, progress, runconfig, sqlgroups, stats, tags, telemetry
+from .masking import mask_text, mask_tree
+from .stack import mask_secrets
 from .util import log, sha256_text, stable_hash
 
 READ_ONLY_STATEMENT = re.compile(r"^\s*(with|select|\(|values|table|show|describe|explain)\b", re.IGNORECASE)
@@ -53,7 +55,7 @@ def _short_error(e: Exception) -> tuple[str, str | None, str | None]:
     name = getattr(e, "error_name", None)
     etype = getattr(e, "error_type", None)
     msg = getattr(e, "message", None) or str(e)
-    return str(msg)[:300], name, etype
+    return mask_secrets(str(msg))[:300], name, etype
 
 
 def classify_error(name: str | None) -> str:
@@ -512,7 +514,6 @@ def user_streams(jobs: list[Job], users: int, seed: int, mix: dict[str, float], 
 
 def run_load(cfg_dict: dict, output: Path) -> Path:
     from . import runner
-    from .util import write_json
 
     cfg = runconfig.from_dict(cfg_dict)
     spec = LoadSpec.from_dict(cfg.raw.get("load") or {})
@@ -580,9 +581,10 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                     finally:   # finished levels keep their events when a later one fails
                         out["events"] += driver.events
             except Exception:  # noqa: BLE001
-                log.error("load of %s failed:\n%s", config_id, traceback.format_exc())
+                error = mask_text(mask_secrets(traceback.format_exc()))
+                log.error("load of %s failed:\n%s", config_id, error)
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
-                                                      "layout": lay, "start_error": traceback.format_exc()[-2000:]})
+                                                      "layout": lay, "start_error": error[-2000:]})
                 prog.advance(levels_left)
                 continue
             out["telemetry"] = out.get("telemetry", []) + conf.telemetry
@@ -601,17 +603,14 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
         "benchmark": {"name": bench.name, "title": bench.title, "scale_factor": cfg.scale_factor,
                       "layout": ", ".join(cfg.layouts), "layouts": cfg.layouts},
         "settings": {"warmup": spec.warmup, "repetitions": 0, "rounds": cfg.rounds, "timeout": cfg.timeout,
-                     "resources": cfg.resources, "cluster": cfg.cluster, "queries": cfg.queries},
-        "run_config": {**cfg.raw, "kind": "load"},
+                     "resources": cfg.resources, "cluster": mask_tree(cfg.cluster), "queries": cfg.queries},
+        "run_config": {**mask_tree(cfg.raw), "kind": "load"},
         "workload_id": wid,
         "load": {**spec.__dict__, "queries": [j for j in cfg.queries]},
-        "annotations": cfg.raw.get("annotations") or {},
+        "annotations": mask_tree(cfg.raw.get("annotations") or {}),
         "configurations": list(configurations.values()),
         "load_results": per_config,
         "queries": [],
         "sql_sha256": {qid: sha256_text(bench.query(qid, cfg.scale_factor).sql)[:16] for qid in cfg.queries},
     }
-    out_path = output / run_id / "result.json"
-    write_json(out_path, results)
-    log.info("results written to %s", out_path)
-    return out_path
+    return runner.write_result(output, results)[0]

@@ -202,6 +202,21 @@ def select_queries(bench: benchmarks.Benchmark, sf: str, queries, match: str | N
     return selected
 
 
+def _default_cluster(targets: list[TargetSpec]) -> dict:
+    """Without a `cluster:` the run is on docker here, unless every target names its Kubernetes cluster: datasets are
+    then built on the first one, next to the namespace's storage."""
+    if all((t.cluster or {}).get("type") == "kubernetes" for t in targets):
+        return targets[0].cluster
+    return {"type": "docker", "workers": 0}
+
+
+def check_cluster(engine, cluster: dict | None) -> None:
+    """ValueError for a cluster only some engines can be deployed on, before its stack or servers are started."""
+    kind = (cluster or {}).get("type")
+    if kind in ("kubernetes", "command") and kind not in engine.capabilities:
+        raise ValueError(f"the engine {engine.name} does not support a {kind} cluster (cluster.type: {kind})")
+
+
 def _no_password(cluster: dict | None, where: str) -> None:
     if isinstance(cluster, dict) and "password" in cluster:
         raise ValueError(f"{where}: give `password_env` (the environment variable that holds the password), never "
@@ -231,6 +246,8 @@ def from_dict(d: dict) -> RunConfig:
         raise ValueError("target names must be unique")
     engines = {t.name: t.engine for t in targets}
     capabilities = {name: get_engine(name).capabilities for name in engines.values()}   # unknown engines fail here
+    for t in targets:
+        check_cluster(get_engine(t.engine), t.cluster or d.get("cluster"))
     for section, what in (("load", "load tests run"), ("replay", "a replay runs")):
         if d.get(section):
             trino_only(what, engines)
@@ -269,7 +286,7 @@ def from_dict(d: dict) -> RunConfig:
         queries=queries, warmup=int(d.get("warmup", 1)), repetitions=int(d.get("repetitions", 3)),
         rounds=int(d.get("rounds", 1)), timeout=str(d.get("timeout", "10m")),
         resources=d.get("resources") or {"memory": "10g"}, capture_plans=bool(d.get("capture_plans", True)),
-        cluster=d.get("cluster") or {"type": "docker", "workers": 0},
+        cluster=d.get("cluster") or _default_cluster(targets),
         targets=targets, variants=variants, layouts=layouts, profile_mode=bool(d.get("profile_mode")),
         access_control=access, raw=d,
     )

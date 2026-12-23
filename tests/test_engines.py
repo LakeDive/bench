@@ -15,7 +15,20 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from ldbench import benchmarks, engines, profiling, report, runconfig, runner, site, stack, validate
+from ldbench import (
+    benchmarks,
+    command_cluster,
+    engines,
+    kube,
+    load,
+    profiling,
+    report,
+    runconfig,
+    runner,
+    site,
+    stack,
+    validate,
+)
 from ldbench import request as rq
 from ldbench.cli import main
 from ldbench.engines import conformance
@@ -582,12 +595,43 @@ def test_the_storage_key_is_masked_wherever_an_engine_repeats_it(two_engines, ac
     ("ab/cd+ef gh", "k=ab%2fcd%2bef%20gh&", "k=***&"),
     ("ab/cd+ef gh", "k=ab/cd%2Bef%20gh&", "k=***&"),
     ("ab/cd+ef gh", "k=ab%2Fcd%2Bef+gh&", "k=***&"),
+    ("ab/cd+ef gh", "k=ab%252Fcd%252Bef%2520gh&", "k=***&"),
+    ("ab/cd+ef gh", r"k=ab\/cd\u002Bef gh&", "k=***&"),
+    ("ab/cd+ef gh", "k=ab/cd-ef gh&", "k=ab/cd-ef gh&"),
+    ("ab/cd+ef gh", "k=AB/CD+EF GH&", "k=AB/CD+EF GH&"),
     ("short", "a short text", "a short text"),
     ("", "a text", "a text"),
 ])
 def test_which_forms_of_the_storage_key_are_masked(monkeypatch, key, text, masked):
     monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, secret_key=key))
     assert stack.mask_secrets({"a": [text]}) == {"a": [masked]}
+
+
+@pytest.mark.parametrize("key", ['ab"cd\\ef/gh+1234', '"\\\\"/x1234=', "sch\u00fcssel=/12", "/+=-_.~$&!"])
+def test_the_storage_key_is_masked_inside_json(monkeypatch, key):
+    """An engine's error or plan can be JSON, also with JSON in it."""
+    monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, secret_key=key))
+    text, masked = json.dumps({"k": key, "n": 1}), json.dumps({"k": "***", "n": 1})
+    assert stack.mask_secrets(text.replace("/", "\\/")) == masked
+    for _ in range(3):
+        assert stack.mask_secrets(text) == masked
+        text, masked = json.dumps(text), json.dumps(masked)
+
+
+def test_a_repeated_statement_does_not_log_the_storage_key(monkeypatch, caplog):
+    key = "ab/cd+ef-1234"
+    monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, secret_key=key))
+    monkeypatch.setattr(runner.time, "sleep", lambda s: None)
+    errors = [RuntimeError(f"NO_NODES_AVAILABLE {'x' * 95}{key}")]
+
+    class Session:
+        def execute(self, sql):
+            if errors:
+                raise errors.pop()
+            return "rows"
+    with caplog.at_level("INFO"):
+        assert runner._execute_statement(Session(), "SELECT 1") == "rows"
+    assert "transient error (NO_NODES" in caplog.text and "ab/" not in caplog.text
 
 
 def test_a_start_error_does_not_show_the_storage_key(two_engines, acme, monkeypatch, caplog):
@@ -866,3 +910,75 @@ def test_results_of_separate_runs_are_compared_from_the_kept_rows(tmp_path, othe
     assert (row["results_differ"], "not_compared" in row) == (differ, unknown)
     assert ("not compared:** q01" in (tmp_path / "s.md").read_text()) == unknown
     assert not row["cells"]["r1:t/default"]["plan_changed"]   # plans of two engines are not one changed plan
+
+
+# ---------------------------------------------------------------- external stacks, Kubernetes and command clusters
+SHARED = {"shared": True, "access_key": "AKIALONGLIVED", "secret_key": "harness-secret", "session_token": "harness-token",
+          "engine_access_key": "AKIAENGINEKEY", "engine_secret_key": "engine-secret",
+          "s3_endpoint_host": "https://minio.example.com:9000", "s3_endpoint_internal": "https://minio.example.com:9000"}
+
+
+def _raise_text(text: str):
+    raise RuntimeError(text)
+
+
+@pytest.mark.parametrize("hidden", ["harness-secret", "harness-token", "engine-secret", "https://minio.example.com:9000"])
+def test_an_error_is_masked_before_it_is_cut(two_engines, acme, monkeypatch, hidden):
+    real = runner.prepare
+
+    def prepare(cfg):   # the dataset is a local one
+        out = real(cfg)
+        monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, **SHARED))
+        return out
+
+    monkeypatch.setattr(runner, "prepare", prepare)
+    monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer", lambda self, sql: _raise_text("x" * 1994 + hidden))
+    res, *_ = two_engines()
+    q = next(q for q in res["queries"] if q["config_id"] == "acme/default")
+    assert q["error"].strip("x") in ("***", "<stora"), q["error"][-20:]
+
+
+def test_a_start_error_is_masked_by_name_and_by_the_keys_of_the_storage(two_engines, acme, monkeypatch, caplog):
+    """The name rule (masking.py) and the keys (stack.mask_secrets) find different things."""
+    monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: _raise_text(
+        f"key {stack.STACK.secret_key}, url jdbc:x?password=hunter22"))
+    res, *_ = two_engines()
+    assert res["configurations"][1]["start_error"] == "key ***, url jdbc:x?password=***"
+    assert "hunter22" not in caplog.text and stack.STACK.secret_key not in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["kubernetes", "command"])
+def test_a_cluster_an_engine_cannot_be_deployed_on_is_refused_before_anything_starts(acme, kind):
+    cluster = {"type": kind, "deploy": "x"}
+    with pytest.raises(ValueError, match=f"acme does not support a {kind} cluster"):
+        runconfig.from_dict(_cfg(cluster=cluster))
+    cfg = _cfg()
+    cfg["targets"][1]["cluster"] = cluster
+    with pytest.raises(ValueError, match=f"acme does not support a {kind} cluster"):
+        runconfig.from_dict(cfg)
+    trino = [t for t in _cfg()["targets"] if t.get("engine") != "acme"]
+    assert runconfig.from_dict({**_cfg(cluster=cluster), "targets": trino}).cluster == cluster
+
+
+@pytest.mark.parametrize("kind", ["kubernetes", "command"])
+def test_engines_check_on_a_cluster_with_its_own_way_to_start(monkeypatch, tmp_path, kind):
+    """Kubernetes: the stack of the namespace, not one here. Command: a teardown that also a signal starts."""
+    seen = []
+    monkeypatch.setattr(stack, "ensure_up", lambda: seen.append("stack here"))
+    monkeypatch.setattr(kube, "get", lambda cluster: None)
+    monkeypatch.setattr(kube, "prepare", lambda cluster: seen.append("stack there"))
+    monkeypatch.setattr(conformance, "check", lambda *a, **kw: seen.append(command_cluster._guarded) or True)
+    (tmp_path / "c.yaml").write_text(json.dumps({"cluster": {"type": kind, "deploy": "x"}}))
+    out = CliRunner().invoke(main, ["engines", "check", "trino", "--cluster", str(tmp_path / "c.yaml")])
+    assert out.exit_code == 0, out.output
+    assert seen == (["stack there", False] if kind == "kubernetes" else ["stack here", True])
+
+
+def test_the_check_of_the_effective_config_without_a_key(monkeypatch):
+    """With the AWS credential chain ldbench knows no key."""
+    monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, secret_key=""))
+    conformance._effective_config(type("R", (), {"effective_config": {"a": 1}}))
+
+
+def test_a_failed_query_of_a_load_test_is_masked_before_its_error_is_cut():
+    assert load._short_error(RuntimeError("x" * 295 + stack.STACK.secret_key))[0].endswith("x***")

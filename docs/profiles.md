@@ -63,6 +63,9 @@ is optional.
 All fields of an existing-cluster profile, with replay of the cluster's own audit table:
 [`external-example.yaml`](../src/ldbench/profiles/clusters/external-example.yaml).
 
+A profile that deploys Trino into a Kubernetes namespace instead (`cluster.type: kubernetes`):
+[install](install.md#trino-in-a-kubernetes-namespace) and [its fields](how-to.md#the-cluster-profile).
+
 ## Several Trino users
 
 A profile runs as one Trino user: `user` and `password_env` (the name of the CI variable that holds the password).

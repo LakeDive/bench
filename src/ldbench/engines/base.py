@@ -25,6 +25,8 @@ CAPABILITIES: dict[str, tuple[str, str]] = {
     "cpu_profile": ("running", "cpu_profile"),          # profile mode: an extra, untimed pass
     "access_control": ("engine", "start"),              # start() accepts `access_control`
     "external": ("engine", "prepare_external"),         # existing clusters that hold their own tables
+    "kubernetes": ("engine", "start"),                  # start() deploys into a namespace (kube)
+    "command": ("engine", "start"),                     # start() deploys with a profile's scripts (command_cluster)
 }
 
 # Targets that only need a download: resolved in parallel. Others may be built, one at a time.

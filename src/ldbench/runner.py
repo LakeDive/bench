@@ -12,9 +12,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import __version__, benchmarks, dataset, machine, progress, runconfig, stack, validate
+from . import __version__, benchmarks, command_cluster, dataset, machine, progress, runconfig, stack, validate
 from .engines import get as get_engine
 from .engines.base import Engine, ResolvedTarget, RunningEngine
+from .masking import mask_text, mask_tree
 from .plans import plan_record
 from .runconfig import RunConfig, TargetSpec, Variant, access_family, access_settings, merged_overrides
 from .stack import mask_secrets
@@ -99,7 +100,7 @@ def _execute_statement(session, stmt: str):
         except Exception as e:
             if attempt == 5 or not any(t in str(e) for t in TRANSIENT_ERRORS):
                 raise
-            log.info("transient error (%s), retrying", str(e)[:120])
+            log.info("transient error (%s), retrying", mask_secrets(str(e))[:120])
             time.sleep(5)
 
 
@@ -129,7 +130,10 @@ def _capture_plan(engine: Engine, session, q: benchmarks.Query) -> dict | None:
 
 
 def _dataset_summary(manifest: dict) -> dict:
-    return dict(manifest)  # includes SHOW CREATE TABLE per table, so the applied layout is visible
+    out = dict(manifest)  # includes SHOW CREATE TABLE per table, so the applied layout is visible
+    if stack.STACK.shared and "stack" in out:   # older manifests name the local stack's images whatever they ran on
+        out["stack"] = stack.describe()
+    return out
 
 
 # ---------------------------------------------------------------- one configuration (shared by every run kind)
@@ -274,12 +278,12 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
             "id": config_id, "target": t.name, "variant": v.name, "layout": layout, "engine": t.engine,
             "target_spec": t.source, "version": version, "version_number": version_number,
             "image": target.image, "source": target.source,
-            "variant_description": v.description, "overrides": ov.as_dict(),
+            "variant_description": v.description, "overrides": mask_tree(ov.as_dict()),
             "session": props, "access_control": access_mode,
             "effective_config": effective_config,
         }
         if not_applied:
-            record["overrides_not_applied"] = not_applied
+            record["overrides_not_applied"] = mask_tree(not_applied)
         if bench.overrides and not bench.engine_overrides(t.engine):
             record["benchmark_settings_not_applied"] = bench.overrides
         conf = Configuration(config_id, engine, running, schema, props, access_mode, record, limit_s=limit_s)
@@ -379,6 +383,7 @@ def prepare(cfg: RunConfig) -> tuple[benchmarks.Benchmark, dict[str, ResolvedTar
         if not manifests[lay]:
             raise RuntimeError(f"dataset {ds.key} is not built; run `ldbench dataset build --benchmark "
                                f"{bench.name} --sf {cfg.scale_factor} --layout {ds.layout}` first")
+        dataset.check_shared(ds, manifests[lay], bench)
     stack.ensure_up()
     return bench, resolved, manifests
 
@@ -417,8 +422,9 @@ def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
                 "profile": cfg.raw.get("profile") or f"external-{env}", "external": True}
     return machine.describe(topology={
         "profile": cfg.raw.get("profile"),
-        "cluster": {k: v for k, v in cfg.cluster.items() if k not in ("deploy", "teardown", "url", "password")},
-        "resources": cfg.resources})
+        "cluster": mask_tree({k: v for k, v in cfg.cluster.items()
+                              if k not in (*command_cluster.SETTINGS, "url", "password")}),
+        "resources": cfg.resources, **({"stack": stack.describe()} if stack.STACK.shared else {})})
 
 
 def _planned_queries(cfg: RunConfig, bench: benchmarks.Benchmark, t: TargetSpec, v: Variant) -> list[str]:
@@ -471,7 +477,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                                             if telemetry_cfg else None)
                 conf = opened.__enter__()
             except Exception as e:  # noqa: BLE001
-                error = mask_secrets(str(e))
+                error = mask_text(mask_secrets(str(e)))
                 log.error("could not start %s: %s", config_id, error)
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
                                                       "layout": lay, "start_error": error[:2000]})
@@ -535,9 +541,9 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         "dataset": _dataset_summary(manifests[cfg.layouts[0]]),
         "datasets": {lay: _dataset_summary(m) for lay, m in manifests.items()},
         "settings": {"warmup": cfg.warmup, "repetitions": cfg.repetitions, "rounds": cfg.rounds,
-                     "timeout": cfg.timeout, "resources": cfg.resources, "cluster": cfg.cluster,
+                     "timeout": cfg.timeout, "resources": cfg.resources, "cluster": mask_tree(cfg.cluster),
                      "queries": cfg.queries, "match": cfg.raw.get("match")},
-        "run_config": cfg.raw,
+        "run_config": mask_tree(cfg.raw),
         # commits of each target on top of the baseline, resolved when the request was validated
         "manifest": cfg.raw.get("manifest"),
         "configurations": list(configurations.values()),
@@ -548,10 +554,8 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
     if telemetry:
         results["telemetry"] = telemetry
     if cfg.raw.get("annotations"):
-        results["annotations"] = cfg.raw["annotations"]
-    out = output_dir / run_id / "result.json"
-    results = mask_secrets(results)
-    write_json(out, results)
+        results["annotations"] = mask_tree(cfg.raw["annotations"])
+    out, results = write_result(output_dir, results)
     if profile is not None:
         from .profiling import write_markdown
 
@@ -559,5 +563,18 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
             log.info("profile summary written to %s", write_markdown(results, out.parent))
         except Exception:  # noqa: BLE001 - profiling never fails the run
             log.error("profile summary failed:\n%s", traceback.format_exc())
-    log.info("results written to %s", out)
     return out
+
+
+def write_result(output_dir: Path, results: dict) -> tuple[Path, dict]:
+    """The end of every kind of run (benchmark, load, replay): tear down what is left, record it, and write the
+    result without the storage's keys and, of a shared one, its addresses. Returns its path and what was written."""
+    out = output_dir / results["run_id"] / "result.json"
+    write_json(out, mask_secrets(results))   # first, in case this process is killed during a long teardown
+    deployments = command_cluster.finish()
+    if deployments:
+        results = {**results, "deployments": deployments}
+    results = mask_secrets(results)
+    write_json(out, results)
+    log.info("results written to %s", out)
+    return out, results
