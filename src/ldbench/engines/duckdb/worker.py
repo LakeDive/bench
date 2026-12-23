@@ -99,7 +99,7 @@ class Worker:
             self._attach(**m["catalog"])
         version, commit = self.db.execute("SELECT library_version, source_id FROM pragma_version()").fetchone()
         info = {
-            "version": version.removeprefix("v"), "commit": commit, "package": duckdb.__file__,
+            "version": version.removeprefix("v"), "commit": commit,
             "platform": self.db.execute("SELECT platform FROM pragma_platform()").fetchone()[0],
             "extensions": dict(self.db.execute(
                 "SELECT extension_name, extension_version FROM duckdb_extensions() "
