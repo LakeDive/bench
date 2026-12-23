@@ -172,19 +172,16 @@ def _little_work(*ops) -> dict:
 
 
 def test_sending_the_result_is_a_phase_of_its_own():
-    doc = _doc(**_phases(running=690))
-    doc["phases_ms"] |= {"result": 300, "unaccounted": 0}
-    assert [f["text"] for f in findings(doc)] == [
+    assert [f["text"] for f in findings(_doc(**_phases(running=690, result=300)))] == [
         "Sending the result to the client took 300 ms after the work was done (30% of the wall time)."]
-    for ms, found in ((200, ["phase"]), (199, []), (None, [])):
-        doc["phases_ms"]["result"] = ms
-        assert _rules(doc) == found
+    assert _rules(_doc(**_phases(running=990, result=None))) == []
 
 
 @pytest.mark.parametrize(("rule", "part", "just", "not_quite"), [
     ("phase", lambda ms: {"wall_ms": 200, "engine_ms": 200, **_phases(queued=ms, running=200 - ms)}, 50, 49),
     ("phase", lambda ms: _phases(queued=ms, running=990 - ms), 100, 99),
     ("phase", lambda ms: _phases(starting=ms, running=990 - ms), 150, 149),
+    ("phase", lambda ms: _phases(result=ms, running=990 - ms), 200, 199),
     ("phase", lambda ms: _phases(finishing=ms, running=990 - ms), 150, 149),
     ("phase", lambda ms: {"engine_ms": 1000 - ms, **_phases(running=1000 - ms)}, 200, 199),
     ("phase", lambda ms: _phases(running=990 - ms), 200, 199),
@@ -237,6 +234,8 @@ def test_exchanges_are_not_summed_up_when_operators_are_missing():
     doc = _doc(**_ops(_scan(), SEND, {**SEND, "id": "1.4"}))
     assert "exchange" in _rules(doc)
     assert "exchange" not in _rules({**doc, "cut": [{"what": "operators", "kept": 3, "total": 9}]})
+    text = next(f["text"] for f in findings({**doc, "cut": [{"what": "workers", "kept": 2, "total": 9}]}) if f["rule"] == "exchange")
+    assert text == "Sending and receiving data between stages took 30% of the scheduled time: 300 ms."   # bytes: not of all
 
 
 def test_the_order_is_by_time_and_without_a_time_last():
