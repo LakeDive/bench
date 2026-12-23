@@ -476,9 +476,12 @@ def _metric(v: Any) -> float | None:
     return _num(v)
 
 
-def audit_inputs(value: Any) -> list[dict]:
+def audit_inputs(value: Any, version: str | None = None) -> list[dict]:
     """ioMetadata.inputs of an audit row (a JSON string, or a list of objects or JSON strings) as
-    [{table, bytes, rows, cache_bytes, storage_bytes}]; anything else gives []."""
+    [{table, bytes, rows, cache_bytes, storage_bytes}]; anything else gives []. `version`: of the original cluster, to
+    count what came from storage as in the replayed queries."""
+    from .engines.trino.queryprofile import scan_storage_bytes
+
     if isinstance(value, str):
         try:
             value = json.loads(value)
@@ -498,7 +501,9 @@ def audit_inputs(value: Any) -> list[dict]:
             "table": f"{i.get('catalogName')}.{i.get('schema')}.{i.get('table')}",
             "bytes": _num(i.get("physicalInputBytes")), "rows": _num(i.get("physicalInputRows")),
             "cache_bytes": _metric(m.get("bytesReadFromCache")),
-            "storage_bytes": _metric(m.get("bytesReadExternally"))}.items() if v is not None})
+            "storage_bytes": scan_storage_bytes(
+                {"physicalInputDataSize": _num(i.get("physicalInputBytes")),
+                 "connectorMetrics": {k: {"total": _metric(v)} for k, v in m.items()}}, version)}.items() if v is not None})
     return out
 
 
@@ -531,7 +536,7 @@ def _job(row: dict, sql: str, gid: str, spec: ReplaySpec) -> load.Job:
             "orig_planning_ms": _ms(row.get("planning_time"), spec.time_unit),
             "orig_exec_ms": _ms(row.get("execution_time"), spec.time_unit),
             "orig_rwait_ms": _ms(row.get("resource_waiting_time"), spec.time_unit)}
-    tables = audit_inputs(row.get("inputs"))
+    tables = audit_inputs(row.get("inputs"), row.get("server_version"))
     if tables:
         acc: dict = {}
         for t in tables:

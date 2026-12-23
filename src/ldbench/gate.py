@@ -382,21 +382,28 @@ def _compare_query(result: dict, base: dict, change: dict, bq: dict | None, cq: 
     return out
 
 
-def _shared_checks(base: dict, change: dict, by: dict, queries: list[str],
-                   checks: Sequence[Check]) -> tuple[list[Check], list[tuple[Check, str]]]:
-    """The checks two targets can be compared with, and those that only one of two different engines reports, with its
-    name. Within one engine a metric that is missing on one side is a fault, which _compare_query reports."""
-    engines = [clean(c.get("engine") or "trino")[:40] for c in (base, change)]
-    if engines[0] == engines[1]:
-        return list(checks), []
-    shared, one_sided = [], []
+def _shared_checks(result: dict, base: dict, change: dict, checks: Sequence[Check],
+                   reported: set[str]) -> tuple[list[Check], list[tuple[Check, str]]]:
+    """The checks two targets can be compared with, and those that one of their engines does not report in the whole run
+    (although another engine does), with the reason. An engine that reports a metric only for some of its targets or
+    queries is a fault, which _compare_query finds."""
+    def engine(c: dict) -> str:
+        return str(c.get("engine") or "trino")
+
+    def reports(name: str, stat: str) -> bool:
+        ids = {c["id"] for c in result["configurations"] if engine(c) == name}
+        return any(_measured(q, stat) for q in result["queries"] if q["config_id"] in ids)
+
+    names = list(dict.fromkeys((engine(base), engine(change))))
+    shared, missing = [], []
     for c in checks:
-        has = [any(_measured(by[k], c.stat) for q in queries if (k := (side["id"], q)) in by) for side in (base, change)]
-        if c.key != "wall" and has[0] != has[1]:
-            one_sided.append((c, engines[has.index(True)]))
+        # an engine without any successful run says nothing about what it reports
+        silent = [n for n in names if reports(n, "wall_ms") and not reports(n, c.stat)] if c.key in reported else []
+        if silent:
+            missing.append((c, f"{c.label} not compared: {' and '.join(clean(n)[:40] for n in silent)} does not report it"))
         else:
             shared.append(c)
-    return shared, one_sided
+    return shared, missing
 
 
 def _counted(result: dict) -> bool:
@@ -444,10 +451,9 @@ def evaluate(result: dict, baseline: str | None = None, checks: Sequence[Check] 
             add([{"status": "regression", "reason": f"the engine did not start: {_error({'error': change['start_error']})}"}],
                 None)
             continue
-        shared, one_sided = _shared_checks(base, change, by, queries, checks)
-        for c, engine in one_sided:
-            add([{"check": c.key, "status": "unknown" if c.key in required else "note",
-                  "reason": f"{c.label} not compared: only {engine} reports it"}], None)
+        shared, missing = _shared_checks(result, base, change, checks, reported)
+        for c, why in missing:
+            add([{"check": c.key, "status": "unknown" if c.key in required else "note", "reason": why}], None)
         for qid in queries:
             items = _compare_query(result, base, change, by.get((base["id"], qid)), by.get((change["id"], qid)), qid,
                                    shared, reported)

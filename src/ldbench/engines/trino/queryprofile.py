@@ -430,25 +430,27 @@ def _cache_known(version: str | None) -> bool:
     return bool(number) and int(number.group()) >= CACHE_METRICS_SINCE
 
 
+def scan_storage_bytes(o: dict, version: str | None) -> int | None:
+    """Bytes a scan read from storage. The cache metrics leave out files that are too large for the memory cache, so these
+    are added where the numbers prove them; elsewhere it is what was loaded into the cache."""
+    _, loaded, storage = _cache(o, _cache_known(version))
+    return loaded if storage is None else storage
+
+
 def read_from_storage(info: dict, version: str | None) -> dict[tuple, int]:
-    """Bytes from storage per scan (stage, pipeline, operator) of a query with cache metrics. The metrics leave out files
-    that are too large for the memory cache, so these are added where the numbers prove them; elsewhere it is what was
-    loaded into the cache. Empty when no scan has cache metrics: then nothing went through a cache."""
+    """Bytes from storage per scan (stage, pipeline, operator)."""
     out: dict[tuple, int] = {}
-    seen = False
     for stage in _stages(info):
         for task in stage.get("tasks") or []:
             for pipeline in (task.get("stats") or {}).get("pipelines") or []:
                 for o in pipeline.get("operatorSummaries") or []:
                     if "Scan" not in str(o.get("operatorType")):
                         continue
-                    seen = seen or _metric(o.get("connectorMetrics"), "bytesReadExternally") is not None
-                    _, loaded, storage = _cache(o, _cache_known(version))
-                    read = loaded if storage is None else storage
+                    read = scan_storage_bytes(o, version)
                     if read is not None:
                         key = (_id(stage), *_key(o))
                         out[key] = out.get(key, 0) + read
-    return out if seen else {}
+    return out
 
 
 def _scan(op: dict, stats: dict, plan: _Plan, parts: list[dict], cache_known: bool) -> dict:

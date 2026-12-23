@@ -989,6 +989,10 @@ def external_cmd(host, catalog, schema, user, password_env, token_env, token_fil
     if variants:
         extra = yaml.safe_load(Path(variants).read_text())
         vlist = extra["variants"] if isinstance(extra, dict) else extra
+        try:
+            runconfig.check_variants(vlist)
+        except ValueError as e:
+            raise click.ClickException(str(e)) from None
     keys = _login(host, password_env, token_env, token_file)
     try:
         result_path = external.run_external(

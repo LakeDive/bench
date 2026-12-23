@@ -5,6 +5,7 @@ import json
 import pytest
 
 from ldbench import load, replay
+from ldbench.engines import trino
 from ldbench.engines.trino import extract_stats, scan_table_name, table_scans
 from ldbench.report import loadreport
 
@@ -152,7 +153,8 @@ def _with_tasks(*ops: dict) -> dict:
     ("484", [("1000B", 1000, 0)], 0),                           # all of it from the cache
     ("484", [("1000B", 600, 400)], 400),                        # Alluxio: 400 B missed; never less than what was loaded
     ("484", [("1000B", 100, 100), ("5000B", None, None)], 6000),   # a second scan, of large files only
-    ("484", [("5000B", None, None)], None),                     # no cache at all: physical_input_bytes says it
+    ("484", [("5000B", None, None)], 5000),                     # large files only, or no cache at all
+    ("483", [("5000B", None, None)], None),
     ("483", [("1000B", 100, 100)], 100),                        # these numbers do not prove more
     (None, [("1000B", 100, 100)], 100),
 ])
@@ -163,3 +165,17 @@ def test_bytes_from_storage_include_files_the_memory_cache_does_not_take(version
     stats = extract_stats(info, version)
     assert stats.get("scan_bytes_read_storage") == expected
     assert stats["tables"][0].get("storage_bytes") == expected
+
+
+def test_an_odd_query_info_does_not_fail_the_query():
+    info = _with_tasks(_op(1, "4", "1000B", 1, "1.00ms", 100, 100))
+    info["stages"]["stages"] = [None, 5]
+    info["queryStats"]["operatorSummaries"][0]["connectorMetrics"]["bytesReadExternally"]["total"] = 7
+    assert trino._read_from_storage(info, "484") == {}
+
+
+@pytest.mark.parametrize(("version", "expected"), [("484", 900), ("483", 100), (None, 100)])
+def test_a_replay_counts_the_original_as_the_replayed_query(version, expected):
+    row = [{"catalogName": "c", "schema": "s", "table": "t", "physicalInputBytes": 1000, "connectorMetrics": {
+        "bytesReadFromCache": {"total": 200}, "bytesReadExternally": 100}}]
+    assert replay.audit_inputs(json.dumps(row), version)[0]["storage_bytes"] == expected

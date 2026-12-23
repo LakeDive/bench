@@ -4,8 +4,10 @@ from pathlib import Path
 
 import pytest
 import yaml
+from click.testing import CliRunner
 
 from ldbench import load, profiles, request, runconfig
+from ldbench.cli import main
 
 ROOT = Path(__file__).parent.parent
 
@@ -31,6 +33,19 @@ def test_an_unknown_load_setting_is_refused():
         load.LoadSpec.from_dict({"user": [1]})
 
 
+@pytest.mark.parametrize(("d", "message"), [
+    ("standard", "the load section must be a mapping"), ({"preset": "standard"}, "load.preset is only a label")])
+def test_a_load_section_that_would_run_the_defaults(d, message):
+    with pytest.raises(ValueError, match=message):
+        load.LoadSpec.from_dict(d)
+
+
+def test_a_variant_needs_settings_and_x_keys_are_free():
+    with pytest.raises(ValueError, match="a variant must be a mapping"):
+        runconfig.from_dict(config(variants=["default"]))
+    assert runconfig.from_dict({"x-common": {}, **config()}).targets
+
+
 @pytest.mark.parametrize("file", sorted(ROOT.glob("configs/*.yaml")), ids=lambda f: f.name)
 def test_the_example_configs_are_valid(file):
     runconfig.check_keys(yaml.safe_load(file.read_text()), runconfig.RUN_KEYS, file.name)
@@ -45,3 +60,10 @@ def test_every_setting_of_a_request_is_known(load_preset, variants):
     runconfig.from_dict(d)
     if load_preset:
         load.LoadSpec.from_dict(d["load"])
+
+
+def test_the_external_command_names_a_typo_in_its_variants(tmp_path):
+    file = tmp_path / "v.yaml"
+    file.write_text("variants: [{name: v, sesion: {a: b}}]")
+    r = CliRunner().invoke(main, ["external", "--host", "http://localhost:1", "--catalog", "c", "--variants", str(file)])
+    assert r.exit_code == 1 and "unknown setting 'sesion' in variant v" in r.output, r.output

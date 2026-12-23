@@ -119,7 +119,11 @@ def _scan_nodes(node: dict, out: dict[str, str]) -> None:
 def _read_from_storage(info: dict, version: str | None) -> dict[tuple, int]:
     from .queryprofile import read_from_storage
 
-    return read_from_storage(info, version)
+    try:
+        return read_from_storage(info, version)
+    except (AttributeError, KeyError, TypeError, ValueError) as e:   # never fail a measured query over a statistic
+        log.debug("no bytes from storage per scan: %r", e)
+        return {}
 
 
 def table_scans(info: dict, storage: dict[tuple, int] | None = None) -> list[dict]:

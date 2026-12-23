@@ -985,8 +985,9 @@ What to know before reading the numbers:
   ```
 
   Taking the cache manager out of Trino's `config` is not enough: 484 then keeps a cache with default settings. To
-  check a run, look at the executions in `result.json`. Trino with the cache has `scan_bytes_read_cache`; without it,
-  that and `scan_bytes_read_storage` are missing and `physical_input_bytes` is what it read from storage. DuckDB 1.5
+  check a run, look at the executions in `result.json`. Trino with the cache has `scan_bytes_read_cache`, at least for
+  tables with files up to 8 MB; without it that is missing. `scan_bytes_read_storage` counts all files since Trino 484;
+  up to 483, and in results of older ldbench versions, it leaves out those that no cache reported. DuckDB 1.5
   has the same `scan_bytes_read_storage` in every execution, not 0 after the first. DuckDB 2 does not say; its
   `settings` show the option, and it still keeps a few KB of metadata.
 - **Statistics.** Planning and analysis time come from DuckDB's profile, spilled bytes only from 2.0, bytes read from

@@ -804,7 +804,28 @@ def test_a_metric_that_only_one_of_two_engines_reports_is_listed():
     g = judge(run())
     assert (g["exit_code"], g["queries_compared"], g["queries_not_compared"]) == (0, 1, 0)
     assert found(g, "note") == [(None, "change/default", "cpu"), (None, "change/default", "bytes")]
-    assert "CPU time not compared: only trino reports it" in gate.text(g)
+    assert "CPU time not compared: acme does not report it" in gate.text(g)
     assert judge(run(SLOW))["exit_code"] == 1
     assert judge(run(), required=["cpu"])["exit_code"] == 2      # the caller set a limit for it
     assert judge(run(engine="trino"))["exit_code"] == 2          # one engine: something is broken
+
+
+def test_metrics_of_a_third_target_do_not_matter_for_two_others():
+    def duck(cid):
+        return query(cid, cpu=[None] * 6, read=None)
+
+    r = result(duck("base/default"), duck("other/default"), query("trino/default"),
+               configs=("base/default", "other/default", "trino/default"))
+    for c, engine in zip(r["configurations"], ("duckdb", "acme", "trino"), strict=True):
+        c["engine"] = engine
+    assert judge(r)["exit_code"] == 0
+    assert judge(r, required=["cpu"])["exit_code"] == 2
+    r["configurations"][1]["engine"] = "duckdb"
+    assert judge(r)["exit_code"] == 0
+
+
+def test_an_engine_without_a_successful_run_is_not_said_to_lack_a_metric():
+    r = result(query("base/default"), query("change/default", wall=[], status="error"))
+    r["configurations"][1]["engine"] = "acme"
+    g = judge(r)
+    assert g["exit_code"] == 1 and "does not report it" not in gate.text(g)
