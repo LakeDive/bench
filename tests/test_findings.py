@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 from ldbench import findings as rules
 from ldbench import queryprofile
@@ -333,3 +334,10 @@ def test_no_rule_breaks_on_a_null():
         tried += 1
         assert all("None" not in f["text"] for f in findings(changed)), path
     assert tried > 80
+
+
+def test_a_changed_rule_deploys_the_site():
+    flow = yaml.safe_load((Path(__file__).parents[1] / ".github" / "workflows" / "site.yml").read_text())
+    paths = flow[True]["push"]["paths"]   # YAML 1.1 reads the key `on` as true
+    # they are computed when the site is built, not stored with the run
+    assert {"src/ldbench/site.py", "src/ldbench/findings.py", "src/ldbench/queryprofile.py"} <= set(paths)

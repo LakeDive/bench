@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["src/ldbench/site.py", "web/**", "docs/**", "mcp/README.md", ".github/workflows/site.yml"]
+    paths: ["src/ldbench/site.py", "src/ldbench/findings.py", "src/ldbench/queryprofile.py", "web/**", "docs/**", "mcp/README.md", ".github/workflows/site.yml"]
 
 permissions:
   contents: read
