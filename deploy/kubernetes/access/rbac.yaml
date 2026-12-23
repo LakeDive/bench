@@ -2,8 +2,9 @@
 # Namespace-scoped only: no ClusterRole, no access to other namespaces, nodes or cluster settings. It can run
 # Trino and the storage stack (Helm keeps its release state in Secrets of the namespace), wait for them, read
 # their logs and port-forward to them from outside the cluster. It cannot exec into pods or change RBAC.
-# Creating Deployments means choosing pod specs, and creating Secrets includes token Secrets: grant.sh adds Pod
-# Security `baseline` and policy.yaml so neither reaches the nodes or outlives the token. It can read every
+# Creating Deployments means choosing pod specs, creating Secrets includes token Secrets, and creating Services
+# includes external addresses: grant.sh adds Pod Security `baseline` and policy.yaml so none of them reaches the nodes,
+# outlives the token or takes over addresses. It can read every
 # Secret of the namespace (Helm keeps its release state there), including the registry pull secret.
 apiVersion: v1
 kind: ServiceAccount

@@ -410,8 +410,17 @@ a token with an expiry, and revocation by deleting one role binding.
 
 ```bash
 deploy/kubernetes/access/grant.sh -n ldbench -d 720h --cpu 80 --memory 320Gi \
-  --registry-auth ~/.docker/config.json -o ldbench.kubeconfig
+  --registry-auth registry-login.json -o ldbench.kubeconfig
 ```
+
+`registry-login.json` holds the login of one registry, read-only if it has such logins. Do not pass your own
+`~/.docker/config.json`: whoever holds the kubeconfig can read the pull secret, with every login in it. This makes one:
+
+```bash
+DOCKER_CONFIG=$(mktemp -d) sh -c 'docker login registry.internal && cp "$DOCKER_CONFIG/config.json" registry-login.json'
+```
+
+Check that the file has an `auth` value; Docker Desktop can keep the login in a store of its own instead.
 
 This creates the namespace, the service account `ldbench-deployer` with the role in
 `deploy/kubernetes/access/rbac.yaml`, a ResourceQuota and LimitRange (`--cpu` / `--memory`), the pull secret
@@ -424,10 +433,17 @@ could otherwise reach further:
 
 - Pod Security `baseline`: no privileged, hostPath or hostNetwork pods, so nothing reaches the nodes;
 - `access/policy.yaml` (ValidatingAdmissionPolicy, Kubernetes 1.30+): no service-account-token Secrets (they
-  would never expire) and no pods running as the service account;
+  would never expire), no pods running as the service account, and only ClusterIP Services without external
+  addresses. On an older cluster the script stops; add the same rules with Kyverno or Gatekeeper, then pass
+  `--without-admission-policy`;
 - `access/network.yaml`: the services (Trino, storage, catalog and OPA, none with authentication) accept
   connections only from the namespace's own pods; port-forwards still work, and `--allow-from-namespace`
   admits a CI runner in the cluster;
+- `access/network-egress.yaml`, only with `--restrict-egress`: pods reach each other and the cluster's DNS and
+  nothing else. Without it, pull-request code in a Trino pod can open connections to your internal network and, on
+  many clouds, to the node's metadata address. Use it for runs of code you do not trust, except with your own S3
+  storage (`stack: {mode: external}`) or a node-local DNS cache, which it blocks: there, write a policy that names
+  their addresses. Like every NetworkPolicy it needs a network plugin that enforces them;
 - pods get no API token unless they ask (the namespace's default service account mounts none).
 
 Whoever holds the kubeconfig can read the namespace's Secrets, including the registry pull secret. Revoke
