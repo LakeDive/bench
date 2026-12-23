@@ -15,6 +15,8 @@ import json
 import re
 import shutil
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -237,14 +239,24 @@ def _table_props(tl: benchmarks.TableLayout) -> list[str]:
     return props
 
 
-def _check_raw_prefix(s3, prefix: str, local: Path) -> None:
-    """The raw files are read by directory and deleted at the end: on a shared bucket the directory may only hold
-    what this build puts there (an interrupted build's files are reused)."""
-    for f in s3.get_file_info(pafs.FileSelector(prefix, recursive=True, allow_not_found=True)):
-        mine = local / Path(f.path).relative_to(prefix)
-        if f.type == pafs.FileType.File and not (mine.is_file() and mine.stat().st_size == f.size):
-            raise RuntimeError(f"the raw bucket has files under {prefix.partition('/')[2]}/ that this build did not "
-                               f"write ({mine.name}); nothing was changed. Use an empty LDBENCH_RAW_BUCKET")
+@contextmanager
+def _raw_prefix(benchmark: str, sf: str, keep: bool):
+    """Where the raw files go in the storage. The loader reads and ldbench deletes them by directory, so on a shared
+    stack every build has one of its own, gone at the end: another build may load the same benchmark at the same time."""
+    prefix = f"{stack.STACK.raw_bucket}/{benchmark}/sf{benchmarks.format_sf(sf)}"
+    if not stack.STACK.shared:   # an interrupted build's files are reused; _build() deletes them
+        yield prefix
+        return
+    prefix += f"-{uuid.uuid4().hex[:12]}"
+    try:
+        yield prefix
+    finally:
+        try:
+            s3 = stack.s3_filesystem()
+            if not keep and s3.get_file_info(prefix).type == pafs.FileType.Directory:
+                s3.delete_dir(prefix)
+        except OSError as e:   # not worth losing a loaded dataset for
+            log.warning("could not delete the raw files in s3://%s, please do: %s", prefix, e)
 
 
 def _check_no_tables(q, ds: DatasetId, bench: benchmarks.Benchmark) -> None:
@@ -265,16 +277,23 @@ def build_many(benchmark: str, sf: str, layouts: list[str | None], loaders: dict
     keep = kw.pop("keep_raw", False)
     loaders = loaders or {}
     out = []
-    for i, key in enumerate(layouts):
-        layout = key.partition("@")[0] if key else key
-        extra = {"loader": loaders[key], "tag_writer": True} if key in loaders else {}
-        out.append(build(benchmark, sf, layout, keep_raw=keep or i < len(layouts) - 1, **kw, **extra))
+    with _raw_prefix(benchmark, sf, keep) as raw_prefix:
+        for i, key in enumerate(layouts):
+            layout = key.partition("@")[0] if key else key
+            extra = {"loader": loaders[key], "tag_writer": True} if key in loaders else {}
+            out.append(_build(raw_prefix, benchmark, sf, layout, keep_raw=keep or i < len(layouts) - 1, **kw, **extra))
     return out
 
 
-def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFAULT_LOADER,
-          force: bool = False, keep_raw: bool = False, resources: dict | None = None,
-          tag_writer: bool = False, cluster: dict | None = None) -> dict:
+def build(benchmark: str, sf: str, layout: str | None = None, *, keep_raw: bool = False, **kw) -> dict:
+    """Build one dataset, unless it is there. Options: see _build."""
+    with _raw_prefix(benchmark, sf, keep_raw) as raw_prefix:
+        return _build(raw_prefix, benchmark, sf, layout, keep_raw=keep_raw, **kw)
+
+
+def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, loader: str = DEFAULT_LOADER,
+           force: bool = False, keep_raw: bool = False, resources: dict | None = None,
+           tag_writer: bool = False, cluster: dict | None = None) -> dict:
     """`tag_writer`: the dataset is a separate copy identified by the loader build (DatasetId.writer), for
     comparing what different engine builds write; otherwise it is the shared dataset of the pinned loader.
     `cluster`: where the loader runs (default: docker on this host). `command` and `kubernetes` clusters load their
@@ -305,21 +324,18 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
     stack.ensure_up()
     local = generate(bench, sf, home() / "data" / bench.name / f"sf{sf}")
     s3 = stack.s3_filesystem()
-    raw_prefix = f"{stack.STACK.raw_bucket}/{bench.name}/sf{sf}"
-    if stack.STACK.shared:
-        _check_raw_prefix(s3, raw_prefix, local)
     schemas: dict[str, pa.Schema] = {}
-    uploaded = []
+    generated: dict[str, int] = {}
     for table in bench.tables:
         files = sorted((local / table).glob("*.parquet"))
         if not files:
             raise RuntimeError(f"no raw data for {table} in {local / table}")
         schemas[table] = pq.read_schema(files[0])
+        generated[table] = sum(pq.read_metadata(f).num_rows for f in files)
         for src in files:
             dst = f"{raw_prefix}/{table}/{src.name}"
             if s3.get_file_info(dst).type != pafs.FileType.File:
                 pafs.copy_files(str(src), dst, destination_filesystem=s3)
-            uploaded.append(dst)
     log.info("raw data uploaded to s3://%s", raw_prefix)
     staging_ddl = staging_select = None
     if bench.staging:
@@ -336,7 +352,9 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
         q = sess.execute
         if stack.STACK.shared and not force:
             _check_no_tables(q, ds, bench)
-        staging = f"staging.{ds.schema}"
+        # of this build alone on a shared stack: the staging catalog keeps its schemas in the raw bucket
+        build_id = raw_prefix.partition(f"/sf{sf}-")[2]
+        staging = f"staging.{ds.schema}" + (f"_{build_id}" if build_id else "")
         q(f"CREATE SCHEMA IF NOT EXISTS {staging} WITH (location = 's3://{raw_prefix}/')")
         if force:
             for table in bench.tables:
@@ -366,10 +384,9 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
             if lay.analyze or tl.analyze:
                 q(f"ANALYZE iceberg.{ds.schema}.{table}")
             load_s = time.time() - t0
-            expected = q(f"SELECT count(*) FROM {staging}.{table}").rows[0][0]
             actual = q(f"SELECT count(*) FROM iceberg.{ds.schema}.{table}").rows[0][0]
-            if expected != actual:
-                raise RuntimeError(f"{table}: loaded {actual} rows, expected {expected}")
+            if actual != generated[table]:   # not a count of the staging table: that reads the same files again
+                raise RuntimeError(f"{table}: loaded {actual} rows, the generated files have {generated[table]}")
             files = q(f'SELECT count(*), sum(file_size_in_bytes) FROM iceberg.{ds.schema}."{table}$files"').rows[0]
             snap = q(f'SELECT snapshot_id FROM iceberg.{ds.schema}."{table}$snapshots" '
                      "ORDER BY committed_at DESC LIMIT 1").rows[0][0]
@@ -396,10 +413,7 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
         running.stop()
 
     if not keep_raw:
-        if stack.STACK.shared:
-            for dst in uploaded:
-                s3.delete_file(dst)
-        else:
+        if not stack.STACK.shared:
             s3.delete_dir(raw_prefix)
         shutil.rmtree(local, ignore_errors=True)
 

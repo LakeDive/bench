@@ -593,8 +593,8 @@ uv run ldbench compare 482 484 -b tpch --build-dataset
 - **Datasets stay.** Each has a manifest next to the data (`ldbench-datasets/` in the raw bucket), so a run on a new
   machine finds it. ldbench does not own these tables: a run stops, without changing anything, when the manifest
   cannot be read, when it does not match the tables or this version's layout, or when there are tables without a
-  manifest. Only `ldbench dataset build --force` replaces them. The raw bucket must not hold other files under
-  `<benchmark>/sf<n>/`.
+  manifest. Only `ldbench dataset build --force` replaces them. A build puts the generated files in a folder of its own
+  in the raw bucket (`<benchmark>/sf<n>-<id>/`) and deletes it at the end; a killed build leaves it there.
 - **Results** say `AWS S3` with the region, or `S3-compatible (external)`, instead of SeaweedFS, and count as another
   machine class than runs on local storage. Endpoints, bucket names, AWS identities and keys are taken out of
   `result.json`; the log of the run can still show endpoints and bucket names.

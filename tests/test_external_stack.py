@@ -3,12 +3,18 @@
 import http.server
 import json
 import os
+import re
 import threading
+from pathlib import Path
+from unittest import mock
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from pyarrow import fs
 
 from ldbench import benchmarks, dataset, report, runner, stack
+from ldbench.engines.base import ResolvedTarget
 from ldbench.engines.trino import config as trino_config
 
 LONG = {"LDBENCH_S3_ACCESS_KEY": "AKIALONGLIVED", "LDBENCH_S3_SECRET_KEY": "long-lived-secret"}
@@ -202,27 +208,119 @@ def test_local_manifest_counts_only_for_the_stack_it_describes(buckets, server):
     assert dataset.get_manifest(DS) is None
 
 
-def test_tables_and_raw_files_of_others_are_refused(buckets, tmp_path):
-    class Result:
-        def __init__(self, rows):
-            self.rows = rows
+class Trino:
+    """A loader that remembers its statements. Loading a table counts the rows of the raw files its location has."""
+    def __init__(self, root, schemas=None):
+        self.root, self.schemas, self.sent, self.raw, self.loaded = root, schemas or {}, [], {}, {}
+        self.before_load = lambda: None
 
-    ours = {"SHOW SCHEMAS FROM iceberg": [["other"]]}
-    dataset._check_no_tables(lambda sql: Result(ours[sql]), DS, benchmarks.load("tpch"))
-    theirs = {"SHOW SCHEMAS FROM iceberg": [[DS.schema]], f"SHOW TABLES FROM iceberg.{DS.schema}": [["lineitem"]]}
+    def resolve(self, source):
+        return ResolvedTarget("trino", source, "trinodb/trino:484", "484", 484, {})
+
+    def start(self, *args, **kw):
+        return mock.Mock(session=lambda *a: self)
+
+    def close(self):
+        pass
+
+    def execute(self, sql):
+        self.sent.append(sql)
+        if m := re.match(r"CREATE TABLE (staging\.\S+) .*external_location = 's3://(\S+)/'", sql):
+            self.raw[m[1]] = self.root / m[2]
+        elif m := re.match(r"CREATE TABLE iceberg\.\S+\.(\w+) WITH .* FROM (staging\.\S+)", sql):
+            self.before_load()
+            self.loaded[m[1]] = sum(pq.read_metadata(f).num_rows for f in self.raw[m[2]].glob("*.parquet"))
+        rows = [[1, 1]]
+        if sql.startswith("SHOW SCHEMAS"):
+            rows = [[s] for s in self.schemas]
+        elif sql.startswith("SHOW TABLES"):
+            rows = [[t] for t in self.schemas[sql.rpartition(".")[2]]]
+        elif m := re.fullmatch(r"SELECT count\(\*\) FROM iceberg\.\w+\.(\w+)", sql):
+            rows = [[self.loaded[m[1]]]]
+        elif m := re.fullmatch(r"SELECT count\(\*\) FROM (staging\.\S+)", sql):
+            rows = [[sum(pq.read_metadata(f).num_rows for f in self.raw[m[1]].glob("*.parquet"))]]
+        return mock.Mock(rows=rows)
+
+
+@pytest.fixture
+def builds(buckets, monkeypatch):
+    """dataset.build() with five rows per generated table; `use(trino)` chooses the loader."""
+    def generate(bench, sf, out):
+        for t in bench.tables:
+            (out / t).mkdir(parents=True, exist_ok=True)
+            pq.write_table(pa.table({"a": [1, 2, 3, 4, 5]}), out / t / f"{t}.parquet")
+        return out
+
+    def copy_files(src, dst, **kw):   # an object store needs no directories
+        (buckets / dst).parent.mkdir(parents=True, exist_ok=True)
+        (buckets / dst).write_bytes(Path(src).read_bytes())
+
+    monkeypatch.setattr(dataset, "generate", generate)
+    monkeypatch.setattr(fs, "copy_files", copy_files)
+    return lambda t: monkeypatch.setattr(dataset, "get_engine", lambda name: t) or t
+
+
+def _files(root):
+    return sorted(str(f.relative_to(root / "acme-raw")) for f in (root / "acme-raw").rglob("*") if f.is_file())
+
+
+def test_build_leaves_only_the_manifest_and_what_was_there(builds, buckets):
+    theirs = buckets / "acme-raw" / "tpch" / "sf1" / "region"
+    theirs.mkdir(parents=True)
+    pq.write_table(pa.table({"a": [1]}), theirs / "theirs.parquet")
+    t = builds(Trino(buckets, {"other": ["region"]}))
+    m = dataset.build("tpch", "1", "unpartitioned")
+    assert {x["rows"] for x in m["tables"].values()} == {5}
+    assert not [s for s in t.sent if s.startswith("DROP") and "iceberg." in s]
+    assert _files(buckets) == [f"ldbench-datasets/{DS.schema}.json", "tpch/sf1/region/theirs.parquet"]
+
+
+def test_tables_of_others_are_never_dropped(builds, buckets):
+    t = builds(Trino(buckets, {DS.schema: ["lineitem"]}))
     with pytest.raises(RuntimeError, match="already has tables"):
-        dataset._check_no_tables(lambda sql: Result(theirs[sql]), DS, benchmarks.load("tpch"))
+        dataset.build("tpch", "1", "unpartitioned")
+    assert not [s for s in t.sent if not s.startswith("SHOW")] and _files(buckets) == []
+    dataset.build("tpch", "1", "unpartitioned", force=True)
+    assert f"DROP TABLE IF EXISTS iceberg.{DS.schema}.lineitem" in t.sent
 
-    local, remote = tmp_path / "local", buckets / "acme-raw" / "tpch" / "sf1"
-    for d in (local, remote):
-        (d / "region").mkdir(parents=True)
-        (d / "region" / "region.parquet").write_text("same")
-    s3 = stack.s3_filesystem()
-    dataset._check_raw_prefix(s3, "acme-raw/tpch/none", local)
-    dataset._check_raw_prefix(s3, "acme-raw/tpch/sf1", local)   # left by an interrupted build
-    (remote / "region" / "theirs.parquet").write_text("x")
-    with pytest.raises(RuntimeError, match="did not write"):
-        dataset._check_raw_prefix(s3, "acme-raw/tpch/sf1", local)
+
+def test_two_builds_at_once_do_not_share_files(builds, buckets):
+    """The second one starts, loads and removes its files while the first one loads."""
+    first, second = Trino(buckets), Trino(buckets)
+
+    def another():
+        first.before_load = lambda: None
+        builds(second)
+        dataset.build("tpch", "1", "unpartitioned")
+
+    first.before_load = another
+    builds(first)
+    m = dataset.build("tpch", "1", "unpartitioned")
+    assert second.loaded == first.loaded == dict.fromkeys(m["tables"], 5)
+    assert not set(first.raw) & set(second.raw) and not set(first.raw.values()) & set(second.raw.values())
+
+
+def test_layouts_of_one_run_share_the_upload(builds, buckets):
+    t = builds(Trino(buckets))
+    dataset.build_many("tpch", "1", ["unpartitioned", "date-sorted"])
+    assert len({p.parent for p in t.raw.values()}) == 1
+    assert not [f for f in _files(buckets) if f.endswith(".parquet")]
+
+
+@pytest.mark.parametrize("rows", [0, 4])
+def test_missing_rows_fail_the_build(builds, buckets, rows):
+    """Counted against the generated files: the staging table would show the same loss."""
+    t = builds(Trino(buckets))
+
+    def lose():
+        for d in t.raw.values():
+            for f in d.glob("*.parquet"):
+                pq.write_table(pa.table({"a": list(range(rows))}), f)
+
+    t.before_load = lose
+    with pytest.raises(RuntimeError, match=f"loaded {rows} rows, the generated files have 5"):
+        dataset.build("tpch", "1", "unpartitioned")
+    assert _files(buckets) == []
 
 
 # ---------------------------------------------------------------- results
