@@ -2,7 +2,7 @@ import { ReactNode, useMemo, useState } from 'react';
 import { Bar, BarChart, CartesianGrid, LabelList, Legend, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { AlertTriangle, ArrowDown, ArrowUp, Download } from 'lucide-react';
 import { ConfigDiffRow, DrillGroup, ExperienceDim, ExperienceRow, Pcts, DrillQuery, LevelQueries, LoadAnalysis, LoadEntry, LoadLevel, Latency, PhaseName, TableRead } from '../types';
-import { attributeRows, betweenNote, change, COMPARE_METRICS, engineLabel, highlights, isTrino, notComparable, pathNum, Unit } from '../loadCompare';
+import { attributeRows, betweenNote, change, COMPARE_METRICS, engineLabel, highlights, isTrino, notComparable, pathNum, sortedByCpu, Unit } from '../loadCompare';
 import { fmtBytes, fmtTime } from '../utils';
 import { ChartTheme, useChartTheme } from '../ui/chartTheme';
 import { Badge, MonoId, Select, shortId, tableHeadClass } from '../ui/controls';
@@ -536,7 +536,7 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
       .map((e) => ({ name: e.label, color: e.color, data: (at(e)!.timeline!.groups[group!] || []).map((p) => ({ x: p.t, y: p[key] })) }));
   const notes = runs.some((e) => at(e)?.compare?.note);
   // by CPU time when every run reports it (the order of the file), else by wall time
-  const byCpu = runs.every((e) => !e.sql_groups.length || e.sql_groups.some((g) => g.cpu_ms !== undefined));
+  const byCpu = runs.every((e) => !e.sql_groups.length || sortedByCpu(e.sql_groups));
   const ranked = (e: Entry) => (byCpu ? e.sql_groups : [...e.sql_groups].sort((a, b) => (b.wall_ms_total ?? 0) - (a.wall_ms_total ?? 0)));
   const topGroups = [...new Set(runs.flatMap((e, i) => ranked(e).slice(0, i === 0 ? 15 : 5).map((g) => g.group)))];
   const most = byCpu ? 'CPU' : 'wall time';
@@ -849,7 +849,7 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
                 return (
                   <span className="inline-flex flex-col items-end leading-tight">
                     <span>
-                      {byCpu ? `CPU ${fmtTime(g.cpu_ms)}` : `wall ${fmtTime(g.wall_ms_total)}`} <span className="text-fg-2">· p95 {fmtTime(g.wall_ms_p95)}</span>
+                      {byCpu && g.cpu_ms !== undefined ? `CPU ${fmtTime(g.cpu_ms)}` : `wall ${fmtTime(g.wall_ms_total)}`} <span className="text-fg-2">· p95 {fmtTime(g.wall_ms_p95)}</span>
                     </span>
                     <span className="text-[11px] text-muted">
                       {num(g.count)} queries{byCpu && g.cpu_share !== undefined && ` · ${pct(g.cpu_share)} of CPU`}{orig}
@@ -1447,7 +1447,7 @@ function ChangesCard({ entries: all0, level }: { entries: Entry[]; level: string
         ) : (
           <p className="text-xs text-muted">
             {entries.slice(1).every((e) => notComparable(base, at(e)))
-              ? 'Not comparable: the engine restarted at this level.'
+              ? `Not comparable: ${[...new Set(entries.slice(1).map((e) => notComparable(base, at(e))))].join('; ')}.`
               : 'No metric changed by 10% or more at this level.'}
           </p>
         )

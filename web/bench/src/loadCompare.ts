@@ -1,4 +1,4 @@
-import type { LoadEntry, LoadLevel, MetricChange } from './types';
+import type { LoadEntry, LoadLevel, MetricChange, SqlGroupRow } from './types';
 
 /** How an engine is written; others by their name. The same as ENGINE_LABELS in src/ldbench/report/loadreport.py. */
 const ENGINE_LABELS: Record<string, string> = { trino: 'Trino', duckdb: 'DuckDB' };
@@ -67,7 +67,14 @@ export function change(base: number | null, other: number | null, better: 'highe
   return out;
 }
 
-/** Why a level of two runs cannot be compared: the engine restarted in one of them (not_comparable in loadreport.py). */
+/** Whether these SQL groups are ranked by CPU, else by wall time: every group with a query that worked has CPU time
+ * (sorted_by_cpu in src/ldbench/sqlgroups.py). */
+export function sortedByCpu(groups: SqlGroupRow[]): boolean {
+  const has = (g: SqlGroupRow) => g.cpu_ms !== undefined && g.cpu_ms !== null;
+  return groups.every((g) => has(g) || g.errors >= g.count) && groups.some(has);
+}
+
+/** Why a level of two runs cannot be compared, e.g. the engine restarted in one of them (not_comparable in loadreport.py). */
 export function notComparable(a?: LoadLevel, b?: LoadLevel): string | null {
   const why = [a, b].map((l) => l?.summary?.disturbed).filter(Boolean);
   return [...new Set(why)].join('; ') || null;
