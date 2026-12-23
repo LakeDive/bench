@@ -108,7 +108,7 @@ class Worker:
             "settings": {r[0]: r[1] for r in self.db.execute(
                 "SELECT name, value FROM duckdb_settings() ORDER BY 1").fetchall() if r[0] in (m.get("report") or [])}}
         # from here on no statement reads a local file or loads an extension, and none can turn that back. It is no
-        # sandbox: CREATE SECRET still sends S3 requests to another address, and COPY writes to the bucket.
+        # sandbox: CREATE SECRET (and ATTACH in 1.5) still reach another address, and COPY writes to the bucket.
         self.db.execute(f"SET allowed_directories = [{', '.join(map(quote, m.get('allowed') or []))}]")
         self.db.execute("SET enable_external_access = false")
         return info

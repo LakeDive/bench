@@ -15,6 +15,7 @@ import threading
 import time
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import duckdb as package
 import pytest
@@ -371,6 +372,20 @@ def test_a_statement_that_ignores_the_cancel_ends_with_its_process(start, monkey
     assert s.execute("SELECT 1").rows == [(1,)]
 
 
+def test_a_cancel_while_the_session_opens_does_not_break_the_next_statement(start, monkeypatch):
+    s = start().session(None, {})
+    ask = s.running.process.ask
+
+    def cancelled(op, **message):
+        ask(op, **message)   # the process has locked its settings when the answer is "cancelled"
+        raise RuntimeError("cancelled")
+
+    monkeypatch.setattr(s.running.process, "ask", cancelled)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        s.execute("SELECT 1")
+    assert s.execute("SELECT 1").rows == [(1,)]
+
+
 def test_one_session_at_a_time_and_none_after_stop(start):
     r = start()
     s = r.session(None, {})
@@ -461,9 +476,13 @@ def test_spill_files_of_a_killed_run_are_removed_and_those_of_a_running_one_are_
     assert not list((tmp_path / "duckdb").glob("spill-*"))
 
 
-def test_the_spill_limit_is_set_recorded_and_can_be_changed(start):
+def test_the_spill_limit_is_set_recorded_and_can_be_changed(start, monkeypatch):
     r = start(memory="300m")
     assert r.effective_config["settings"]["max_temp_directory_size"] == "2.9 GiB"
+    free = SimpleNamespace(free=1024**3)
+    with monkeypatch.context() as m:
+        m.setattr(engine.shutil, "disk_usage", lambda path: free)
+        assert start(memory="300m").effective_config["settings"]["max_temp_directory_size"] == "921.5 MiB"
     settings = start(config={"max_temp_directory_size": "10MB"}, memory="300m")
     assert settings.effective_config["settings"]["max_temp_directory_size"] == "9.5 MiB"
     with pytest.raises(RuntimeError, match="max_temp_directory_size"):

@@ -56,7 +56,8 @@ SETTINGS: dict[str, Any] = {
 }
 MEMORY_SHARE = 0.8         # DuckDB's own default: 80% of the memory it sees; the rest is for what it does not count
 MEMORY_CHECK_S = 0.01
-SPILL_SHARE = 10           # default max_temp_directory_size, times the memory; DuckDB's is 90% of the free disk
+SPILL_SHARE = 10           # default max_temp_directory_size: this many times the memory ...
+DISK_SHARE = 0.9           # ... or this share of the free disk (DuckDB's own default), whichever is less
 CANCEL_GRACE_S = 20        # a cancelled statement that still runs after this ends with its process
 WORKER = Path(__file__).with_name("worker.py")
 
@@ -356,7 +357,12 @@ class RunningDuckDB:
             self._start()
         try:
             if self.opened is not session:
-                self.process.ask("open", schema=session.schema)
+                try:
+                    self.process.ask("open", schema=session.schema)
+                except RuntimeError as e:
+                    if not isinstance(e, ProcessEnded):   # e.g. cancelled: its settings may be locked by now
+                        self._end()
+                    raise
                 self.opened = session
             return self.process.ask(op, **message)
         except ProcessEnded as e:
@@ -454,7 +460,9 @@ class DuckDBEngine:
         memory, cpus = resources.get("memory"), resources.get("cpus")
         memory_bytes = _bytes(memory) if memory else None
         machine = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-        defaults: dict[str, Any] = {"max_temp_directory_size": f"{SPILL_SHARE * (memory_bytes or machine)}B"}
+        home().mkdir(parents=True, exist_ok=True)
+        spill = min(SPILL_SHARE * (memory_bytes or machine), int(shutil.disk_usage(home()).free * DISK_SHARE))
+        defaults: dict[str, Any] = {"max_temp_directory_size": f"{spill}B"}
         if memory_bytes:
             defaults["memory_limit"] = f"{int(memory_bytes * MEMORY_SHARE)}B"
         cpu_ids = _cpus(cpus) if cpus else None

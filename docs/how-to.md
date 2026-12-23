@@ -512,7 +512,8 @@ What to know before reading the numbers:
   In the process runtime (no Docker) nothing enforces Trino's limits: it sees `cpus` processors but can use more CPU
   time, and `memory` only sizes its heap. DuckDB always runs as a process, bound to that many CPUs with as many
   threads, and is ended when it uses more than `memory` (checked every 10 ms). Its own `memory_limit` is 80% of that.
-  It spills to disk, up to 10 times `memory` (`max_temp_directory_size`).
+  It spills to disk, up to 10 times `memory` or 90% of the free disk, whichever is less
+  (`max_temp_directory_size`).
 - **Restarts.** A query that ends the DuckDB process fails; the next one starts a new process with cold caches. The
   summary and the report say how often that happened and why.
 - **Warm-up.** The same for all: `warmup` runs of each query that do not count. Trino needs them more (JIT compiler).
