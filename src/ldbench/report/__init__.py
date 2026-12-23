@@ -47,7 +47,10 @@ def load_results(paths: list[Path]) -> dict:
         {(r["benchmark"]["name"], r["benchmark"]["scale_factor"], r["benchmark"]["layout"]) for r in results}) == 1
     merged["machines"] = [r["machine"] for r in results]
     merged["settings"] = {k: v for k, v in results[0]["settings"].items() if k != "storage"}   # per configuration
-    merged["storage_requests"] = {"configurations": counted}
+    stopped = {r["run_id"]: bool(r.get("storage_requests_pending")) for r in results
+               if not (r.get("storage_requests") or {}).get("configurations")}
+    merged.pop("storage_requests_pending", None)   # of the first run only
+    merged["storage_requests"] = {"configurations": counted, "not_counted": stopped}
     return merged
 
 

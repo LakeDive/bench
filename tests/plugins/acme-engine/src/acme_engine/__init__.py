@@ -50,6 +50,21 @@ class Session:
         wall = (time.perf_counter() - t0) * 1000 + 0.01
         return StatementResult(rows if fetch else None, columns, None, wall, {"planning_ms": 0.5}, len(rows))
 
+    def query_profile(self, sql):
+        """A single node without stages: one operator, and most of the format is not reported."""
+        spec, result = self.running.target.spec, self.execute(sql)
+        if spec == "broken-profile":
+            return {"wall_ms": "fast"}
+        time_ms = {"scheduled_ms": 0.004, "cpu_ms": 0.003}
+        name = "ldbench-secret" if spec == "broken-profile-secret" else "SCAN"
+        return {
+            "engine": {"version": "1.2.3"}, "wall_ms": result.wall_ms, "phases_ms": {"planning": 0.005},
+            "rows_out": 7 if spec == "broken-profile-rows" else result.row_count,
+            "stages": [{"id": "main", "time": {"units": 1, "total_ms": 0.004, **time_ms}}],
+            "operators": [{"id": "0", "stage": "main", "name": name, "kind": "scan", "time": time_ms,
+                           "scan": {"table": "t", "io": {"input_rows": 3}}}],
+        }
+
     def cancel(self):
         if self.busy and self.running.target.spec != "broken-cancel":
             self.cancelled.set()
@@ -80,7 +95,7 @@ class Running:
 class Acme:
     name = "acme"
     sql_dialect = "duckdb"
-    capabilities = frozenset()
+    capabilities = frozenset({"query_profile"})
     overrides_dir = Path(__file__).parent / "overrides"
     resolving = 0
 

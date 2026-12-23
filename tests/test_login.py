@@ -14,7 +14,7 @@ import requests
 import yaml
 from click.testing import CliRunner
 
-from ldbench import cli, external, login, profiles, replay, runconfig, runner
+from ldbench import cli, external, login, profiles, queryprofile, replay, runconfig, runner
 from ldbench import load as load_mod
 from ldbench import request as rq
 from ldbench.engines import trino as trino_engine
@@ -93,7 +93,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/cluster":
             return self.reply(200, {"runningQueries": 0})
         if self.path.startswith("/v1/query/"):
-            return self.reply(200, {"queryStats": {"totalCpuTime": "1.00s"}, "resourceGroupId": ["global", echo]})
+            return self.reply(200, {"finalQueryInfo": True, "queryStats": {"totalCpuTime": "1.00s"}, "resourceGroupId": ["global", echo]})
         base = {"id": "20261129_1", "infoUri": s.url, "stats": {"state": "RUNNING"}}
         if self.path.startswith("/v1/page2"):
             return self.reply(200, {**base, "columns": [_col("c")], "data": [[echo]], "stats": {"state": "FINISHED"}})
@@ -157,6 +157,13 @@ RUN = {"benchmark": "tpch", "queries": ["q01", "q06"], "warmup": 0, "repetitions
        "targets": [{"name": "cluster", "source": "external"}]}
 REPLAY = {"source": {"table": "lake.audit.events"}, "from": "2026-11-29T10:00:00Z", "to": "2026-11-29T10:00:01Z",
           "drain_timeout": "5s"}
+
+
+def test_a_query_profile_is_read_with_the_token(server):
+    doc = queryprofile.finish(_session(server).query_profile("SELECT 1"), "trino")
+    assert doc["engine"]["version"] == "480"
+    _assert_only_with_token(server)
+    _assert_no_token(json.dumps(doc))
 
 
 @pytest.mark.parametrize("fail", [False, True])

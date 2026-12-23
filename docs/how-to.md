@@ -249,6 +249,10 @@ flame graphs (`cpu.html`, `alloc.html`, one per node); and a `profile` section i
 run, the MCP tool `get_run_profiling` (`run_id` or `share_token`) returns the top operators, JMX
 deltas and flame graph links. A profiling failure is listed in `profile.md` and never fails the run.
 
+At the end every query runs once more, after its usual warmups, and leaves a
+[query profile](query-profile.md): phases, stages, operators, workers, cache and storage in one format for every
+engine, in `results/<run>/profiles/<configuration>/queries/<query>.json.gz`.
+
 ## Storage requests and simulated latency
 
 The local storage answers in about a millisecond, a cloud object store in tens of milliseconds. So a change that
@@ -273,6 +277,7 @@ proxy, one query at a time. `summary.md` lists the requests per query and `resul
 - `storage`: an execution after the run's warmups, like the measured ones. Trino keeps small files in memory by default,
   so this can be an empty list: it was measured and nothing was read from storage. To see every read, compare with a
   variant that sets `iceberg.metadata-cache.enabled: "false"` for the `iceberg` catalog (checked with Trino 484).
+- `statements`: the same for each statement, in their order, when the query has several (TPC-DS q14, q23, q24 and q39).
 - `first_execution`: the first execution of the query on that cluster. Its caches hold what the queries before it left.
   It is missing without warmups, and when Trino was still starting and the execution had to be repeated.
 

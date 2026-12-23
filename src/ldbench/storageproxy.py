@@ -365,9 +365,9 @@ def section(requests: list[dict], layouts: ParquetLayouts) -> dict:
 
 
 # ---------------------------------------------------------------- the counting pass
-def _counted(proxy: Proxy, session, q) -> tuple[list[dict], bool]:
-    """The requests of one execution of a query, and whether a statement had to be repeated. The requests of an attempt
-    that failed because the cluster is still settling are thrown away, not added to those of the next one."""
+def _counted(proxy: Proxy, session, q) -> tuple[list[list[dict]], bool]:
+    """The requests of every statement in one execution of a query, and whether one had to be repeated. The requests of an
+    attempt that failed because the cluster is still settling are thrown away, not added to those of the next one."""
     from .runner import TRANSIENT_ATTEMPTS, TRANSIENT_PAUSE, is_transient
 
     out, repeated = [], False
@@ -383,7 +383,7 @@ def _counted(proxy: Proxy, session, q) -> tuple[list[dict], bool]:
                 time.sleep(TRANSIENT_PAUSE)
                 proxy.requests()
                 repeated = True
-        out += proxy.requests()
+        out.append(proxy.requests())
     return out, repeated
 
 
@@ -392,7 +392,7 @@ def _count_configuration(cfg, bench, t, v, manifest: dict, target, config_id: st
     from .runner import open_configuration
 
     res: dict[str, Any] = {"queries": {}, "unreadable_footers": 0}
-    collected: dict[str, dict[str, list[dict]]] = {}
+    collected: dict[str, dict[str, list[list[dict]]]] = {}
     with open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources, cfg.timeout,
                             manifest["schema"], cfg.access_of(v), label=f"storage-{config_id}",
                             storage_proxy={"delay": cfg.storage_delay, "count": True}) as conf:
@@ -416,15 +416,18 @@ def _count_configuration(cfg, bench, t, v, manifest: dict, target, config_id: st
                 res["queries"][qid] = {"error": stack.mask_secrets(str(e))[:500]}
     layouts = ParquetLayouts()
     for qid, kinds in collected.items():
-        res["queries"][qid] = {kind: section(requests, layouts) for kind, requests in kinds.items()}
+        res["queries"][qid] = {kind: section([r for one in statements for r in one], layouts)
+                               for kind, statements in kinds.items()}
+        if len(kinds["storage"]) > 1:   # a query profile is of one statement, not of the query
+            res["queries"][qid]["statements"] = [section(one, layouts) for one in kinds["storage"]]
     res["unreadable_footers"] = layouts.unreadable
     return res
 
 
 def run_count_pass(cfg, bench, resolved: dict, manifests: dict) -> dict:
     """Storage requests of every query on every configuration, one query at a time: `storage` is an execution after the
-    run's warmups, like the measured ones (an engine that caches files may need no request at all then), and
-    `first_execution` the query's first one on the fresh cluster. A failure is recorded and never fails the run."""
+    run's warmups, like the measured ones (an engine that caches files may need no request at all then), `statements` the
+    same for each statement of a query with several, and `first_execution` the query's first one on the fresh cluster. A failure is recorded and never fails the run."""
     out: dict[str, Any] = {"simulated_delay": cfg.storage_delay, "warmup": cfg.warmup, "proxy": IMAGE,
                            "configurations": {}}
     multi_layout = len(cfg.layouts) > 1
@@ -443,6 +446,8 @@ def run_count_pass(cfg, bench, resolved: dict, manifests: dict) -> dict:
 
 def markdown(results: dict) -> list[str]:
     """The requests per query for summary.md."""
+    if results.get("storage_requests_pending"):
+        return ["**Storage requests:** the run was stopped before they were counted.", ""]
     pass_ = results.get("storage_requests") or {}
     rows = []
     for cid, conf in (pass_.get("configurations") or {}).items():
@@ -461,9 +466,15 @@ def markdown(results: dict) -> list[str]:
                 split = ", ".join(f"{r['op']} {r['purpose']} {r['count']}" for r in reqs)
                 rows.append(f"| {qid} | {cid} | {label} | {sum(r['count'] for r in reqs):,}{f' ({split})' if split else ''}"
                             f" | {sum(r['bytes'] for r in reqs) / 1e6:,.2f} MB |")
+    # of a merged report: {run id: whether it was stopped before its requests were counted}
+    missing = pass_.get("not_counted") or {}
+    note = []
+    if missing and (rows or any(missing.values())):
+        runs = ", ".join(run + (" (stopped before)" if stopped else "") for run, stopped in missing.items())
+        note = [f"**Storage requests** were not counted in: {runs}.", ""]
     if not rows:
-        return []
-    return ["<details><summary>Storage requests per query</summary>", "",
+        return note
+    return [*note, "<details><summary>Storage requests per query</summary>", "",
             ("Counted by the storage proxy in a separate, untimed pass, one query at a time. After warmup an "
              "engine can answer from its own caches without a request."), "",
             "| query | configuration | execution | requests | bytes |", "|---|---|---|---|---|", *rows, "", "</details>", ""]

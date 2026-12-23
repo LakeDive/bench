@@ -35,13 +35,22 @@ def _check_sizes(dest: Path) -> None:
 def publish_run(run_dir: Path, results_repo: Path, unlisted: bool) -> tuple[Path, str | None]:
     """Copy result.json (gzip-compressed), summary.md, load-test files and profiles into a results repository
     checkout; returns the destination and, for unlisted runs, the share token (kept when the run was published
-    unlisted before). Raises when a file would exceed GitHub's file size limit."""
+    unlisted before). Raises when a file would exceed GitHub's file size limit. A run that was stopped while it was
+    profiled is published without its profiles: its measurements are complete."""
     dest = results_repo / ("unlisted" if unlisted else "runs") / run_dir.name
     dest.mkdir(parents=True, exist_ok=True)
     token: str | None = None
+    pending = False
     src = result_file(run_dir)
     if src:
         data = read_json(src)
+        pending = bool(data.get("profile_pending"))
+        if data.get("storage_requests_pending"):
+            log.warning("the storage requests of %s were not counted: publishing its measurements without them. If it "
+                        "still runs, publish it again when it is done", run_dir.name)
+        if pending:
+            log.warning("%s was not profiled to the end: publishing its measurements without profiles. If it still runs, "
+                        "publish it again when it is done", run_dir.name)
         if unlisted:
             existing = None
             prev = result_file(dest)
@@ -58,7 +67,7 @@ def publish_run(run_dir: Path, results_repo: Path, unlisted: bool) -> tuple[Path
     for f in RUN_FILES:
         if (run_dir / f).exists():
             shutil.copy(run_dir / f, dest / f)
-    if (run_dir / "profiles").is_dir():
+    if (run_dir / "profiles").is_dir() and not pending:
         shutil.copytree(run_dir / "profiles", dest / "profiles", dirs_exist_ok=True)
     _check_sizes(dest)
     return dest, token

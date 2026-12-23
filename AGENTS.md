@@ -49,7 +49,7 @@ src/ldbench/
   runconfig.py           run config model: targets, variants, overrides, access control, query selection
   runner.py              open_configuration() (one fresh cluster per configuration, sessions per user, telemetry,
                          cluster profile; shared by every run kind), measure_query(), plan capture, result.json
-  profiling.py           optional profile pass (async-profiler, JMX)
+  profiling.py           optional profile pass (async-profiler, JMX, query profiles)
   telemetry.py           background sampler (jmx catalog, system.runtime.queries) -> telemetry[] in result.json
   clusterprofile.py      what a cluster shows about itself (+ what the user provides), diffs between runs
   load.py                concurrent executor (closed loop: users; open loop: replay), load mode, level summaries
@@ -63,6 +63,7 @@ src/ldbench/
   tags.py                query tags derived from the SQL (sqlglot) + manual tags from benchmark.yaml
   jmh.py                 JMH comparisons of two builds
   masking.py             secrets out of recorded configuration (result.json is published)
+  queryprofile.py        the common query profile: finish, check, cut, read; fields in query_profile.schema.yaml
   validate.py stats.py   answer checks, fingerprints, bootstrap ratios
   gate.py                regression gate: one result.json -> exit 0 pass, 1 regression, 2 can't tell; --confirm re-run
   report/ site.py        Markdown + HTML reports (report/loadreport.py: load and replay, resource groups, load.json
@@ -84,7 +85,8 @@ src/ldbench/
   engines/               engine interface (base.py), built-ins and entry-point plugins (__init__.py), the checks of
                          `ldbench engines check` (conformance.py)
   engines/trino/         target resolution and source builds (target.py), version profiles (profiles.yaml,
-                         config.py), engine start incl. OPA (__init__.py), profiler, opa/default.rego
+                         config.py), engine start incl. OPA (__init__.py), profiler, query info -> query profile
+                         (queryprofile.py), opa/default.rego
   engines/duckdb/        installs, settings list, limits (__init__.py); the process that runs DuckDB (worker.py)
   benchmarks/<name>/     benchmark.yaml, queries/{any,sfN}/, answers/, overrides/<engine>/, variants/,
                          descriptions.yaml, schema.yaml, opa/ (policy)
@@ -95,6 +97,7 @@ scripts/                 make_docs.py, make_generated_schemas.py, query generati
 deploy/kubernetes/       access/ (grant.sh, rbac.yaml: the namespace service account), cluster.yaml (example)
 deploy/aws-ec2-k3s/      example scripts and profile template of a command cluster on AWS (not run on AWS yet)
 docs/                    how-to.md, install.md, upgrade.md, profiles.md, ai-agents.md, benchmarks.md (generated),
+                         query-profile.md (field tables generated),
                          funding.md, research-and-plan.md; the site's /docs renders the ones listed in
                          web/bench/src/docs/pages.ts
 ```
@@ -106,7 +109,7 @@ uv sync --extra dev                          # Python deps + ruff/pytest
 uv run ruff check src scripts tests          # lint (line length 110); must pass
 uv run pytest -q                             # the small unit tests in tests/
 uv run ldbench profiles check              # workflow and issue form choices match the profiles
-uv run python scripts/make_docs.py           # regenerate docs/benchmarks.md after benchmark changes
+uv run python scripts/make_docs.py           # regenerate docs/benchmarks.md and the fields in query-profile.md
 uv run python scripts/make_generated_schemas.py   # after changing hiergen.py / loggen.py tables
 uv run ldbench check-sql -b <benchmark> -t latest [--access-control opa-batched]
 LDBENCH_TEST_STORAGE_PROXY=1 uv run pytest -q tests/test_storage_proxy.py   # after storage proxy changes: real servers
@@ -208,6 +211,8 @@ configurations are listed in the summary.
 `not_supported`. Trino and DuckDB are built in, requests only run Trino (`request.ENGINES`); other packages add
 engines through the entry-point group `ldbench.engines` (example: `tests/plugins/acme-engine`). Unknown metrics
 stay out of the results, never 0.
+A query profile ([docs/query-profile.md](docs/query-profile.md)) is published: names of tables and columns are fine; SQL,
+constants, values of the data, users, hosts and storage locations are not, also not in its error texts.
 Datasets are always written by Trino. Load, replay, JMH and `check-sql` are Trino-only and refuse other engines
 (`engines.trino_only`). Changing the interface: update `conformance.py` and the fake engine with it.
 

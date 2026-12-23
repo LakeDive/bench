@@ -3,6 +3,7 @@ package from outside this repository."""
 
 import dataclasses
 import datetime as dt
+import gzip
 import json
 import os
 import re
@@ -22,11 +23,13 @@ from ldbench import (
     kube,
     load,
     profiling,
+    queryprofile,
     report,
     runconfig,
     runner,
     site,
     stack,
+    storageproxy,
     validate,
 )
 from ldbench import request as rq
@@ -298,7 +301,7 @@ def _check(monkeypatch, *args):
 def test_the_check_passes_for_an_engine_that_keeps_its_promises(acme, monkeypatch):
     out, errors = _check(monkeypatch, "acme")
     assert out.exit_code == 0 and not errors, out.output
-    assert "ok  cancel" in out.output and "ok  stop" in out.output
+    assert "ok  query profile" in out.output and "ok  cancel" in out.output and "ok  stop" in out.output
 
 
 @pytest.mark.parametrize(("spec", "failing", "message"), [
@@ -311,6 +314,9 @@ def test_the_check_passes_for_an_engine_that_keeps_its_promises(acme, monkeypatc
     ("broken-slow", "cancel", "returned [(0,)] before it was cancelled"),
     ("broken-stop", "stop", "still answers"),
     ("broken-secret", "effective config", "secret key"),
+    ("broken-profile", "query profile", "wall_ms must be number"),
+    ("broken-profile-rows", "query profile", "rows_out is 7"),
+    ("broken-profile-secret", "query profile", "secret key"),
 ])
 def test_the_check_finds_a_broken_promise(acme, monkeypatch, spec, failing, message):
     out, errors = _check(monkeypatch, "acme", "-t", spec)
@@ -319,7 +325,8 @@ def test_the_check_finds_a_broken_promise(acme, monkeypatch, spec, failing, mess
 
 
 @pytest.mark.parametrize(("capabilities", "message"), [
-    ({"telepathy"}, "unknown capabilities"), ({"external"}, "no prepare_external"), ({"telemetry"}, "no sampler")])
+    ({"telepathy"}, "unknown capabilities"), ({"external"}, "no prepare_external"), ({"telemetry"}, "no sampler"),
+    ({"explain"}, "no attribute 'explain'")])
 def test_the_check_finds_a_capability_without_its_hook(acme, monkeypatch, capabilities, message):
     monkeypatch.setattr(type(acme), "capabilities", frozenset(capabilities))
     out, errors = _check(monkeypatch, "acme")
@@ -344,6 +351,10 @@ class _Trino:
         self.log.setdefault("sql", []).append(sql)
         return StatementResult(list(self.rows), ["name", "value"], "q", 2.0,
                                {"total_cpu_ms": 5.0, "physical_input_bytes": 10.0})
+
+    def query_profile(self, sql):
+        self.log.setdefault("profiled", []).append(sql)
+        raise RuntimeError("s3://bucket/secret is not readable")
 
     def explain(self, sql):
         return "Trino version: 484\n- InnerJoin[x] distribution = REPLICATED sum_12"
@@ -436,6 +447,94 @@ def test_a_plugin_runs_next_to_trino(two_engines):
     agreement = theirs["result"]["agreement"]
     assert (agreement["status"], agreement["with"]) == ("match", "base/default")
     assert not any(r["results_differ"] for r in analysis["queries"]) and "Result sets differ" not in summary
+
+
+def test_the_profile_pass_keeps_one_document_per_query(two_engines, acme, tmp_path, monkeypatch):
+    started = []
+    real = type(acme).start
+    monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: started.append(real(self, *a, **kw)) or started[-1])
+    # q01 is a view, two queries (the second one is slower) and the end of the view
+    monkeypatch.setattr(benchmarks, "translate", lambda sql, *a: sql if "l_quantity < 24" in sql else
+                        "CREATE VIEW v AS SELECT 1;\nSELECT 1;\nWITH slow AS (SELECT 1) SELECT 2;\nDROP VIEW v;")
+    module = sys.modules["acme_engine"]
+    profile = module.Session.query_profile
+    monkeypatch.setattr(module.Session, "query_profile", lambda self, sql: {
+        **profile(self, sql), "wall_ms": 9.0 if "slow" in sql else 1.0, "query_id": sql.split()[0]})
+    res, _, summary, seen = two_engines(profile_mode=True, warmup=1)
+    index = res["profile"]["acme/default"]["query_profiles"]
+    assert index["format"] == queryprofile.FORMAT and set(index["queries"]) == {"q01", "q06"}
+    folder = next((tmp_path / "out").glob("*/result.json")).parent / res["profile"]["acme/default"]["dir"]
+    docs = {q: queryprofile.read(folder / e["file"]) for q, e in index["queries"].items()}
+    assert docs["q01"]["engine"] == {"name": "acme", "version": "1.2.3"} and docs["q01"]["query_id"] == "WITH"
+    assert docs["q01"]["statement"] == {"index": 3, "count": 4} and docs["q06"]["statement"] == {"index": 1, "count": 1}
+    assert index["queries"]["q01"]["bytes"] == (folder / "queries" / "q01.json.gz").stat().st_size
+    # after the timed runs, on a cluster of its own, with the warmups of the timed runs
+    assert len(started) == 2
+    assert [s.split()[0].upper() for s in started[1].statements] == ["CREATE", "SELECT", "WITH", "DROP"] * 2 + ["SELECT"] * 2
+    # an engine's message can hold anything, so only its kind is published
+    theirs = res["profile"]["base/default"]
+    assert theirs["query_profiles"]["queries"]["q06"] == {"error": "RuntimeError"} and theirs["errors"] == []
+    assert "s3://bucket" not in json.dumps(res) + summary and len(seen["profiled"]) == 2 and "queries" in theirs
+
+
+def test_the_measurements_are_written_before_anything_is_profiled(two_engines, tmp_path, monkeypatch):
+    seen = []
+
+    def run_profile_pass(*args):   # an engine can hang here for ever
+        seen.append(json.loads(next((tmp_path / "out").glob("*/result.json")).read_text()))
+        return {"acme/default": {"errors": [stack.STACK.secret_key]}}
+
+    monkeypatch.setattr(profiling, "run_profile_pass", run_profile_pass)
+    res, *_ = two_engines(profile_mode=True)
+    assert "profile" not in seen[0] and seen[0]["profile_pending"] is True and "profile_pending" not in res
+    assert res["queries"] and seen[0]["queries"] == res["queries"]
+    assert res["profile"] == {"acme/default": {"errors": ["***"]}}
+    seen.clear()
+    res, *_ = two_engines()
+    assert not seen and "profile_pending" not in res
+
+
+def test_the_measurements_are_written_before_the_requests_are_counted(two_engines, tmp_path, monkeypatch):
+    seen = []
+
+    def look(result):   # an engine can hang here for ever
+        newest = max((tmp_path / "out").glob("*/result.json"), key=lambda p: p.stat().st_mtime_ns)
+        seen.append(json.loads(newest.read_text()))
+        return result
+
+    counted = {"configurations": {"base/default": {"error": stack.STACK.secret_key}}}
+    monkeypatch.setattr(storageproxy, "run_count_pass", lambda *args: look(counted))
+    monkeypatch.setattr(profiling, "run_profile_pass", lambda *args: look({}))
+    res, *_ = two_engines(storage_requests=True, profile_mode=True, targets=[{"name": "base", "source": "484"}])
+    before_counting, before_profiling = seen
+    assert before_counting["queries"] == res["queries"] and "storage_requests" not in before_counting
+    assert before_counting["profile_pending"] is before_profiling["profile_pending"] is True
+    assert before_counting["storage_requests_pending"] is True and "storage_requests_pending" not in {**before_profiling, **res}
+    assert "stopped before they were counted" in report.markdown(before_counting, report.analyze(before_counting))
+    masked = {"configurations": {"base/default": {"error": "***"}}}
+    assert before_profiling["storage_requests"] == res["storage_requests"] == masked
+    assert "profile_pending" not in res and res["profile"] == {}
+    seen.clear()
+    res, *_ = two_engines(storage_requests=True, targets=[{"name": "base", "source": "484"}])
+    assert seen[0]["storage_requests_pending"] is True and "profile_pending" not in seen[0]
+    assert "storage_requests_pending" not in res
+
+
+def test_a_failed_cpu_profile_does_not_cost_the_query_profiles(two_engines, monkeypatch):
+    def cpu_profile(self, queries, sessions, dest):
+        raise RuntimeError("no profiler here")
+
+    monkeypatch.setattr(_Trino, "cpu_profile", cpu_profile)
+    res, *_ = two_engines(profile_mode=True)
+    got = res["profile"]["base/default"]
+    assert got["errors"] == ["the CPU profile failed: RuntimeError"] and set(got["query_profiles"]["queries"]) == {"q01", "q06"}
+
+
+def test_the_core_limits_a_profiled_query_of_an_engine_without_a_timeout_setting(two_engines, monkeypatch):
+    monkeypatch.setattr(benchmarks, "translate", lambda sql, *a: "sleep" if "l_quantity < 24" in sql else sql)
+    res, *_ = two_engines(timeout="200ms", profile_mode=True)
+    got = res["profile"]["acme/default"]["query_profiles"]["queries"]
+    assert got["q06"] == {"error": "TimeoutError"} and "file" in got["q01"]
 
 
 def test_a_different_answer_of_another_engine_is_reported(two_engines, acme, monkeypatch):
@@ -619,12 +718,16 @@ def test_the_storage_key_is_masked_wherever_an_engine_repeats_it(two_engines, ac
     monkeypatch.setattr(module.Running, "answer", answer)
     monkeypatch.setattr(_Trino, "explain", lambda self, sql: f"Trino version: 484\nkey {key}")
     monkeypatch.setattr(_Trino, "cpu_profile", lambda self, *a: _raise(key))
+    profile = module.Session.query_profile
+    monkeypatch.setattr(module.Session, "query_profile", lambda self, sql: {**profile(self, sql), "query_id": key})
     res, *_ = two_engines(profile_mode=True)
     assert res["configurations"][1]["effective_config"]["settings"]["s3.key"] == "***"
     q06 = next(q for q in res["queries"] if (q["config_id"], q["query"]) == ("acme/default", "q06"))
     assert q06["error"].endswith("x***")
+    file = next((tmp_path / "out").rglob("q01.json.gz"))
+    assert queryprofile.read(file)["query_id"] == "***"
     for f in (tmp_path / "out").rglob("*.*"):
-        assert key not in f.read_text(), f
+        assert key not in (gzip.decompress(f.read_bytes()).decode() if f.suffix == ".gz" else f.read_text()), f
     assert key not in caplog.text
 
 

@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import zlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
@@ -256,6 +256,19 @@ def test_a_repeated_statement_does_not_log_a_key_of_the_storage(monkeypatch, tmp
     assert "transient error (NO_NODES" in caplog.text and "ab/" not in caplog.text
 
 
+def test_a_query_with_several_statements_is_counted_per_statement(monkeypatch, tmp_path):
+    monkeypatch.setattr(sp, "section", lambda requests, layouts: len(requests))
+    cfg = _run_config(storage_requests=True, warmup=1)
+    cfg.queries = ["q"]
+    monkeypatch.setattr(runner, "open_configuration", lambda *a, **kw: nullcontext(_Counting(
+        tmp_path, {"q": [9, 8, 7, 4, 2, 1]})))
+    bench = SimpleNamespace(query=lambda *a: SimpleNamespace(requires=None, user=None, statements=["q"] * 3))
+    [t] = cfg.targets
+    out = sp.run_count_pass(cfg, bench, {t.name: None}, {cfg.layouts[0]: {"schema": "s"}})
+    [conf] = out["configurations"].values()
+    assert conf["queries"]["q"] == {"first_execution": 24, "storage": 7, "statements": [4, 2, 1]}
+
+
 def test_without_warmup_there_is_one_execution(monkeypatch, tmp_path):
     assert _count(monkeypatch, tmp_path, {"q": [9]}, warmup=0) == {"q": {"storage": 9}}
 
@@ -452,6 +465,26 @@ def test_a_merged_report_marks_the_simulated_configurations(tmp_path, order):
     assert machines.count("SIMULATED") == 1
     assert f"| q01 | {slow}:a (simulated delay s3-standard) | after warmup | 3 " in text   # both runs' counts are there
     assert f"| q01 | {normal}:a | after warmup | 3 " in text
+
+
+@pytest.mark.parametrize("order", [("counted", "stopped", "never"), ("stopped", "never", "counted")])
+def test_a_merged_report_names_the_runs_without_counts(tmp_path, order):
+    def merged(names):
+        for name in names:
+            r = _result(f"{name}-1")
+            if name != "counted":
+                del r["storage_requests"]
+            if name == "stopped":
+                r["storage_requests_pending"] = True
+            (tmp_path / f"{name}.json").write_text(json.dumps(r))
+        result = report.load_results([tmp_path / f"{n}.json" for n in names])
+        return report.markdown(result, report.analyze(result))
+    text = merged(order)
+    [note] = [ln for ln in text.splitlines() if "were not counted" in ln]
+    assert "stopped-1 (stopped before)" in note and "never-1" in note and "counted-1" not in note.replace("not counted", "")
+    assert "| q01 | counted:a | after warmup | 3 " in text and "the run was stopped" not in text
+    assert "were not counted in: stopped-1 (stopped before), never-1." in merged(("stopped", "never"))
+    assert "orage requests" not in merged(("never", "never"))
 
 
 def test_a_single_report_and_the_site(tmp_path):

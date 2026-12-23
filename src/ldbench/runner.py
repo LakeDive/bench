@@ -109,6 +109,9 @@ def _execute_statement(session, stmt: str):
             time.sleep(TRANSIENT_PAUSE)
 
 
+RETURNS_ROWS = re.compile(r"^\s*(with|select|\()", re.IGNORECASE)
+
+
 def _execute_query(session, q: benchmarks.Query) -> tuple[float, dict, list[list[tuple]], list[str]]:
     wall, stats, result_sets, ids = 0.0, [], [], []
     for stmt in q.statements:
@@ -117,7 +120,7 @@ def _execute_query(session, q: benchmarks.Query) -> tuple[float, dict, list[list
         stats.append(r.engine_stats)
         if r.query_id:
             ids.append(r.query_id)
-        if r.columns and re.match(r"^\s*(with|select|\()", stmt, re.IGNORECASE):
+        if r.columns and RETURNS_ROWS.match(stmt):
             result_sets.append(r.rows or [])
     return wall, _sum_stats(stats), result_sets, ids
 
@@ -125,7 +128,7 @@ def _execute_query(session, q: benchmarks.Query) -> tuple[float, dict, list[list
 def _capture_plan(engine: Engine, session, q: benchmarks.Query) -> dict | None:
     texts = []
     for stmt in q.statements:
-        if re.match(r"^\s*(with|select|\()", stmt, re.IGNORECASE):
+        if RETURNS_ROWS.match(stmt):
             texts.append(session.explain(stmt) or "")
         else:
             session.execute(stmt, fetch=False)  # e.g. CREATE VIEW in TPC-H Q15
@@ -154,6 +157,12 @@ class _TimeLimit:
         return getattr(self._session, name)
 
     def execute(self, sql: str, fetch: bool = True):
+        return self._limited(self._session.execute, sql, fetch)
+
+    def query_profile(self, sql: str) -> dict:
+        return self._limited(self._session.query_profile, sql)
+
+    def _limited(self, run, *args):
         lock, done, started = threading.Lock(), threading.Event(), time.monotonic()
 
         def watch() -> None:
@@ -174,7 +183,7 @@ class _TimeLimit:
         threading.Thread(target=watch, daemon=True).start()
         result = error = None
         try:
-            result = self._session.execute(sql, fetch)
+            result = run(*args)
         except Exception as e:  # noqa: BLE001 - raised below
             error = e
         finally:
@@ -561,22 +570,6 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                 telemetry.setdefault(config_id, []).append({"round": rnd, "info": conf.telemetry_info,
                                                             "samples": conf.telemetry})
 
-    profile = None
-    if cfg.profile_mode:
-        # after every measurement, on fresh clusters, so the timings above are unaffected
-        from .profiling import run_profile_pass
-
-        prog.phase("profiling")
-        profile = run_profile_pass(cfg, bench, resolved, manifests, output_dir / run_id)
-
-    storage_requests = None
-    if cfg.storage_requests:
-        # after every measurement too, so the timed runs never go through a proxy that only counts
-        from .storageproxy import run_count_pass
-
-        prog.phase("profiling", "storage requests")
-        storage_requests = run_count_pass(cfg, bench, resolved, manifests)
-
     results = {
         "schema_version": RESULTS_SCHEMA_VERSION,
         "run_id": run_id,
@@ -598,20 +591,33 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         "configurations": list(configurations.values()),
         "queries": [r.as_dict() for r in records.values()],
     }
-    if profile is not None:
-        results["profile"] = profile
     if cfg.storage_delay:
         from . import storageproxy
 
         results["settings"]["storage"] = {**storage_settings(cfg), "proxy": storageproxy.IMAGE}
-    if storage_requests is not None:
-        results["storage_requests"] = storage_requests
     if telemetry:
         results["telemetry"] = telemetry
     if cfg.raw.get("annotations"):
         results["annotations"] = mask_tree(cfg.raw["annotations"])
+    # What follows is untimed and on fresh clusters, so the timings above are unaffected. They are written already,
+    # because an engine can hang while it is looked at.
+    out = output_dir / run_id / "result.json"
+    if cfg.storage_requests:   # never timed through a proxy that only counts
+        from .storageproxy import run_count_pass
+
+        pending = {"storage_requests_pending": True, **({"profile_pending": True} if cfg.profile_mode else {})}
+        write_json(out, mask_secrets({**results, **pending}))   # not in the last write
+        prog.phase("profiling", "storage requests")
+        results["storage_requests"] = run_count_pass(cfg, bench, resolved, manifests)
+    if cfg.profile_mode:
+        from .profiling import run_profile_pass
+
+        write_json(out, mask_secrets({**results, "profile_pending": True}))   # not in the last write
+        prog.phase("profiling")
+        results["profile"] = run_profile_pass(cfg, bench, resolved, manifests, out.parent)
+    results["duration_seconds"] = round(time.time() - started, 1)
     out, results = write_result(output_dir, results)
-    if profile is not None:
+    if cfg.profile_mode:
         from .profiling import write_markdown
 
         try:

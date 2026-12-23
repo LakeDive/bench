@@ -17,6 +17,7 @@ hardware), benchmark, scale factor and layout, and only the default variant.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -24,10 +25,11 @@ import shutil
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
-from . import benchmarks, profiles, replay, report, tags
+from . import benchmarks, profiles, queryprofile, replay, report, tags
 from .plans import query_plan_hash
-from .util import read_json, result_file, strip_generated_footer
+from .util import log, read_json, result_file, strip_generated_footer
 
 _SAFE_SEGMENT = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -465,14 +467,62 @@ def _write_profile_assets(src_run_dir: Path, r: dict, out_run_dir: Path) -> None
     prof = r.get("profile")
     if not prof:
         return
-    (out_run_dir / "profile.json").write_text(json.dumps(prof, separators=(",", ":")))
     src_prof = src_run_dir / "profiles"
+    prof = _write_query_profiles(src_prof, prof, out_run_dir / "profiles", r.get("storage_requests"))
+    (out_run_dir / "profile.json").write_text(json.dumps(prof, separators=(",", ":")))
     if src_prof.is_dir():
         for html_file in src_prof.rglob("*.html"):
             rel = html_file.relative_to(src_prof)
             dst = out_run_dir / "profiles" / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(html_file, dst)
+
+
+def _write_query_profiles(src_prof: Path, prof: dict, out_prof: Path, counted: dict | None = None) -> dict:
+    """Every query profile of the run as plain JSON, so that a page loads the one it shows. The files come out of runs of
+    code nobody reviewed: only valid documents are copied, and the returned `profile` section names no others.
+    `counted`: the run's `storage_requests`; a profile gets those of its query."""
+    prof = copy.deepcopy(prof)
+    for config_id, config in prof.items() if isinstance(prof, dict) else ():
+        index = config.get("query_profiles") if isinstance(config, dict) else None
+        if not isinstance(index, dict) or not isinstance(index.get("queries"), dict):
+            continue
+        for qid, entry in index["queries"].items():
+            if not isinstance(entry, dict) or "file" not in entry:
+                continue
+            try:
+                src = (src_prof.parent / str(config.get("dir")) / str(entry["file"])).resolve()
+                rel = src.relative_to(src_prof.resolve())   # ValueError: outside of the run
+                if not rel.name.endswith(".json.gz"):       # never served as anything but JSON
+                    raise ValueError(f"{rel} is not a .json.gz file")
+                doc = _with_requests(queryprofile.read(src), counted, config_id, qid)
+                data = json.dumps(doc, separators=(",", ":"))
+                dst = out_prof / rel.with_suffix("")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(data)
+            except (ValueError, OSError) as e:   # OSError also: the name of one file is the folder of another
+                log.warning("query profile %s: %s", qid, e)
+                index["queries"][qid] = {"error": "not a valid query profile"}
+                continue
+            index["queries"][qid] = {**entry, "file": str(entry["file"]).removesuffix(".gz"), "bytes": len(data)}
+    return prof
+
+
+def _with_requests(doc: dict, counted: Any, config_id: str, qid: str) -> dict:
+    """The profile with the requests that the storage proxy counted for its statement; unchanged when it did not, or when
+    what the run says about them is not valid. The sum of several statements is never shown as those of one."""
+    try:
+        of_query, statement = counted["configurations"][config_id]["queries"][qid], doc["statement"]
+        if statement["count"] == 1:
+            return queryprofile.add_storage(doc, of_query["storage"])
+        if len(of_query["statements"]) != statement["count"]:
+            return doc
+        return queryprofile.add_storage(doc, of_query["statements"][statement["index"] - 1])
+    except (KeyError, TypeError, IndexError):
+        return doc
+    except queryprofile.InvalidProfile as e:
+        log.warning("storage requests of query %s: %s", qid, e)
+        return doc
 
 
 def _write_lazy_plans(r: dict, run_dir: Path) -> None:
