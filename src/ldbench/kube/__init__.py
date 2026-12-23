@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import copy
 import json
 import logging
@@ -62,6 +63,7 @@ FULLNAME = "ldbench-trino"   # the coordinator service; ldbench's rendered disco
 OPA = "ldbench-opa"
 RECORDS = "kube-runs"          # in LDBENCH_HOME: the runs that use a namespace now
 TMP_PREFIX = "ldbench-kube-"
+STOP_WAIT = 60   # seconds a run has to end after SIGTERM
 LABELS = {"app.kubernetes.io/part-of": "ldbench"}
 DEFAULT_SECURITY = {"runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000}
 
@@ -235,6 +237,9 @@ class Kube:
         for tool in ("kubectl", "helm"):
             if not shutil.which(tool):
                 raise RuntimeError(f"cluster type kubernetes needs {tool} on the PATH")
+        self.owner = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self._record: Path | None = None   # what `ldbench request cleanup` needs if this run is killed
+        self._left: set[str] = set()   # what is, or may be, in the namespace and has to go: "Trino", "OPA"
         self._tmp: Path | None = None   # files with secrets: the kubeconfig, Helm values
         self._kubeconfig()
         self._forwards: dict[str, _Forward] = {}
@@ -245,7 +250,6 @@ class Kube:
         self._lost: str | None = None   # why this run no longer owns the namespace
         self.ending = False   # interrupt() was called: nothing new is deployed
         self._children: dict[subprocess.Popen, bool] = {}   # running kubectl and helm -> does it deploy
-        self._record: Path | None = None   # what `ldbench request cleanup` needs if this run is killed
         self._heartbeat = threading.Event()   # set: no more heartbeats
 
     def _kubeconfig(self) -> None:
@@ -270,6 +274,7 @@ class Kube:
     def _tmp_dir(self) -> Path:
         if not self._tmp:
             self._tmp = Path(tempfile.mkdtemp(prefix=TMP_PREFIX))
+            self._remember()   # before anything is written to it
         return self._tmp
 
     def _secret_file(self, name: str, text: str) -> Path:
@@ -295,6 +300,8 @@ class Kube:
 
     def helm(self, *args: str, check: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess:
         self._check_owner()
+        if args[0] == "install":
+            self._left.add("Trino")
         r = self._run(["helm", *args, "--namespace", self.namespace], None, timeout, deploys=args[0] == "install")
         if check and r.returncode != 0:
             raise RuntimeError(f"helm {args[0]} failed: {(r.stderr or r.stdout).strip()[-3000:]}")
@@ -365,8 +372,8 @@ class Kube:
         release name, and every run removes what an earlier one left behind. Every change of an existing lock names
         the version it was read at, so the API server lets only one of several waiting runs take it. A lock is stale
         when this run saw no change of it for STALE seconds of its own clock: the clocks of two machines can differ."""
-        owner = _owner()
-        self._remember(owner)
+        owner = self.owner
+        self._tmp_dir()
         deadline = _now() + self.lock_timeout
         seen, since = "", 0.0   # the lock's version and when this run first saw it
         while True:
@@ -496,12 +503,12 @@ class Kube:
             log.warning("namespace %s: could not give the lock back (%s)", self.namespace, e)
         self._lock_owner = None
 
-    def _remember(self, owner: str) -> None:
+    def _remember(self) -> None:
         """Note this run on this machine, so `ldbench request cleanup` can remove what it leaves when it is killed."""
-        self._record = home() / RECORDS / f"{owner}.json"
+        self._record = home() / RECORDS / f"{self.owner}.json"
         write_json(self._record, {
-            "owner": owner, "host": socket.gethostname(), "pid": os.getpid(), "started": _process_start(os.getpid()),
-            "tmp": str(self._tmp_dir()),
+            "owner": self.owner, "host": socket.gethostname(), "pid": os.getpid(),
+            "started": _process_start(os.getpid()), "job": ci_job(), "tmp": str(self._tmp),
             "cluster": {"type": "kubernetes", "namespace": self.namespace, "release": self.release,
                         "kubeconfig_env": self.cluster.get("kubeconfig_env")}})
 
@@ -516,7 +523,8 @@ class Kube:
 
     def adopt(self, owner: str) -> bool:
         """Take the lock over from a run of this machine that was killed; False when the lock is not its any more."""
-        me = _owner()
+        me = self.owner
+        self._tmp_dir()   # and with it the note of this process, which holds the lock from now on
         for _ in range(3):
             started = _now()
             lock, err = self._read_lock()
@@ -527,12 +535,20 @@ class Kube:
             err = self._write_lock(lock, me, int(time.time()))
             if err is None:
                 self._lock_owner, self._confirmed = me, started
+                self._left = {"Trino", "OPA"}
                 return True
         raise RuntimeError(f"cannot take over the lock of namespace {self.namespace}: {err}")
 
     def close(self) -> None:
         for name in list(self._forwards):
             self.stop_forward(name)
+        if self._left and self._lock_owner and not self._lost:
+            # e.g. a second Ctrl-C ended the removal. The lock keeps the next run from starting next to what is left
+            log.warning("namespace %s: %s could not be removed, so its lock stays. `ldbench request cleanup` removes "
+                        "both, or the next run after %d minutes", self.namespace, " and ".join(sorted(self._left)),
+                        self.STALE // 60)
+            self._heartbeat.set()
+            self._lock_owner = self._record = None   # _forget keeps the note
         self.release_lock()
         self._forget()
 
@@ -710,17 +726,22 @@ class Kube:
         self._delete_opa()
 
     def _delete_opa(self) -> bool:
+        self._left.add("OPA")
         r = self.kubectl("delete", f"deployment/{OPA}", f"service/{OPA}", f"configmap/{OPA}-policy", "--ignore-not-found",
                          "--wait=true", check=False)
         if r.returncode != 0:
             log.warning("namespace %s: OPA could not be removed: %s", self.namespace, (r.stderr or "").strip()[-1000:])
-        return r.returncode == 0
+            return False
+        self._left.discard("OPA")
+        return True
 
     def uninstall(self, timeout: str = "5m") -> bool:
         """Remove the release if there is one; False (and a warning) when that failed."""
+        self._left.add("Trino")
         r = self.helm("uninstall", self.release, "--wait", "--timeout", timeout, check=False)
         text = (r.stderr or r.stdout or "").strip()
         if r.returncode == 0 or "not found" in text:
+            self._left.discard("Trino")
             return True
         log.warning("namespace %s: release %s could not be removed: %s", self.namespace, self.release, text[-1000:])
         return False
@@ -775,6 +796,7 @@ class Kube:
     def deploy_opa(self, image: str, policy: str) -> tuple[str, str]:
         """OPA with the policy next to Trino; returns its URL for Trino and its metrics URL for ldbench."""
         labels = {**LABELS, "app.kubernetes.io/name": OPA}
+        self._left.add("OPA")
         self.apply([
             configmap(f"{OPA}-policy", {"policy.rego": policy}),
             {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": OPA, "labels": labels},
@@ -951,8 +973,10 @@ def interrupt_all() -> None:
             log.warning("%s", e)
 
 
-def _owner() -> str:
-    return f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+def ci_job() -> str:
+    """The CI job this process belongs to; empty outside CI."""
+    env = os.environ.get
+    return env("CI_JOB_ID") or "/".join(filter(None, map(env, ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"))))
 
 
 def _process_start(pid: int) -> str:
@@ -967,31 +991,87 @@ def _process_start(pid: int) -> str:
     return r.stdout.strip()
 
 
-def cleanup() -> bool:
+def _descendants(pid: int) -> list[int]:
+    """The processes a process started (kubectl, helm), and theirs."""
+    if sys.platform == "linux":
+        parents = []
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            with contextlib.suppress(OSError):   # it ended meanwhile
+                parents.append((int(stat.parent.name), int(stat.read_text().rsplit(")", 1)[1].split()[1])))
+    else:
+        r = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], check=False, capture_output=True, text=True)
+        parents = [(int(a), int(b)) for a, b in (line.split() for line in r.stdout.splitlines())]
+    found = [pid]
+    for parent in found:   # grows meanwhile
+        found += [p for p, up in parents if up == parent]
+    return found[1:]
+
+
+def _stop(pid: int, started: str) -> None:
+    """End a run as a cancelled job does: SIGTERM, so it removes its Trino itself, then SIGKILL, also for what it
+    started. `started` tells it from a later process with the same number."""
+    def alive() -> bool:
+        return _process_start(pid) == started
+
+    def send(p: int, sig: signal.Signals) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(p, sig)
+
+    if alive():
+        send(pid, signal.SIGTERM)
+    deadline = _now() + STOP_WAIT
+    while alive() and _now() < deadline:
+        time.sleep(0.2)
+    if alive():
+        log.warning("process %d did not end within %d s; killing it", pid, STOP_WAIT)
+        children = _descendants(pid)
+        for p in (pid, *children):
+            send(p, signal.SIGKILL)
+        while alive():
+            time.sleep(0.2)
+
+
+def cleanup(stop: bool = False) -> bool:
     """Remove what runs of this machine that were killed left in their namespaces: the release and OPA, if the lock
     is still theirs, then the lock, and their temporary files. The storage stays, as after every run. Runs that are
-    alive are left alone. Returns False when something could not be removed."""
+    alive are left alone; `stop` ends those of the same CI job first. Returns False when something is left."""
     done = True
     for f in sorted((home() / RECORDS).glob("*.json")):
-        note = read_json(f)
-        if note["host"] != socket.gethostname():   # LDBENCH_HOME on a shared disk: another machine's run
-            continue
-        if note["started"] and _process_start(note["pid"]) == note["started"]:
-            log.info("run %s is still running", note["owner"])
-            continue
-        tmp = Path(note["tmp"])
-        if tmp.name.startswith(TMP_PREFIX) and tmp.parent == Path(tempfile.gettempdir()):
-            shutil.rmtree(tmp, ignore_errors=True)
-        k = Kube(note["cluster"])
         try:
-            if k.adopt(note["owner"]):
-                log.info("namespace %s: removing what run %s left", k.namespace, note["owner"])
-                removed = k.uninstall("3m")   # a cancelled GitHub job has 5 minutes for its last steps
-                done = k._delete_opa() and removed and done
-        finally:
-            k.close()
-        f.unlink(missing_ok=True)
+            done = _cleanup_run(f, stop) and done
+        except Exception as e:  # noqa: BLE001 - a damaged note, a missing kubeconfig: go on with the other runs
+            log.error("%s: %s", f, e or type(e).__name__)
+            done = False
     return done
+
+
+def _cleanup_run(f: Path, stop: bool) -> bool:
+    note = read_json(f)
+    if note["host"] != socket.gethostname():   # LDBENCH_HOME on a shared disk: another machine's run
+        return True
+    if note["started"] and _process_start(note["pid"]) == note["started"]:
+        if not stop or note["job"] != ci_job():
+            log.info("run %s is still running", note["owner"])
+            return True
+        log.info("stopping run %s", note["owner"])
+        _stop(note["pid"], note["started"])
+        if not f.exists():   # it removed everything itself
+            return True
+    tmp = Path(note["tmp"])
+    if tmp.name.startswith(TMP_PREFIX) and tmp.parent == Path(tempfile.gettempdir()):
+        shutil.rmtree(tmp, ignore_errors=True)
+    k = Kube(note["cluster"])
+    try:
+        if k.adopt(note["owner"]):   # what cannot be removed now is in the note of `k`
+            log.info("namespace %s: removing what run %s left", k.namespace, note["owner"])
+            f.unlink(missing_ok=True)
+            k.uninstall("2m")   # a cancelled GitHub job has 5 minutes for its last steps
+            k._delete_opa()
+            return not k._left
+    finally:
+        k.close()
+    f.unlink(missing_ok=True)
+    return True
 
 
 def close_all() -> None:

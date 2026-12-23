@@ -125,14 +125,16 @@ jobs:
           # live progress to the LakeDive server (the token can only write this run's progress)
           LDBENCH_PROGRESS_URL: ${{ inputs.progress_url }}
           LDBENCH_PROGRESS_TOKEN: ${{ secrets.LDBENCH_PROGRESS_TOKEN }}
-        run: uv run ldbench request run request/request.json -o results
-      # A cancelled job kills the Run step within 10 seconds, before Helm has removed its Trino. This removes it, if the
-      # namespace's lock still belongs to that run, and does nothing after a run that ended by itself.
+        # exec: a cancelled job signals only the step's shell, and that would not pass it on
+        run: exec uv run ldbench request run request/request.json -o results
+      # A cancelled job has 10 seconds for the Run step, too few for Helm to remove its Trino. This ends the run if it
+      # is still going and removes its Trino, if the namespace's lock still belongs to it. It does nothing after a run
+      # that ended by itself.
       - name: Remove what a cancelled run left in the namespace
         if: always() && inputs.cluster_type == 'kubernetes' && !inputs.untrusted
         env:
           LDBENCH_KUBECONFIG: ${{ !inputs.untrusted && inputs.cluster_type == 'kubernetes' && secrets.LDBENCH_KUBECONFIG || '' }}
-        run: uv run ldbench request cleanup
+        run: uv run ldbench request cleanup --stop
       # The driver releases the Colab runtime itself; this covers a cancelled or timed-out job, where the
       # driver is killed before it can (a runtime that was already released makes this a no-op).
       - name: Release the Colab runtime

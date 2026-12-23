@@ -51,9 +51,9 @@ issue-bot:
         --results-repo "$RESULTS_REPO_URL"
         --site-url "$BENCH_SITE_URL"
         -o results
-  # kubernetes profiles: removes the Trino of a run that was cancelled; does nothing after a run that ended by itself
+  # kubernetes profiles: ends a cancelled run and removes its Trino; does nothing after a run that ended by itself
   after_script:
-    - ldbench request cleanup
+    - ldbench request cleanup --stop
   artifacts:
     when: always
     paths:

@@ -321,6 +321,8 @@ def two_runs(monkeypatch, tmp_path):
         monkeypatch.setattr(k, "kubectl", fake)
     yield fake, *runs
     for k in runs:
+        k._forget()
+    for k in runs:
         k._heartbeat.set()
 
 
