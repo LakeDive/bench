@@ -288,7 +288,7 @@ def test_a_run_killed_before_it_has_the_lock_leaves_no_kubeconfig(tools):
 
 
 def test_a_run_that_is_killed_after_losing_its_lock_leaves_no_secret_and_no_helm(tools):
-    """The main thread waits for Helm in a thread that does not end: the lock's thread exits for it."""
+    """A thread that waits for Helm does not end, and Python waits for it at exit: the lock's thread exits for it."""
     run = _start(tools, """
 import json, threading, time
 from pathlib import Path
@@ -297,7 +297,7 @@ threading.Event().wait(0.1)
 kube.threading.Thread(target=k._beat, daemon=True).start()   # one that uses the short times
 t = threading.Thread(target=lambda: (k._run(["helm", "install"], None, None, True), time.sleep(60)))
 t.start()
-t.join()
+threading.Event().wait()   # not t.join(): Python 3.12 takes a thread whose join() was interrupted for ended
 """, INSTALL_SECONDS="60")
     tools.wait("helm install")
     time.sleep(0.3)
