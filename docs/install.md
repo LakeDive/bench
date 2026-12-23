@@ -15,11 +15,12 @@ Pick one way to run it:
 | [**Docker Compose**](#docker-compose) | one machine with Docker | site and AI agents (MCP) on that machine |
 | [**GitLab only**](#gitlab-only) | nothing else | site on GitLab Pages, no AI agents |
 | [**GitHub and Cloudflare**](#github-and-cloudflare) | a private GitHub repository and a domain on Cloudflare | site behind your Cloudflare login, runs from its request form, AI agents that read the results |
+| [**Without GitHub Actions**](#without-github-actions) | a computer with Node.js and a domain on Cloudflare | the same site from runs you measured yourself, published with one command |
 
-The first three use GitLab, and so do the steps from here to [Good to know](#good-to-know). With GitHub, go to
-[its own section](#github-and-cloudflare).
+The first three use GitLab, and so do the steps from here to [Good to know](#good-to-know). With GitHub, or from your own
+computer, go to that section.
 
-All four measure a Trino cluster you already run. To have ldbench deploy Trino itself, see
+The first four measure a Trino cluster you already run. To have ldbench deploy Trino itself, see
 [Trino in a Kubernetes namespace](#trino-in-a-kubernetes-namespace).
 
 ## Before you start
@@ -136,6 +137,8 @@ project's CI/CD variables. The site appears at the project's Pages address (Depl
 job, within 15 minutes. GitLab Pages must be turned on in your GitLab.
 
 ## GitHub and Cloudflare
+
+To publish runs from your own computer instead, see [Without GitHub Actions](#without-github-actions).
 
 A private GitHub repository runs the benchmarks and keeps the results on its own `results` branch. After every run
 it updates your site, a Cloudflare Worker in your own account that only people you allow can open. You need no fork
@@ -272,6 +275,107 @@ someone you remove keeps access until their session ends, or until you revoke it
   that is roughly 600 runs. To see it coming, open the last run of the **site** workflow: the step *Build the site*
   ends with `N files ready`, and warns when there are more than 20,000. Remove old runs from the `results` branch, or
   use a paid plan, before that.
+
+## Without GitHub Actions
+
+One command on your computer publishes finished runs as the same site as [GitHub and Cloudflare](#github-and-cloudflare):
+a Cloudflare Worker behind your own login, with the same read-only MCP server. The results are kept in a private
+repository or in a folder. No workflow, runner or image is involved.
+
+**A deploy to a real Cloudflare account has not been tested yet.** The tests use stand-ins for Cloudflare, GitHub and
+GitLab. Read the first run's output to the end.
+
+**1. What the computer needs:**
+
+- git, Python 3.11 or newer with [uv](https://docs.astral.sh/uv/), and Node.js 22.19 or newer with npm
+- a checkout of this repository. The site is built from it. The image cannot do this, because it has no npm:
+
+  ```bash
+  git clone https://github.com/LakeDive/bench.git && cd bench && uv sync
+  ```
+
+- access to Cloudflare, the npm registry and, for a repository, its host
+- a domain in your Cloudflare account
+
+**2. Set up the login first**, in the Cloudflare dashboard: Zero Trust → Access controls → Applications, a new
+self-hosted application. Its public hostname is the address of the site, for example `bench.example.com`, with no path. Its
+policy says who may sign in. Do this before the first deploy.
+
+**3. Set the settings** in the shell:
+
+| variable | where it comes from |
+|---|---|
+| `CLOUDFLARE_ACCOUNT_ID` | dashboard → Workers & Pages → Account details |
+| `LAKEDIVE_SITE_NAME` | you pick it: the name of the Worker, for example `bench-private` |
+| `LAKEDIVE_SITE_DOMAIN` | the hostname of step 2: a name in a domain of that account which nothing uses yet |
+| `LAKEDIVE_ACCESS_TEAM` | your team domain, for example `example.cloudflareaccess.com` (Zero Trust → Settings) |
+| `LAKEDIVE_ACCESS_AUD` | the **Application Audience (AUD) tag** of the application of step 2 |
+
+Two logins are needed. Type tokens with `read -rs NAME && export NAME`, so that they are not in the shell's history:
+
+- **Cloudflare**: `CLOUDFLARE_API_TOKEN` with *Account → Workers Scripts → Edit* on your account and *Zone → Workers
+  Routes → Edit* on the site's domain only. Or leave it out and sign in once with `npx wrangler@4.177.0 login`.
+- **The results repository**, if you use one: `GITHUB_TOKEN` or `GITLAB_TOKEN`, which may read and write that repository
+  only. Or leave it out: git then uses its own login, and `gh` or `glab` must be installed and signed in, because the
+  command asks whether the repository is private.
+
+**4. Choose where the results are kept**, and always name the same place in `--results-repo`:
+
+- **A private repository** on github.com or gitlab.com, for example `https://github.com/acme/bench-results`. It can be
+  empty; the runs go to its `results` branch. The command asks the service first. A public or internal repository, or no
+  clear answer, stops it. For another host it cannot ask: add `--results-repo-is-private` if only people who may see the
+  results can read the repository.
+- **A folder**, for example `~/bench-results`. Create it first and keep a backup: it is the only copy. The file
+  `.lakedive-results-id` in it tells the site which results it shows, so it moves with the folder.
+
+**5. Try it, then publish.** Runs are the folders `results/<run_id>` that `ldbench run` wrote:
+
+```bash
+uv run ldbench publish-private-site results/<run_id> --results-repo https://github.com/acme/bench-results --dry-run
+uv run ldbench publish-private-site results/<run_id> --results-repo https://github.com/acme/bench-results
+```
+
+`--dry-run` builds everything, but pushes, deploys and checks nothing. It does not ask whether the repository is private.
+The real command adds the run, builds the site, deploys it, and asks for the data and the MCP server without a login.
+Then open the address: Cloudflare asks for the login. [Connect AI agents](#connect-ai-agents) works the same.
+
+If something else uses the address already, wrangler asks before it takes it. In a script, without a terminal, it takes it
+without asking.
+
+### Later
+
+- **Add runs**: the same command with the new run folders. A run that is there already is never replaced.
+- **Remove a run**: delete `runs/<run_id>` from the folder, or from the `results` branch with a commit. Then run the command
+  without a run folder and with `--replace-site`, because the site would show fewer runs than before. Git keeps the run
+  in the history of the branch.
+- **Check again**: `uv run ldbench publish-private-site --check-only`. It changes nothing.
+- **Update LakeDive**: `git pull && uv sync` in the checkout, then the command without a run folder.
+- **Take the site down**: Workers & Pages → the Worker → Settings → Delete. Delete the Access application after that, not
+  before. The results stay where they are.
+
+### What the exit code means
+
+| code | meaning |
+|---|---|
+| 0 | published, and nobody gets in without a login. With a warning: the site refuses everybody, also with a login, and the text says what to look at |
+| 1 | stopped, and the message says why. Before the deploy the site stays as it was; the run can be in the results already. **OPEN** in the message: the site answered without a login. The command then puts a Worker in its place that refuses everything, and says if that did not help |
+| 2 | wrong command line |
+| 3 | deployed, but **not verified**: no clear answer within 5 minutes. A new domain can need longer. Run `--check-only` until it ends with 0 |
+
+### What it does not do
+
+- **It replaces a site only with the same results.** It stops when the deployed site shows the results of another
+  repository or folder, or more runs than the results have, or when it cannot tell. `--replace-site` deploys anyway.
+- **Use one results source per site.** The site workflow of the GitHub install deploys without this comparison, so let
+  it and this command use the same repository, or different sites.
+- **Two people who publish at the same moment**: the later deploy wins. Both sites contain everything that was in the
+  results repository when they were built, so publish again if a run is missing.
+- **Tokens** go only to the program that needs them, never to npm, the build, a command line or a file. But npm and the
+  packages run as your user, like any program you start. Their versions are locked and their install scripts are off.
+- **Links**: the site links to no repository, workflow or request form. If the results are in a private repository on
+  github.com that also has the workflows of the GitHub install, set `GITHUB_REPOSITORY=owner/name` to get them.
+
+The limits of [the GitHub install](#not-there-yet) on file size and number of files hold here too.
 
 ## Trino in a Kubernetes namespace
 
