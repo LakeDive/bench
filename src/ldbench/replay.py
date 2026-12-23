@@ -18,7 +18,10 @@ Read-only, in three layers:
 Every query left out is counted by reason. Identity: `impersonate` logs in as the service account and runs each
 query as its original user (context_user), with its source, client tags, catalog, schema, time zone and client
 info, so resource groups and access control (OPA) see the original identity; a pre-flight checks every user
-first. `single-user` runs everything as the service account. Each replayed query gets the client tag
+first. `single-user` runs everything as the service account. `source_from` and `client_tags_from` (`audit`, the
+default, or `ignore`) choose separately whether the original source and client tags are sent or left to the
+client's defaults, e.g. to see how the cluster's resource group selectors treat queries without them. Each
+replayed query gets the client tag
 `ldbench-replay=<run_id>`, and rows with that tag (and harness sources `ldbench*`) are left out of later sources.
 
 The window is at most one hour and speed at least 1, so one level never runs longer than an hour plus the drain.
@@ -47,6 +50,7 @@ from .util import log, sha256_text, stable_hash
 MAX_WINDOW = timedelta(hours=1)
 READ_TYPES = ("SELECT", "EXPLAIN", "DESCRIBE")
 REPLAY_TAG = "ldbench-replay"
+CLIENT_MODES = ("audit", "ignore")   # where the source and the client tags of a replayed query come from
 _READ_START = {"SELECT", "WITH", "VALUES", "TABLE", "SHOW", "DESCRIBE", "EXPLAIN"}
 _PASS_THROUGH = re.compile(r"\btable\s*\(\s*[\w.]*\b(query|raw_query)\s*\(", re.IGNORECASE)
 _WRITE_NODES = tuple(getattr(exp, n) for n in ("Insert", "Create", "Delete", "Update", "Merge", "Drop", "Alter",
@@ -230,6 +234,8 @@ class ReplaySpec:
     copy_jitter: float
     identity: str
     strict_identity: bool
+    source_from: str               # audit: the source of the original query; ignore: the client's default
+    client_tags_from: str          # audit: the original client tags; ignore: only the replay tag
     drain_timeout: float
     store_sql: str
     seed: int
@@ -293,6 +299,10 @@ class ReplaySpec:
         identity = str(d.get("identity", "impersonate"))
         if identity not in ("impersonate", "single-user"):
             raise ReplayError("identity must be impersonate or single-user")
+        source_from, client_tags_from = (str(d.get(k, "audit")) for k in ("source_from", "client_tags_from"))
+        for k, v in (("source_from", source_from), ("client_tags_from", client_tags_from)):
+            if v not in CLIENT_MODES:
+                raise ReplayError(f"{k} must be audit or ignore")
         store = str(d.get("store_sql", "hash"))
         if store not in ("none", "hash", "text"):
             raise ReplayError("store_sql must be none, hash or text")
@@ -305,6 +315,7 @@ class ReplaySpec:
                    multipliers=_levels(d.get("multiplier", 1), int, 1, 10, "multiplier"),
                    copy_jitter=seconds(d.get("copy_jitter", "1s")), identity=identity,
                    strict_identity=bool(d.get("strict_identity", False)),
+                   source_from=source_from, client_tags_from=client_tags_from,
                    drain_timeout=seconds(d.get("drain_timeout", "10m")), store_sql=store, seed=int(d.get("seed", 1)),
                    max_in_flight=int(d.get("max_in_flight", 512)), max_queries=int(d.get("max_queries", 200_000)),
                    include_harness=bool(d.get("include_harness", False)),
@@ -497,10 +508,11 @@ def _job(row: dict, sql: str, gid: str, spec: ReplaySpec) -> load.Job:
     created = row["create_time"]
     created = parse_time(created) if not isinstance(created, datetime) else (
         created if created.tzinfo else created.replace(tzinfo=UTC))
-    tags = tuple(str(t) for t in (row.get("client_tags") or []))
+    tags = tuple(str(t) for t in (row.get("client_tags") or [])) if spec.client_tags_from == "audit" else ()
     rg = row.get("resource_group")
     ident = Identity(user=str(row["user"]) if spec.identity == "impersonate" and row.get("user") else None,
-                     source=row.get("source") or None, client_tags=tags,
+                     source=(row.get("source") or None) if spec.source_from == "audit" else None,
+                     client_tags=tags,
                      client_info=row.get("client_info") or None, timezone=row.get("timezone") or None,
                      catalog=row.get("catalog") or "", schema=row.get("schema") or "")   # "": none, as originally
     meta = {"created": created.isoformat(), "orig_state": row.get("state"),
@@ -804,8 +816,9 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
         "replay": {**spec.workload(), "selected": len(window.jobs) if window else 0,
                    "window_queries": window.total if window else 0,
                    "removed_by_filters": window.removed if window else {}, "speeds": spec.speeds,
-                   "multipliers": spec.multipliers, "identity": spec.identity, "store_sql": spec.store_sql,
-                   "replay_tag": tag},
+                   "multipliers": spec.multipliers, "identity": spec.identity,
+                   "source_from": spec.source_from, "client_tags_from": spec.client_tags_from,
+                   "store_sql": spec.store_sql, "replay_tag": tag},
         "annotations": cfg.raw.get("annotations") or {},
         "configurations": list(configurations.values()),
         "load_results": per_config,

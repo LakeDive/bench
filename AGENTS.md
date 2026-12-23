@@ -61,6 +61,8 @@ src/ldbench/
   report/ site.py        Markdown + HTML reports (report/loadreport.py: load and replay, resource groups, load.json
                          and CSV exports), results site (load runs in data/runs.json, runs/<id>/load.json + CSV)
   publishing.py          publish a run into the results branch (listed or unlisted): GitHub workflow and GitLab bot
+  private_site.py        private GitHub install: its workflows (templates/github-*.yml), publish to its own results
+                         branch, the site as a Cloudflare Worker behind Access (templates/private-site/worker.mjs)
   sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
   stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack
   kube/                  cluster type kubernetes: Helm release per configuration, namespace stack, OPA, port-forwards;
@@ -77,7 +79,9 @@ scripts/                 make_docs.py, make_generated_schemas.py, query generati
 .github/workflows/       ci, benchmark (+ bench-job), issue-benchmark, issue-jmh, sweep, by-tag, jmh, release-watch,
                          site, source-build
 deploy/kubernetes/       access/ (grant.sh, rbac.yaml: the namespace service account), cluster.yaml (example)
-docs/                    how-to.md, benchmarks.md (generated), funding.md, research-and-plan.md
+docs/                    how-to.md, install.md, upgrade.md, profiles.md, ai-agents.md, benchmarks.md (generated),
+                         funding.md, research-and-plan.md; the site's /docs renders the ones listed in
+                         web/bench/src/docs/pages.ts
 ```
 
 ## Development setup and checks
@@ -200,7 +204,7 @@ access control and JMH are Trino-only.
 | a window of a cluster's queries | a request with **Replay audit table** on a profile with `replay:`; `ldbench replay plan` / `run --profile` |
 | runs of the same work side by side | site: Runs of this workload; `ldbench report --workload <id> [--label L]`; MCP `compare_configs` |
 | a Kubernetes namespace someone granted | `deploy/kubernetes/access/grant.sh` (admin), a profile with `cluster.type: kubernetes` or `--cluster deploy/kubernetes/cluster.yaml`; docs/how-to.md "Running on Kubernetes" |
-| on-prem / air-gapped | `ldbench images mirror`, `LDBENCH_IMAGE_REGISTRY`, `ldbench init-onprem --kubernetes-namespace`; docs/onprem-airgapped.md |
+| on-prem / air-gapped | `ldbench images mirror`, `LDBENCH_IMAGE_REGISTRY`, `ldbench init-onprem --kubernetes-namespace`; docs/install.md |
 | raw data for your own analysis | `load.json` and `*.csv` next to `result.json` (`ldbench runs export`); MCP `get_run_summary` |
 
 Reading results: on shared runners trust CPU time, input bytes, plan changes and the CPU-change list more than

@@ -1,6 +1,6 @@
 # On-prem LakeDive MCP Server (GitLab or GitHub SSO)
 # Optional Nexus/Artifactory npm registry at build time:
-#   docker build --build-arg NPM_REGISTRY=https://nexus.internal/repository/npm-group/ -t registry.internal/lakedive/mcp:v0.1.0 mcp/
+#   docker build --build-arg NPM_REGISTRY=https://nexus.internal/repository/npm-group/ -t registry.internal/lakedive/mcp:v0.2.0 mcp/
 FROM node:22-alpine AS build
 ARG NPM_REGISTRY=""
 WORKDIR /app

@@ -237,3 +237,44 @@ def test_init_onprem_gitlab_asks_for_an_oidc_token(tmp_path):
     assert res.exit_code == 0, res.output
     ci = yaml.safe_load((tmp_path / ".gitlab-ci.yml").read_text())
     assert ci["issue-bot"]["id_tokens"] == {"LDBENCH_ID_TOKEN": {"aud": "lakedive-bench-progress"}}
+
+
+def test_repository_gitlab_ci_is_the_setup_template():
+    from pathlib import Path
+
+    from ldbench import onprem
+
+    root = Path(__file__).resolve().parents[1]
+    assert (root / ".gitlab-ci.yml").read_text() == onprem.gitlab_ci()
+
+
+def test_init_onprem_image(tmp_path):
+    import yaml
+    from click.testing import CliRunner
+
+    from ldbench.cli import main
+
+    res = CliRunner().invoke(main, ["init-onprem", "--provider", "gitlab", "--host", "https://trino.internal",
+                                    "--image", "registry.internal:5000/lakedive/bench:v9.9.9", "--out", str(tmp_path)])
+    assert res.exit_code == 0, res.output
+    ci = yaml.safe_load((tmp_path / ".gitlab-ci.yml").read_text())
+    assert ci["variables"]["LAKEDIVE_IMAGE"] == "registry.internal:5000/lakedive/bench:v9.9.9"
+    assert ci["issue-bot"]["image"]["name"] == "$LAKEDIVE_IMAGE"
+
+
+def test_init_onprem_gitlab_kubernetes(tmp_path):
+    import yaml
+    from click.testing import CliRunner
+
+    from ldbench.cli import main
+
+    res = CliRunner().invoke(main, ["init-onprem", "--provider", "gitlab", "--profile", "k8s", "--kubernetes-namespace",
+                                    "bench", "--image-registry", "registry.internal/mirror", "--out", str(tmp_path)])
+    assert res.exit_code == 0, res.output
+    ci = yaml.safe_load((tmp_path / ".gitlab-ci.yml").read_text())
+    assert ci["variables"]["LDBENCH_IMAGE_REGISTRY"] == "registry.internal/mirror"
+    assert ci["variables"]["LDBENCH_PROFILES_DIR"] == "$CI_PROJECT_DIR/profiles"
+    prof = yaml.safe_load((tmp_path / "profiles" / "clusters" / "k8s.yaml").read_text())
+    assert prof["cluster"]["type"] == "kubernetes" and prof["cluster"]["namespace"] == "bench"
+    form = (tmp_path / ".gitlab" / "issue_templates" / "benchmark.md").read_text()
+    assert "### Baseline\n\nlatest\n" in form and "### Cluster profile\n\nk8s\n" in form

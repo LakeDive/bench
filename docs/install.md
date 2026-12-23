@@ -1,0 +1,307 @@
+# Install in your network
+
+Run LakeDive Bench next to your own Trino. People open a GitLab issue, a maintainer approves it, and the results
+appear on your own site, where AI agents can read them too.
+
+Everything ships in **one image**, `ghcr.io/lakedive/bench:v0.3.0`. It holds the benchmark runner, the site, the
+MCP server for AI agents, the Helm chart and a Docker Compose file. You never fork or build this repository: the
+install creates and prepares your GitLab project for you.
+
+Pick one way to run it:
+
+| way | you need | you get |
+|---|---|---|
+| [**Kubernetes (Helm)**](#kubernetes-helm) (recommended) | a cluster and Helm 3 | site and AI agents (MCP) on your domain |
+| [**Docker Compose**](#docker-compose) | one machine with Docker | site and AI agents (MCP) on that machine |
+| [**GitLab only**](#gitlab-only) | nothing else | site on GitLab Pages, no AI agents |
+| [**GitHub and Cloudflare**](#github-and-cloudflare) | a private GitHub repository and a domain on Cloudflare | site behind your Cloudflare login, no issue bot, no AI agents |
+
+The first three use GitLab, and so do the steps from here to [Good to know](#good-to-know). With GitHub, go to
+[its own section](#github-and-cloudflare).
+
+All four measure a Trino cluster you already run. To have ldbench deploy Trino itself, see
+[Trino in a Kubernetes namespace](#trino-in-a-kubernetes-namespace).
+
+## Before you start
+
+- **A GitLab token**: a group access token with role *Maintainer* and scope `api` (group → Settings → Access tokens).
+  The install creates the project in that group if it does not exist. A project access token of an existing
+  project works too.
+- **Trino**: a user for the benchmark and a catalog it can write to (for example `iceberg`). TPC-H and TPC-DS
+  tables are loaded from Trino's built-in `tpch` and `tpcds` catalogs, so the cluster needs them.
+- **A GitLab Runner** the project can use, that can pull the image and reach Trino. The benchmarks run there.
+
+## 1. Get the image
+
+```bash
+docker pull ghcr.io/lakedive/bench:v0.3.0
+```
+
+**Air-gapped only** (skip this with internet access): save the image, carry the file in, and push it to your
+registry.
+
+```bash
+docker save ghcr.io/lakedive/bench:v0.3.0 -o lakedive-bench-v0.3.0.tar
+# inside the network:
+docker load -i lakedive-bench-v0.3.0.tar
+docker tag ghcr.io/lakedive/bench:v0.3.0 registry.internal/lakedive/bench:v0.3.0
+docker push registry.internal/lakedive/bench:v0.3.0
+```
+
+Below, use your registry's name (`registry.internal/lakedive/bench:v0.3.0`) wherever the commands say
+`ghcr.io/lakedive/bench:v0.3.0`.
+
+## Kubernetes (Helm)
+
+**2. Take the chart out of the image:**
+
+```bash
+docker run --rm ghcr.io/lakedive/bench:v0.3.0 chart > lakedive-bench.tgz
+```
+
+**3. Write `values.yaml`:**
+
+```yaml
+url: https://bench.internal.example.com        # where people open the site
+
+gitlab:
+  url: https://gitlab.internal
+  project: data/lakedive-bench                 # created if it does not exist
+  token: glpat-xxxxxxxxxxxxxxxxxxxx
+
+trino:
+  url: https://trino.internal:8443
+  user: ldbench
+
+# image:
+#   repository: registry.internal/lakedive/bench   # air-gapped only
+```
+
+**4. Install:**
+
+```bash
+helm install bench lakedive-bench.tgz -n lakedive --create-namespace -f values.yaml
+```
+
+**5. Add the Trino password** to the GitLab project: Settings → CI/CD → Variables, `TRINO_PASSWORD`, masked.
+
+That's it. Open the site at your `url`, and open an issue with the **benchmark** template to try it
+([how a request works](#how-a-request-works)).
+
+Ingress class and TLS, sign-in for AI agents, an existing Secret or the External Secrets Operator, and an
+internal CA are all optional settings, explained in the chart's own values file:
+
+```bash
+helm show values lakedive-bench.tgz
+```
+
+## Docker Compose
+
+```bash
+mkdir lakedive && cd lakedive
+docker run --rm ghcr.io/lakedive/bench:v0.3.0 compose > compose.yaml
+cat > .env <<'EOF'
+GITLAB_URL=https://gitlab.internal
+GITLAB_PROJECT=data/lakedive-bench
+GITLAB_TOKEN=glpat-xxxxxxxxxxxxxxxxxxxx
+BENCH_SITE_URL=http://bench.internal:8080
+TRINO_URL=https://trino.internal:8443
+TRINO_USER=ldbench
+# LAKEDIVE_IMAGE=registry.internal/lakedive/bench:v0.3.0   # air-gapped only
+EOF
+docker compose up -d
+```
+
+Then add `TRINO_PASSWORD` to the GitLab project's CI/CD variables, as in step 5 above. The site is at
+`BENCH_SITE_URL`. The other settings are listed at the top of `compose.yaml`.
+
+## GitLab only
+
+No Kubernetes and no server: one command prepares the project, and GitLab Pages serves the site.
+
+```bash
+docker run --rm \
+  -e GITLAB_URL=https://gitlab.internal \
+  -e GITLAB_PROJECT=data/lakedive-bench \
+  -e GITLAB_TOKEN=glpat-xxxxxxxxxxxxxxxxxxxx \
+  -e TRINO_URL=https://trino.internal:8443 \
+  -e TRINO_USER=ldbench \
+  ghcr.io/lakedive/bench:v0.3.0 setup --pages
+```
+
+Air-gapped: add `-e LAKEDIVE_IMAGE=registry.internal/lakedive/bench:v0.3.0`. Then add `TRINO_PASSWORD` to the
+project's CI/CD variables. The site appears at the project's Pages address (Deploy → Pages) after the first site
+job, within 15 minutes. GitLab Pages must be turned on in your GitLab.
+
+## GitHub and Cloudflare
+
+A private GitHub repository runs the benchmarks and keeps the results on its own `results` branch. After every run
+it updates your site, a Cloudflare Worker in your own account that only people you allow can open. You need no fork
+of this repository, and later changes of the settings need no change of a file.
+
+**Use a release newer than v0.3.0 in the command below.** v0.3.0 accepts the same command, but writes an older
+workflow that has no site.
+
+**1. Write the files** into a clone of your private repository, and commit them:
+
+```bash
+docker run --rm -v "$PWD:/repo" ghcr.io/lakedive/bench:v0.3.0 \
+  init-onprem --provider github --profile trino --host https://trino.internal:8443 --out /repo
+```
+
+That is a cluster profile and two workflows, **benchmark** and **site**. The image in them stays on that release
+until you [upgrade](upgrade.md).
+
+**2. Add a runner**: a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners) with Docker
+and the label `onprem-runner` that reaches your Trino. The other jobs use GitHub's own runners, which must be able
+to pull the image.
+
+**3. Set up the login** in the Cloudflare dashboard: Zero Trust → Access controls → Applications, a new self-hosted
+application. Its public hostname is the address of the site, for example `bench.example.com`, with no path. Its policy
+says who may sign in. Then copy the application's **Application Audience (AUD) tag**. Do this before the first
+deploy: without it, there is nothing to deploy.
+
+**4. Create a Cloudflare API token** with two permissions: *Account → Workers Scripts → Edit* on your account, and
+*Zone → Workers Routes → Edit* on the site's domain only.
+
+**5. Fill in the repository's settings** (Settings → Secrets and variables → Actions):
+
+| name | kind | value |
+|---|---|---|
+| `TRINO_PASSWORD` | secret | password of the Trino user |
+| `CLOUDFLARE_API_TOKEN` | secret | the token of step 4 |
+| `CLOUDFLARE_ACCOUNT_ID` | variable | your account ID |
+| `LAKEDIVE_SITE_NAME` | variable | name of the Worker, for example `bench-private`. A deploy replaces a Worker of that name, so pick a new one |
+| `LAKEDIVE_SITE_DOMAIN` | variable | address of the site, for example `bench.example.com`: a name in a domain of that account which nothing uses yet. The deploy can replace a DNS record that has this name |
+| `LAKEDIVE_ACCESS_TEAM` | variable | your team domain, for example `example.cloudflareaccess.com` |
+| `LAKEDIVE_ACCESS_AUD` | variable | the AUD tag of step 3 |
+
+Without `LAKEDIVE_SITE_DOMAIN` the benchmarks still run and publish to the `results` branch, just without a site.
+
+**6. Start the site workflow** (Actions → **site** → Run workflow) and open the address: Cloudflare asks for the
+login, then the site shows no runs yet. **Actions → benchmark → Run workflow** adds the first one.
+
+### How the site stays private
+
+- The Worker checks every request before it reads any file: pages, scripts, data and profiles alike. It checks the
+  signature, issuer, audience and expiry of the token that Cloudflare Access adds.
+- That holds on every address. The `workers.dev` and preview addresses are switched off, and would refuse too.
+- Flame graphs are web pages that a run produced. They open in a sandbox and cannot read the rest of the site.
+- When the login is missing or set up wrongly, the site refuses everybody. A missing setting stops the deploy.
+- After each deploy the workflow asks for the site's data without a login and fails if it gets any.
+- Both workflows stop when the repository is public. Its results would be public with it.
+- The job that measures gets neither the token that writes to the repository nor the Cloudflare token.
+
+The name of the site is not secret: like that of every HTTPS site, it appears in public certificate logs.
+
+Everyone who can read the repository can read the results. Someone you remove from the Access policy keeps access
+until their session ends, or until you revoke it in Zero Trust.
+
+### Not there yet
+
+- **AI agents**: no MCP server on this site.
+- **The request form and the issue bot**: runs start from the Actions tab. The site's request page links there.
+- **Machines in the cloud**: the benchmark runs on a cluster you already have.
+- **Files over 25 MiB**: Cloudflare takes no larger file. The site workflow then stops and names the file. The
+  site stays as it was, and the results are safe on the `results` branch. The free Workers plan also takes at most
+  20,000 files per site.
+
+## Trino in a Kubernetes namespace
+
+The ways above measure a Trino you already run. ldbench can also deploy one itself, a fresh Trino for every
+configuration, into one namespace of a Kubernetes or OpenShift cluster. That compares builds (a release against your
+patched image), settings, access control and load, like the hosted profiles. What a run does is in
+[how-to: Running on Kubernetes](how-to.md#running-on-kubernetes).
+
+**Use a release newer than v0.3.0 in the commands below.** v0.3.0 does not have them yet.
+
+**1. Mirror the images** (air-gapped only), on a machine with Docker that reaches both the internet and your registry,
+after `docker login registry.internal`. This prints the `docker` commands for the storage, the catalog, OPA and the
+Trino releases you name (the release that loads the data is always included); check them, then pipe them to `sh`:
+
+```bash
+docker run --rm ghcr.io/lakedive/bench:v0.3.0 \
+  images mirror --to registry.internal/mirror --trino 483,484 --dry-run
+```
+
+`LDBENCH_IMAGE_REGISTRY=registry.internal/mirror` then makes every default image come from there, for example
+`registry.internal/mirror/trinodb/trino:484`; `ldbench images list` shows them. `latest` and release numbers are
+looked up in your mirror's tags, not on Docker Hub. Your own builds need no mirroring: a request names them, for
+example `image:registry.internal/acme/trino:484-acme1`.
+
+**2. Grant a namespace.** A cluster admin runs this once, from a checkout of
+[`deploy/kubernetes/access`](../deploy/kubernetes/access/):
+
+```bash
+deploy/kubernetes/access/grant.sh -n ldbench -d 720h --cpu 80 --memory 320Gi \
+  --registry-auth registry-login.json -o ldbench.kubeconfig
+```
+
+`registry-login.json` is a docker `config.json` with the registry's login; it becomes the namespace's pull secret
+`regcred`. The kubeconfig holds only a token of the namespace's service account. What the script locks down and how to
+revoke the access: [how-to: Granting access](how-to.md#granting-access-cluster-admin-once). With a CI runner inside the
+cluster, add `--allow-from-namespace <runner namespace>` and set `access: service` in the profile. On OpenShift, set
+`pod_security_context: none` in the profile.
+
+**3. Write the files** into a clone of your GitLab or GitHub project, and commit them:
+
+```bash
+docker run --rm -v "$PWD:/repo" ghcr.io/lakedive/bench:v0.3.0 \
+  init-onprem --provider gitlab --profile onprem-k8s --kubernetes-namespace ldbench \
+  --image-registry registry.internal/mirror --image registry.internal/lakedive/bench:v0.3.0 --out /repo
+```
+
+Leave out `--image-registry` and `--image` with internet access. Adjust the workers, the resources per pod, the scale
+factors and the load limits in `profiles/clusters/onprem-k8s.yaml`. On GitLab, then install as above without the Trino
+address: the install keeps your files and adds the labels, variables and schedule. On GitHub (`--provider github`),
+follow [GitHub and Cloudflare](#github-and-cloudflare) from step 2.
+
+**4. Add the secrets**, as masked CI/CD variables (GitLab) or repository secrets (GitHub):
+
+| name | value |
+|---|---|
+| `LDBENCH_KUBECONFIG` | the file of step 2 (GitLab: a variable of type *File*) |
+| `DOCKER_AUTH_CONFIG` | the private registry's login, the text of `registry-login.json` |
+
+These profiles need no `TRINO_PASSWORD`. The jobs need no Docker: ldbench reads images from the registry itself, with
+that login and the CA in `LDBENCH_CA_BUNDLE`. `LDBENCH_INSECURE_REGISTRIES=host:port` allows a registry without TLS.
+
+Not possible without internet: pull-request and branch targets (they are cloned from GitHub and built with Maven; use
+`image:` targets), and the list of commits between two targets, which a request runs without. Profile mode does not work
+on Kubernetes.
+
+## What the install did
+
+Every way with GitLab runs the same `setup` step. It only adds what is missing and never changes files you edited:
+
+- creates the GitLab project if it does not exist
+- adds `.gitlab-ci.yml`, the issue template and your first cluster profile, `profiles/clusters/trino.yaml`
+- adds the labels `benchmark`, `benchmark: approved` and `benchmark: publish`
+- sets the CI/CD variables `LAKEDIVE_IMAGE`, `GITLAB_TOKEN` and the site's address
+- adds the pipeline schedule that runs the issue bot every 2 minutes (and, for GitLab only, the site every 15)
+
+More clusters, more Trino users, settings variants: [adding a profile](profiles.md).
+
+## How a request works
+
+1. Someone opens an issue with the **benchmark** template. Within two minutes the bot comments what will run.
+2. A project member with Developer access or more adds the label `benchmark: approved`. The run starts on your
+   Trino cluster, one query at a time.
+3. The bot posts the summary and a link in the issue and closes it.
+4. Add `benchmark: publish` to list the run on the site's front page as well.
+
+The benchmark measures the Trino version the cluster runs. Replay of the cluster's own queries and load tests are
+set in the profile ([profiles.md](profiles.md), [how-to](how-to.md#load-tests-and-workload-replay)).
+
+## Good to know
+
+- **Internal CA.** When Trino or GitLab use certificates from your own CA, add a CI/CD variable of type *File*
+  named `LDBENCH_CA_BUNDLE` with the CA bundle. For the Helm chart, also set `caBundle` in `values.yaml`.
+- **No internet.** Use TPC-H, TPC-DS, hierarchy or logistics. ClickBench downloads its data from the internet.
+- **Profiles that start their own Trino** (`cluster.type: docker`) also need these images in your registry, named
+  in CI/CD variables: `LDBENCH_TRINO_IMAGE_REPO` (for example `registry.internal/trinodb/trino`; name releases by
+  number, such as `484`), `LDBENCH_SEAWEEDFS_IMAGE`, `LDBENCH_REST_CATALOG_IMAGE` and, for access control,
+  `LDBENCH_OPA_IMAGE`. Or copy them all with `ldbench images mirror` and set only `LDBENCH_IMAGE_REGISTRY`
+  ([how](#trino-in-a-kubernetes-namespace)). Profiles of an existing cluster, which the install writes, need only this
+  image.
+- **Upgrading**: [upgrade.md](upgrade.md). It is the same few commands with the new version.

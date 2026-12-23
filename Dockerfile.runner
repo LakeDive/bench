@@ -6,10 +6,10 @@
 #   docker build -f Dockerfile.runner \
 #     --build-arg UV_DEFAULT_INDEX=https://nexus.internal/repository/pypi-group/simple \
 #     --build-arg KUBECTL_URL=https://nexus.internal/k8s/kubectl HELM_URL=https://nexus.internal/helm.tgz \
-#     -t registry.internal/lakedive/runner:v0.1.0 .
+#     -t registry.internal/lakedive/runner:v0.2.0 .
 #
 # The runner has no docker daemon: ldbench reads images from the registry itself (process runtime). Point it at
-# the internal registry with LDBENCH_IMAGE_REGISTRY and DOCKER_AUTH_CONFIG (docs/onprem-airgapped.md).
+# the internal registry with LDBENCH_IMAGE_REGISTRY and DOCKER_AUTH_CONFIG (docs/install.md).
 
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 

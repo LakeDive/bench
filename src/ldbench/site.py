@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import benchmarks, profiles, replay, report, tags
 from .plans import query_plan_hash
-from .util import read_json, result_file
+from .util import read_json, result_file, strip_generated_footer
 
 _SAFE_SEGMENT = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -62,9 +62,39 @@ def _runs(results_dir: Path, subdir: str = "runs") -> list[tuple[Path, dict]]:
             r = read_json(p)
         except (OSError, ValueError, EOFError):
             continue
-        out.append((p, r))
+        out.append((p, _normalize(r)))
     out.sort(key=lambda x: x[1].get("started_at") or "", reverse=True)
     return out
+
+
+_TITLES: dict[str, str | None] = {}
+
+
+def _current_title(name: str | None) -> str | None:
+    """A benchmark's title as defined today, so runs published under an older name show the current one."""
+    if not name:
+        return None
+    if name not in _TITLES:
+        try:
+            _TITLES[name] = benchmarks.load(name).title
+        except (ValueError, KeyError, OSError):   # replay and removed benchmarks have no definition: keep the run's own title
+            _TITLES[name] = None
+    return _TITLES[name]
+
+
+def _normalize(r: dict) -> dict:
+    """Display fixes for published runs: today's benchmark title, and no agent signature in the description."""
+    b = r.get("benchmark")
+    if isinstance(b, dict):
+        title = _current_title(b.get("name"))
+        if title and title != b.get("title"):
+            r = {**r, "benchmark": {**b, "title": title}}
+    rc = r.get("run_config")
+    if isinstance(rc, dict) and rc.get("description"):
+        desc = strip_generated_footer(rc["description"])
+        if desc != rc["description"]:
+            r = {**r, "run_config": {**rc, "description": desc}}
+    return r
 
 
 def _peak_mem(summary: dict | None) -> float | None:
@@ -652,9 +682,10 @@ def _form_options() -> dict[str, list[str]]:
     return out
 
 
-def _forge() -> dict:
+def _forge(run_workflow: str | None = None) -> dict:
     """Where requests are opened: provider (github | gitlab), repository URL and new-issue link for the site's
-    request page (GitHub Actions and GitLab CI set these; LDBENCH_REPO_URL / LDBENCH_PROVIDER override)."""
+    request page (GitHub Actions and GitLab CI set these; LDBENCH_REPO_URL / LDBENCH_PROVIDER override).
+    `run_workflow`: a GitHub install without an issue bot, whose runs start from this workflow."""
     if os.environ.get("CI_PROJECT_URL") or os.environ.get("LDBENCH_PROVIDER") == "gitlab":
         url = os.environ.get("LDBENCH_REPO_URL") or os.environ.get("CI_PROJECT_URL") or ""
         return {"provider": "gitlab", "repo_url": url,
@@ -662,6 +693,9 @@ def _forge() -> dict:
     server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
     repo = os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
     url = os.environ.get("LDBENCH_REPO_URL") or f"{server}/{repo}"
+    if run_workflow:
+        return {"provider": "github", "repo_url": url, "new_issue": None,
+                "run_workflow": f"{url}/actions/workflows/{run_workflow}"}
     return {"provider": "github", "repo_url": url, "new_issue": f"{url}/issues/new?template=benchmark.yml"}
 
 
@@ -726,7 +760,7 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
         (hdir / f"{_safe_name(bname)}.json").write_text(json.dumps(payload, separators=(",", ":")))
 
 
-def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
+def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workflow: str | None = None) -> Path:
     """Build pure JSON data files (no HTML) for the LakeDive web frontend."""
     repo = repo or os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
     runs = _runs(results_dir)
@@ -792,7 +826,7 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None) -> Path:
         "schema_version": 2,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "repo": repo,
-        "forge": _forge(),
+        "forge": _forge(run_workflow),
         "stats": stats,
         "query_shards": sorted(q_by_bench.keys()),
         "endpoints": {

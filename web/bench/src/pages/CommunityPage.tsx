@@ -1,7 +1,8 @@
 import { useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowRight, CheckCircle2, XCircle, Clock, GitPullRequest, GitBranch, ExternalLink, Plus } from 'lucide-react';
-import { CommunityRun } from '../types';
+import { newRequestUrl, siteForge } from '../forge';
+import { CommunityRun, SiteIndex } from '../types';
 import { useJson } from '../utils';
 import { usePageTitle } from '../export';
 import { Badge, buttonClass, Checkbox, PageHeader, SearchInput, Select, Toolbar } from '../ui/controls';
@@ -11,6 +12,7 @@ import { EmptyState, ErrorState, Skeleton } from '../ui/states';
 export function CommunityPage() {
   usePageTitle('Community PRs');
   const { data: items, loading, error } = useJson<CommunityRun[]>('/data/community.json', []);
+  const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
   const [params, setParams] = useSearchParams();
 
   const query = params.get('q') || '';
@@ -86,7 +88,7 @@ export function CommunityPage() {
         description="Pull requests and community branches benchmarked against their merge base. Linked upstream PRs with passing tests and strong or interesting results are automatically ranked first."
         actions={
           <a
-            href="https://github.com/LakeDive/bench/issues/new?template=benchmark.yml"
+            href={newRequestUrl(siteForge(index))}
             target="_blank"
             rel="noreferrer"
             className={buttonClass('primary')}

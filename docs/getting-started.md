@@ -1,68 +1,64 @@
-# Getting Started with LakeDive Bench (`bench.lakedive.org`)
+# Request a benchmark
 
-LakeDive Bench measures **wall time, CPU time, peak memory, spill, Iceberg pruning, storage I/O, query plans, and official answer correctness** on shared Apache Iceberg tables.
+Benchmark a Trino change on [bench.lakedive.org](https://bench.lakedive.org) with nothing to install. You open a
+GitHub issue, a bot runs the benchmark on shared runners, and the results come back to the issue.
 
-```mermaid
-flowchart LR
-  User["Contributor / AI Agent\n(GitHub Issue or MCP)"] --> Parse["Bot Validates Request\n(targets, profile, queries)"]
-  Parse -- "gh-standard, gh-distributed:\nstarts automatically" --> Run["Runner executes benchmark\n(GitHub Runner / Colab)"]
-  Parse -- "colab-highmem" --> Approve["Maintainer adds\nbenchmark: approved"]
-  Approve --> Run
-  Run --> Issue["Summary posted to Issue\n+ raw results artifact"]
-  Run -. "Only if maintainer also\nadds benchmark: publish" .-> Site["results branch (JSON)\n-> bench.lakedive.org"]
-```
+LakeDive Bench measures wall time, CPU time, peak memory, spill, Iceberg pruning, storage I/O and query plans on
+shared Apache Iceberg tables, and checks every answer against the official one.
 
----
+## 1. Open a request
 
-## 1. Request a Benchmark (Zero Local Setup)
+1. Open a [new benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml).
+2. Fill in **What are you testing?** (shown in the report and on the site), **Baseline**, **Change**,
+   **Benchmark**, **Scale factor** and **Cluster profile**.
+3. The bot checks the request and comments what will run.
 
-1. Open **[New Benchmark Request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml)**.
-2. Fill in **What are you testing?** (required — shown in reports and on the site if published), **Baseline**, **Change**, **Benchmark**, **Scale factor**, and **Cluster profile**.
-3. The bot validates your request and comments what will run.
-4. On the free GitHub runner profiles (`gh-standard`, `gh-distributed`) the run **starts automatically**, a few per person at a time. Only `colab-highmem` waits until a maintainer adds **`benchmark: approved`**.
-   - Results are **always** posted back to the issue with a full Markdown summary and downloadable artifact.
-   - Results are **only** published to **`https://bench.lakedive.org`** if a maintainer also adds **`benchmark: publish`**.
-   - Maintainers can remove any published run anytime via **Actions → `unpublish`**.
+An AI agent can open the same request for you: [AI agents](ai-agents.md).
 
-### Using an AI Agent (MCP with GitHub SSO)
-Connect Claude, Codex, Antigravity, or Cursor to `https://bench.lakedive.org/mcp` (see [mcp/README.md](../mcp/README.md)). It authenticates via GitHub OAuth (SSO) so issues are opened under your own GitHub account.
+## 2. It runs
 
----
+- On the free GitHub runner profiles (`gh-standard`, `gh-distributed`) the run starts by itself, a few per person
+  at a time.
+- `colab-highmem` waits until a maintainer adds the label `benchmark: approved`.
 
-## 2. Options Reference
+## 3. Read the results
 
-| Option | Accepted Values | Notes |
+- The bot posts a summary to the issue, with a link to the full report and the raw files.
+- A maintainer can add `benchmark: publish` to list the run on bench.lakedive.org. Runs that are not published
+  stay reachable only through the issue's link.
+
+## Options
+
+| option | values | tip |
 |---|---|---|
-| **Targets (`baseline`, `change`)** | `484`, `latest`, `pr:N`, `pr-base:N`, `github:owner/repo@branch`, `image:registry/repo:tag` | Always compare a PR against `pr-base:N` (its merge base), not an unrelated release. Custom private registry images (`image:host:port/repo:tag`) work directly with no build. |
-| **Benchmarks** | `tpch` (22q), `tpcds` (99q), `clickbench` (43q), `hierarchy`, `logistics` | Standard TPC-H/TPC-DS/ClickBench plus LakeDive's recursive/many-join (`hierarchy`) and OPA authorization (`logistics`) suites. |
-| **Scale Factor** | `1`, `10`, `100` (depends on cluster profile) | Use SF1 for fast feedback. SF10 runs on `gh-standard` and `colab-highmem` (`hierarchy`: SF1 only), SF100 needs a dedicated cluster. |
-| **Cluster Profiles** | `gh-standard`, `gh-distributed`, `colab-highmem`, or custom `external` profiles | Reviewed profiles live in `src/ldbench/profiles/clusters/`. |
-| **Repetitions (`preset`)** | `quick` (1w/3r, 1 round), `standard` (1w/5r, 2 rounds), `thorough` (2w/5r, 4 rounds) | Use `quick` while iterating; `standard` or `thorough` before publishing. |
-| **Queries / Filter** | `all`, `quick`, `tag:window`, `q01,q06`, or SQL regex `-m 'avg\s*\('` | Run only the queries affected by your change for fast feedback. |
-| **Variants** | `defaults`, `access-control`, `dynamic-filtering`, `large-dynamic-filters` | Compare Trino config/session settings side-by-side in one run. |
-| **Access Control** | `defaults` (none), `opa`, `opa-batched` | Tests Open Policy Agent authorization overhead & row-filter/mask queries. |
+| **Baseline, Change** | `484`, `latest`, `pr:N`, `pr-base:N`, `github:owner/repo@branch`, `image:registry/repo:tag` | compare a pull request with `pr-base:N`, its merge base; images need no build |
+| **Benchmark** | `tpch` (22 queries), `tpcds` (99), `clickbench` (43), `hierarchy`, `logistics` | details in [benchmarks](benchmarks.md) |
+| **Scale factor** | `1`, `10`, `100`, by profile | SF1 for fast feedback |
+| **Cluster profile** | `gh-standard`, `gh-distributed`, `colab-highmem` | reviewed files in `src/ldbench/profiles/clusters/` |
+| **Preset** | `quick`, `standard`, `thorough` | `quick` while you iterate, `standard` or more before publishing |
+| **Queries** | `all`, `quick`, `tag:window`, `q01,q06` | run only the queries your change touches |
+| **Variants** | `defaults`, `access-control`, `dynamic-filtering`, `large-dynamic-filters` | Trino settings compared side by side in one run |
+| **Access control** | `defaults`, `opa`, `opa-batched` | cost of Open Policy Agent checks, row filters and masks |
 
----
+Every option, profiling, load tests and replay: [how to benchmark a change](how-to.md).
 
-## 3. Running Locally via CLI
+## Run it on your own machine
 
-Requirements: Docker and [uv](https://docs.astral.sh/uv/).
+Needs Docker and [uv](https://docs.astral.sh/uv/).
 
 ```bash
+git clone https://github.com/LakeDive/bench.git && cd bench
 uv sync
-uv run ldbench stack up                              # SeaweedFS (S3) + Iceberg REST catalog
-uv run ldbench dataset build -b tpch --sf 1          # generate + load once
-uv run ldbench compare 483 484 -b tpch -q quick -n 3 # compare two releases locally
+uv run ldbench stack up                              # SeaweedFS (S3) and an Iceberg REST catalog
+uv run ldbench dataset build -b tpch --sf 1          # generate and load the tables once
+uv run ldbench compare 483 484 -b tpch -q quick -n 3 # compare Trino releases 483 and 484
 ```
-*(Both `lakedive-bench` and the short alias `ldbench` work identically.)*
 
-Results are written locally to `results/<run_id>/{result.json,summary.md,report.html}`.
+Results are written to `results/<run_id>/` (`result.json`, `summary.md`, `report.html`).
 
----
+## The site
 
-## 4. Reading `bench.lakedive.org`
-
-- **Official Releases (`/`):** Multi-version Trino trend charts (Wall Time, CPU, Input Bytes, Peak Memory) across benchmarks.
-- **Community PRs (`/community`):** PRs & branches automatically ranked with **linked upstream PR + passing upstream tests + verified answers + strong gains first**.
-- **Side-by-Side (`/compare`):** Compare any two published runs or versions side-by-side with machine-class compatibility checks and shareable URLs.
-- **JSON API (`/data/index.json`):** Pure JSON endpoints (`releases.json`, `community.json`, `runs.json`, `queries.json`, `runs/<id>/result.json`) with CORS enabled for scripts and notebooks.
+- **Releases** (`/`): trends across Trino releases for every benchmark.
+- **Community** (`/community`): pull requests and branches, ranked.
+- **Compare** (`/compare`): any two published runs side by side.
+- **JSON** (`/data/index.json`): the same data for scripts and notebooks.

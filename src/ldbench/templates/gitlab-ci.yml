@@ -1,0 +1,75 @@
+# LakeDive Bench issue bot. Guide: https://github.com/LakeDive/bench/blob/main/docs/install.md
+#
+# `lakedive-bench setup` (run by the Helm chart, the Compose file or by hand) writes this file once and never
+# changes it, so edit it as you like. It also sets the CI/CD variables below and the pipeline schedules.
+#
+# CI/CD variables:
+#   LAKEDIVE_IMAGE           the LakeDive image; an upgrade changes only this variable
+#   GITLAB_TOKEN             token the bot comments and pushes results with
+#   TRINO_PASSWORD           password of the Trino user in profiles/clusters/*.yaml (you add it, masked)
+#   BENCH_SITE_URL           your site, for the links in the bot's comments
+#   LDBENCH_PROGRESS_SERVER  optional: live progress of running benchmarks (your site's URL)
+#   LDBENCH_CA_BUNDLE        optional: path of your internal CA bundle
+#   LDBENCH_KUBECONFIG       kubernetes profiles: the kubeconfig of deploy/kubernetes/access/grant.sh (type File)
+#   DOCKER_AUTH_CONFIG       kubernetes profiles: login of a private registry (the JSON of a docker config.json)
+#   LDBENCH_IMAGE_REGISTRY   optional: your registry with the images of `ldbench images mirror`
+#
+# Pipeline schedules (branch main):
+#   LakeDive issue bot              every 2 minutes
+#   LakeDive site (GitLab Pages)    every 15 minutes with LAKEDIVE_JOB = site, only when you have no server
+
+variables:
+  LAKEDIVE_IMAGE: "__LAKEDIVE_IMAGE__"   # the CI/CD variable of the same name wins
+  LDBENCH_PROFILES_DIR: "$CI_PROJECT_DIR/profiles"
+  # the results branch lives in this project
+  RESULTS_REPO_URL: "${CI_SERVER_PROTOCOL}://oauth2:${GITLAB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${CI_PROJECT_PATH}.git"
+
+stages:
+  - issues
+  - site
+
+# Reads open issues labeled `benchmark`, comments what will run, runs the ones a maintainer labeled
+# `benchmark: approved` and pushes the results to the results branch (listed on the site with `benchmark: publish`).
+issue-bot:
+  stage: issues
+  image:
+    name: $LAKEDIVE_IMAGE
+    entrypoint: [""]
+  rules:
+    - if: $LAKEDIVE_JOB == "site"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "web"
+  # OIDC token for LDBENCH_PROGRESS_SERVER (registers a per-run progress token; unused when that is unset)
+  id_tokens:
+    LDBENCH_ID_TOKEN:
+      aud: lakedive-bench-progress
+  script:
+    - ldbench gitlab-issue poll
+        --gitlab-url "$CI_SERVER_URL"
+        --project-id "$CI_PROJECT_ID"
+        --token "$GITLAB_TOKEN"
+        --results-repo "$RESULTS_REPO_URL"
+        --site-url "$BENCH_SITE_URL"
+        -o results
+  artifacts:
+    when: always
+    paths:
+      - results/
+    expire_in: 30 days
+
+# Only when you have no server (no Kubernetes, no Compose): the site on GitLab Pages, from the results branch.
+pages:
+  stage: site
+  image:
+    name: $LAKEDIVE_IMAGE
+    entrypoint: [""]
+  rules:
+    - if: $LAKEDIVE_JOB == "site"
+  script:
+    - cp -r /opt/lakedive/site public
+    - git clone --quiet --depth 1 --branch results "$RESULTS_REPO_URL" results-branch || mkdir -p results-branch
+    - ldbench data build --results results-branch --out public --repo "$CI_PROJECT_PATH"
+    - cp public/index.html public/404.html
+  artifacts:
+    paths:
+      - public

@@ -4,11 +4,10 @@ import { BarChart3, GitPullRequest, Columns2, List, Search, BookOpen, Database, 
 import { SealLogo } from './SealLogo';
 import { CommandPalette } from './CommandPalette';
 import { useAuth } from '../auth';
+import { siteForge } from '../forge';
 import { SiteIndex } from '../types';
 import { useJson } from '../utils';
 import { ThemeToggle } from '../ui/theme';
-
-const REPO = 'LakeDive/bench';
 
 const NAV = [
   { to: '/', label: 'Releases', icon: BarChart3, end: true, hint: 'Trends across Trino releases' },
@@ -26,14 +25,20 @@ export function Layout({ children }: { children: ReactNode }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
   const { user, available, provider, loginUrl, logout } = useAuth();
+  const forge = siteForge(index);
   const providerName = provider === 'gitlab' ? 'GitLab' : 'GitHub';
-  const { pathname } = useLocation();
+  const { pathname, hash } = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   // Section of the current page, so nested pages (a run, a query) still highlight their parent in the menu.
   const isActive = (to: string, end?: boolean) =>
     end ? pathname === to : pathname === to || pathname.startsWith(`${to}/`) || (to === '/benchmarks' && pathname.startsWith('/queries'));
+
+  // Reset scroll to top on SPA route transitions (unless navigating to an in-page anchor).
+  useEffect(() => {
+    if (!hash) window.scrollTo(0, 0);
+  }, [pathname, hash]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -78,25 +83,30 @@ export function Layout({ children }: { children: ReactNode }) {
   }, [menuOpen]);
 
   return (
-    <div className="min-h-screen flex flex-col bg-canvas text-fg">
+    <div className="min-h-screen flex flex-col bg-canvas text-fg relative">
+      <div
+        aria-hidden
+        className="pointer-events-none fixed inset-x-0 top-0 h-80 -z-0 opacity-75"
+        style={{ background: 'var(--ld-hero-glow)' }}
+      />
       <a
         href="#main"
         className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[60] focus:px-3 focus:py-2 focus:rounded-lg focus:bg-accent focus:text-on-accent focus:text-sm"
       >
         Skip to content
       </a>
-      <header className="sticky top-0 z-40 border-b border-line bg-canvas/80 backdrop-blur-xl backdrop-saturate-150">
+      <header className="sticky top-0 z-40 border-b border-line bg-canvas/85 backdrop-blur-xl backdrop-saturate-150">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 lg:gap-6 min-w-0">
-            <Link to="/" className="flex items-center gap-2.5 shrink-0 rounded-lg" aria-label="LakeDive Bench home">
+          <div className="flex items-center gap-2 lg:gap-7 min-w-0">
+            <Link to="/" className="flex items-center gap-2.5 shrink-0 rounded-lg group" aria-label="LakeDive Bench home">
               <SealLogo size={26} />
               <span className="flex items-baseline gap-1.5">
-                <span className="font-semibold text-[15px] tracking-tight text-fg">LakeDive</span>
-                <span className="hidden min-[360px]:inline text-[15px] font-medium text-faint">Bench</span>
+                <span className="font-semibold text-[15px] tracking-tight text-fg group-hover:text-accent-text transition-colors">LakeDive</span>
+                <span className="hidden min-[360px]:inline text-[11px] font-semibold tracking-wide px-1.5 py-0.5 rounded-md bg-accent/10 text-accent-text ring-1 ring-inset ring-accent/20">Bench</span>
               </span>
             </Link>
 
-            <nav className="hidden lg:flex items-center gap-0.5" aria-label="Primary">
+            <nav className="hidden lg:flex items-center gap-1" aria-label="Primary">
               {NAV.map(({ to, label, end }) => {
                 const active = isActive(to, end);
                 return (
@@ -105,11 +115,17 @@ export function Layout({ children }: { children: ReactNode }) {
                     to={to}
                     end={end}
                     aria-current={active ? 'page' : undefined}
-                    className={`relative inline-flex items-center h-8 px-2.5 rounded-md text-[13px] font-medium whitespace-nowrap transition-colors duration-150 ${
-                      active ? 'text-fg bg-raised' : 'text-muted hover:text-fg hover:bg-raised/60'
+                    className={`relative inline-flex items-center h-8 px-2.5 rounded-lg text-[13px] font-medium whitespace-nowrap transition-colors duration-150 ${
+                      active ? 'text-fg bg-raised/90' : 'text-muted hover:text-fg hover:bg-raised/50'
                     }`}
                   >
                     {label}
+                    {active && (
+                      <span
+                        aria-hidden
+                        className="absolute inset-x-2.5 -bottom-[13px] h-[2px] rounded-full bg-accent"
+                      />
+                    )}
                   </NavLink>
                 );
               })}
@@ -275,11 +291,11 @@ export function Layout({ children }: { children: ReactNode }) {
         )}
       </header>
 
-      <main id="main" className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-10 animate-fade-in" key={pathname}>
+      <main id="main" className="relative z-10 flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 animate-fade-in" key={pathname}>
         {children}
       </main>
 
-      <footer className="border-t border-line mt-16">
+      <footer className="relative z-10 border-t border-line mt-16 bg-surface/40">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 grid gap-6 md:grid-cols-[1fr_auto] text-xs text-muted">
           <div className="max-w-2xl space-y-3">
             <div className="flex items-center gap-2">
@@ -295,7 +311,7 @@ export function Layout({ children }: { children: ReactNode }) {
           <div className="flex flex-col md:items-end gap-3">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
               <a href="/data/index.json" target="_blank" rel="noreferrer" className="hover:text-fg transition-colors">JSON API</a>
-              <a href={`https://github.com/${REPO}`} target="_blank" rel="noreferrer" className="hover:text-fg transition-colors">GitHub</a>
+              <a href={forge.repo_url} target="_blank" rel="noreferrer" className="hover:text-fg transition-colors">{forge.provider === 'gitlab' ? 'GitLab' : 'GitHub'}</a>
               <a href="https://lakedive.org" className="hover:text-fg transition-colors">lakedive.org</a>
               <div className="sm:hidden">
                 <ThemeToggle />

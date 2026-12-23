@@ -2,6 +2,7 @@ import { ReactNode, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowRight, Bot, Check, Copy, ExternalLink, Sparkles, Terminal } from 'lucide-react';
 import { ProfileMeta, SiteIndex, SiteMeta } from '../types';
+import { siteForge } from '../forge';
 import { useJson } from '../utils';
 import { copyText, usePageTitle } from '../export';
 import { Button, PageHeader, SegmentedControl, Select, buttonClass, fieldClass } from '../ui/controls';
@@ -35,6 +36,8 @@ const HEADINGS: Array<[string, string]> = [
   ['replay_speed', 'Replay speed'],
   ['replay_multiplier', 'Replay multiplier'],
   ['replay_identity', 'Replay identity'],
+  ['replay_source_from', 'Replay source'],
+  ['replay_client_tags_from', 'Replay client tags'],
 ];
 
 const sfsOf = (p: ProfileMeta | undefined, bench: string): string[] => {
@@ -99,13 +102,38 @@ const releaseTarget = (raw: string) => raw.trim().replace(/^(?:trino[-:]?|releas
 /** datetime-local value (read as UTC) -> 2026-11-29T10:00:00Z */
 const utc = (v: string) => (v ? `${v.length === 16 ? `${v}:00` : v}Z` : '');
 
-const ONPREM_DOCS = 'https://github.com/LakeDive/bench/blob/main/docs/onprem-airgapped.md';
+const ONPREM_DOCS = '/docs/install';
 const REPLAY_DOCS = 'https://github.com/LakeDive/bench/blob/main/docs/how-to.md#load-tests-and-workload-replay';
 
 /** The request page of every deployment (hosted or on-prem, GitHub or GitLab): every choice comes from the site's
  * meta.json (the deployment's reviewed profiles, presets, variants, load tests and replay tables), and the request is
- * opened as an issue where the deployment's bot validates and runs it. */
+ * opened as an issue where the deployment's bot validates and runs it. An install without an issue bot starts its
+ * runs from a workflow instead. */
 export function RequestPage() {
+  const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
+  const forge = siteForge(index);
+  return forge.run_workflow ? <RunFromWorkflow url={forge.run_workflow} /> : <RequestForm />;
+}
+
+function RunFromWorkflow({ url }: { url: string }) {
+  usePageTitle('Request a run');
+  return (
+    <div className="space-y-6 max-w-4xl">
+      <PageHeader
+        icon={<Sparkles />}
+        title="Request a run"
+        description="Runs of this site start from a workflow in its own GitHub repository. Press “Run workflow” there and fill in the fields; the run appears here when it has finished."
+        actions={
+          <a href={url} target="_blank" rel="noreferrer" className={buttonClass('primary', 'md')}>
+            <Sparkles className="w-3.5 h-3.5" /> Open the workflow <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+          </a>
+        }
+      />
+    </div>
+  );
+}
+
+function RequestForm() {
   usePageTitle('Request a run');
   const [searchParams] = useSearchParams();
   const { data: meta } = useJson<SiteMeta | null>('/data/meta.json', null);
@@ -146,6 +174,8 @@ export function RequestPage() {
   const [speed, setSpeed] = useState('1');
   const [multiplier, setMultiplier] = useState('1');
   const [identity, setIdentity] = useState('impersonate');
+  const [sourceFrom, setSourceFrom] = useState('audit');
+  const [clientTagsFrom, setClientTagsFrom] = useState('audit');
   const [copied, setCopied] = useState<'cli' | 'mcp' | 'body' | null>(null);
 
   const available = useMemo(
@@ -211,6 +241,8 @@ export function RequestPage() {
           replay_speed: speed.trim() || '1',
           replay_multiplier: multiplier.trim() || '1',
           replay_identity: identity,
+          replay_source_from: sourceFrom,
+          replay_client_tags_from: clientTagsFrom,
         }),
     run_labels: labels.trim(),
     ...(external ? { resource_groups_config: rgConfig.trim(), caching: caching.trim() } : {}),
@@ -247,7 +279,7 @@ export function RequestPage() {
   const cli =
     kind === 'replay'
       ? `uv run ldbench replay run --profile ${profile} --table ${table || '<table>'} --from ${utc(from) || '<from>'} --to ${utc(to) || '<to>'}` +
-        `${filters.trim() ? ` --filter ${q(filters.trim().split('\n').join('; '))}` : ''} --speed ${speed || 1} --multiplier ${multiplier || 1} --identity ${identity}` +
+        `${filters.trim() ? ` --filter ${q(filters.trim().split('\n').join('; '))}` : ''} --speed ${speed || 1} --multiplier ${multiplier || 1} --identity ${identity} --source-from ${sourceFrom} --client-tags-from ${clientTagsFrom}` +
         `${description.trim() ? ` --notes ${q(description.trim())}` : ''}${labelFlags}`
       : `uv run ldbench ${kind === 'load' ? 'load' : 'compare'} ${targets.join(' ') || '<targets>'} -b ${benchmark} --sf ${sf} -q ${q(queries)}` +
         `${kind === 'load' ? ` --users ${(meta?.load_presets?.[loadPreset]?.users || [1, 4]).join(',')} --duration ${meta?.load_presets?.[loadPreset]?.duration || '1m'}` : ''}` +
@@ -573,6 +605,20 @@ export function RequestPage() {
                   ))}
                 </Select>
               </Field>
+              <Field label="Source" htmlFor="req-source"
+                help="audit: each query is sent with the source it had originally, so resource group selectors on the source see it. ignore: the client's default source.">
+                <Select id="req-source" className="w-full" value={sourceFrom} onChange={(e) => setSourceFrom(e.target.value)}>
+                  <option value="audit">audit</option>
+                  <option value="ignore">ignore</option>
+                </Select>
+              </Field>
+              <Field label="Client tags" htmlFor="req-client-tags"
+                help="audit: each query is sent with the client tags it had originally. ignore: only the replay tag.">
+                <Select id="req-client-tags" className="w-full" value={clientTagsFrom} onChange={(e) => setClientTagsFrom(e.target.value)}>
+                  <option value="audit">audit</option>
+                  <option value="ignore">ignore</option>
+                </Select>
+              </Field>
             </div>
             <Field label="Filters" hint="optional" htmlFor="req-filters"
               help={<>One per line. <code className="font-mono">field=values</code> keeps only those queries, <code className="font-mono">!field=values</code> leaves them out (values comma separated). Leave empty to replay every read query in the window. Fields: {(meta?.replay_filters || []).join(', ')}.</>}>
@@ -674,12 +720,12 @@ function ReplayNeedsCluster() {
         Trino it starts itself, so it has no cluster of yours to replay.
       </p>
       <p className="text-sm text-fg-2 leading-relaxed">
-        To replay your traffic, install LakeDive next to your cluster (GitLab or GitHub, Kubernetes or OpenShift, also
+        To replay your traffic, install LakeDive next to your cluster (Kubernetes, Docker Compose or GitLab alone, also
         air-gapped). Your own LakeDive site then shows this form with your cluster's audit tables.
       </p>
       <div className="flex flex-wrap gap-3 text-sm">
         <a href={ONPREM_DOCS} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-accent-text hover:underline">
-          On-prem setup guide <ExternalLink className="w-3 h-3" />
+          Install guide <ExternalLink className="w-3 h-3" />
         </a>
         <a href={REPLAY_DOCS} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-accent-text hover:underline">
           How replay works <ExternalLink className="w-3 h-3" />

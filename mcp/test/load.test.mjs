@@ -38,6 +38,17 @@ function level(name, { qps, p95, queued, hit, peakQueued, groupQueued }) {
       groups: { "global.bi": [{ t: 0, running: 3, queued: 9 }], "global.etl": [{ t: 0, running: 1, queued: 0 }] },
       group_waits: { "global.bi": [{ t: 0, queued_p95: groupQueued, n: 40 }], "global.etl": [{ t: 0, queued_p95: 100, n: 5 }] },
     },
+    experience: {
+      bucket_s: 5,
+      by: {
+        user: [{ name: "ana", queries: 300, wall_ms: { p50: p95 / 4, p90: p95 / 2, p95 }, queued_ms: { p50: queued / 3, p95: queued }, run_ms: { p50: 200, p95: 900 }, queued_share: 0.5 },
+               { name: "etl", queries: 80, wall_ms: { p50: 5000, p90: 8000, p95: 9000 }, queued_ms: { p50: 0, p95: 100 }, run_ms: { p50: 5000, p95: 9000 }, cpu_share: 0.8 }],
+        source: [{ name: "superset", queries: 380, wall_ms: { p50: 300, p95: 900 } }],
+      },
+      over_time: { user: { ana: [{ t: 0, n: 20, p50: 100, p95: p95, queued_p95: queued }] } },
+      distribution: { wall_ms: [[50, p95 / 4], [95, p95]] },
+    },
+    experience_original: { by: { user: [{ name: "ana", queries: 300, wall_ms: { p50: 250, p95: 1000 } }, { name: "etl", queries: 80, wall_ms: { p50: 4000, p95: 8000 } }] } },
     queries: {
       slowest: [{ query_id: "q1", resource_group: "global.bi", wall_ms: p95 }, { query_id: "q2", resource_group: "global.etl", wall_ms: 900 }],
       by_resource_group: [{ name: "global.bi", queries: 300 }],
@@ -154,4 +165,15 @@ check("compare runs: per table read time and cache", tc.read_ms.value > tc.read_
 check("compare runs: phases", cmp.data.comparison.others[0].levels[0].metrics.planning_p95_ms.baseline === 120);
 const cwo = cmp.data.comparison_with_original;
 check("compare runs of one window: each against the original", cwo.baseline === "original" && cwo.others.length === 2 && cwo.others[1].levels[0].metrics.wall_p95_ms.value === 28500);
+// --- experience: per user / source / resource group / SQL group ---
+check("sections offer experience", tools.get_run_summary.inputSchema.properties.sections.items.enum.includes("experience"));
+check("default sections leave out experience", !("experience" in e.levels[0]));
+const ex = (await tool("get_run_summary", { run_id: "on", sections: ["experience"], level: "s1-m1" })).data.entries[0].levels[0];
+check("experience section: per user, over time, distribution and the original", ex.experience.by.user[0].name === "ana" && ex.experience.over_time.user.ana.length === 1 && ex.experience.distribution.wall_ms.length === 2 && ex.experience_original.by.user.length === 2);
+const xc = cmp.data.experience_comparison;
+const xana = xc.levels.find((l) => l.level === "s1-m1").by.user.find((r) => r.name === "ana");
+check("experience_comparison: original first, then every run", xc.first === "original" && Object.keys(xana.runs).join() === "original,run on on,run off off");
+check("experience_comparison: values and change against the first", xana.runs["run off off"].wall_ms.p95 === 28500 && xana.runs["run off off"].wall_ms.p90 === 14250 && xana.runs["run off off"].vs_first.wall_p95 === 27.5);
+check("experience_comparison: a dimension with one name is left out", !("source" in xc.levels[0].by));
+check("experience_comparison: level filter", (await tool("compare_load_runs", { runs: [{ run_id: "on" }, { run_id: "off" }], level: "s2-m1" })).data.experience_comparison.levels.length === 1);
 check("downloads include tables.csv", one.data.downloads.tables.endsWith("/runs/on/tables.csv"));

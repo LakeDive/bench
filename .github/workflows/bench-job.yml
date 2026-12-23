@@ -39,6 +39,7 @@ on:
       TRINO_PASSWORD:
         required: false
       LDBENCH_KUBECONFIG:
+        required: false
       # per-run token for progress_url only (see the header); not a GitHub or cloud credential
       LDBENCH_PROGRESS_TOKEN:
         required: false

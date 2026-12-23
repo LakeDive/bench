@@ -29,11 +29,19 @@ export function LoadRunPage({ res, basePath, unlisted }: { res: RawResult; baseP
     ? `/compare?w=${encodeURIComponent(workload)}&a=${encodeURIComponent(unlisted ? `u:${basePath.split('/').pop()}` : res.run_id)}`
     : null;
   const duration = res.duration_seconds ? (res.duration_seconds < 120 ? `${Math.round(res.duration_seconds)} s` : `${Math.round(res.duration_seconds / 60)} min`) : null;
+  // runs from before these settings existed sent the audit values
+  const replayClient = (): string => {
+    const source = (raw.replay?.source_from || 'audit') === 'audit';
+    const tags = (raw.replay?.client_tags_from || 'audit') === 'audit';
+    if (source && tags) return 'with their original source and client tags';
+    if (!source && !tags) return "without their source and client tags (the client's default source, only the replay tag)";
+    return source ? 'with their original source, without their client tags (only the replay tag)' : "with their original client tags, without their source (the client's default)";
+  };
   const what =
     kind === 'replay'
       ? `Replays the ${raw.replay?.selected ?? '?'} queries that ran ${span(raw.replay?.from, raw.replay?.to)}, read from ${raw.replay?.table || 'the audit table'}, ${
           (raw.replay?.identity || 'impersonate') === 'impersonate' ? 'each as the user who ran it' : 'all as one user'
-        }.`
+        }, ${replayClient()}.`
       : `${res.benchmark?.title} SF${res.benchmark?.scale_factor}, layout ${res.benchmark?.layout}: users ${(raw.load?.users || []).join(', ')}, ${Math.round(raw.load?.duration || 0)} s per level.`;
 
   return (

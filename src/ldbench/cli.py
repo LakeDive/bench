@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 import click
 import yaml
 
-from . import benchmarks, dataset, profiles, report, runconfig, site, stack
+from . import __version__, benchmarks, dataset, profiles, report, runconfig, site, stack
 from .engines import get as get_engine
 from .engines.trino import target as trino_target
 
@@ -139,8 +140,7 @@ def images_cmd() -> None:
 @click.option("--trino", default="", help="Trino releases to include, e.g. 483,484 (the dataset loader always is).")
 def images_list(trino) -> None:
     """Every image ldbench can pull (stack, OPA, Trino releases) and the reference it uses with the current
-    LDBENCH_IMAGE_REGISTRY / LDBENCH_*_IMAGE settings. The runner, site and MCP images are listed in
-    docs/onprem-airgapped.md."""
+    LDBENCH_IMAGE_REGISTRY / LDBENCH_*_IMAGE settings. The LakeDive image itself is not listed (docs/install.md)."""
     for source, used in _needed_images(trino):
         click.echo(f"{source:45s} -> {used}")
 
@@ -595,6 +595,10 @@ _replay_options = [
     click.option("--multiplier", default="1", show_default=True, help="Levels of copies of every query, e.g. 1,2."),
     click.option("--identity", type=click.Choice(["impersonate", "single-user"]), default="impersonate",
                  show_default=True),
+    click.option("--source-from", type=click.Choice(["audit", "ignore"]), default="audit", show_default=True,
+                 help="Send each query's original source (audit) or the client's default (ignore)."),
+    click.option("--client-tags-from", type=click.Choice(["audit", "ignore"]), default="audit", show_default=True,
+                 help="Send each query's original client tags (audit) or only the replay tag (ignore)."),
 ]
 
 
@@ -617,6 +621,7 @@ def _replay_dict(kw: dict, description: str | None = None, labels=(), resource_g
             targets=["external"], profile=kw["profile"], replay_table=kw.get("table"), replay_from=kw.get("from_"),
             replay_to=kw.get("to"), replay_filters=filters or None, replay_speed=kw.get("speed") or "1",
             replay_multiplier=kw.get("multiplier") or "1", replay_identity=kw.get("identity") or "impersonate",
+            replay_source_from=kw.get("source_from") or "audit", replay_client_tags_from=kw.get("client_tags_from") or "audit",
             description=description, title=name, run_labels=list(labels or []),
             resource_groups_config=Path(resource_groups).read_text() if resource_groups else None, caching=caching,
             kind="manual"))
@@ -640,6 +645,8 @@ def _replay_dict(kw: dict, description: str | None = None, labels=(), resource_g
     rp.setdefault("speed", kw.get("speed") or "1")
     rp.setdefault("multiplier", kw.get("multiplier") or "1")
     rp.setdefault("identity", kw.get("identity") or "impersonate")
+    rp.setdefault("source_from", kw.get("source_from") or "audit")
+    rp.setdefault("client_tags_from", kw.get("client_tags_from") or "audit")
     ann = {k: v for k, v in (("notes", description), ("labels", list(labels or [])),
                              ("resource_groups", resource_groups), ("caching", caching)) if v}
     if ann:
@@ -820,6 +827,14 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
         push_results(result_path.parent, results_repo, unlisted=False)
 
 
+def gitlab_ci_template(image: str, image_registry: str | None = None) -> str:
+    """The on-prem .gitlab-ci.yml (src/ldbench/templates/gitlab-ci.yml; the repository's .gitlab-ci.yml is a copy)."""
+    text = (Path(__file__).parent / "templates" / "gitlab-ci.yml").read_text().replace("__LAKEDIVE_IMAGE__", image)
+    if image_registry:
+        text = text.replace("\nvariables:\n", f'\nvariables:\n  LDBENCH_IMAGE_REGISTRY: "{image_registry}"\n')
+    return text
+
+
 @main.command("init-onprem")
 @click.option("--provider", type=click.Choice(["gitlab", "github"]), required=True,
               help="Git platform for your private on-prem repo.")
@@ -833,14 +848,27 @@ def external_cmd(host, catalog, schema, user, password_env, insecure, benchmark,
                    "registry.internal/mirror.")
 @click.option("--catalog", default="iceberg", show_default=True, help="Target writable Trino catalog.")
 @click.option("--user", default="ldbench", show_default=True, help="Trino Basic Auth username.")
-@click.option("--image", default="ghcr.io/lakedive/runner:latest", show_default=True,
-              help="Runner image (use your internal registry mirror for air-gapped networks).")
+@click.option("--registry", default="ghcr.io/lakedive", show_default=True,
+              help="Where the LakeDive image is (your registry in an air-gapped network).")
+@click.option("--version", "version", default=f"v{__version__}", show_default=True,
+              help="LakeDive release (image tag) to run.")
+@click.option("--image", default=None, help="Full image, e.g. registry.internal/lakedive/bench:v0.3.0 "
+              "(instead of --registry and --version).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("."), show_default=True,
               help="Directory to initialize.")
-def init_onprem(provider, profile, host, kubernetes_namespace, image_registry, catalog, user, image, out: Path) -> None:
-    """Scaffold a tiny, zero-conflict on-prem benchmark repo for GitLab or GitHub (never fork LakeDive/bench)."""
+def init_onprem(provider, profile, host, kubernetes_namespace, image_registry, catalog, user, registry, version, image,
+                out: Path) -> None:
+    """Write the on-prem repository files into a directory, for GitHub or by hand (`setup` does it for GitLab)."""
+    from . import private_site
+
     if bool(host) == bool(kubernetes_namespace):
         raise click.UsageError("give --host (an existing Trino) or --kubernetes-namespace (ldbench deploys Trino)")
+    image = image or f"{registry}/bench:{version}"
+    try:
+        github_files = private_site.workflows(image, profile, kubernetes=bool(kubernetes_namespace),
+                                              image_registry=image_registry) if provider == "github" else {}
+    except private_site.InstallError as e:
+        raise click.ClickException(str(e)) from None
     out.mkdir(parents=True, exist_ok=True)
     prof_dir = out / "profiles" / "clusters"
     prof_dir.mkdir(parents=True, exist_ok=True)
@@ -887,7 +915,6 @@ def init_onprem(provider, profile, host, kubernetes_namespace, image_registry, c
             f"load: {{max_users: 32}}\n"
             f"# replay: {{tables: [lake.audit.trino_events], format: lakedive-events, identity: [impersonate, single-user]}}\n"
         )
-    registry_var = f"  LDBENCH_IMAGE_REGISTRY: \"{image_registry}\"\n" if image_registry else ""
     if provider == "gitlab":
         (out / ".gitlab" / "issue_templates").mkdir(parents=True, exist_ok=True)
         (out / ".gitlab" / "issue_templates" / "benchmark.md").write_text(
@@ -896,55 +923,118 @@ def init_onprem(provider, profile, host, kubernetes_namespace, image_registry, c
             f"### Scale factor\n\n10\n\n### Cluster profile\n\n{profile}\n\n"
             "### Repetitions\n\nstandard\n\n### Queries\n\nall\n\n/label ~benchmark\n"
         )
-        (out / ".gitlab-ci.yml").write_text(
-            f"variables:\n  LAKEDIVE_RUNNER_IMAGE: \"{image}\"\n  LDBENCH_PROFILES_DIR: \"$CI_PROJECT_DIR/profiles\"\n"
-            + registry_var +
-            "# masked CI/CD variables: GITLAB_TOKEN, RESULTS_REPO_URL, BENCH_SITE_URL, TRINO_PASSWORD (existing clusters),\n"
-            "# LDBENCH_KUBECONFIG (type File: kubernetes profiles), DOCKER_AUTH_CONFIG (the private registry's login)\n\n"
-            "issue-bot:\n  image: $LAKEDIVE_RUNNER_IMAGE\n"
-            "  rules:\n    - if: $CI_PIPELINE_SOURCE == \"schedule\" || $CI_PIPELINE_SOURCE == \"web\"\n"
-            "  # live progress in the MCP server: set the CI/CD variable LDBENCH_PROGRESS_SERVER to its URL\n"
-            "  id_tokens:\n    LDBENCH_ID_TOKEN:\n      aud: lakedive-bench-progress\n"
-            "  script:\n    - ldbench gitlab-issue poll --gitlab-url \"$CI_SERVER_URL\" "
-            "--project-id \"$CI_PROJECT_ID\" --token \"$GITLAB_TOKEN\" "
-            "--results-repo \"$RESULTS_REPO_URL\" --site-url \"$BENCH_SITE_URL\" -o results\n"
-        )
+        (out / ".gitlab-ci.yml").write_text(gitlab_ci_template(image, image_registry))
     else:
-        (out / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
-        # the same request flow as the hosted workflows: inputs reach Python only through env and are validated there
-        (out / ".github" / "workflows" / "benchmark.yml").write_text(
-            "name: onprem-benchmark\non:\n  workflow_dispatch:\n    inputs:\n"
-            "      benchmark: {type: choice, options: [tpch, tpcds, clickbench, hierarchy, logistics], default: tpch}\n"
-            "      scale_factor: {type: choice, options: ['1', '10', '100'], default: '10'}\n"
-            "      preset: {type: choice, options: [quick, standard, thorough], default: standard}\n"
-            "      load_preset: {type: choice, options: ['no', quick, standard, capacity], default: 'no'}\n"
-            "      replay: {type: string, default: '', description: 'table=...; from=...; to=...; speed=1; filters'}\n"
-            "      run_labels: {type: string, default: ''}\n"
-            "      description: {type: string, required: true}\n"
-            + ("      baseline: {type: string, default: latest, description: 'release, image:<ref> or latest'}\n"
-               "      change: {type: string, default: '', description: 'second target (optional)'}\n"
-               if kubernetes_namespace else "") +
-            "jobs:\n  run:\n    runs-on: onprem-runner\n"
-            f"    container: {image}\n"
-            "    env:\n      LDBENCH_PROFILES_DIR: ${{ github.workspace }}/profiles\n"
-            "      TRINO_PASSWORD: ${{ secrets.TRINO_PASSWORD }}\n"
-            + ("      LDBENCH_KUBECONFIG: ${{ secrets.LDBENCH_KUBECONFIG }}\n"
-               "      LDBENCH_NO_BUILDS: '1'   # code under test never builds next to the kubeconfig: image: targets\n"
-               "      DOCKER_AUTH_CONFIG: ${{ secrets.DOCKER_AUTH_CONFIG }}\n"
-               "      REQ_BASELINE: ${{ inputs.baseline }}\n      REQ_CHANGE: ${{ inputs.change }}\n"
-               if kubernetes_namespace else f"      REQ_BASELINE: {baseline}\n")
-            + (f"      LDBENCH_IMAGE_REGISTRY: {image_registry}\n" if image_registry else "") +
-            f"      REQ_PROFILE: {profile}\n"
-            "      REQ_BENCHMARK: ${{ inputs.benchmark }}\n      REQ_SCALE_FACTOR: ${{ inputs.scale_factor }}\n"
-            "      REQ_PRESET: ${{ inputs.preset }}\n      REQ_LOAD_PRESET: ${{ inputs.load_preset }}\n"
-            "      REQ_REPLAY: ${{ inputs.replay }}\n      REQ_RUN_LABELS: ${{ inputs.run_labels }}\n"
-            "      REQ_DESCRIPTION: ${{ inputs.description }}\n"
-            "    steps:\n      - uses: actions/checkout@v4\n"
-            "      - run: ldbench request from-inputs --out request\n"
-            "      - run: ldbench request run request/request.json -o results\n"
-            "      - uses: actions/upload-artifact@v4\n        with: {name: results, path: results/}\n"
-        )
+        for path, text in github_files.items():
+            (out / path).parent.mkdir(parents=True, exist_ok=True)
+            (out / path).write_text(text)
     click.echo(f"Initialized on-prem {provider} repo in {out.resolve()} (profile: {profile}, image: {image})")
+    if provider == "github":
+        click.echo("Next: commit the files to a private repository, and set the secrets and variables listed at the top "
+                   "of .github/workflows/site.yml and benchmark.yml.")
+
+
+@main.command("publish-github")
+@click.argument("artifact", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--run-id", required=True, help="Run to publish: a folder of ARTIFACT.")
+def publish_github_cmd(artifact: Path, run_id: str) -> None:
+    """Push a run of a private GitHub install to its repository's results branch (used by its workflow; reads
+    GITHUB_REPOSITORY and GITHUB_TOKEN)."""
+    from . import private_site
+
+    try:
+        run_dir = private_site.publish(artifact, run_id)
+    except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as e:
+        raise click.ClickException(str(e)) from None
+    click.echo(f"published {run_dir.name}")
+
+
+@main.command("private-site")
+@click.option("--out", type=click.Path(path_type=Path), required=True, help="Folder to write (new or empty).")
+@click.option("--results", "results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None,
+              help="Checkout of the results branch [default: clone it from GITHUB_REPOSITORY].")
+@click.option("--site-dir", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="Built web/bench [default: the one in the image].")
+def private_site_cmd(out: Path, results_dir: Path | None, site_dir: Path | None) -> None:
+    """Build the login-protected site of a private GitHub install for `wrangler deploy`. Settings come from the
+    environment: CLOUDFLARE_ACCOUNT_ID, LAKEDIVE_SITE_NAME, LAKEDIVE_SITE_DOMAIN, LAKEDIVE_ACCESS_TEAM and
+    LAKEDIVE_ACCESS_AUD (docs/install.md)."""
+    from . import private_site
+
+    try:
+        count = private_site.build(out, os.environ, results_dir, site_dir)
+    except private_site.InstallError as e:
+        raise click.ClickException(str(e)) from None
+    click.echo(f"{count} files ready in {out}")
+
+
+@main.command("setup")
+@click.option("--gitlab-url", envvar="GITLAB_URL", required=True, help="GitLab base URL, e.g. https://gitlab.internal.")
+@click.option("--project", envvar="GITLAB_PROJECT", required=True,
+              help="Project path, e.g. data/lakedive-bench (created if it does not exist).")
+@click.option("--token", envvar="GITLAB_TOKEN", required=True,
+              help="GitLab token: role Maintainer, scope api (a group access token can also create the project).")
+@click.option("--image", envvar="LAKEDIVE_IMAGE", default=None, help="Image the CI jobs run [default: this release].")
+@click.option("--site-url", envvar="BENCH_SITE_URL", default=None, help="Where people open the site.")
+@click.option("--trino-url", envvar="TRINO_URL", default=None, help="Trino URL for the first cluster profile.")
+@click.option("--trino-catalog", envvar="TRINO_CATALOG", default="iceberg", show_default=True)
+@click.option("--trino-user", envvar="TRINO_USER", default="ldbench", show_default=True)
+@click.option("--trino-password", envvar="TRINO_PASSWORD", default=None,
+              help="Optional: set as the TRINO_PASSWORD CI/CD variable (else add it in GitLab).")
+@click.option("--profile", envvar="LAKEDIVE_PROFILE", default="trino", show_default=True,
+              help="Name of the first cluster profile.")
+@click.option("--pages", is_flag=True, envvar="LAKEDIVE_PAGES",
+              help="No server: publish the site with GitLab Pages (adds the site schedule).")
+def setup_cmd(gitlab_url, project, token, image, site_url, trino_url, trino_catalog, trino_user, trino_password,
+              profile, pages) -> None:
+    """Prepare a GitLab project for the issue bot. Safe to run again: adds only what is missing, never changes
+    your files, and updates the image variable (that is the whole upgrade)."""
+    from . import onprem
+
+    done = onprem.setup_gitlab(
+        gitlab_url, project, token, image=image or onprem.default_image(), site_url=site_url, trino_url=trino_url,
+        trino_catalog=trino_catalog, trino_user=trino_user, profile=profile, trino_password=trino_password or None,
+        progress=not pages, pages=pages)
+    for item in done["created"]:
+        click.echo(f"  + {item}")
+    for item in done["kept"]:
+        click.echo(f"  = {item} (exists, unchanged)")
+    click.echo(f"Ready: {done['project_url']}")
+    for item in done["todo"]:
+        click.echo(f"Next: {item}")
+
+
+@main.command("serve")
+@click.option("--port", envvar="PORT", default=8080, show_default=True)
+@click.option("--refresh", envvar="LAKEDIVE_REFRESH_SECONDS", default=300, show_default=True,
+              help="Seconds between refreshes of the site's data from the results branch.")
+def serve_cmd(port: int, refresh: int) -> None:
+    """Serve the site and the MCP server on one port, with the data of the GitLab project's results branch."""
+    from . import onprem
+
+    url, project, token = (os.environ.get(k) for k in ("GITLAB_URL", "GITLAB_PROJECT", "GITLAB_TOKEN"))
+    repo = os.environ.get("RESULTS_REPO_URL") or (
+        onprem.results_repo_url(url, project, token) if url and project and token else None)
+    if not repo:
+        click.echo("No GITLAB_URL, GITLAB_PROJECT and GITLAB_TOKEN: serving the site without data.", err=True)
+    onprem.serve(port, onprem.APP / "site", Path(os.environ.get("DATA_DIR", "/tmp/lakedive-data")), refresh, repo,
+                 project)
+
+
+@main.command("chart")
+def chart_cmd() -> None:
+    """Print the Helm chart of this release as a .tgz: `docker run --rm <image> chart > lakedive-bench.tgz`."""
+    from . import onprem
+
+    sys.stdout.buffer.write(onprem.chart_tgz())
+
+
+@main.command("compose")
+def compose_cmd() -> None:
+    """Print the Docker Compose file of this release: `docker run --rm <image> compose > compose.yaml`."""
+    from . import onprem
+
+    click.echo(onprem.compose_file(), nl=False)
 
 
 @main.group("gitlab-issue")
@@ -1508,7 +1598,10 @@ def profiles_check(repo_root: Path) -> None:
         "access_control": ["none", *profiles.access_controls()],
         "load_preset": ["no", *profiles.load_presets()],
     }
-    form_only = {"replay_identity": ["impersonate", "single-user"]}   # replay.ReplaySpec identity modes
+    from .replay import CLIENT_MODES
+
+    form_only = {"replay_identity": ["impersonate", "single-user"],   # replay.ReplaySpec identity modes
+                 "replay_source_from": list(CLIENT_MODES), "replay_client_tags_from": list(CLIENT_MODES)}
     wf = yaml.safe_load((repo_root / ".github/workflows/benchmark.yml").read_text())
     inputs = wf.get("on", wf.get(True))["workflow_dispatch"]["inputs"]
     form = yaml.safe_load((repo_root / ".github/ISSUE_TEMPLATE/benchmark.yml").read_text())

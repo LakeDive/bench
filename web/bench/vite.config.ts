@@ -16,6 +16,7 @@ const proxy = dataProxy
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
-  server: { proxy },
+  // the docs pages import ../../docs/*.md
+  server: { proxy, fs: { allow: ['../..'] } },
   preview: { proxy },
 });

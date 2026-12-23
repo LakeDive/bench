@@ -1,6 +1,6 @@
 [project]
 name = "lakedive-bench"
-version = "0.1.0"
+version = "0.3.0"
 description = "LakeDive Bench: open-source analytical query engine benchmarking harness on shared Apache Iceberg and lakehouse tables"
 readme = "README.md"
 license = "Apache-2.0"

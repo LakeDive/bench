@@ -92,6 +92,7 @@ export function App() {
               <Route path="/queries/:benchmark/:query" element={<QueryTimelinePage />} />
               <Route path="/request" element={<RequestPage />} />
               <Route path="/docs" element={<DocsPage />} />
+              <Route path="/docs/:slug" element={<DocsPage />} />
               <Route path="*" element={<NotFoundPage />} />
             </Routes>
           </RoutedBoundary>

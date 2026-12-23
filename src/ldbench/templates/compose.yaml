@@ -1,0 +1,39 @@
+# LakeDive Bench on one machine: `docker compose up -d`. Guide: https://github.com/LakeDive/bench/blob/main/docs/install.md
+#
+# Put your settings in a file named .env next to this one:
+#   GITLAB_URL=https://gitlab.internal
+#   GITLAB_PROJECT=data/lakedive-bench        # created if it does not exist
+#   GITLAB_TOKEN=glpat-...                    # group access token, role Maintainer, scope api
+#   BENCH_SITE_URL=http://bench.internal:8080 # where people open the site
+#   TRINO_URL=https://trino.internal:8443
+#   TRINO_USER=ldbench
+# Optional: LAKEDIVE_IMAGE (your registry), TRINO_CATALOG (iceberg), TRINO_PASSWORD, PORT (8080),
+# OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET and TOKEN_SECRET for sign-in with GitLab (AI agents over MCP).
+
+x-bench: &bench
+  image: ${LAKEDIVE_IMAGE:-__LAKEDIVE_IMAGE__}
+  env_file: .env
+  environment:
+    LAKEDIVE_IMAGE: ${LAKEDIVE_IMAGE:-__LAKEDIVE_IMAGE__}
+
+services:
+  # Prepares the GitLab project once per start (creates what is missing, never changes your files), then exits.
+  setup:
+    <<: *bench
+    command: ["setup"]
+    restart: "no"
+
+  bench:
+    <<: *bench
+    command: ["serve"]
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      - progress:/var/lib/lakedive/progress
+    restart: unless-stopped
+
+volumes:
+  progress:

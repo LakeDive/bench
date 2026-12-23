@@ -6,7 +6,7 @@
 Open-source benchmarks for analytical query engines on **Apache Iceberg** and lakehouse tables: standard TPC-H, TPC-DS and
 ClickBench workloads plus LakeDive's own recursive-query and access-control benchmarks, run against
 any Trino build (releases, custom registry images, forks, branches, pull requests, or existing on-prem clusters),
-with results checked against official answers, full resource telemetry, and an interactive React dashboard.
+with results checked against official answers where they exist (TPC-H and TPC-DS) and otherwise between the builds, full resource telemetry, and an interactive React dashboard.
 JMH micro-benchmarks from Trino's test sources can be compared between two builds the same way.
 
 One of LakeDive's main goals is to make it easy for **AI coding agents to improve query engines**: an agent can
@@ -15,8 +15,22 @@ request a benchmark of its change, read the verified results and plan diffs, and
 
 **Organization:** https://lakedive.org ·
 **Results site:** https://bench.lakedive.org ·
-**Benchmark your change:** [open a benchmark request](https://github.com/LakeDive/bench/issues/new?template=benchmark.yml) ·
-**Guides:** [getting started](docs/getting-started.md) · [on-prem & air-gapped](docs/onprem-airgapped.md) · [benchmarks, data and queries](docs/benchmarks.md) · [hardware and funding](docs/funding.md) · [governance](GOVERNANCE.md) · [AGENTS.md](AGENTS.md)
+**Benchmark your change:** [request a benchmark](https://bench.lakedive.org/request)
+
+## Documentation
+
+| I want to | guide |
+|---|---|
+| benchmark a Trino change on bench.lakedive.org | [request a benchmark](docs/getting-started.md), then [every option](docs/how-to.md) |
+| connect an AI agent | [AI agents](docs/ai-agents.md), all tools in [mcp/README.md](mcp/README.md) |
+| run LakeDive next to my own Trino, also without internet | [install](docs/install.md): Helm, Docker Compose, GitLab only, or a private GitHub repository with the site behind your Cloudflare login |
+| upgrade my install | [upgrading](docs/upgrade.md) |
+| add a cluster, Trino user, variant or preset | [adding a profile](docs/profiles.md) |
+| know what the benchmarks, data and queries are | [benchmarks](docs/benchmarks.md) |
+| change this repository | [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) |
+
+The same pages, easier to read: [bench.lakedive.org/docs](https://bench.lakedive.org/docs).
+Also: [hardware and funding](docs/funding.md) · [governance](GOVERNANCE.md)
 
 > Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results.
 
@@ -30,7 +44,7 @@ GitHub or GitLab sign-in, so requests are opened under the developer's own accou
 1. **Request a benchmark** of any Trino branch, fork or pull request against its base (`open_benchmark_issue`,
    `open_jmh_issue`). Requests on the shared runners start automatically.
 2. **Read verified results**: per-query wall time, CPU, memory and input bytes with confidence intervals, checked
-   against official answers (`get_run_summary`, `compare_configs`).
+   against official answers for TPC-H and TPC-DS, otherwise between the builds (`get_run_summary`, `compare_configs`).
 3. **Find the cause**: query plan diffs, flame graphs and the largest regressions across all published runs
    (`get_query_plan_diff`, `get_run_profiling`, `explore_query_changes`).
 4. **Learn the workloads**: every benchmark and its 218 queries, with plain-English descriptions and tags
@@ -92,10 +106,10 @@ Requirements: Docker and [uv](https://docs.astral.sh/uv/).
 uv sync
 uv run ldbench stack up                                   # SeaweedFS (S3) + Iceberg REST catalog
 uv run ldbench dataset build -b tpch --sf 1               # generate + load once (~2 min)
-uv run ldbench compare 483 484 -q quick -n 3              # quick subset, 483 is the baseline
-uv run ldbench compare 483 484 -b tpcds --rounds 2        # full TPC-DS
-uv run ldbench compare 484 github:me/trino@my-branch -m 'avg\s*\('   # queries using avg()
-uv run ldbench compare 484 pr:12345 -b tpcds -q tag:window             # only window-function queries
+uv run ldbench compare 483 484 -q quick -n 3              # Trino release 483 (baseline) vs 484, quick subset
+uv run ldbench compare 483 484 -b tpcds --rounds 2        # same two Trino releases, full TPC-DS
+uv run ldbench compare 484 github:me/trino@my-branch -m 'avg\s*\('   # Trino 484 vs your branch, queries using avg()
+uv run ldbench compare 484 pr:12345 -b tpcds -q tag:window             # Trino 484 vs trinodb/trino PR 12345, window queries
 uv run ldbench dataset build -b logistics --sf 1                      # access control benchmark
 uv run ldbench compare 484 -b logistics \
     --variants src/ldbench/profiles/variants/access-control.yaml      # no access control vs OPA vs batched OPA
@@ -111,10 +125,10 @@ bench.lakedive.org) and **on-prem installs** next to a company's own Trino clust
 
 | part | what it does | hosted | on-prem |
 |---|---|---|---|
-| **Requests** | an issue form the bot reads (`request.py` validates every field) | issues on [LakeDive/bench](https://github.com/LakeDive/bench/issues) | issues in your own private GitLab or GitHub project, generated by `init-onprem` (no fork of this repository) |
-| **Runner** | `ldbench` in the `ghcr.io/lakedive/runner` image: gets the targets, the data and a Trino cluster, measures, reports | GitHub Actions on free runners (`gh-standard`, `gh-distributed`) or a Google Colab runtime (`colab-highmem`) | your CI runner, against your existing cluster (target `external`) or clusters it starts |
+| **Requests** | an issue form the bot reads (`request.py` validates every field) | issues on [LakeDive/bench](https://github.com/LakeDive/bench/issues) | issues in your own GitLab project, which the install creates and prepares (no fork of this repository); with GitHub, a workflow in your private repository |
+| **Runner** | `ldbench` (on-prem: in the `ghcr.io/lakedive/bench` image): gets the targets, the data and a Trino cluster, measures, reports | GitHub Actions on free runners (`gh-standard`, `gh-distributed`) or a Google Colab runtime (`colab-highmem`) | your CI runner, against your existing cluster (target `external`) or clusters it starts |
 | **Results** | one folder per run (`result.json.gz`, `summary.md`, load and profile files) on a `results` branch | `results` branch of this repository | `results` branch of your project |
-| **Site + MCP** | the React site (`web/bench`) built from the results branch, and the MCP server (`mcp/`) that lets agents open requests and read every run | bench.lakedive.org on Cloudflare Pages, MCP at `https://bench.lakedive.org/mcp` | one Helm release (`deploy/helm/lakedive-bench`) with the `bench-site` and `mcp` images on your own domain |
+| **Site + MCP** | the React site (`web/bench`) built from the results branch, and the MCP server (`mcp/`) that lets agents open requests and read every run | bench.lakedive.org on Cloudflare Pages, MCP at `https://bench.lakedive.org/mcp` | the same image, with Helm (`deploy/helm/lakedive-bench`) or Docker Compose on your own domain, or the site alone on GitLab Pages or, behind a login, on your own Cloudflare account |
 
 ### From request to results
 
@@ -136,12 +150,18 @@ bench.lakedive.org) and **on-prem installs** next to a company's own Trino clust
 - **Your cluster, your traffic.** Profiles of an existing cluster (`cluster.type: external`) measure the Trino version
   the cluster runs and can **replay** a window of its audit table (the cluster's own queries
   at their original times and users). The hosted service has no cluster of yours, so replay exists only on-prem.
-- **Nothing to build or fork.** The three images are pre-built (`ghcr.io/lakedive/runner`, `bench-site`, `mcp`);
-  in an air-gapped network you mirror them once to your registry. Upgrading is a new image tag.
+- **One image, a few commands.** `ghcr.io/lakedive/bench` holds the runner, the site, the MCP server, the Helm
+  chart and a Compose file. Install is `helm install` (or `docker compose up`), which also creates and prepares the
+  GitLab project. Air-gapped adds only `docker save`, `docker load` and `docker push`. Upgrading is the same
+  commands with the new version.
 - **Everything runs inside.** Requests, runs, results, the site and the MCP server (with GitLab or GitHub SSO) all
   run in your own project and network.
+- **Or GitHub and Cloudflare.** `lakedive-bench init-onprem --provider github` writes two workflows for a private
+  repository: they run the benchmark, push it to that repository's `results` branch and deploy the site to your own
+  Cloudflare account. A Worker checks the Cloudflare Access login before every file and refuses everything when the
+  login is not set up.
 
-Setup: [docs/onprem-airgapped.md](docs/onprem-airgapped.md).
+Setup: [install](docs/install.md) · [upgrading](docs/upgrade.md) · [adding a profile](docs/profiles.md).
 
 ## How it works
 
@@ -329,7 +349,7 @@ page and in Compare, on the hosted site and on an on-prem deployment. Details:
 Requests only choose from reviewed options in `src/ldbench/profiles/`: **cluster profiles**
 (where Trino runs, nodes, memory, allowed scale factors), **presets** (warmup / repetitions /
 rounds), **variants** (sets of settings, including access control) and **access control** profiles. New ones
-are added by pull request. Results are
+are added by pull request ([adding a profile](docs/profiles.md)). Results are
 stored as `runs/<run_id>/result.json` on the `results` branch.
 
 ## Command reference
@@ -355,6 +375,7 @@ ldbench report RESULT.json [OTHER.json ...] [--markdown summary.md] | report --w
 ldbench request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by the workflows
 ldbench profiles list|check
 ldbench publish RUN_DIR --results-repo PATH
+ldbench init-onprem --provider github ... | publish-github | private-site   # private GitHub install
 ldbench site build --results PATH --out _site
 ```
 
@@ -379,10 +400,11 @@ src/ldbench/
   stats.py report/ site.py  statistics, reports, results site
 scripts/                  query generation from the official tools, overrides, docs
 deploy/kubernetes/        service account grant for a Kubernetes namespace (cluster type kubernetes)
-docs/                     how-to, benchmarks, funding, research and plan
+deploy/helm/              the Helm chart of on-prem installs (also inside the image: `lakedive-bench chart`)
+Dockerfile                the one on-prem image: runner, site, MCP server, chart, Compose file
+docs/                     the docs (also rendered at bench.lakedive.org/docs), benchmarks, funding, plans
 .github/                  GitHub Actions workflows and issue forms (the hosted service)
-.gitlab-ci.yml .gitlab/   GitLab CI and issue template for on-prem and air-gapped installs
-                          (docs/onprem-airgapped.md)
+.gitlab-ci.yml .gitlab/   GitLab CI and issue template of on-prem installs (written by `lakedive-bench setup`)
 ```
 
 ## Adding an engine or connector

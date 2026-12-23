@@ -16,7 +16,8 @@ import {
   History,
   Link2,
 } from 'lucide-react';
-import { isLoadKind, RawResult, SiteMeta } from '../types';
+import { issueUrl, siteForge } from '../forge';
+import { isLoadKind, RawResult, SiteIndex, SiteMeta } from '../types';
 import { LoadRunPage } from './LoadRunPage';
 import { useJson } from '../utils';
 import {
@@ -89,6 +90,7 @@ function BenchmarkRunDetail() {
     null,
   );
   const { data: meta } = useJson<SiteMeta | null>('/data/meta.json', null);
+  const { data: siteIndex } = useJson<SiteIndex | null>('/data/index.json', null);
   const [qFilter, setQFilter] = useState(() => params.get('filter') || '');
   const [selectedTag, setSelectedTag] = useState('all');
   const [chartView, setChartView] = useState<'bar' | 'scatter'>('bar');
@@ -424,7 +426,7 @@ function BenchmarkRunDetail() {
             </>
           }
         >
-          <div className="flex flex-wrap items-center gap-1.5 mt-3">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 mt-3 text-xs text-muted">
             <Link
               to={`/benchmarks/${encodeURIComponent(bench.name || '')}`}
               title={meta?.benchmarks?.[bench.name]?.short || 'View benchmark overview, queries & SQL'}
@@ -435,25 +437,26 @@ function BenchmarkRunDetail() {
               </Badge>
             </Link>
             {bench.layout && <Badge>{bench.layout}</Badge>}
-            <Badge>{ready.machine?.profile || 'machine'}</Badge>
-            <Badge>
-              <span className="tabular-nums">{queries.length}</span> queries
-            </Badge>
-            <Badge>
-              <span className="tabular-nums">{configs.length}</span> configurations
-            </Badge>
-            <Badge>
+            {ready.machine?.profile && <Badge tone="info">{ready.machine.profile}</Badge>}
+            <span className="tabular-nums">{queries.length} queries</span>
+            <span aria-hidden className="text-line-strong">·</span>
+            <span className="tabular-nums">{configs.length} configs</span>
+            <span aria-hidden className="text-line-strong">·</span>
+            <span className="tabular-nums">
               {(ready.started_at || '').replace('T', ' ').slice(0, 16)}
-              {ready.duration_seconds ? ` · ${Math.round(ready.duration_seconds / 60)} min` : ''}
-            </Badge>
+              {ready.duration_seconds ? ` (${Math.round(ready.duration_seconds / 60)} min)` : ''}
+            </span>
             {ready.settings?.repetitions != null && (
-              <Badge>
-                {plural(ready.settings.repetitions, 'run')} · {ready.settings.warmup ?? 0} warmup · {plural(ready.settings.rounds ?? 1, 'round')}
-              </Badge>
+              <>
+                <span aria-hidden className="text-line-strong">·</span>
+                <span className="tabular-nums">
+                  {plural(ready.settings.repetitions, 'run')}, {ready.settings.warmup ?? 0} warmup, {plural(ready.settings.rounds ?? 1, 'round')}
+                </span>
+              </>
             )}
             {reqInfo?.issue && (
               <a
-                href={`https://github.com/${reqInfo.repo || 'LakeDive/bench'}/issues/${reqInfo.issue}`}
+                href={reqInfo.repo ? `https://github.com/${reqInfo.repo}/issues/${reqInfo.issue}` : issueUrl(siteForge(siteIndex), reqInfo.issue)}
                 target="_blank"
                 rel="noreferrer"
                 className="rounded-md hover:opacity-80 transition-opacity"
@@ -464,44 +467,54 @@ function BenchmarkRunDetail() {
               </a>
             )}
           </div>
-          {ready.machine?.display && <div className="text-xs text-faint mt-2 break-words">{ready.machine.display}</div>}
+          {ready.machine?.display && <div className="text-[11px] text-faint mt-1.5 break-words">{ready.machine.display}</div>}
         </PageHeader>
       </div>
 
       {/* Verdict */}
       {primaryOther && (
-        <section className="ld-card px-4 sm:px-5 py-4 flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-5" aria-label="Verdict">
+        <section
+          className={`ld-card px-5 py-4 flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-6 ${
+            primaryOther.gm != null && primaryOther.gm <= 0.95
+              ? 'ld-verdict-good'
+              : primaryOther.gm != null && primaryOther.gm >= 1.05
+                ? 'ld-verdict-bad'
+                : ''
+          }`}
+          aria-label="Verdict"
+        >
           <Delta neutralBand={0.05} ratio={primaryOther.gm} size="xl" className="shrink-0" title={fmtTimes(primaryOther.gm, metric) || undefined} />
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="text-sm font-semibold text-fg leading-relaxed">
               <MonoId value={primaryOther.id} className="text-[13px]" /> is{' '}
               <span className={toneClass(primaryOther.gm)}>{fmtTimes(primaryOther.gm, metric) || 'comparable'}</span> vs{' '}
               <MonoId value={baseId} className="text-[13px]" />{' '}
               <span className="font-normal text-muted">({metricDef.label.toLowerCase()} geomean)</span>
             </div>
-            <div className="text-xs text-muted mt-1 flex flex-wrap gap-x-3 gap-y-1">
-              <span className="text-good" title="Queries at least 5% faster">
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+              <Badge tone="good" title="Queries at least 5% faster">
                 <span className="tabular-nums">{primaryOther.faster}</span> faster
-              </span>
-              <span className="text-bad" title="Queries at least 5% slower">
+              </Badge>
+              <Badge tone={primaryOther.slower > 0 ? 'bad' : 'neutral'} title="Queries at least 5% slower">
                 <span className="tabular-nums">{primaryOther.slower}</span> slower
-              </span>
-              <span className="text-faint">by 5% or more</span>
-              <span className="text-warn">
-                <span className="tabular-nums">{primaryOther.planChanges}</span> plan changes
-              </span>
-              {primaryOther.problems > 0 ? (
-                <span className="text-bad">
-                  <span className="tabular-nums">{primaryOther.problems}</span> failed or wrong result in{' '}
-                  <MonoId value={primaryOther.id} className="text-[11px]" />
-                </span>
-              ) : totalRunProblems > 0 ? (
-                <span className="text-warn">
-                  <span className="tabular-nums">{totalRunProblems}</span> failed or wrong result across other configs
-                </span>
-              ) : (
-                <span className="text-good">All queries succeeded</span>
+              </Badge>
+              {primaryOther.planChanges > 0 && (
+                <Badge tone="warn">
+                  <span className="tabular-nums">{primaryOther.planChanges}</span> plan {primaryOther.planChanges === 1 ? 'change' : 'changes'}
+                </Badge>
               )}
+              {primaryOther.problems > 0 ? (
+                <Badge tone="bad">
+                  <span className="tabular-nums">{primaryOther.problems}</span> failed / wrong
+                </Badge>
+              ) : totalRunProblems > 0 ? (
+                <Badge tone="warn">
+                  <span className="tabular-nums">{totalRunProblems}</span> failed in other configs
+                </Badge>
+              ) : (
+                <Badge tone="good">All queries succeeded</Badge>
+              )}
+              <span className="text-[11px] text-faint ml-1">±5% threshold</span>
             </div>
           </div>
         </section>
@@ -772,30 +785,46 @@ function BenchmarkRunDetail() {
                     <th scope="col" className="px-3 h-10 font-medium text-muted text-left sticky left-0 z-10 bg-surface-2">
                       Query
                     </th>
-                    {configs.map((c) => (
-                      <th
-                        key={c.id}
-                        scope="col"
-                        className={`px-3 py-2 font-medium text-right whitespace-nowrap align-bottom ${c.id === baseId ? 'text-fg' : 'text-muted'}`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => set({ base: c.id })}
-                          title={`Use ${c.id} as baseline`}
-                          aria-pressed={c.id === baseId}
-                          className="inline-flex flex-col items-end rounded hover:text-fg transition-colors"
-                        >
-                          <span className={c.version ? '' : 'font-mono text-[11px]'}>{c.version || shortId(c.id)}</span>
-                          {c.id === baseId && <span className="text-[11px] font-normal text-accent-text">Baseline</span>}
-                          {c.version &&
-                            c.id !== baseId &&
-                            c.id.includes('/') &&
-                            c.id.split('/').slice(1).join('/') !== 'default' && (
-                              <span className="text-[11px] font-normal text-faint">{c.id.split('/').slice(1).join('/')}</span>
-                            )}
-                        </button>
-                      </th>
-                    ))}
+                    {(() => {
+                      const versionCounts = new Map<string, number>();
+                      for (const cfg of configs) {
+                        if (cfg.version) versionCounts.set(cfg.version, (versionCounts.get(cfg.version) || 0) + 1);
+                      }
+                      return configs.map((c) => {
+                        const dupVersion = Boolean(c.version && (versionCounts.get(c.version) || 0) > 1);
+                        const primaryLabel = c.version && !dupVersion ? c.version : shortId(c.id);
+                        const subLabel =
+                          c.id === baseId
+                            ? 'Baseline'
+                            : dupVersion && c.version
+                              ? c.version
+                              : c.version && c.id.includes('/') && c.id.split('/').slice(1).join('/') !== 'default'
+                                ? c.id.split('/').slice(1).join('/')
+                                : null;
+                        return (
+                          <th
+                            key={c.id}
+                            scope="col"
+                            className={`px-3 py-2 font-medium text-right whitespace-nowrap align-bottom ${c.id === baseId ? 'text-fg' : 'text-muted'}`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => set({ base: c.id })}
+                              title={`Use ${c.id} as baseline`}
+                              aria-pressed={c.id === baseId}
+                              className="inline-flex flex-col items-end rounded hover:text-fg transition-colors"
+                            >
+                              <span className={c.version && !dupVersion ? '' : 'font-mono text-[11px]'}>{primaryLabel}</span>
+                              {subLabel && (
+                                <span className={`text-[11px] font-normal ${c.id === baseId ? 'text-accent-text' : 'text-faint'}`}>
+                                  {subLabel}
+                                </span>
+                              )}
+                            </button>
+                          </th>
+                        );
+                      });
+                    })()}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
@@ -841,7 +870,7 @@ function BenchmarkRunDetail() {
                               )}
                             </div>
                             {queryMeta?.[q]?.about && (
-                              <div className="pl-[18px] text-[11px] text-faint truncate max-w-[220px]" title={queryMeta[q].about}>
+                              <div className="pl-[18px] text-[11px] text-faint truncate max-w-[300px]" title={queryMeta[q].about}>
                                 {queryMeta[q].about}
                               </div>
                             )}

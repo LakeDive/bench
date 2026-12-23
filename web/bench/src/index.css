@@ -46,83 +46,85 @@
 :root,
 [data-theme='dark'] {
   color-scheme: dark;
-  --ld-canvas: #07090d;
-  --ld-surface: #0c1017;
-  --ld-surface-2: #10151d;
-  --ld-raised: #161c26;
-  --ld-raised-2: #1d2430;
-  --ld-line: rgb(255 255 255 / 0.075);
-  --ld-line-strong: rgb(255 255 255 / 0.13);
+  --ld-canvas: #06090f;
+  --ld-surface: #0c111b;
+  --ld-surface-2: #111827;
+  --ld-raised: #172030;
+  --ld-raised-2: #1f2a3d;
+  --ld-line: rgb(255 255 255 / 0.08);
+  --ld-line-strong: rgb(255 255 255 / 0.16);
 
-  --ld-fg: #e9edf3;
-  --ld-fg-2: #c3cad5;
-  --ld-muted: #8f99a8;
-  --ld-faint: #7d8796;
+  --ld-fg: #f0f4f9;
+  --ld-fg-2: #cbd4e1;
+  --ld-muted: #919eb0;
+  --ld-faint: #6f7c8f;
 
-  --ld-accent: #4cc3ff;
-  --ld-accent-hover: #74d1ff;
-  --ld-accent-text: #6fcfff;
-  --ld-on-accent: #04121c;
-  --ld-focus: #4cc3ff;
+  --ld-accent: #38bdf8;
+  --ld-accent-hover: #67d0ff;
+  --ld-accent-text: #5cc8ff;
+  --ld-on-accent: #031522;
+  --ld-focus: #38bdf8;
 
-  --ld-good: #3dd68c;
-  --ld-bad: #ff6b6b;
-  --ld-warn: #f5b83d;
-  --ld-info: #8ea8ff;
+  --ld-good: #34d399;
+  --ld-bad: #fb7185;
+  --ld-warn: #fbbf24;
+  --ld-info: #818cf8;
 
-  --ld-highlight: rgb(255 255 255 / 0.04);
-  --ld-shadow-card: 0 0 0 0 transparent;
-  --ld-shadow-pop: 0 16px 48px -12px rgb(0 0 0 / 0.7), 0 0 0 1px rgb(255 255 255 / 0.08);
+  --ld-highlight: rgb(255 255 255 / 0.055);
+  --ld-shadow-card: 0 1px 2px rgb(0 0 0 / 0.35), 0 8px 24px -16px rgb(0 0 0 / 0.65);
+  --ld-shadow-pop: 0 20px 50px -12px rgb(0 0 0 / 0.78), 0 0 0 1px rgb(255 255 255 / 0.1);
+  --ld-hero-glow: radial-gradient(60% 100% at 15% 0%, rgb(56 189 248 / 0.14) 0%, rgb(45 212 191 / 0.05) 45%, transparent 100%);
 
   /* chart palette (read by src/ui/chartTheme.ts) */
-  --ld-chart-grid: rgb(255 255 255 / 0.06);
-  --ld-chart-axis: #7d8796;
-  --ld-chart-ref: rgb(255 255 255 / 0.22);
-  --ld-chart-tooltip: #121822;
-  --ld-series-1: #4cc3ff;
-  --ld-series-2: #ff8f5a;
+  --ld-chart-grid: rgb(255 255 255 / 0.065);
+  --ld-chart-axis: #7b889b;
+  --ld-chart-ref: rgb(255 255 255 / 0.24);
+  --ld-chart-tooltip: #111827;
+  --ld-series-1: #38bdf8;
+  --ld-series-2: #fb923c;
   --ld-series-3: #2dd4bf;
-  --ld-series-4: #8ea8ff;
+  --ld-series-4: #a78bfa;
 }
 
 [data-theme='light'] {
   color-scheme: light;
-  --ld-canvas: #f7f8fa;
+  --ld-canvas: #f4f6f9;
   --ld-surface: #ffffff;
-  --ld-surface-2: #fbfcfd;
-  --ld-raised: #f0f2f5;
-  --ld-raised-2: #e6e9ee;
-  --ld-line: #e3e6eb;
-  --ld-line-strong: #cfd4dc;
+  --ld-surface-2: #f8fafc;
+  --ld-raised: #eef1f6;
+  --ld-raised-2: #e3e8f0;
+  --ld-line: #e2e6ee;
+  --ld-line-strong: #c8d0dc;
 
-  --ld-fg: #0e1116;
-  --ld-fg-2: #2f3743;
-  --ld-muted: #566070;
-  --ld-faint: #626c7b;
+  --ld-fg: #0b1220;
+  --ld-fg-2: #2d3748;
+  --ld-muted: #526075;
+  --ld-faint: #6b788c;
 
-  --ld-accent: #0873b0;
-  --ld-accent-hover: #0a649a;
-  --ld-accent-text: #0868a0;
+  --ld-accent: #0284c7;
+  --ld-accent-hover: #0369a1;
+  --ld-accent-text: #0369a1;
   --ld-on-accent: #ffffff;
-  --ld-focus: #1a8fd6;
+  --ld-focus: #0ea5e9;
 
-  --ld-good: #087747;
-  --ld-bad: #c12c2c;
-  --ld-warn: #8f5a00;
-  --ld-info: #3858d6;
+  --ld-good: #059669;
+  --ld-bad: #dc2626;
+  --ld-warn: #b45309;
+  --ld-info: #4f46e5;
 
-  --ld-highlight: rgb(255 255 255 / 0.9);
-  --ld-shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 1px 3px rgb(16 24 40 / 0.06);
-  --ld-shadow-pop: 0 16px 40px -12px rgb(16 24 40 / 0.22), 0 0 0 1px rgb(16 24 40 / 0.06);
+  --ld-highlight: rgb(255 255 255 / 0.95);
+  --ld-shadow-card: 0 1px 2px rgb(15 23 42 / 0.04), 0 4px 14px -4px rgb(15 23 42 / 0.06);
+  --ld-shadow-pop: 0 18px 40px -12px rgb(15 23 42 / 0.2), 0 0 0 1px rgb(15 23 42 / 0.07);
+  --ld-hero-glow: radial-gradient(60% 100% at 15% 0%, rgb(14 165 233 / 0.11) 0%, rgb(20 184 166 / 0.04) 45%, transparent 100%);
 
-  --ld-chart-grid: #eceef2;
-  --ld-chart-axis: #626c7b;
-  --ld-chart-ref: #b8bfca;
+  --ld-chart-grid: #e9edf3;
+  --ld-chart-axis: #64748b;
+  --ld-chart-ref: #94a3b8;
   --ld-chart-tooltip: #ffffff;
-  --ld-series-1: #0873b0;
-  --ld-series-2: #c2541a;
-  --ld-series-3: #0f8a7a;
-  --ld-series-4: #3858d6;
+  --ld-series-1: #0284c7;
+  --ld-series-2: #ea580c;
+  --ld-series-3: #0d9488;
+  --ld-series-4: #4f46e5;
 }
 
 @keyframes ld-shimmer {
@@ -168,6 +170,16 @@
   }
   select {
     color: var(--ld-fg);
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    background-image: none;
+  }
+  select::picker-icon {
+    display: none;
+  }
+  select::-ms-expand {
+    display: none;
   }
   select option {
     background: var(--ld-surface);
@@ -189,12 +201,40 @@
 }
 
 @layer components {
-  /* Card surface: hairline border, 1px inner top highlight, soft shadow in light mode. */
+  /* Card surface: hairline border, 1px inner top highlight, soft elevation shadow. */
   .ld-card {
     background: var(--ld-surface);
     border: 1px solid var(--ld-line);
-    border-radius: 12px;
+    border-radius: 14px;
     box-shadow: inset 0 1px 0 var(--ld-highlight), var(--ld-shadow-card);
+  }
+  .ld-card-interactive {
+    background: var(--ld-surface);
+    border: 1px solid var(--ld-line);
+    border-radius: 14px;
+    box-shadow: inset 0 1px 0 var(--ld-highlight), var(--ld-shadow-card);
+    transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+  }
+  .ld-card-interactive:hover {
+    border-color: var(--ld-line-strong);
+    background: var(--ld-surface-2);
+    transform: translateY(-1px);
+  }
+  .ld-hero {
+    position: relative;
+    overflow: hidden;
+    background: var(--ld-hero-glow), var(--ld-surface);
+    border: 1px solid var(--ld-line);
+    border-radius: 16px;
+    box-shadow: inset 0 1px 0 var(--ld-highlight), var(--ld-shadow-card);
+  }
+  .ld-verdict-good {
+    background: linear-gradient(90deg, color-mix(in oklab, var(--ld-good) 10%, var(--ld-surface)) 0%, var(--ld-surface) 55%);
+    border-color: color-mix(in oklab, var(--ld-good) 30%, var(--ld-line));
+  }
+  .ld-verdict-bad {
+    background: linear-gradient(90deg, color-mix(in oklab, var(--ld-bad) 10%, var(--ld-surface)) 0%, var(--ld-surface) 55%);
+    border-color: color-mix(in oklab, var(--ld-bad) 30%, var(--ld-line));
   }
   .ld-skeleton {
     background: linear-gradient(
@@ -218,6 +258,126 @@
   .ld-fade-x {
     mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 48px), transparent 100%);
   }
+  /* Docs pages: markdown from the repository's docs/ folder (src/docs/markdown.ts). */
+  .ld-doc {
+    color: var(--ld-fg-2);
+    font-size: 15px;
+    line-height: 1.7;
+  }
+  .ld-doc > * + * { margin-top: 1rem; }
+  .ld-doc h2, .ld-doc h3, .ld-doc h4 {
+    position: relative;
+    color: var(--ld-fg);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    scroll-margin-top: 5rem;
+  }
+  .ld-doc h2 {
+    font-size: 21px;
+    line-height: 1.3;
+    margin-top: 2.75rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--ld-line);
+  }
+  .ld-doc h3 { font-size: 17px; line-height: 1.4; margin-top: 2rem; }
+  .ld-doc h4 { font-size: 15px; margin-top: 1.5rem; }
+  .ld-doc h2 + *, .ld-doc h3 + *, .ld-doc h4 + * { margin-top: 0.75rem; }
+  .ld-doc-anchor {
+    position: absolute;
+    left: -1.1em;
+    padding-right: 0.3em;
+    color: var(--ld-faint);
+    text-decoration: none;
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+  .ld-doc h2:hover .ld-doc-anchor, .ld-doc h3:hover .ld-doc-anchor, .ld-doc h4:hover .ld-doc-anchor { opacity: 1; }
+  .ld-doc p { margin-bottom: 0; }
+  .ld-doc strong { color: var(--ld-fg); font-weight: 600; }
+  .ld-doc a { color: var(--ld-accent-text); text-decoration: none; }
+  .ld-doc a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .ld-doc ul, .ld-doc ol { padding-left: 1.4rem; }
+  .ld-doc ul { list-style: disc; }
+  .ld-doc ol { list-style: decimal; }
+  .ld-doc li { margin-top: 0.35rem; padding-left: 0.2rem; }
+  .ld-doc li::marker { color: var(--ld-faint); }
+  .ld-doc li > * + * { margin-top: 0.6rem; }
+  .ld-doc :not(pre) > code {
+    font-family: var(--font-mono);
+    font-size: 0.86em;
+    padding: 0.12em 0.38em;
+    border-radius: 5px;
+    background: var(--ld-raised);
+    border: 1px solid var(--ld-line);
+    color: var(--ld-fg);
+    overflow-wrap: anywhere;
+  }
+  .ld-doc blockquote {
+    border-left: 3px solid var(--ld-accent);
+    background: var(--ld-surface);
+    padding: 0.6rem 1rem;
+    border-radius: 0 8px 8px 0;
+    color: var(--ld-fg-2);
+  }
+  .ld-doc hr { border: 0; border-top: 1px solid var(--ld-line); margin: 2rem 0; }
+  .ld-doc-code {
+    border: 1px solid var(--ld-line);
+    border-radius: 10px;
+    background: var(--ld-surface-2);
+    overflow: hidden;
+  }
+  .ld-doc-code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 2.1rem;
+    padding: 0 0.35rem 0 0.85rem;
+    border-bottom: 1px solid var(--ld-line);
+    font-size: 12px;
+    color: var(--ld-muted);
+  }
+  .ld-doc-code-bar button {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    height: 1.6rem;
+    padding: 0 0.5rem;
+    border-radius: 6px;
+    border: 1px solid var(--ld-line);
+    background: var(--ld-surface);
+    color: var(--ld-muted);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: color 120ms ease, border-color 120ms ease;
+  }
+  .ld-doc-code-bar button:hover { color: var(--ld-fg); border-color: var(--ld-line-strong); }
+  .ld-doc-code-bar button[data-copied] { color: var(--ld-good); }
+  .ld-doc pre {
+    margin: 0;
+    padding: 0.85rem 1rem;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 12.75px;
+    line-height: 1.65;
+    color: var(--ld-fg-2);
+  }
+  .ld-doc-table {
+    overflow-x: auto;
+    border: 1px solid var(--ld-line);
+    border-radius: 10px;
+  }
+  .ld-doc table { width: 100%; border-collapse: collapse; font-size: 13.5px; line-height: 1.55; }
+  .ld-doc th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--ld-fg);
+    background: var(--ld-surface);
+    padding: 0.55rem 0.8rem;
+    border-bottom: 1px solid var(--ld-line);
+    white-space: nowrap;
+  }
+  .ld-doc td { padding: 0.55rem 0.8rem; border-top: 1px solid var(--ld-line); vertical-align: top; }
+  .ld-doc tbody tr:first-child td { border-top: 0; }
   .ld-grid-bg {
     background-image:
       linear-gradient(var(--ld-line) 1px, transparent 1px),

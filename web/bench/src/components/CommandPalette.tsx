@@ -21,7 +21,7 @@ const STATIC_PAGES: PaletteItem[] = [
   { id: 'p-runs', label: 'All published runs', sub: 'Searchable run archive', to: '/runs', group: 'Pages', icon: List },
   { id: 'p-explore', label: 'Explore queries', sub: 'Largest speedups, regressions and plan diffs', to: '/explore', group: 'Pages', icon: Search },
   { id: 'p-request', label: 'Request a benchmark', sub: 'Interactive GitHub / CLI / MCP builder', to: '/request', group: 'Pages', icon: Sparkles },
-  { id: 'p-docs', label: 'Documentation', sub: 'Hosted, MCP and on-prem guides', to: '/docs', group: 'Pages', icon: BookOpen },
+  { id: 'p-docs', label: 'Documentation', sub: 'Request a benchmark, AI agents, install in your network', to: '/docs', group: 'Pages', icon: BookOpen },
 ];
 
 export function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void }) {

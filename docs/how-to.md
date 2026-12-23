@@ -247,7 +247,8 @@ window (**from** / **to**, at most one hour), **filters** (one per line: `field=
 leaves out; `^...` is a regex; e.g. `sources=superset,tableau`, `!users=svc_backup`, `states=FINISHED,FAILED`,
 `min_wall_time=1s`; fields: users, sources, query_types, states, error_types, error_names, catalogs, client_tags,
 resource_groups, trinonames, environments, server_addresses), **speed** and **multiplier** levels and the
-**identity**. Run labels, notes ("What are you testing?"), the cluster's resource group configuration and caching
+**identity**, and whether queries are sent with their original **source** and **client tags** (`audit`, the
+default) or without them (`ignore`). Run labels, notes ("What are you testing?"), the cluster's resource group configuration and caching
 are stored with the run. From your machine, the same request:
 
 ```bash
@@ -255,7 +256,7 @@ export TRINO_PASSWORD=...        # the profile's login; OPA must allow it to imp
 uv run ldbench replay plan --profile my-trino --table lake.audit.trino_events \
     --from 2026-11-29T10:00:00Z --to 2026-11-29T11:00:00Z --filter 'sources=superset; !users=svc_backup'
 uv run ldbench replay run --profile my-trino --table lake.audit.trino_events \
-    --from 2026-11-29T10:00:00Z --to 2026-11-29T11:00:00Z --speed 1,1.5,2 --multiplier 1,2 \
+    --from 2026-11-29T10:00:00Z --to 2026-11-29T11:00:00Z --speed 1,1.5,2 --multiplier 1,2 --source-from ignore \
     --label rg-v2 --attr cache=on --attr worker_memory=16GB \
     --notes "adhoc hardConcurrencyLimit 20 -> 40" --resource-groups-file resource-groups.json
 ```
@@ -288,6 +289,9 @@ What a replay does:
   fails with `strict_identity: true` in the profile);
 - starts every query at its original offset divided by the speed, as its original user with its source, client
   tags, catalog, schema, time zone and client info, so resource group selectors and OPA see the same identity.
+  `source_from: ignore` leaves the source to the client's default and `client_tags_from: ignore` sends only the replay
+  tag (`--source-from ignore`, `--client-tags-from ignore`; request fields **Replay source from** and **Replay client
+  tags from**), to see where the cluster's selectors send queries that do not name themselves;
   Session properties are not in the table; session property managers on the cluster still apply. Each query also
   gets the client tag `ldbench-replay=<run id>`, and rows with that tag are left out of later replays;
 - per level (speed x multiplier) reports throughput, latency, queued time, harness start lag (high lag means
@@ -329,6 +333,13 @@ It is published where the deployment publishes its runs: an on-prem deployment's
   second, and the file system cache hit ratio with bytes read from cache and from storage (from Trino's
   `alluxiocachestats` JMX beans and each query's `bytesReadFromCache` / `bytesReadExternally`), and per resource
   group the p95 time in queue.
+- **Who felt the change**: per user, source, resource group and SQL group, every run side by side (and the original
+  window of a replay): total, queued and running time at p50 / p90 / p95 / p99, CPU and peak memory, share of the
+  CPU and of the time spent queued, the same over time, and the latency curve of the level. For example, with no
+  limit one heavy user fills the cluster and everyone's p50 and time in queue grow; with a resource group limit on
+  that user the others get faster and the heavy user waits. Change one thing per run (resource groups, memory, CPU,
+  workers, version, a session or catalog setting) and describe it with `--attr`. The MCP returns it as
+  `experience_comparison` in `compare_load_runs` and section `experience`.
 - **Drill down**: per level the slowest queries, the longest in queue, the most data, the most CPU, the failed, and
   for replays the ones much slower than originally; and every query broken down by resource group, source, user,
   SQL group and status.
@@ -372,10 +383,8 @@ properties in a request. Profiles live in `src/ldbench/profiles/clusters/`:
 | `large-vm` | planned | dedicated 32 vCPU / 128 GB VM |
 | `k8s-4-workers` | planned | Kubernetes, coordinator + 4 workers, S3 + REST catalog |
 
-To add a profile, open a pull request with a new file; maintainers review it. Settings
-variants (`src/ldbench/profiles/variants/`) and repetition presets
-(`src/ldbench/profiles/presets.yaml`) work the same way. CI checks that the workflow form
-and the issue form list exactly the available choices (`ldbench profiles check`).
+To add a profile, a settings variant or a preset (hosted or on-prem), follow
+[adding a profile](profiles.md).
 
 The machine class shown in reports includes the profile, so results from different profiles
 are never compared or charted together. See [funding.md](funding.md) for getting the planned
@@ -394,7 +403,7 @@ hardware.
 Cluster type `kubernetes` deploys Trino into one namespace of a Kubernetes cluster with nothing but a
 service account that may act in that namespace. The same profile works for hosted requests (GitHub, a
 GitHub-hosted or self-hosted runner) and on-prem (GitLab or GitHub, air-gapped, see
-[onprem-airgapped.md](onprem-airgapped.md)). The cluster owner keeps control: no cluster-wide rights, a quota,
+[install.md](install.md#trino-in-a-kubernetes-namespace)). The cluster owner keeps control: no cluster-wide rights, a quota,
 a token with an expiry, and revocation by deleting one role binding.
 
 ### Granting access (cluster admin, once)
@@ -500,8 +509,37 @@ uv run ldbench load 484 -b tpch -q quick --users 1,4 --duration 1m --memory 5g -
 ```
 
 Keep kind's kubeconfig separate (`--kubeconfig`) so your default context is not changed. Release images
-are pulled by the kind node from Docker Hub; to test the air-gapped setup see
-[onprem-airgapped.md](onprem-airgapped.md), "Testing it locally".
+are pulled by the kind node from Docker Hub.
+
+### Trying it without internet
+
+This is how the Kubernetes path was tested without internet: a registry with a password, a kind cluster whose
+Docker Hub access is cut off, and a harness with no docker daemon and no route out.
+
+```bash
+# registry with htpasswd on 127.0.0.1:5001, and its login
+docker run --rm --entrypoint htpasswd httpd:2-alpine -Bbn bench s3cretpw > /tmp/airgap/auth/htpasswd
+docker run -d --name airgap-registry -p 127.0.0.1:5001:5000 -v /tmp/airgap/auth:/auth -e REGISTRY_AUTH=htpasswd \
+  -e REGISTRY_AUTH_HTPASSWD_REALM=airgap -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2
+export DOCKER_CONFIG=/tmp/airgap/docker && docker login localhost:5001 -u bench
+uv run ldbench images mirror --to localhost:5001/mirror --trino 482,484
+
+# kind with containerd's per-registry config: localhost:5001 -> the registry, docker.io -> nowhere
+kind create cluster --name airgap --kubeconfig ~/.kube/kind-airgap --config kind.yaml   # config_path patch
+docker network connect kind airgap-registry
+#   /etc/containerd/certs.d/localhost:5001/hosts.toml: [host."http://airgap-registry:5000"]
+#   /etc/containerd/certs.d/docker.io/hosts.toml:      server = "http://127.0.0.1:9"
+KUBECONFIG=~/.kube/kind-airgap deploy/kubernetes/access/grant.sh -n bench --cpu 20 --memory 32Gi \
+  --registry-auth /tmp/airgap/docker/config.json -o /tmp/airgap/bench.kubeconfig
+
+# the CI job's view: private registry only, no docker daemon, no internet
+export LDBENCH_PROFILES_DIR=/tmp/airgap/repo/profiles LDBENCH_IMAGE_REGISTRY=localhost:5001/mirror
+export LDBENCH_INSECURE_REGISTRIES=localhost:5001 LDBENCH_RUNTIME=process UV_OFFLINE=1
+export LDBENCH_KUBECONFIG="$(cat /tmp/airgap/bench.kubeconfig)" HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=localhost,127.0.0.1
+REQ_BASELINE=484 REQ_CHANGE=image:localhost:5001/acme/trino:482-acme1 REQ_PROFILE=onprem-k8s REQ_BENCHMARK=tpch \
+  REQ_SCALE_FACTOR=1 REQ_PRESET=quick REQ_DESCRIPTION=test uv run ldbench request from-inputs --out req
+uv run ldbench request run req/request.json -o results
+```
 
 ## Running on Google Colab
 
@@ -585,5 +623,5 @@ uv sync
 uv run ldbench stack up
 uv run ldbench dataset build -b tpch --sf 1
 uv run ldbench queries -b tpcds -m 'avg\s*\('          # list a selection
-uv run ldbench compare 483 484 -q q01,q06 -n 2         # any targets, any options
+uv run ldbench compare 483 484 -q q01,q06 -n 2         # Trino releases 483 vs 484; any targets, any options
 ```

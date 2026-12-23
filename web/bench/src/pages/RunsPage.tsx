@@ -227,7 +227,10 @@ export function RunsPage() {
                         </>
                       )}
                       <td className="pr-4 pl-3 py-3 text-right whitespace-nowrap align-top">
-                        <Link to={`/compare?a=${encodeURIComponent(r.run_id)}`} className={buttonClass('secondary', 'sm', 'opacity-80 group-hover:opacity-100')}>
+                        <Link
+                          to={`/compare?a=${encodeURIComponent(r.run_id)}`}
+                          className={buttonClass('ghost', 'sm', 'text-muted group-hover:text-fg group-hover:bg-raised')}
+                        >
                           Compare
                         </Link>
                       </td>
