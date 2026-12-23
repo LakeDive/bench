@@ -399,7 +399,7 @@ src/ldbench/
   request.py              request parsing and validation (issues, forms)
   stats.py report/ site.py  statistics, reports, results site
 scripts/                  query generation from the official tools, overrides, docs
-deploy/kubernetes/        example deployer for multi-node profiles
+deploy/kubernetes/        service account grant for a Kubernetes namespace (cluster type kubernetes)
 deploy/helm/              the Helm chart of on-prem installs (also inside the image: `lakedive-bench chart`)
 Dockerfile                the one on-prem image: runner, site, MCP server, chart, Compose file
 docs/                     the docs (also rendered at bench.lakedive.org/docs), benchmarks, funding, plans

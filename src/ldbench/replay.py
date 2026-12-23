@@ -45,6 +45,7 @@ from sqlglot import exp
 
 from . import benchmarks, live, load, progress, runconfig, sqlgroups, stats
 from .engines.trino import Identity
+from .masking import mask_tree
 from .util import log, sha256_text, stable_hash
 
 MAX_WINDOW = timedelta(hours=1)
@@ -809,8 +810,8 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
         "machine": runner.describe_machine(cfg, next(iter(configurations.values()), None)),
         "benchmark": {"name": "replay", "title": "Replay", "scale_factor": "-", "layout": "-", "layouts": []},
         "settings": {"warmup": 0, "repetitions": 0, "rounds": cfg.rounds, "timeout": cfg.timeout,
-                     "cluster": {k: v for k, v in cfg.cluster.items() if k not in ("password",)}},
-        "run_config": {**{k: v for k, v in cfg.raw.items() if k not in ("cluster",)}, "kind": "replay"},
+                     "cluster": mask_tree({k: v for k, v in cfg.cluster.items() if k not in ("password",)})},
+        "run_config": {**mask_tree({k: v for k, v in cfg.raw.items() if k != "cluster"}), "kind": "replay"},
         "workload_id": load.workload_id("replay", spec.workload()),
         "selection_sha256": sha256_text(",".join(sorted(j.key for j in (window.jobs if window else []))))[:16],
         "replay": {**spec.workload(), "selected": len(window.jobs) if window else 0,
@@ -819,7 +820,7 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
                    "multipliers": spec.multipliers, "identity": spec.identity,
                    "source_from": spec.source_from, "client_tags_from": spec.client_tags_from,
                    "store_sql": spec.store_sql, "replay_tag": tag},
-        "annotations": cfg.raw.get("annotations") or {},
+        "annotations": mask_tree(cfg.raw.get("annotations") or {}),
         "configurations": list(configurations.values()),
         "load_results": per_config,
         "queries": [],
