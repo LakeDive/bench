@@ -27,7 +27,7 @@ from pathlib import Path
 
 import requests
 
-from .onprem import APP, TEMPLATES
+from .onprem import APP, REPO_ROOT, TEMPLATES
 from .util import log, read_json, result_file
 
 WRANGLER_VERSION = "4.177.0"
@@ -93,7 +93,31 @@ KUBERNETES = (
 )
 
 
-def workflows(image: str, profile: str, kubernetes: bool = False, image_registry: str | None = None) -> dict[str, str]:
+# What temporary servers on AWS change: the measuring job of templates/github-benchmark.yml becomes the three jobs of
+# templates/github-aws.yml, and a schedule sweeps up. Trino's address and login have no part in it.
+AWS = (
+    (KUBERNETES[0][0],
+     ("# NEVER RUN ON AWS YET: try it with small servers first. Setup, IAM roles and limits: deploy/aws-ec2-k3s/README.md\n"
+      "# Variables (no secrets):\n"
+      "#   LDBENCH_AWS_ROLE               role that starts the load generator (GitHub OIDC)\n"
+      "#   LDBENCH_AWS_CLEANUP_ROLE       role that can only list and terminate servers (GitHub OIDC)\n"
+      "#   LDBENCH_AWS_REGION, LDBENCH_AWS_SUBNET, LDBENCH_AWS_SECURITY_GROUP\n"
+      "#   LDBENCH_AWS_LOADGEN_PROFILE    instance profile of the load generator\n"
+      "#   LDBENCH_AWS_INSTANCE_PROFILE   instance profile of the Trino servers\n"
+      "#   LDBENCH_AWS_INSTANCE_TYPE      type of the Trino servers, e.g. r6i.2xlarge\n"
+      "#   LDBENCH_CATALOG_URI, LDBENCH_WAREHOUSE_BUCKET, LDBENCH_RAW_BUCKET\n"
+      "#   LDBENCH_RESULTS_BUCKET         bucket for the results of the runs; the role of the Trino servers must have no\n"
+      "#                                  access to it, because the Trino under test can use that role\n")),
+    KUBERNETES[1],
+    ("      replay: {type: string, default: '', description: 'table=...; from=...; to=...; speed=1; filters'}\n", ""),
+    # the scale factor of the profile's template
+    ("options: ['1', '10', '100'], default: '10'}", "options: ['100'], default: '100'}"),
+)
+AWS_DIR = "deploy/aws-ec2-k3s"
+
+
+def workflows(image: str, profile: str, kubernetes: bool = False, image_registry: str | None = None,
+              aws: bool = False) -> dict[str, str]:
     """The files of a GitHub install under .github: path in the repository -> content."""
     if not IMAGE.fullmatch(image) or image.endswith(":latest"):
         raise InstallError(f"image {image!r}: name a release, e.g. ghcr.io/lakedive/bench:v1.2.3 (not latest)")
@@ -101,13 +125,24 @@ def workflows(image: str, profile: str, kubernetes: bool = False, image_registry
         raise InstallError(f"profile {profile!r}: use letters, digits, '.', '_' and '-'")
     if image_registry and not REGISTRY.fullmatch(image_registry):
         raise InstallError(f"image registry {image_registry!r}: give a prefix, e.g. registry.internal/mirror")
-    changes = list(KUBERNETES) if kubernetes else []
+    if aws and image_registry:
+        raise InstallError("--image-registry does not work with --aws: the servers have no login for a registry")
+    changes = list(KUBERNETES if kubernetes else AWS if aws else ())
+    files = dict(FILES)
+    if aws:
+        files[".github/workflows/cloud-sweep.yml"] = "github-aws-sweep.yml"
     if image_registry:
         env = "      LDBENCH_PROFILES_DIR: profiles\n"
         changes.append((env, f"{env}      LDBENCH_IMAGE_REGISTRY: {image_registry}\n"))
     out = {}
-    for name, template in FILES.items():
+    for name, template in files.items():
         text = (TEMPLATES / template).read_text()
+        if aws and template == "github-benchmark.yml":
+            start, end = text.index("  # Measures. "), text.index("  # Adds the run to the results branch.")
+            text = text[:start] + (TEMPLATES / "github-aws.yml").read_text() + text[end:]
+        if aws and template == "github-request.yml":
+            text = text.replace("      contents: write\n    secrets: inherit",
+                                "      contents: write\n      id-token: write\n    secrets: inherit")
         for key, value in (("__LAKEDIVE_IMAGE__", image), ("__PROFILE__", profile),
                            ("__WRANGLER_VERSION__", WRANGLER_VERSION)):
             text = text.replace(key, value)
@@ -117,6 +152,50 @@ def workflows(image: str, profile: str, kubernetes: bool = False, image_registry
             text = text.replace(old, new)
         out[name] = text
     return out
+
+
+def aws_files() -> dict[str, Path]:
+    """The scripts for temporary servers and the template of their profile: path in the repository -> file."""
+    for d in (APP / "aws-ec2-k3s", REPO_ROOT / AWS_DIR):
+        if (d / "common.sh").is_file():
+            return {f"{AWS_DIR}/{p.name}": p for p in sorted(d.iterdir())}
+    raise InstallError(f"no {AWS_DIR} here: run this from the LakeDive image")
+
+
+def cloud_run(req, env: Mapping[str, str]) -> dict[str, object]:
+    """The id and the lifetime in minutes of the servers for a request, or InstallError. The id is made of what GitHub
+    counts, never of the request: the teardown removes every server that has it."""
+    from . import command_cluster, profiles
+    from .telemetry import seconds
+
+    if req.errors:
+        raise InstallError("; ".join(req.errors))
+    if req.auto_approved:
+        raise InstallError("servers are never started for a request that nobody approved")
+    ids = [env.get(k, "") for k in ("GITHUB_REPOSITORY_ID", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")]
+    if not all(re.fullmatch(r"[1-9][0-9]{0,17}", i) for i in ids):
+        raise InstallError("GITHUB_REPOSITORY_ID, GITHUB_RUN_ID or GITHUB_RUN_ATTEMPT is missing")
+    if other := [t for t in req.targets if not re.fullmatch(r"\d+|latest|image:.+", t)]:
+        raise InstallError(f"temporary servers run releases and image: targets, not {', '.join(other)}")
+    cluster = profiles.cluster(req.profile).get("cluster") or {}
+    scripts = {"deploy": "deploy.sh", "teardown": "teardown.sh", "verify_teardown": "verify.sh"}
+    if cluster.get("restart"):
+        scripts["restart"] = "restart.sh"
+    if cluster.get("type") != "command" or any(cluster.get(k) != f"{AWS_DIR}/{v}" for k, v in scripts.items()):
+        raise InstallError(f"profile {req.profile} does not start and remove its servers with the scripts of {AWS_DIR}")
+    command_cluster.check(cluster)
+    try:
+        max_workers, max_hours = int(env["LDBENCH_CLOUD_MAX_WORKERS"]), float(env["LDBENCH_CLOUD_MAX_HOURS"])
+    except (KeyError, ValueError):
+        raise InstallError("LDBENCH_CLOUD_MAX_WORKERS and LDBENCH_CLOUD_MAX_HOURS must be set") from None
+    lifetime = seconds(cluster.get("max_lifetime"), 6 * 3600)
+    workers = [int((c or {}).get("workers", 0)) for c in (cluster, cluster.get("loader"))]
+    if max(workers) > max_workers:
+        raise InstallError(f"profile {req.profile} has {max(workers)} workers; the limit is {max_workers}")
+    if not lifetime <= max_hours * 3600:
+        raise InstallError(f"max_lifetime of profile {req.profile} is over the limit of {max_hours:g} hours")
+    # the load generator starts before the Trino servers and also removes them
+    return {"run_id": "gh-" + "-".join(ids), "minutes": int(lifetime // 60) + 45}
 
 
 # ---------------------------------------------------------------- requests: issues opened with the site's form
@@ -211,7 +290,8 @@ def _no_links(root: Path) -> None:
 
 def publish(artifact: Path, run_id: str) -> Path:
     """Push the run `run_id` from a downloaded results artifact to this repository's results branch. Every run is
-    listed: the repository and its site are private."""
+    listed: the repository and its site are private. A run that is there already is never replaced: the files come from
+    another job, and a wrong or forged id must not change an older result."""
     from .publishing import push_results
 
     if not RUN_ID.fullmatch(run_id):
@@ -227,7 +307,7 @@ def publish(artifact: Path, run_id: str) -> Path:
         raise InstallError(f"result.json of {run_id} belongs to another run")
     server, repo = this_repository(os.environ)
     os.environ.update(git_env(server, os.environ.pop("GITHUB_TOKEN", None)))
-    push_results(run_dir, f"{server}/{repo}.git", unlisted=False)
+    push_results(run_dir, f"{server}/{repo}.git", unlisted=False, replace=False)
     return run_dir
 
 

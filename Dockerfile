@@ -74,6 +74,7 @@ RUN uv sync --frozen --no-dev \
 COPY --from=site /src/web/bench/dist /opt/lakedive/site
 COPY --from=mcp /app/dist /opt/lakedive/mcp/dist
 COPY mcp/server.mjs mcp/progress-db.mjs /opt/lakedive/mcp/
+COPY deploy/aws-ec2-k3s /opt/lakedive/aws-ec2-k3s
 COPY deploy/helm/lakedive-bench /opt/lakedive/chart
 
 ENV UV_OFFLINE=1

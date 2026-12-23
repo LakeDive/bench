@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -1021,6 +1022,8 @@ def gitlab_ci_template(image: str, image_registry: str | None = None) -> str:
               "existing cluster).")
 @click.option("--kubernetes-namespace", default=None,
               help="Instead of --host: ldbench deploys Trino into this namespace (deploy/kubernetes/access/grant.sh).")
+@click.option("--aws", is_flag=True, help="Instead of --host: temporary Trino servers on AWS for every run "
+              "(deploy/aws-ec2-k3s, GitHub only; never run on AWS yet).")
 @click.option("--image-registry", default=None,
               help="Private registry prefix with the mirrored images (ldbench images mirror), e.g. "
                    "registry.internal/mirror.")
@@ -1036,24 +1039,38 @@ def gitlab_ci_template(image: str, image_registry: str | None = None) -> str:
               "(instead of --registry and --version).")
 @click.option("--out", type=click.Path(path_type=Path), default=Path("."), show_default=True,
               help="Directory to initialize.")
-def init_onprem(provider, profile, host, kubernetes_namespace, image_registry, catalog, user, login_method, registry,
+def init_onprem(provider, profile, host, kubernetes_namespace, aws, image_registry, catalog, user, login_method, registry,
                 version, image, out: Path) -> None:
     """Write the on-prem repository files into a directory, for GitHub or by hand (`setup` does it for GitLab)."""
     from . import private_site
 
-    if bool(host) == bool(kubernetes_namespace):
-        raise click.UsageError("give --host (an existing Trino) or --kubernetes-namespace (ldbench deploys Trino)")
+    if bool(host) + bool(kubernetes_namespace) + aws != 1:
+        raise click.UsageError("give one of --host (an existing Trino), --kubernetes-namespace (ldbench deploys Trino) "
+                               "and --aws (temporary servers)")
+    if aws and provider != "github":
+        raise click.UsageError("--aws needs --provider github")
     image = image or f"{registry}/bench:{version}"
     try:
         github_files = private_site.workflows(image, profile, kubernetes=bool(kubernetes_namespace),
-                                              image_registry=image_registry) if provider == "github" else {}
+                                              image_registry=image_registry, aws=aws) if provider == "github" else {}
+        aws_files = private_site.aws_files() if aws else {}
     except private_site.InstallError as e:
         raise click.ClickException(str(e)) from None
     out.mkdir(parents=True, exist_ok=True)
     prof_dir = out / "profiles" / "clusters"
     prof_dir.mkdir(parents=True, exist_ok=True)
     baseline = "external"
-    if kubernetes_namespace:
+    if aws:
+        template = aws_files.pop(f"{private_site.AWS_DIR}/profile.yaml").read_text()
+        text = re.sub(r"\A(#.*\n)+", "# Temporary servers on AWS. Set `status: available` when deploy/aws-ec2-k3s/README.md "
+                      "is done; until then no\n# request can pick this profile. The limits are in benchmark.yml.\n", template)
+        text = re.sub(r"(?m)^name: .*$", f"name: {profile}", text)
+        text = re.sub(r"(?m)^runner: .*$", "runner: ubuntu-24.04   # waits; ldbench runs on the load generator", text)
+        (prof_dir / f"{profile}.yaml").write_text(text)
+        for path, source in aws_files.items():
+            (out / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(source, out / path)
+    elif kubernetes_namespace:
         baseline = "latest"
         (prof_dir / f"{profile}.yaml").write_text(
             f"name: {profile}\n"
@@ -1156,6 +1173,22 @@ def private_request_cmd(out: Path) -> None:
         head = "### This request cannot run" if req.errors else "### Benchmark request"
         tail = "\nOpen a new request with the problems fixed." if req.errors else ""
         private_site.comment(event, api, f"{head}\n\n{text}{tail}")
+
+
+@main.command("private-cloud")
+@click.argument("request_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def private_cloud_cmd(request_file: Path) -> None:
+    """Decide whether temporary servers may be started for a request, and print their run id and lifetime (used by the
+    workflow of a private GitHub install; limits: LDBENCH_CLOUD_MAX_WORKERS and LDBENCH_CLOUD_MAX_HOURS)."""
+    from . import private_site
+    from . import request as rq
+
+    try:
+        run = private_site.cloud_run(rq.load(request_file), os.environ)
+    except (private_site.InstallError, ValueError, TypeError) as e:
+        raise click.ClickException(str(e)) from None
+    _gh_output(**run)
+    click.echo(f"servers of run {run['run_id']} live for at most {run['minutes']} minutes")
 
 
 @main.command("private-site")

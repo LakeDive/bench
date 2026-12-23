@@ -105,6 +105,29 @@ def test_ids_and_expiry_reach_every_script(place, monkeypatch):
                                       "verified": True}
 
 
+def test_no_deployment_outlives_the_run(place, monkeypatch):
+    """The caller's LDBENCH_EXPIRES_AT is the end of the whole run, for the second deployment as for the first."""
+    def end(seconds):
+        text = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + seconds))
+        monkeypatch.setenv("LDBENCH_EXPIRES_AT", text)
+        return text
+
+    given = end(3600)
+    for label in "ab":
+        d = cc.start(_cluster(restart=None, max_lifetime="2h"), _env(), label)
+        d.release()
+        assert d.expires_at == given and d.expires <= time.time() + 3600
+    assert {line.split()[-1] for line in _lines(place / "calls")} == {given}
+    assert cc.Deployment(_cluster(max_lifetime="10m"), "").expires <= time.time() + 600   # the earlier one counts
+    end(-1)
+    with pytest.raises(RuntimeError, match="LDBENCH_EXPIRES_AT"):
+        cc.start(_cluster(), _env(), "c")
+    assert _calls(place).count("deploy") == 2
+    monkeypatch.setenv("LDBENCH_EXPIRES_AT", "tomorrow")
+    with pytest.raises(ValueError, match="LDBENCH_EXPIRES_AT"):
+        cc.check(_cluster())
+
+
 def test_generated_id_is_one_per_process(place):
     assert cc.run_id() == cc.run_id() and cc._RUN_ID.fullmatch(cc.run_id())
 

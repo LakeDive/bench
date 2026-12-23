@@ -70,7 +70,7 @@ src/ldbench/
   publishing.py          publish a run into the results branch (listed or unlisted): GitHub workflow and GitLab bot
   private_site.py        private GitHub install: its workflows and form (templates/github-*.yml), who may start a
                          run, publish to its own results branch, the site as a Cloudflare Worker behind Access (templates/private-site/worker.mjs),
-                         with the read-only `/mcp` (`siteMcp` in mcp/src/index.ts)
+                         with the read-only `/mcp` (`siteMcp` in mcp/src/index.ts); --aws: templates/github-aws*.yml
   sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
   stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack (its
                          credentials, what results may show of it)
