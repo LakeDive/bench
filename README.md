@@ -160,7 +160,7 @@ bench.lakedive.org) and **on-prem installs** next to a company's own Trino clust
   run in your own project and network.
 - **Or GitHub and Cloudflare.** `lakedive-bench init-onprem --provider github` writes the workflows for a private
   repository: they run what a person with write access requests on the site, push it to that repository's `results`
-  branch and deploy the site to your own Cloudflare account. A Worker checks the Cloudflare Access login before every file and refuses everything when the
+  branch and deploy the site to your own Cloudflare account, with a read-only MCP server. A Worker checks the Cloudflare Access login before every file and refuses everything when the
   login is not set up.
 
 Setup: [install](docs/install.md) · [upgrading](docs/upgrade.md) · [adding a profile](docs/profiles.md).

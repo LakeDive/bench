@@ -422,13 +422,16 @@ def test_unreadable_results_are_not_an_empty_site(tmp_path, remote):
 
 
 @pytest.fixture
-def app(tmp_path):
+def app(tmp_path, monkeypatch):
     d = tmp_path / "app"
     (d / "assets").mkdir(parents=True)
     (d / "index.html").write_text("<!doctype html>")
     (d / "assets" / "index.js").write_text("1")
     (d / "_headers").write_text("/data/*\n  Access-Control-Allow-Origin: *\n")
     (d / "_redirects").write_text("/* /index.html 200\n")
+    (tmp_path / "mcp" / "dist").mkdir(parents=True)
+    (tmp_path / "mcp" / "dist" / "index.js").write_text("export const siteMcp = null;\n")
+    monkeypatch.setattr(private_site, "APP", tmp_path)
     return d
 
 
@@ -452,6 +455,7 @@ def test_site_runs_the_login_check_before_every_file(tmp_path, app, results):
     assert cfg["vars"] == {"ACCESS_TEAM_DOMAIN": "https://example.cloudflareaccess.com", "ACCESS_AUD": "a" * 64}
     assert cfg["observability"]["logs"]["invocation_logs"] is False
     assert (out / cfg["main"]).read_text() == (private_site.TEMPLATES / "private-site" / "worker.mjs").read_text()
+    assert (out / "mcp.mjs").read_text() == "export const siteMcp = null;\n", "next to the Worker, not in public/"
     # the rules of the public site (open CORS, public caching) stay out, and the Worker is not a public file
     assert {p.name for p in (out / "public").iterdir()} == {"index.html", "assets", "data"}
     index = json.loads((out / "public" / "data" / "index.json").read_text())
@@ -468,6 +472,29 @@ def test_site_offers_the_form_when_its_workflow_is_there(tmp_path, app, results,
     index = json.loads((tmp_path / "out" / "public" / "data" / "index.json").read_text())
     assert index["forge"] == {"provider": "github", "repo_url": "https://github.com/acme/bench", "writers_start": True,
                               "new_issue": "https://github.com/acme/bench/issues/new?template=benchmark.yml"}
+
+
+def test_no_site_without_its_mcp_server(tmp_path, app, results):
+    (tmp_path / "mcp" / "dist" / "index.js").unlink()
+    with pytest.raises(private_site.InstallError, match="no MCP server"):
+        private_site.build(tmp_path / "out", SETTINGS, results, app)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(("codes", "ok"), [
+    ("302 302", True), ("401 401", True), ("403 403", True), ("200 302", False), ("302 200", False), ("401 405", False)])
+def test_deploy_fails_when_the_site_answers_without_a_login(tmp_path, codes, ok):
+    """The last step of the site workflow, with a curl that gives these answers for the data and for /mcp."""
+    flow = yaml.safe_load((private_site.TEMPLATES / "github-site.yml").read_text())
+    step = flow["jobs"]["deploy"]["steps"][-1]["run"]
+    data, mcp = codes.split()
+    (tmp_path / "curl").write_text(f'#!/bin/sh\ncase "$*" in *bench.example.com/mcp) echo {mcp} ;; *) echo {data} ;; esac\n')
+    (tmp_path / "sleep").write_text("#!/bin/sh\n")
+    for name in ("curl", "sleep"):
+        (tmp_path / name).chmod(0o755)
+    r = subprocess.run(["bash", "-eo", "pipefail", "-c", step], check=False, env={
+        "PATH": f"{tmp_path}:{os.environ['PATH']}", "SITE": "bench.example.com", "GITHUB_STEP_SUMMARY": str(tmp_path / "s")})
+    assert (r.returncode == 0) is ok
 
 
 @pytest.mark.parametrize("key", sorted(SETTINGS))
