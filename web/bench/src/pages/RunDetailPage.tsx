@@ -42,7 +42,7 @@ import {
   tintStyle,
   toneClass,
 } from '../metrics';
-import { copyText, downloadCsv, usePageTitle } from '../export';
+import { copyText, downloadCsv, useNoIndex, usePageTitle } from '../export';
 import { ChangeChart } from '../components/ChangeChart';
 import { ScatterCompareChart } from '../components/ScatterCompareChart';
 import { QueryDetail } from '../components/QueryDetail';
@@ -98,17 +98,7 @@ function BenchmarkRunDetail() {
   const [copied, setCopied] = useState<'md' | 'link' | null>(null);
   const [showAllQueries, setShowAllQueries] = useState(false);
 
-  // Prevent search engines from indexing unlisted share links
-  useEffect(() => {
-    if (!isUnlisted) return;
-    const tag = document.createElement('meta');
-    tag.name = 'robots';
-    tag.content = 'noindex, nofollow';
-    document.head.appendChild(tag);
-    return () => {
-      document.head.removeChild(tag);
-    };
-  }, [isUnlisted]);
+  useNoIndex(isUnlisted);
 
   const ready = !loading && res && (isUnlisted || res.run_id === runId) ? res : null;
   usePageTitle(ready ? `${ready.name || ready.run_id}${isUnlisted ? ' (Unlisted)' : ''}` : 'Run Detail');
@@ -933,7 +923,7 @@ function BenchmarkRunDetail() {
                                     .map((s) => ({ ...s, sql: s.entry && sqlFor(ready, q, s.entry) })),
                                 ]}
                                 planSides={[
-                                  { label: baseId, runId: ready.run_id, basePath: basePath || undefined, configId: baseId, planHash: baseEntry?.plan_hash },
+                                  { label: baseId, runId: ready.run_id, basePath: basePath || undefined, configId: baseId, planHash: baseEntry?.plan_hash, hasProfile: ready.has_profile },
                                   ...configs
                                     .filter((c) => c.id !== baseId)
                                     .map((c) => ({
@@ -942,6 +932,7 @@ function BenchmarkRunDetail() {
                                       basePath: basePath || undefined,
                                       configId: c.id,
                                       planHash: index.get(c.id)?.get(q)?.plan_hash,
+                                      hasProfile: ready.has_profile,
                                     })),
                                 ]}
                               />

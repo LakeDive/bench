@@ -10,6 +10,7 @@ import { RunDetailPage } from './pages/RunDetailPage';
 import { ExplorePage } from './pages/ExplorePage';
 import { BenchmarksPage } from './pages/BenchmarksPage';
 import { QueryTimelinePage } from './pages/QueryTimelinePage';
+import { QueryProfilePage } from './pages/QueryProfilePage';
 import { RequestPage } from './pages/RequestPage';
 import { MyRunsPage } from './pages/MyRunsPage';
 import { DocsPage } from './pages/DocsPage';
@@ -84,7 +85,9 @@ export function App() {
               <Route path="/compare" element={<ComparePage />} />
               <Route path="/runs" element={<RunsPage />} />
               <Route path="/runs/:runId" element={<RunDetailPage />} />
+              <Route path="/runs/:runId/queries/:query" element={<QueryProfilePage />} />
               <Route path="/u/:token" element={<RunDetailPage />} />
+              <Route path="/u/:token/queries/:query" element={<QueryProfilePage />} />
               <Route path="/my-runs" element={<MyRunsPage />} />
               <Route path="/explore" element={<ExplorePage />} />
               <Route path="/benchmarks" element={<BenchmarksPage />} />

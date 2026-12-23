@@ -18,6 +18,7 @@ import {
   validationStatus,
 } from '../metrics';
 import { PlanDiff, PlanSideRef } from './PlanDiff';
+import { QueryProfileLinks } from './profile/Links';
 import { SqlBlock } from './SqlBlock';
 import { useChartTheme } from '../ui/chartTheme';
 import { Badge, MonoId, buttonClass, shortId, tableHeadClass } from '../ui/controls';
@@ -182,6 +183,7 @@ export function QueryDetail({
       )}
 
       <TimeBreakdown sides={sides} />
+      {query && planSides?.some((s) => s.hasProfile) && <QueryProfileLinks query={query} sides={planSides} />}
 
       <div className="overflow-x-auto rounded-lg border border-line">
         <table className="w-full text-left text-xs">

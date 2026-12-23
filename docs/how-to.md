@@ -148,7 +148,8 @@ deltas and flame graph links. A profiling failure is listed in `profile.md` and 
 
 At the end every query runs once more, after its usual warmups, and leaves a
 [query profile](query-profile.md): phases, stages, operators, workers, cache and storage in one format for every
-engine, in `results/<run>/profiles/<configuration>/queries/<query>.json.gz`.
+engine, in `results/<run>/profiles/<configuration>/queries/<query>.json.gz`. On the site, open a query of the run and
+follow **Query profile**: one configuration, or two side by side. The MCP tool `get_query_profile` returns the same in short.
 
 ## Benchmarking access control (OPA)
 
