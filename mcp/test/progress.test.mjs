@@ -52,7 +52,7 @@ const T2 = "ldp_live-token";
 await call("/api/progress/register", "POST", jwt({ ...good, run_id: "4250" }), { issue: 11, token_sha256: createHash("sha256").update(T2).digest("hex") });
 const live = {
   level: "s1-m1", speed: 1.5, multiplier: 2, window_from: "2026-12-13T18:22:00+00:00", window_to: "<script>", planned: 546, finished: 120,
-  qps: 7.3, wall_p95_ms: 2100, cache_hit_ratio: 3, status: { ok: 118, failed: 2, pwned: 9 }, evil: "<x>",
+  qps: 7.3, wall_p95_ms: 2100, cache_hit_ratio: 3, status: { ok: 118, failed: 2, engine_restarted: 1, pwned: 9 }, evil: "<x>",
   cluster: { running: 6, queued: 30, heap_frac: 0.5, shell: "rm -rf" },
   groups: [{ name: "global.bi", running: 3, queued: 20, wait_p95_ms: 9000 }, { name: "<img onerror=x>", running: 1 }],
   series: { bucket_seconds: 5, t: [0, 5], qps: [7, 8], running: [6, 6], queued: [10, 30], wall_p95_ms: [2000, 2100], extra: [1] },
@@ -61,6 +61,7 @@ check("post with live -> 204", (await call("/api/progress/11", "POST", T2, { pha
 const lv = (await (await call("/api/progress/11", "GET", T2)).json()).progress.live;
 check("live: numbers and names kept", lv.level === "s1-m1" && lv.qps === 7.3 && lv.cluster.queued === 30 && lv.groups[0].name === "global.bi" && lv.series.queued[1] === 30);
 check("live: unknown keys and bad values dropped", lv.evil === undefined && lv.cluster.shell === undefined && lv.status.pwned === undefined && lv.window_to === undefined && lv.cache_hit_ratio === undefined && lv.series.extra === undefined);
+check("live: queries that a restart of the engine ended", lv.status.engine_restarted === 1);
 check("live: bad group names dropped", lv.groups.length === 1);
 check("end with other run -> 404", (await call("/api/progress/7/end", "POST", jwt({ ...good, run_id: "1" }), { conclusion: "success" })).status === 404);
 check("end with run token -> 401", (await call("/api/progress/7/end", "POST", T, { conclusion: "success" })).status === 401);

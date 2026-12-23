@@ -66,6 +66,17 @@ const LOADS = {
   "/runs/off/load.json": { kind: "replay", workload_id: "w1", replay: { from: "18:22", to: "18:23", speeds: [1, 2], multipliers: [1] },
     entries: [entry("off", { cache: "off", worker_heap: "3G" }, [{ qps: 4, p95: 28500, queued: 25000, hit: 0, peakQueued: 228, groupQueued: 26000 }, { qps: 4.1, p95: 60000, queued: 55000, hit: 0, peakQueued: 400, groupQueued: 56000 }])] },
 };
+// a load test of two engines: the second reports neither CPU nor data read, and restarted at u2
+const users = (name, summary) => ({ name, users: Number(name.slice(1)), summary: { success_rate: 1, wall_ms: { p50: 10, p95: 20 }, ...summary },
+  experience: { by: { sql_group: ["q01", "q06"].map((q) => ({ name: q, queries: 5, wall_ms: { p50: 10, p95: 20 * summary.qps } })) } } });
+const why = "the engine restarted during this level: out of memory";
+LOADS["/runs/engines/load.json"] = { kind: "load", workload_id: "load-1",
+  load: { users: [1, 2], left_out: [{ query: "q15", configuration: "acme/default", reason: "not supported by acme" }] },
+  entries: [
+    { label: "trino/default", run_id: "engines", config_id: "trino/default", version: "484", levels: [users("u1", { qps: 2, between_ms: 40, cpu_ms_total: 90 }), users("u2", { qps: 3, between_ms: 41, cpu_ms_total: 99 })] },
+    { label: "acme/default", run_id: "engines", config_id: "acme/default", engine: "acme", client: "in-process", version: "1.2", levels: [users("u1", { qps: 4, between_ms: 0.1 }), users("u2", { qps: 9, between_ms: 0.1, disturbed: why })] },
+  ] };
+LOADS["/runs/acme/load.json"] = { ...LOADS["/runs/engines/load.json"], entries: [{ ...LOADS["/runs/engines/load.json"].entries[1], run_id: "acme" }] };
 const fetched = [];
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init = {}) => {
@@ -177,3 +188,18 @@ check("experience_comparison: values and change against the first", xana.runs["r
 check("experience_comparison: a dimension with one name is left out", !("source" in xc.levels[0].by));
 check("experience_comparison: level filter", (await tool("compare_load_runs", { runs: [{ run_id: "on" }, { run_id: "off" }], level: "s2-m1" })).data.experience_comparison.levels.length === 1);
 check("downloads include tables.csv", one.data.downloads.tables.endsWith("/runs/on/tables.csv"));
+
+// --- load tests of other engines ---
+const two = (await tool("get_run_summary", { run_id: "engines" })).data;
+check("engines: name, version and what was left out", two.entries.map((x) => `${x.engine} ${x.version}`).join() === "trino 484,acme 1.2" && two.entries[1].client === "in-process" && two.load.left_out[0].query === "q15");
+check("engines: what an engine does not report stays absent", !("cpu_ms_total" in two.entries[1].levels[0].summary));
+check("engines: a run without the name of its engine is Trino's", one.data.entries[0].engine === "trino");
+const mixed = (await tool("compare_load_runs", { runs: [{ run_id: "engines" }, { run_id: "acme" }] })).data;
+const [u1, u2] = mixed.comparison.others.find((o) => o.run_id === "acme").levels;
+check("engines: the note names the wait between queries of both", u1.note.includes("run engines trino/default 40 ms, run acme acme/default 0.1 ms"));
+check("engines: compared, but not CPU that only one reports", u1.metrics.qps.change === 1 && u1.metrics.between_ms.better === undefined && u1.metrics.cpu_ms_total.value === null && !("change" in u1.metrics.cpu_ms_total));
+check("a disturbed level has values only", u2.not_comparable === why && u2.metrics.qps.value === 9 && !("change" in u2.metrics.qps));
+check("a disturbed level has no highlights", mixed.comparison.others.every((o) => o.highlights.length > 0 && o.highlights.every((h) => h.level === "u1")));
+const names = mixed.experience_comparison.levels.map((l) => l.by.sql_group[0].runs["run acme acme/default"]);
+check("a disturbed level: no change per query either", "vs_first" in names[0] && !("vs_first" in names[1]));
+check("one engine: no note and nothing incomparable", other.levels.every((l) => !("note" in l) && !("not_comparable" in l)));
