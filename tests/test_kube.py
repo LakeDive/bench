@@ -208,7 +208,7 @@ def test_a_run_whose_targets_all_name_a_kubernetes_cluster_needs_no_other(monkey
     class Measuring(Exception):
         pass
 
-    def measure(cfg, output):
+    def measure(cfg, output, began):
         raise Measuring
 
     monkeypatch.setattr("ldbench.runner.run_benchmark", measure)

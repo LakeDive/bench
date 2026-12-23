@@ -35,7 +35,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-from . import benchmarks, live, progress, runconfig, sqlgroups, stats, tags, telemetry
+from . import benchmarks, live, progress, runconfig, sqlgroups, stats, tags, telemetry, timeuse
 from .engines import need
 from .engines.base import ERROR_KINDS
 from .masking import mask_text, mask_tree
@@ -723,9 +723,11 @@ def _warm_up(driver: Driver, jobs: list[Job], passes: int, errors: dict[str, str
     return f"{disturbed}; {why}" if disturbed else why
 
 
-def run_load(cfg_dict: dict, output: Path) -> Path:
+def run_load(cfg_dict: dict, output: Path, began: float | None = None) -> Path:
+    """`began`: when the preparation of the run started (time.monotonic()), if that was before this call."""
     from . import runner
 
+    times = timeuse.TimeUse(began)
     cfg = runconfig.from_dict(cfg_dict)
     need("concurrent_sessions", "load tests run", {t.name: t.engine for t in cfg.targets})
     spec = LoadSpec.from_dict(cfg.raw.get("load") or {})
@@ -760,11 +762,13 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                 continue
             log.info("load round %d/%d: %s, users %s, %s per level", rnd + 1, cfg.rounds, config_id, spec.users,
                      f"{spec.duration:.0f}s")
+            clock = times.next(config_id, rnd, t.cluster or cfg.cluster, cfg.resources)
             try:
                 with runner.open_configuration(config_id, t, v, resolved[t.name], bench, t.cluster or cfg.cluster,
                                                cfg.resources, cfg.timeout, manifests[lay]["schema"], mode, layout=lay,
                                                telemetry={**tele, "harness": True},
                                                cluster_profile={"annotations": cfg.raw.get("annotations")}) as conf:
+                    clock.switch("other")
                     runner._keep_restarts(conf.record, configurations.get(config_id))
                     configurations[config_id] = conf.record
                     out = per_config.setdefault(config_id, {"levels": [], "events": [], "warmup_errors": {}})
@@ -772,7 +776,8 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                     driver = Driver(conf, max_in_flight=spec.max_in_flight, listener=live_stats)
                     try:
                         worked: set[str] = set()
-                        disturbed = _warm_up(driver, jobs, spec.warmup, out["warmup_errors"], worked)
+                        with clock.part("warmup"):
+                            disturbed = _warm_up(driver, jobs, spec.warmup, out["warmup_errors"], worked)
                         with live.Publisher(live_stats, prog):
                             for li, users in enumerate(spec.users):
                                 name = f"r{rnd}-u{users}" if cfg.rounds > 1 else f"u{users}"
@@ -781,8 +786,11 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                 live_stats.level(name, 0, index=li + 1, levels=len(spec.users), users=users,
                                                  round=rnd + 1, expected_s=spec.ramp + spec.duration)
                                 restarts, first = len(conf.restarts()), len(driver.events)
-                                level = driver.run_closed(streams, name, spec.duration, spec.ramp, spec.think_time,
-                                                          spec.drain_timeout)
+                                with clock.part("ramp"):
+                                    level = driver.run_closed(streams, name, spec.duration, spec.ramp,
+                                                              spec.think_time, spec.drain_timeout)
+                                    clock.switch("measured", spec.ramp)
+                                    clock.switch("drain", spec.duration)
                                 level["round"] = rnd
                                 restarted = _restarts(conf, restarts, driver.events[first:])
                                 why = [disturbed, level.get("disturbed")]
@@ -796,9 +804,12 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                 prog.advance(1)
                                 disturbed = None
                                 if restarted and li + 1 < len(spec.users):
-                                    disturbed = _warm_up(driver, jobs, spec.warmup, out["warmup_errors"], worked)
+                                    with clock.part("warmup"):
+                                        disturbed = _warm_up(driver, jobs, spec.warmup, out["warmup_errors"],
+                                                             worked)
                     finally:   # finished levels keep their events when a later one fails
                         out["events"] += [e for e in driver.events if e["level"] != WARMUP]
+                        clock.switch("stop")
             except Exception:  # noqa: BLE001
                 error = mask_text(mask_secrets(traceback.format_exc()))
                 log.error("load of %s failed:\n%s", config_id, error)
@@ -806,6 +817,8 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                                                       "layout": lay, "start_error": error[-2000:]})
                 prog.advance(levels_left)
                 continue
+            finally:
+                times.done()
             out["telemetry"] = out.get("telemetry", []) + conf.telemetry
             out["telemetry_info"] = conf.telemetry_info
     for out in per_config.values():
@@ -832,4 +845,4 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
         "queries": [],
         "sql_sha256": {qid: sha256_text(bench.query(qid, cfg.scale_factor).sql)[:16] for qid in cfg.queries},
     }
-    return runner.write_result(output, results)[0]
+    return runner.write_result(output, results, times)[0]

@@ -475,6 +475,7 @@ def _measure(cfg, cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
 
     from . import progress, runner
 
+    began = time.monotonic()
     progress.get().phase("preparing", "targets and datasets")
 
     def is_pull(t) -> bool:
@@ -497,11 +498,11 @@ def _measure(cfg, cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
         from . import load
 
         try:
-            path = load.run_load(cfg_dict, output)
+            path = load.run_load(cfg_dict, output, began)
         except ValueError as e:
             raise click.ClickException(str(e)) from e
     else:
-        path = runner.run_benchmark(cfg, output)
+        path = runner.run_benchmark(cfg, output, began)
     progress.get().phase("reporting")
     _finish(path)
     progress.get().finish()
@@ -617,13 +618,18 @@ def _apply_compare_options(d: dict, kw: dict) -> dict:
 @main.command("compare")
 @click.argument("targets", nargs=-1, required=True)
 @click.option("--kind", default="manual", show_default=True, help="Recorded run kind: manual, pr, release, sweep.")
+@click.option("--no-plans", is_flag=True, help="Do not capture query plans (one EXPLAIN per query): a bit "
+                                               "shorter, but changed plans are not found.")
 @run_options
-def compare_cmd(targets, kind, output, queries, match, warmup, repetitions, rounds, build_dataset, **kw) -> None:
+def compare_cmd(targets, kind, no_plans, output, queries, match, warmup, repetitions, rounds, build_dataset,
+                **kw) -> None:
     """Compare targets, e.g. `ldbench compare 483 github:me/trino@my-branch`. The first is the baseline."""
     d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"],
                       kw["variants"], kw["name"] or " vs ".join(targets), kind, kw["workers"], kw["cluster_file"],
                       kw["engine"])
     _apply_compare_options(d, kw)
+    if no_plans:
+        d["capture_plans"] = False
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 

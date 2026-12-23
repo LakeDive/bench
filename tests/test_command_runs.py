@@ -102,12 +102,13 @@ KINDS = {
 }
 
 
-def _start(place: Path, kind: str = "benchmark", *args, memory="4g", **change) -> subprocess.Popen:
+def _start(place: Path, kind: str = "benchmark", *args, memory="4g", rounds=1, targets=None,
+           profile_mode=False, **change) -> subprocess.Popen:
     cluster = _cluster(**{"url": (place / "url").read_text(), "restart": None, **change})
     cluster["deploy"] += f"; : {WHERE}"
     cfg = {"benchmark": "tpch", "scale_factor": 1, "telemetry": False, "cluster": cluster,
-           "resources": {"memory": memory},
-           "targets": [{"name": "a", "source": "484"}], **KINDS[kind]}
+           "resources": {"memory": memory}, "rounds": rounds, "profile_mode": profile_mode,
+           "targets": targets or [{"name": "a", "source": "484"}], **KINDS[kind]}
     (place / "run.yaml").write_text(yaml.safe_dump(cfg))
     code = f"import test_command_runs as t; t.main('run', 'run.yaml', '-o', 'results', *{args!r})"
     with (place / "log").open("w") as log:   # a file: servers that stay would keep a pipe open
@@ -132,6 +133,11 @@ def test_a_run_cleans_up_and_keeps_the_storage_to_itself(place, kind):
     [d] = r["deployments"]
     assert d["teardown"] == {"status": "ok", "attempts": [{"exit_code": 0, "verify_exit_code": 0}], "verified": True}
     assert r["configurations"][0]["effective_config"]["catalogs"], out   # it really ran
+    use = r["time_use"]
+    [c] = use["configurations"]
+    assert sum(c["parts"].values()) == pytest.approx(c["seconds"])
+    assert {"start", "measured", "stop"} <= set(c["parts"])
+    assert c["seconds"] <= use["deployments"][0]["seconds"] + 0.5 and 0 < use["busy_share"] < 1
     files = [f for f in (place / "results").rglob("*") if f.suffix in (".json", ".md", ".html")]
     assert files and not [f.name for f in files if "acme-" in f.read_text()]
     assert "<warehouse bucket>" in json.dumps(r)
@@ -160,6 +166,47 @@ def test_the_loader_uses_the_servers_of_the_run(place, memory, change, deploys):
     code, out = _run(place, "benchmark", "--build-dataset", memory=memory, restart="echo restart >> calls", **change)
     assert code == 0, out
     assert _calls(place).count("deploy") == deploys and not _alive(place)
+
+
+def _two(place: Path) -> dict:
+    """The second configuration does not run on the servers of the first."""
+    return {"restart": "echo restart >> calls", "targets": [
+        {"name": "a", "source": "484"},
+        {"name": "b", "source": "484", "cluster": {"type": "external", "url": (place / "url").read_text()}}]}
+
+
+@pytest.mark.parametrize("kind", ["benchmark", "load"])
+def test_servers_do_not_wait_for_a_configuration_elsewhere(place, kind):
+    """Neither while b runs, nor, after the last round, until the end of the run."""
+    code, out = _run(place, kind, rounds=2, **_two(place))
+    assert code == 0, out
+    assert _calls(place) == ["deploy", "teardown", "verify"] * 2 and not _alive(place)
+    assert out.count("does not use the servers") == 2 and out.count("deploying the same servers again") == 1
+    use = _result(place)["time_use"]
+    assert [c["id"] for c in use["configurations"]] == [f"{t}/default" for t in "abab"]
+    assert [d["configurations"] for d in use["deployments"]] == [["a/default"]] * 2
+    assert use["parts"]["teardown"] >= 0.4 and "Queries ran in " in out   # each teardown sleeps 0.2 s
+    assert sum(use["parts"].values()) == pytest.approx(use["seconds"])
+
+
+def test_servers_do_not_wait_in_the_profile_pass(place):
+    code, out = _run(place, profile_mode=True, **_two(place))
+    assert code == 0, out
+    assert _calls(place) == ["deploy", "teardown", "verify"] * 2 and not _alive(place)
+    use = _result(place)["time_use"]
+    assert use["parts"]["extra_passes"] >= 0.2 and out.count("does not use the servers") == 2
+    # the first deployment ended before the pass; of the second only what is outside the pass would count
+    assert use["up_seconds"] <= use["seconds"] - use["parts"]["extra_passes"] + 0.01
+
+
+def test_a_failed_early_teardown_only_stops_what_needs_servers(place):
+    code, out = _run(place, rounds=2, **{**_two(place), "teardown": "exit 3", "teardown_attempts": 1})
+    assert code == 80 and _calls(place).count("deploy") == 1, out
+    r = _result(place)
+    assert ["start_error" in c for c in r["configurations"]] == [False, False]   # both ran in the first round
+    assert out.count("could not start a/default") == 1 and "could not start b/default" not in out
+    assert "not deploying another cluster" in out
+    assert _calls(place).count("verify") == 2   # it is tried once more at the end
 
 
 @pytest.mark.parametrize("kind", KINDS)

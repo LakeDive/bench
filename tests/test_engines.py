@@ -31,6 +31,7 @@ from ldbench import (
     site,
     stack,
     storageproxy,
+    timeuse,
     validate,
 )
 from ldbench import request as rq
@@ -314,6 +315,24 @@ def test_the_check_wants_a_timeout_when_the_engine_has_a_time_limit_itself(acme,
     out, errors = _check(monkeypatch, "acme")
     assert len(errors) == (0 if kind else 1), out.output
     assert kind or errors[0].endswith("a query over the time limit failed without the error_kind timeout: deadline")
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_the_check_wants_the_engines_name_for_the_scripts(acme, monkeypatch, tmp_path, named):
+    real = type(acme).start
+
+    def start(self, target, overrides, resources, *, cluster, label, **kw):
+        env = {"LDBENCH_LABEL": label, **command_cluster.sizes(cluster, resources)}
+        command_cluster.start(cluster, {**env, "LDBENCH_ENGINE": self.name} if named else env, label)
+        return real(self, target, overrides, resources, label=label, **kw)
+
+    monkeypatch.setattr(type(acme), "capabilities", acme.capabilities | {"command"})
+    monkeypatch.setattr(type(acme), "start", start)
+    monkeypatch.setattr(command_cluster, "_deployments", [])
+    (tmp_path / "c.yaml").write_text("cluster: {type: command, deploy: 'true', teardown: 'true'}\n")
+    out, errors = _check(monkeypatch, "acme", "--cluster", str(tmp_path / "c.yaml"))
+    assert len(errors) == (0 if named else 1), out.output
+    assert named or errors[0].endswith("start() passed no LDBENCH_ENGINE")
 
 
 def test_an_engine_without_concurrent_sessions_is_not_checked_for_them(acme, monkeypatch):
@@ -793,9 +812,10 @@ def test_a_repeated_statement_does_not_log_the_storage_key(monkeypatch, caplog):
         def execute(self, sql):
             if errors:
                 raise errors.pop()
-            return "rows"
+            return StatementResult([(1,)], ["x"], None, 1.0, {})
+    clock = timeuse.Clock()
     with caplog.at_level("INFO"):
-        assert runner._execute_statement(Session(), "SELECT 1") == "rows"
+        assert runner._execute_statement(Session(), "SELECT 1", clock, "measured").rows == [(1,)]
     assert "transient error (NO_NODES" in caplog.text and "ab/" not in caplog.text
 
 

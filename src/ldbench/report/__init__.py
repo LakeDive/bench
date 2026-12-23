@@ -10,7 +10,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from .. import benchmarks, command_cluster, stats, storageproxy, validate
+from .. import benchmarks, command_cluster, stats, storageproxy, timeuse, validate
 from .. import manifest as feature_manifest
 from ..plans import query_plan_hash
 from ..util import read_json
@@ -49,7 +49,8 @@ def load_results(paths: list[Path]) -> dict:
     merged["settings"] = {k: v for k, v in results[0]["settings"].items() if k != "storage"}   # per configuration
     stopped = {r["run_id"]: bool(r.get("storage_requests_pending")) for r in results
                if not (r.get("storage_requests") or {}).get("configurations")}
-    merged.pop("storage_requests_pending", None)   # of the first run only
+    for key in ("storage_requests_pending", "time_use"):   # of the first run only
+        merged.pop(key, None)
     merged["storage_requests"] = {"configurations": counted, "not_counted": stopped}
     return merged
 
@@ -343,6 +344,8 @@ def markdown(result: dict, a: dict) -> str:
         lines += [("> **Warning:** these results come from different machines or datasets; "
                   "timings are not comparable."), ""]
     lines += command_cluster.notes(result)
+    if used := timeuse.text(result):
+        lines += [used, ""]
     lines += [("| configuration | target | total (common queries) | vs baseline (geomean) | CPU "
                "| CPU vs baseline (geomean) | ok | errors | wrong results | validated |"),
               "|---|---|---|---|---|---|---|---|---|---|"]
@@ -587,7 +590,7 @@ def payload(result: dict, a: dict) -> dict:
                  "started_at": result["started_at"], "duration_seconds": result.get("duration_seconds"),
                  "machine": _machines(result), "fingerprint": result["machine"].get("fingerprint"),
                  "settings": result.get("settings"), "comparable": result.get("comparable", True),
-                 "simulated": storageproxy.simulated_notices(result),
+                 "simulated": storageproxy.simulated_notices(result), "time_use": timeuse.text(result),
                  "description": (result.get("run_config") or {}).get("description"),
                  "request": (result.get("run_config") or {}).get("request"),
                  "kind": (result.get("run_config") or {}).get("kind", "manual"),

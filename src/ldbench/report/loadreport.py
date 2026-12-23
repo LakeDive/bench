@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .. import attributes, clusterprofile, command_cluster, sqlgroups, stats, telemetry
+from .. import attributes, clusterprofile, command_cluster, sqlgroups, stats, telemetry, timeuse
 from ..util import read_json, result_file
 from . import config_diff, fmt_bytes, fmt_ms, restart_notes
 
@@ -936,6 +936,9 @@ def markdown(results: list[dict]) -> str:
     if len(wids) > 1:
         lines += ["> **Warning:** these runs have different workloads; levels are not comparable.", ""]
     lines += [line for r in results for line in command_cluster.notes(r)]
+    for r in results:
+        if used := timeuse.text(r):
+            lines += [f"{_md(r['name'])}: {used}" if len(results) > 1 else used, ""]
     for cid, text in restart_notes([{**e["config"], "id": e["label"]} for e in es]):
         lines += [f"> **{_md(cid)}**: {_md(text)}", ""]
     lines += left_out_notes(results)

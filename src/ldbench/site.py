@@ -446,6 +446,7 @@ def _compact_result(r: dict, a: dict | None = None) -> dict:
         "name": r.get("name"),
         "started_at": r.get("started_at"),
         "duration_seconds": r.get("duration_seconds"),
+        **({"time_use": r["time_use"]} if r.get("time_use") else {}),
         "settings": r.get("settings"),
         "benchmark": r.get("benchmark"),
         "machine": r.get("machine"),
