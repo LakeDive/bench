@@ -20,7 +20,7 @@ from .base import CAPABILITIES, Engine
 
 TYPED = ("SELECT 7 AS an_int, CAST(12.34 AS DECIMAL(10, 2)) AS a_decimal, CAST(1.5 AS DOUBLE) AS a_double, "
          "'x' AS a_string, DATE '2020-02-29' AS a_date, TRUE AS a_bool, CAST(NULL AS INTEGER) AS a_null")
-TYPED_ROW = [7.0, 12.34, 1.5, "x", "2020-02-29", "true", None]   # as validate.norm_cell sees it
+TYPED_ROW = [7, 12.34, 1.5, "x", "2020-02-29", True, None]   # as validate.exact_cell sees it
 THREE_ROWS = "WITH t (x) AS (VALUES (2), (3), (1)) SELECT x FROM t ORDER BY x"
 NO_TABLE = "SELECT count(*) FROM ldbench_no_such_table"
 # 10^13 combinations that all have to be looked at
@@ -112,8 +112,8 @@ def _effective_config(running) -> None:
 
 def _typed_rows(session, sql: Callable[[str], str]) -> None:
     r = session.execute(sql(TYPED))
-    got = [validate.norm_cell(c) for c in r.rows[0]]
-    _expect(len(r.rows) == 1 and got == TYPED_ROW, f"got {r.rows!r}, expected one row like {TYPED_ROW!r}")
+    got = [validate.exact_cell(c) for c in r.rows[0]]
+    _expect(len(r.rows) == 1 and got == TYPED_ROW and list(map(type, got)) == list(map(type, TYPED_ROW)), f"got {r.rows!r}, expected one row like {TYPED_ROW!r}")
     names = ["an_int", "a_decimal", "a_double", "a_string", "a_date", "a_bool", "a_null"]
     _expect([c.lower() for c in r.columns or []] == names, f"column names are {r.columns!r}")
     _expect(isinstance(r.wall_ms, (int, float)) and r.wall_ms > 0, f"wall_ms is {r.wall_ms!r}")

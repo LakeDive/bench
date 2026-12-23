@@ -1,10 +1,12 @@
 """The engine interface, with a fake engine (tests/plugins/acme-engine) that is built and installed like any
 package from outside this repository."""
 
+import datetime as dt
 import json
 import os
 import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -251,6 +253,8 @@ def test_the_check_finds_a_capability_without_its_hook(acme, monkeypatch, capabi
 class _Trino:
     """Stands in for a started Trino cluster (RunningTrino)."""
 
+    rows = (("a", 0.125),)
+
     def __init__(self, target, log):
         self.target, self.log = target, log
         self.effective_config = {"config.properties": {"a": "1"}}
@@ -261,7 +265,7 @@ class _Trino:
 
     def execute(self, sql, fetch=True):
         self.log.setdefault("sql", []).append(sql)
-        return StatementResult([("a", 0.125)], ["name", "value"], "q", 2.0,
+        return StatementResult(list(self.rows), ["name", "value"], "q", 2.0,
                                {"total_cpu_ms": 5.0, "physical_input_bytes": 10.0})
 
     def explain(self, sql):
@@ -355,7 +359,14 @@ def test_a_different_answer_of_another_engine_is_reported(two_engines, acme, mon
     _, analysis, summary, _ = two_engines()
     assert {r["query"]: r["results_differ"] for r in analysis["queries"]} == {"q01": False, "q06": True}
     assert "**Result sets differ between configurations:** q06" in summary
-    assert "- q06, acme/default vs base/default: no matching row for ['a', 0.4]" in summary
+    assert "- q06, acme/default vs base/default: no matching row of the other engine for ['a', 0.4]" in summary
+
+
+def test_a_difference_in_a_query_with_a_limit_says_so(two_engines, acme, monkeypatch):
+    monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer", lambda self, sql: ([("b", 0.125)], ["n", "v"]))
+    _, _, summary, _ = two_engines(queries="q03,q06")
+    q03, q06 = (next(ln for ln in summary.splitlines() if ln.startswith(f"- {q},")) for q in ("q03", "q06"))
+    assert "the query has a LIMIT" in q03 and "LIMIT" not in q06
 
 
 def test_a_query_that_cannot_be_translated_fails_alone(two_engines, monkeypatch):
@@ -387,38 +398,123 @@ def test_the_core_cancels_a_query_of_an_engine_without_a_timeout_setting(two_eng
 
 
 # ---------------------------------------------------------------- comparing results
-def _result(rows, keep=True) -> dict:
-    rows = [[validate.norm_cell(c) for c in r] for r in rows]
-    return {"rows": len(rows), "fingerprint": validate.fingerprint(rows), **({"data": rows} if keep else {})}
+def _result(rows, keep=True, exact=False) -> dict:
+    return {"rows": len(rows), "fingerprint": validate.fingerprint(rows),
+            **({"exact": validate.exact_hash(rows)} if exact else {}),
+            **({"data": json.loads(json.dumps([[validate.exact_cell(c) for c in r] for r in rows]))} if keep else {})}
+
+
+INF, NAN, UTC = float("inf"), float("nan"), dt.UTC
 
 
 @pytest.mark.parametrize(("ours", "theirs", "status"), [
     ([("a", 0.125)], [("a", 0.12500001)], "match"),                              # another rounding, another hash
     ([("a", 1e12)], [("a", 1e12 + 1e5)], "match"),                               # relative tolerance
     ([("a", 100.0)], [("a", 100.02)], "mismatch"),
-    ([("a", None)], [("a", 0)], "mismatch"),
-    ([("a", None)], [("a", "-")], "mismatch"),
-    ([("a", float("nan"))], [("a", float("nan"))], "match"),
+    ([("a", 100.0)], [("a", 1000100.0)], "mismatch"),
     ([("a", 1.0)], [("b", 1.0)], "mismatch"),
     ([("a", 1.0)], [("a", 1.0), ("a", 1.0)], "mismatch"),
     ([("a",)], [("a", 1.0)], "mismatch"),
-    ([("a  b",)], [("a b ",)], "match"),                                         # CHAR padding
-    ([("1995-01-01", 0.125)], [("1995-01-01T00:00:00", 0.12500001)], "match"),
-    # ties in another order, with numbers on both sides of a rounding boundary
+    # integers are exact, also those that a float cannot hold and the fingerprint rounds
+    ([(1500001,)], [(1500000,)], "mismatch"),
+    ([(5000001, 10.0)], [(5000004, 10.0)], "mismatch"),
+    ([(435090932899640449, 5)], [(435090932899640000, 5)], "mismatch"),
+    ([(9007199254740993,)], [(9007199254740992,)], "mismatch"),
+    ([(9007199254740993,)], [(9007199254740993,)], "match"),
+    ([(5,)], [(Decimal(5),)], "match"),
+    ([(1500001,)], [(1500000.0,)], "mismatch"),
+    ([(3,)], [(3.5,)], "mismatch"),                                              # integer division
+    ([(9007199254740993,)], [(9007199254740992.0,)], "not-compared"),
+    ([(True,)], [(1,)], "mismatch"),
+    # NULL, NaN and infinities are only equal to themselves
+    ([("a", None)], [("a", 0)], "mismatch"),
+    ([("a", None)], [("a", "-")], "mismatch"),
+    ([("a", None)], [("a", "NULL")], "mismatch"),
+    ([("a", NAN)], [("a", NAN)], "match"),
+    ([("a", NAN)], [("a", 1.0)], "mismatch"),
+    ([("a", NAN)], [("a", None)], "mismatch"),
+    ([(INF,)], [(INF,)], "match"),
+    ([(INF,)], [(1.0,)], "mismatch"),
+    ([(INF,)], [(-INF,)], "mismatch"),
+    # text is compared as it is, except for CHAR padding
+    ([("New York",)], [("NewYork",)], "mismatch"),
+    ([("a  b",)], [("a b",)], "mismatch"),
+    ([("ab  ",)], [("ab",)], "match"),
+    ([("1",)], [(1,)], "mismatch"),
+    # the other types of base.StatementResult
+    ([(dt.date(1995, 1, 1), 0.125)], [(dt.datetime(1995, 1, 1), 0.12500001)], "match"),
+    ([(dt.datetime(2020, 1, 1, 10, tzinfo=UTC),)],
+     [(dt.datetime(2020, 1, 1, 12, tzinfo=dt.timezone(dt.timedelta(hours=2))),)], "match"),
+    ([(dt.datetime(2020, 1, 1, 10, tzinfo=UTC),)], [(dt.datetime(2020, 1, 1, 10),)], "mismatch"),
+    ([(dt.time(10, 0),)], [(dt.time(10, 0, 1),)], "mismatch"),
+    ([(dt.timedelta(days=1),)], [(dt.timedelta(hours=24),)], "match"),
+    ([(dt.timedelta(days=1),)], [(dt.timedelta(hours=23),)], "mismatch"),
+    ([(b"\x01",)], [(bytearray(b"\x01"),)], "match"),
+    ([([Decimal("1.5"), None],)], [([1.5000001, None],)], "match"),
+    ([([1, 2],)], [([2, 1],)], "mismatch"),
+    ([((1, "a"),)], [([1, "a"],)], "match"),                                     # a row
+    ([({"a": 1, "b": 2.5},)], [({"b": 2.5000001, "a": 1},)], "match"),
+    ([({"a": 1},)], [({"a": 2},)], "mismatch"),
+    # another order, with numbers on both sides of a rounding boundary
     ([("a", 0.0499999), ("a", 0.05000001), ("b", 3.0)], [("b", 3.0), ("a", 0.0500001), ("a", 0.04999)], "match"),
     ([(0.05, 1.0), (0.0499999, 9.0)], [(0.0499999, 1.0), (0.05, 9.0)], "match"),
     ([(0.05, 1.0), (0.0499999, 9.0)], [(0.0499999, 1.0), (0.05, 8.0)], "mismatch"),
     ([("a", 1.0), ("a", 1.0)], [("a", 1.0), ("a", 5.0)], "mismatch"),
+    ([("a", 1.0), ("a", 1.0)], [("a", 1.0), ("b", 1.0)], "mismatch"),
+    # each row has a counterpart, but the first pairs taken leave two rows over
+    ([(1.0, 5.0), (1.001, 5.015)], [(1.0, 5.008), (1.0005, 4.995)], "not-compared"),
 ])
 def test_results_of_two_engines_are_compared_cell_by_cell(ours, theirs, status):
     assert validate.compare_results(_result(ours), _result(theirs))["status"] == status
     assert validate.compare_results(_result(theirs), _result(ours))["status"] == status
 
 
+def test_the_tolerance_is_the_same_in_both_directions():
+    small, large = 1e9, 1e9 * (1 + 1.0000005e-6)   # within 1e-6 of the larger one only
+    assert abs(large - small) > validate.REL_TOL * small
+    assert validate.compare_results(_result([(small,)]), _result([(large,)]))["status"] == "match"
+    assert validate.compare_results(_result([(large,)]), _result([(small,)]))["status"] == "match"
+
+
+def test_another_order_and_a_limit_are_mentioned():
+    ours, theirs, other = _result([(1, "a"), (2, "b")]), _result([(2, "b"), (1, "a")]), _result([(1, "a"), (3, "c")])
+    assert validate.compare_results(ours, ours) == {"status": "match"}
+    assert "another order, which is not checked" in validate.compare_results(ours, theirs)["detail"]
+    limited, plain = "SELECT * FROM t ORDER BY x\nLIMIT 2", "SELECT * FROM t -- limit 2"
+    assert "has a LIMIT" in validate.compare_results(ours, other, limited)["detail"]
+    assert "has a LIMIT" not in validate.compare_results(ours, other, plain)["detail"]
+
+
+def test_pairing_similar_rows_gives_up_instead_of_taking_minutes(monkeypatch):
+    rows = [(1.0, float(i)) for i in range(300)]
+    ours, theirs = _result(rows), _result([(1.0 + 1e-3 * (i % 7), y) for i, (_, y) in enumerate(rows)])
+    assert validate.compare_results(ours, theirs)["status"] == "match"
+    theirs["data"].reverse()
+    assert validate.compare_results(ours, theirs)["status"] == "match"
+    monkeypatch.setattr(validate, "MAX_ROW_COMPARISONS", 1000)
+    verdict = validate.compare_results(ours, theirs)
+    assert verdict["status"] == "not-compared" and "too many rows" in verdict["detail"]
+
+
 def test_large_results_that_were_not_kept_are_not_called_equal():
-    ours, theirs = _result([(0.125,)], keep=False), _result([(0.12500001,)])
-    assert validate.compare_results(ours, theirs)["status"] == "not-compared"
-    assert validate.compare_results(ours, _result([(0.125,)], keep=False))["status"] == "match"
+    big, rounded = [(9007199254740993,)], [(9007199254740992,)]
+    assert validate.fingerprint(big) == validate.fingerprint(rounded)   # published fingerprints stay as they are
+    assert validate.compare_results(_result(big, False), _result(big))["status"] == "not-compared"
+    assert validate.compare_results(_result(big, False, True), _result(rounded, False, True))["status"] == "not-compared"
+    assert validate.compare_results(_result(big, False, True), _result(big, False, True))["status"] == "match"
+
+
+@pytest.mark.parametrize(("last", "status"), [(1499, "match"), (1500, "mismatch")])
+def test_a_run_compares_more_rows_than_the_result_file_keeps(two_engines, acme, monkeypatch, last, status):
+    rows = [(i, 0.125) for i in range(1500)]
+    monkeypatch.setattr(_Trino, "rows", rows)
+    monkeypatch.setattr(sys.modules["acme_engine"].Running, "answer",
+                        lambda self, sql: ([*((i, 0.12500001) for i in range(1499)), (last, 0.125)], ["n", "v"]))
+    res, _, summary, _ = two_engines()
+    results = {r["config_id"]: r["result"] for r in res["queries"] if r["query"] == "q06"}
+    assert len(rows) > runner.RESULT_ROWS_KEPT and "data" not in results["base/default"]
+    assert results["acme/default"]["agreement"]["status"] == status
+    assert "other numbers may differ by 0.01 or by 1e-06 of their value" in summary
 
 
 def _record(run_id: str, engine: str, value: float, keep=True) -> dict:

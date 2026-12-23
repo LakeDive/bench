@@ -3,7 +3,7 @@
 Answer files are only published for SF1. For other scale factors the report compares
 result fingerprints across configurations instead (all configurations of a run read the
 same dataset, so their results must agree). Results of different engines may differ in the last
-digits, so when their fingerprints differ they are compared cell by cell (compare_results).
+digits, so they are compared cell by cell instead (compare_results).
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import decimal
 import hashlib
+import json
 import math
 import re
 from pathlib import Path
@@ -185,54 +186,162 @@ def compare(actual_rows: list[tuple], expected: list[list[str | None]]) -> dict:
     return {"status": "match", "detail": "rows match ignoring order of ties"}
 
 
+# ---------------------------------------------------------------- results of two engines
+ENGINE_RULES = (f"integers, text, dates and NULL must be equal (spaces at the end of a text are ignored); other "
+                f"numbers may differ by {ABS_TOL} or by {REL_TOL:g} of their value, so a smaller difference is not seen; "
+                "the order of rows is not checked")
+MAX_ROW_COMPARISONS = 1_000_000   # 2 to 3 seconds; many rows that only differ in numbers need the square of their count
+_EXACT_FLOAT = 2.0**53            # above it a float no longer holds every integer
+
+
+class _Undecided(Exception):
+    pass
+
+
+def exact_cell(v: Any) -> Any:
+    """A cell for results of different engines, as JSON: unlike in norm_cell integers stay integers, and nothing
+    is turned into a text that another value could have. The Python types are those of base.StatementResult."""
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    if isinstance(v, decimal.Decimal):
+        return int(v) if v.is_finite() and v.as_tuple().exponent >= 0 else float(v)
+    if isinstance(v, dt.datetime):
+        return (v.astimezone(dt.UTC) if v.tzinfo else v).isoformat()
+    if isinstance(v, (dt.date, dt.time)):
+        return v.isoformat()
+    if isinstance(v, dt.timedelta):
+        return f"{v // dt.timedelta(microseconds=1)} us"
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return "0x" + bytes(v).hex()
+    if isinstance(v, (list, tuple)):
+        return [exact_cell(x) for x in v]
+    if isinstance(v, dict):
+        return {"map": sorted(([exact_cell(k), exact_cell(x)] for k, x in v.items()), key=repr)}
+    return str(v).rstrip(" ")
+
+
+def exact_hash(rows: list[list[Any]]) -> str:
+    """For results that are too large to keep: equal only if every exact_cell is, in the same order."""
+    h = hashlib.sha256()
+    for r in rows:
+        h.update((json.dumps([exact_cell(c) for c in r]) + "\n").encode())
+    return h.hexdigest()[:16]
+
+
+def _has_float(v: Any) -> bool:
+    if isinstance(v, dict):
+        v = v["map"]
+    return any(map(_has_float, v)) if isinstance(v, list) else isinstance(v, float)
+
+
+def _text(v: str) -> str:
+    """Engines differ in whether a date plus an interval is a date or a timestamp at midnight."""
+    return re.sub(r"^(\d{4}-\d{2}-\d{2})T00:00:00$", r"\1", v)
+
+
 def _cells_agree(a: Any, b: Any) -> bool:
-    """Two normalized cells of different engines, with the tolerance of the answer check."""
-    if a is None or b is None:
-        return a is b
-    if isinstance(a, float) and isinstance(b, float):
-        return a == b or (math.isnan(a) and math.isnan(b)) or abs(a - b) <= max(ABS_TOL, REL_TOL * abs(b))
-    return _cells_equal(a, str(b)) or _cells_equal(b, str(a))
+    """Two exact_cells of different engines (ENGINE_RULES)."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        a, b = a["map"], b["map"]
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_cells_agree, a, b))
+    numbers = [isinstance(x, (int, float)) and not isinstance(x, bool) for x in (a, b)]
+    if not all(numbers):
+        return _text(a) == _text(b) if isinstance(a, str) and isinstance(b, str) else type(a) is type(b) and a == b
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
+    if isinstance(a, int) or isinstance(b, int):   # an integer of one engine is a DOUBLE or DECIMAL of the other
+        if float(a) == float(b) and abs(a) >= _EXACT_FLOAT:
+            raise _Undecided("an integer above 2^53 cannot be compared with a rounded number")
+        return a == b
+    if math.isnan(a) or math.isnan(b):
+        return math.isnan(a) and math.isnan(b)
+    if math.isinf(a) or math.isinf(b):
+        return a == b
+    return abs(a - b) <= max(ABS_TOL, REL_TOL * max(abs(a), abs(b)))
 
 
-def _exact_key(row: list[Any], numeric: list[bool]) -> tuple:
-    """The cells that have to be equal as they are; a date and the same midnight timestamp count as equal."""
-    return tuple("" if n else None if c is None else
-                 "".join(re.sub(r"^(\d{4}-\d{2}-\d{2})T00:00:00$", r"\1", str(c)).split())
-                 for c, n in zip(row, numeric))
+def _match_rows(rows: list[list[Any]], others: list[list[Any]]) -> dict:
+    """Pairs rows regardless of their order: by the cells that must be equal, then, among rows that only differ in
+    other numbers, with the first free one within the tolerance."""
+    tolerant = [any(_has_float(r[k]) for r in (*rows, *others)) for k in range(len(rows[0]))]
+    work = 0
+
+    def key(row: list[Any]) -> str:
+        return json.dumps(["" if t else _text(c) if isinstance(c, str) else c for c, t in zip(row, tolerant)])
+
+    def by_number(row: list[Any]) -> list[tuple]:
+        return [(1, c) if isinstance(c, (int, float)) and not math.isnan(c) else (0, 0.0)
+                for c, t in zip(row, tolerant) if t]
+
+    def agree(r: list[Any], o: list[Any]) -> bool:
+        nonlocal work
+        work += 1
+        if work > MAX_ROW_COMPARISONS:
+            raise _Undecided("too many rows that only differ in numbers to pair them")
+        return all(map(_cells_agree, r, o))
+
+    def missing(r: list[Any], candidates: list[list[Any]], who: str) -> dict:
+        near = f"; the closest one is {candidates[0]!r}" if candidates else ""
+        return {"status": "mismatch", "detail": f"{who} for {r!r}{near}"[:500]}
+
+    groups: dict[str, tuple[list, list]] = {}
+    for side, all_rows in enumerate((rows, others)):
+        for r in sorted(all_rows, key=by_number):
+            groups.setdefault(key(r), ([], []))[side].append(r)
+    for ours, theirs in groups.values():
+        left, unpaired = list(theirs), []
+        for r in ours:
+            k = next((k for k, o in enumerate(left) if agree(r, o)), None)
+            if k is None:
+                unpaired.append(r)
+            else:
+                left.pop(k)
+        for r in unpaired:
+            if not any(agree(r, o) for o in theirs):
+                return missing(r, left or theirs, "no matching row of the other engine")
+        for o in left:
+            if not any(agree(r, o) for r in ours):
+                return missing(o, unpaired or ours, "no matching row, only the other engine has one")
+        if len(ours) != len(theirs):
+            return missing((unpaired or left)[0], [], "the engines do not return the same number of rows")
+        if unpaired:
+            raise _Undecided("rows within the tolerance of several others cannot be paired")
+    return {"status": "match", "detail": "the same rows in another order, which is not checked"}
 
 
-def compare_results(result: dict, reference: dict) -> dict:
+def compare_results(result: dict, reference: dict, sql: str = "") -> dict:
     """Whether two engines returned the same rows: {"status": match | mismatch | not-compared, "detail"}. Both are
-    `result` records ({rows, fingerprint, data}); `data` may be missing or cut for large results. The order of rows
-    is not compared, as in the answer check: ties in ORDER BY may permute them."""
-    if result["fingerprint"] == reference["fingerprint"]:
-        return {"status": "match"}
+    `result` records: {rows, data, exact}, `data` as exact_cells (missing or cut for large results), `exact` the
+    exact_hash. Their fingerprints are no help: they round, also integers above 2^53. A different order of rows is a
+    match that `detail` mentions, because ties in ORDER BY may permute rows. `sql`: the query, to say that a
+    difference may come from its LIMIT."""
+    verdict = _compare_results(result, reference)
+    if verdict["status"] == "mismatch" and _LIMIT.search(re.sub(r"--[^\n]*", "", sql)):
+        verdict["detail"] += " (the query has a LIMIT: rows that tie at its cut may differ between correct results)"
+    return verdict
+
+
+_LIMIT = re.compile(r"\blimit\s+\d|\bfetch\s+(?:first|next)\b", re.IGNORECASE)
+
+
+def _compare_results(result: dict, reference: dict) -> dict:
     if result["rows"] != reference["rows"]:
         return {"status": "mismatch", "detail": f"{result['rows']} rows, the other engine returned {reference['rows']}"}
+    if result.get("exact") and result.get("exact") == reference.get("exact"):
+        return {"status": "match"}
     rows, others = result.get("data") or [], reference.get("data") or []
     if len(rows) < result["rows"] or len(others) < reference["rows"]:
         return {"status": "not-compared", "detail": f"the {result['rows']} rows were not kept"}
     widths = {len(r) for r in (*rows, *others)}
     if len(widths) > 1:
         return {"status": "mismatch", "detail": f"rows of {' and '.join(map(str, sorted(widths)))} columns"}
-    # Rows are matched by their exact cells; among rows that only differ in numbers, by the first one within the
-    # tolerance. Sorting by rounded numbers instead would tear apart rows on both sides of a rounding boundary.
-    numeric = [any(isinstance(r[k], float) for r in (*rows, *others)) for k in range(max(widths, default=0))]
-
-    def by_number(row: list[Any]) -> list[tuple]:
-        return [(1, c) if isinstance(c, float) and not math.isnan(c) else (0, 0.0) for c, n in zip(row, numeric) if n]
-
-    groups: dict[tuple, list[list[Any]]] = {}
-    for r in sorted(others, key=by_number):
-        groups.setdefault(_exact_key(r, numeric), []).append(r)
-    for r in sorted(rows, key=by_number):
-        left = groups.get(_exact_key(r, numeric), [])
-        k = next((k for k, o in enumerate(left) if all(map(_cells_agree, r, o))), None)
-        if k is None:
-            near = f", the closest row of the other engine is {left[0]!r}" if left else ""
-            return {"status": "mismatch", "detail": f"no matching row for {r!r}{near}"[:500]}
-        left.pop(k)
-    return {"status": "match", "detail": "cells match within the tolerance"}
+    try:
+        if all(all(map(_cells_agree, r, o)) for r, o in zip(rows, others)):
+            return {"status": "match"}
+        return _match_rows(rows, others)
+    except _Undecided as e:
+        return {"status": "not-compared", "detail": str(e)}
 
 
 def validate(bench: Benchmark, qid: str, sf: str, result_sets: list[list[tuple]]) -> dict:

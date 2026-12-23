@@ -65,7 +65,7 @@ class QueryRecord:
     result: dict | None = None
     plan: dict | None = None
     keep_rows: bool = False          # the run has several engines: keep `rows` for compare_engines()
-    rows: list[list] | None = None   # normalized rows of the first execution
+    rows: list[list] | None = None   # rows of the first execution (validate.exact_cell)
 
     def as_dict(self) -> dict:
         measured = [e for e in self.executions if not e["warmup"] and e.get("ok")]
@@ -318,17 +318,18 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
             rec.result = {"rows": len(rows), "fingerprint": validate.fingerprint(rows),
                           "sample": [[validate.norm_cell(c) for c in r] for r in rows[:3]]}
             if len(rows) <= RESULT_ROWS_KEPT:  # full result for diagnosing mismatches
-                rec.result["data"] = [[validate.norm_cell(c) for c in r] for r in rows]
+                rec.result["data"] = [[validate.exact_cell(c) for c in r] for r in rows]
             rec.validation = validate.validate(bench, q.id, sf, result_sets)
             if rec.validation["status"] == "mismatch":
                 rec.status = "wrong_result"
             if rec.keep_rows:
-                rec.rows = [[validate.norm_cell(c) for c in r] for r in rows[:ENGINE_ROWS_COMPARED]]
+                rec.result["exact"] = validate.exact_hash(rows)
+                rec.rows = [[validate.exact_cell(c) for c in r] for r in rows[:ENGINE_ROWS_COMPARED]]
 
 
 def compare_engines(engine: str, rec: QueryRecord, reference: dict[str, tuple[str, QueryRecord]]) -> None:
     """Compare the first correct result of a query with that of the first other engine that answered it (kept in
-    `reference`): equal fingerprints, or cell by cell. Results of one engine are compared by fingerprint only."""
+    `reference`), cell by cell. Results of one engine are compared by fingerprint only."""
     rows, rec.rows = rec.rows, None
     if rows is None or rec.status != "ok":
         return
@@ -336,8 +337,8 @@ def compare_engines(engine: str, rec: QueryRecord, reference: dict[str, tuple[st
     if ref is rec:
         rec.rows = rows
     elif ref_engine != engine:
-        rec.result["agreement"] = {"with": ref.config_id, **validate.compare_results(
-            {**rec.result, "data": rows}, {**ref.result, "data": ref.rows})}
+        verdict = validate.compare_results({**rec.result, "data": rows}, {**ref.result, "data": ref.rows}, rec.sql)
+        rec.result["agreement"] = {"with": ref.config_id, **verdict}
 
 
 def prepare(cfg: RunConfig) -> tuple[benchmarks.Benchmark, dict[str, ResolvedTarget], dict[str, dict]]:

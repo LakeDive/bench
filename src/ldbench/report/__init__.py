@@ -62,7 +62,7 @@ def _median(q: dict | None, metric: str) -> float | None:
     return s["median"] if s else None
 
 
-def _compare_answers(answers: dict[str, dict], engines: dict[str, str]) -> dict:
+def _compare_answers(answers: dict[str, dict], engines: dict[str, str], sql: str) -> dict:
     """`answers`: configuration -> `result` record of the configurations that ran a query. Configurations of one
     engine must have the same fingerprint; engines are compared through one configuration each, with the verdict of
     the run (runner.compare_engines) or, for results of separate runs, from the rows that were kept."""
@@ -75,7 +75,7 @@ def _compare_answers(answers: dict[str, dict], engines: dict[str, str]) -> dict:
     for cid, res in others:
         verdict = next((r["agreement"] for r, other in ((res, ref_id), (ref, cid))
                         if r.get("agreement") and other.endswith(r["agreement"]["with"])), None) \
-            or validate.compare_results(res, ref)
+            or validate.compare_results(res, ref, sql)
         if verdict["status"] != "match":
             (details if verdict["status"] == "mismatch" else unknown).append(
                 f"{cid} vs {ref_id}: {verdict.get('detail', '')}")
@@ -153,7 +153,8 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
         ok_everywhere = all(v and v["status"] == "ok" for v in cells.values())
         if ok_everywhere:
             all_ok.append(qid)
-        rows.append({"query": qid, "cells": cells, **_compare_answers(answers, engines),
+        sql = next((q["sql"] for (_, name), q in by.items() if name == qid and q.get("sql")), "")
+        rows.append({"query": qid, "cells": cells, **_compare_answers(answers, engines, sql),
                      "ok_everywhere": ok_everywhere})
 
     totals = {}
@@ -359,6 +360,8 @@ def markdown(result: dict, a: dict) -> str:
         lines += [f"**Result sets differ between configurations:** {', '.join(differ)}", ""]
         lines += [f"- {r['query']}, {html.escape(d, quote=False)[:300]}" for r in a["queries"] for d in r.get("difference", [])]
         lines += [""] if lines[-1] else []
+    if len({c.get("engine") or "trino" for c in a["configs"]}) > 1:
+        lines += [f"Results of different engines are compared cell by cell: {validate.ENGINE_RULES}.", ""]
     unknown = [f"{r['query']} ({html.escape(d, quote=False)})" for r in a["queries"] for d in r.get("not_compared", [])]
     if unknown:
         lines += [f"**Results of different engines not compared:** {'; '.join(unknown[:MAX_LISTED])}", ""]

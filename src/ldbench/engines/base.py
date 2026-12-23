@@ -43,7 +43,11 @@ class ResolvedTarget:
 class StatementResult:
     """One executed statement.
 
-    `rows` hold Python values: int, float or Decimal, str, bool, date / datetime, None for NULL.
+    `rows` hold Python values, so that results of different engines can be compared (validate.exact_cell):
+    None for NULL; bool; int for every integer type, exact; float; Decimal; str; bytes; date; time; datetime, with
+    tzinfo for a timestamp with time zone (the instant is compared, not the zone) and without for one that has none;
+    timedelta for a day-time interval and the str "<years>-<months>" for a year-month one; list for an array, tuple
+    for a row (field names are not compared), dict for a map. Anything else is compared as its str().
     `wall_ms` runs from sending the statement until the last row was read.
     `engine_stats` are the engine's own numbers. Those with the meaning of a Trino statistic use its name, so
     reports show them side by side: total_cpu_ms, planning_ms, queued_ms, physical_input_bytes,
