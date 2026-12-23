@@ -14,7 +14,7 @@ import requests
 import yaml
 from click.testing import CliRunner
 
-from ldbench import cli, login, profiles, replay, runconfig, runner
+from ldbench import cli, external, login, profiles, replay, runconfig, runner
 from ldbench import load as load_mod
 from ldbench import request as rq
 from ldbench.engines import trino as trino_engine
@@ -58,6 +58,7 @@ class FakeTrino(ThreadingHTTPServer):
         self.redirect_to = None  # everything is redirected there
         self.next_host = None    # nextUri points there instead
         self.on_first_page = None
+        self.say = ""            # repeated in every answer, next to the request's headers
         self.seen: list[tuple[str, str, str | None]] = []   # method, path, Authorization
         threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
 
@@ -68,9 +69,9 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, code: int, body, **headers) -> None:
+    def reply(self, code: int, body, reason: str | None = None, **headers) -> None:
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
-        self.send_response(code)
+        self.send_response(code, reason)
         for k, v in {"Content-Length": str(len(data)), "X-Echo": self.headers.get("Authorization") or "", **headers}.items():
             self.send_header(k.replace("_", "-"), v)
         self.end_headers()
@@ -81,11 +82,11 @@ class Handler(BaseHTTPRequestHandler):
         sql = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
         auth = self.headers.get("Authorization")
         s.seen.append((self.command, self.path, auth))
-        echo = f"request headers: {dict(self.headers)}"
+        echo = f"request headers: {dict(self.headers)} {s.say}"
         if s.redirect_to:
             return self.reply(307, b"", Location=f"{s.redirect_to}{self.path}?from={auth}")
         if auth != f"Bearer {s.token}":
-            return self.reply(401, echo.encode())
+            return self.reply(401, echo.encode(), reason=f"Refused {auth}")
         if self.path == "/v1/info":
             return self.reply(200, {"starting": False, "environment": "test", "nodeVersion": {"version": "480"},
                                     "uptime": echo})
@@ -97,12 +98,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/page2"):
             return self.reply(200, {**base, "columns": [_col("c")], "data": [[echo]], "stats": {"state": "FINISHED"}})
         answer = _rows(sql)
+        if answer is None and s.on_first_page:
+            s.on_first_page()
         if answer is None and (s.fail_queries or "jmx" in sql):
             return self.reply(200, {**base, "error": {"message": f"failed: {echo}", "errorCode": 1, "errorName": "X",
                                                       "errorType": "INTERNAL_ERROR", "failureInfo": {}}})
         if answer is None:   # two pages
-            if s.on_first_page:
-                s.on_first_page()
             return self.reply(200, {**base, "nextUri": f"{s.next_host or s.url}/v1/page2/x"})
         columns, rows = answer
         self.reply(200, {**base, "columns": [_col(c) for c in columns], "data": rows, "stats": {"state": "FINISHED"}})
@@ -114,10 +115,16 @@ def _col(name: str) -> dict:
     return {"name": name, "type": "varchar", "typeSignature": {"rawType": "varchar", "arguments": [{"kind": "LONG", "value": 99}]}}
 
 
+@pytest.fixture(autouse=True)
+def no_proxy_settings(monkeypatch):
+    for k in list(os.environ):
+        if k.lower().endswith("_proxy"):
+            monkeypatch.delenv(k)
+
+
 @pytest.fixture
 def server(monkeypatch, tmp_path):
     monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("TRINO_TOKEN", TOKEN)
     monkeypatch.delenv("TRINO_PASSWORD", raising=False)
     s = FakeTrino()
@@ -202,10 +209,32 @@ def test_discover_command(server, tmp_path):
     _assert_no_token(r.output)
     r = CliRunner().invoke(cli.main, [*args, "--token-file", str(f), "--password-env", "TRINO_PASSWORD"])
     assert r.exit_code == 2 and "exactly one login method" in r.output
+    r = CliRunner().invoke(cli.main, [*args, "--token-file", str(f), "--token-env", "TRINO_TOKEN"])
+    assert r.exit_code == 2
     r = CliRunner().invoke(cli.main, [*args, "--token-env", ""])
     assert r.exit_code == 2 and "`token_env` is empty" in r.output
     r = CliRunner().invoke(cli.main, [*args, "--token-env", "NOT_SET"])
     assert r.exit_code == 1 and "NOT_SET" in r.output
+
+
+@pytest.mark.parametrize("flags, verify", [([], True), (["--insecure"], False)])
+def test_discover_verifies_certificates_unless_told_otherwise(monkeypatch, flags, verify):
+    for k in ("LDBENCH_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+        monkeypatch.delenv(k, raising=False)
+    seen = {}
+    monkeypatch.setattr(external, "discover_cluster", lambda *a, **kw: seen.update(kw) or {})
+    r = CliRunner().invoke(cli.main, ["discover", "--host", "https://trino.example.com", "--catalog", "c", *flags],
+                           catch_exceptions=False)
+    assert r.exit_code == 0 and seen["verify"] is verify
+
+
+def test_token_file_option_keeps_a_symlink(tmp_path, monkeypatch):
+    """A Kubernetes token file is a symlink into a folder that every renewal replaces."""
+    (tmp_path / "first").write_text(TOKEN)
+    (tmp_path / "token").symlink_to("first")
+    monkeypatch.chdir(tmp_path)
+    keys = cli._login("https://trino.example.com", None, None, Path("token"))
+    assert keys["token_file"] == os.path.join(os.getcwd(), "token")
 
 
 @pytest.mark.parametrize("token", [TOKEN, OPAQUE])
@@ -224,10 +253,21 @@ def test_errors_and_rows_that_repeat_the_headers(server, monkeypatch, token):
     assert token not in str(e.value) and "secret" not in str(e.value)
 
 
-@pytest.mark.parametrize("written", ['abc+/secret/x+y==', r'abc+\/secret\/x+y==', r'abc\u002b\u002Fsecret/x+y\u003d=',
-                                     'abc%2B%2Fsecret%2fx%2By%3D%3D'])
+@pytest.mark.parametrize("written", [
+    "abc+/secret/x+y==", r"abc+\/secret\/x+y==", r"abc+\\/secret\\/x+y==", r"abc\u002b\u002Fsecret/x+y\u003d=",
+    r"abc\\u002b/secret/x\\u002by==", "abc%2B%2Fsecret%2fx%2By%3D%3D", "abc%252B%252Fsecret%252fx%252By%253D%253D",
+    "abc&#43;/secret/x&#43;y&#61;&#61;", "abc&#x2B;&#x2f;secret&#x2F;x&#x2B;y&#x3D;="])
 def test_escaped_tokens_are_found(written):
-    assert login._pattern(OPAQUE).sub(b"***", written.encode()) == b"***"
+    clean = login._Cleaner(OPAQUE)
+    assert clean(f"<{written}>".encode()) == b"<***>" and clean(f"<{written}>") == "<***>"
+    assert clean(b"abc and secret") == b"abc and secret"
+
+
+def test_the_status_line_is_cleaned(server):
+    server.token = "another"
+    r = requests.get(f"{server.url}/v1/info", auth=trino_engine.external_access(_cluster(server)).token, timeout=5)
+    with pytest.raises(requests.HTTPError, match=r"Refused Bearer \*\*\*"):
+        r.raise_for_status()
 
 
 # ---------------------------------------------------------------- renewal
@@ -237,16 +277,40 @@ def test_a_token_renewed_during_a_query_is_used_for_the_next_request(server, tmp
     session = _session(server, token_file=str(f))
 
     def renew():
-        (tmp_path / "new").write_text("renewed-token\n")
+        (tmp_path / "new").write_text("the-renewed-token\n")
         os.replace(tmp_path / "new", f)
-        server.token = "renewed-token"
+        server.token = "the-renewed-token"
 
     server.on_first_page = renew
     session.execute("SELECT 1")
-    assert [a for _, _, a in server.seen] == [f"Bearer {TOKEN}", "Bearer renewed-token", "Bearer renewed-token"]
+    assert [a for _, _, a in server.seen] == [f"Bearer {TOKEN}", "Bearer the-renewed-token",
+                                             "Bearer the-renewed-token"]
 
 
-def test_a_token_file_that_is_missing_or_half_written_for_a_moment(server, tmp_path, caplog):
+@pytest.mark.parametrize("renewals", [1, 2, 9])
+def test_an_answer_that_repeats_a_token_renewed_meanwhile(server, tmp_path, renewals):
+    """An error of a slow request repeats the token it was sent with; a later one those of earlier requests."""
+    f = tmp_path / "token"
+    f.write_text(TOKEN)
+    session = _session(server, token_file=str(f))
+
+    def renew():
+        for i in range(renewals):
+            f.write_text(f"the-renewed-token-{i}")
+            session.conn.auth(requests.Request("GET", server.url).prepare())
+
+    server.on_first_page, server.fail_queries = renew, True
+    with pytest.raises(Exception, match=r"Bearer \*\*\*") as e:
+        session.execute("SELECT 1")
+    _assert_no_token(str(e.value))
+    if renewals <= 2:   # the last three are remembered
+        server.token = f.read_text()
+        server.on_first_page, server.say = None, f"started with {TOKEN}"
+        with pytest.raises(Exception, match=r"started with \*\*\*"):
+            session.execute("SELECT 1")
+
+
+def test_a_token_file_that_is_missing_or_empty_for_a_moment(server, tmp_path, caplog):
     f = tmp_path / "token"
     f.write_text(TOKEN)
     session = _session(server, token_file=str(f))
@@ -257,7 +321,8 @@ def test_a_token_file_that_is_missing_or_half_written_for_a_moment(server, tmp_p
     assert "using the last token" in caplog.text and "two words" not in caplog.text
 
 
-@pytest.mark.parametrize("content", [None, "", "  \n", "top secret", "sec\nret", "sécret"])
+@pytest.mark.parametrize("content", [None, "", "  \n", "top secret and more", "sec\nret-0123456789", "sécret-0123456789",
+                                     "secret", "secret-01234567"])
 def test_no_usable_token_fails_at_the_start_without_quoting_it(server, tmp_path, monkeypatch, content):
     f = tmp_path / "token"
     if content is not None:
@@ -286,6 +351,11 @@ def test_redirects_and_links_to_another_address_do_not_carry_the_token(server, c
             session.execute("SELECT 1")
         assert len(other.seen) == 3 and {a for _, _, a in other.seen} == {None}
         assert all(TOKEN not in path for _, path, _ in other.seen)   # nor in a redirect that repeats it
+        # what the other address answers is cleaned too
+        server.redirect_to, other.say = None, f"I know {TOKEN}"
+        with pytest.raises(Exception, match=r"I know \*\*\*") as e:
+            session.execute("SELECT 1")
+        _assert_no_token(str(e.value))
         # the same machine under another name is another address
         server.seen.clear()
         access.token(requests.Request("GET", server.url.replace("127.0.0.1", "localhost")).prepare())
@@ -308,7 +378,30 @@ def test_no_token_over_plain_http(monkeypatch, url):
         trino_engine.external_access({"url_env": "MY_TRINO", "token_env": "TRINO_TOKEN"})
 
 
-@pytest.mark.parametrize("url", ["https://trino.example.com", "http://localhost:8080", "http://127.0.0.1:8080",
+@pytest.mark.parametrize("variable", ["HTTP_PROXY", "http_proxy", "ALL_PROXY"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_no_token_to_an_http_proxy(server, monkeypatch, variable, host):
+    """requests sends http requests to localhost through the proxy too, unless NO_PROXY lists it."""
+    proxy = FakeTrino()
+    try:
+        monkeypatch.setenv(variable, proxy.url.replace("//", "//user:secret-payload@"))
+        url = server.url.replace("127.0.0.1", host)
+        args = ["discover", "--host", url, "--catalog", "iceberg", "--token-env", "TRINO_TOKEN"]
+        r = CliRunner().invoke(cli.main, args)
+        assert r.exit_code == 1 and f"add {host} to NO_PROXY" in r.output
+        _assert_no_token(r.output)
+        assert not proxy.seen and not server.seen
+        monkeypatch.setenv("NO_PROXY", host)
+        r = CliRunner().invoke(cli.main, args, catch_exceptions=False)
+        assert r.exit_code == 0 and not proxy.seen
+        # https goes through the proxy as an encrypted tunnel
+        login.TokenAuth("https://trino.example.com", env="TRINO_TOKEN")
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+
+
+@pytest.mark.parametrize("url", ["https://trino.example.com", "https://trinö.example.com", "http://localhost:8080", "http://127.0.0.1:8080",
                                  "http://[::1]:8080"])
 def test_token_over_https_or_to_this_machine(monkeypatch, url):
     monkeypatch.setenv("TRINO_TOKEN", TOKEN)

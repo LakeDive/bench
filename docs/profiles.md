@@ -125,7 +125,7 @@ Trino) takes one of these instead of `password_env`:
 | key | what it names |
 |---|---|
 | `token_env` | the environment variable (CI variable) with the token |
-| `token_file` | the absolute path of a file with the token. It is read again for every request, so a token that something else renews, such as a Kubernetes service account token or a Vault agent, works in runs that are longer than the token's lifetime |
+| `token_file` | the absolute path of a file with the token. It is read again for every request, so a token that something else renews, such as a Kubernetes service account token or a Vault agent, works in runs that are longer than the token's lifetime. Whatever renews it must replace the file in one step (write a new file, then rename it): a half-written token is not noticed |
 
 ```yaml
 cluster:
@@ -142,6 +142,9 @@ cluster:
 - The token goes only to the address in `url`, only over https (plain http only to localhost), and not to another
   address the cluster redirects or links to. If Trino is behind a proxy and its links point elsewhere, fix that
   first (`http-server.process-forwarded` in Trino).
+- With an `http://localhost` address and `HTTP_PROXY` or `ALL_PROXY` set, add the host to `NO_PROXY`. Otherwise the
+  token would go to the proxy in clear text, so `ldbench` refuses to start.
+- A token has at least 16 characters.
 - `ldbench` does not renew a token itself. A token in `token_env` must outlive the run.
 
 On GitLab the job can sign in with its own ID token, so there is no secret to store. In `.gitlab-ci.yml`:

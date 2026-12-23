@@ -5,12 +5,13 @@ A section names where the secret is, never the secret itself, because run config
 * `password_env`: the environment variable with the password of `user`;
 * `token_env`: the environment variable with a bearer token (e.g. a JWT);
 * `token_file`: a file with the token. It is read again for every request, so a token that something else renews
-  (a projected service account token, a Vault agent) stays valid during a long run.
+  (a projected service account token, a Vault agent) stays valid during a long run. Renew it by an atomic rename:
+  a file that is missing or empty for a moment is noticed, a half-written token is not.
 
 `TokenAuth` sends the token. It is bound to the cluster's address: requests to any other host, port or scheme (a
-redirect, a `nextUri` that points elsewhere) go out without it, and it refuses plain http except to this machine.
-Servers and proxies may repeat request headers in an error page or message; every response is cleaned before
-anything reads it, so the token cannot get into results or logs that way.
+redirect, a `nextUri` that points elsewhere) go out without it, and it refuses plain http except to this machine
+without a proxy in between. Servers and proxies may repeat request headers in an error page or message, so the
+token is removed from every response before anything reads it (what _Cleaner recognizes).
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import ipaddress
 import os
 import re
 import threading
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -30,6 +32,7 @@ from .util import log
 METHODS = ("password_env", "token_env", "token_file")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")   # what a bearer token may contain (RFC 6750)
+MIN_TOKEN = 16   # replacing a shorter one in responses would also hit ordinary values
 _ERROR_HINT = "run configs are copied into result.json"
 
 
@@ -96,10 +99,31 @@ def _is_this_machine(host: str) -> bool:
         return False
 
 
-def _pattern(token: str) -> re.Pattern[bytes]:
-    """Finds the token in a response, also with its `+`, `/` and `=` escaped as JSON or URLs may write them."""
-    escaped = {c: rf"(?:\\?{re.escape(c)}|(?:\\u00|%)(?:{ord(c):02x}|{ord(c):02X}))" for c in "+/="}
-    return re.compile("".join(escaped.get(c) or re.escape(c) for c in token).encode())
+class _Cleaner:
+    """Replaces one token in responses, also with its `+`, `/`, `=` and `~` escaped as JSON, HTML or URLs write them
+    (once or twice). Not found: named HTML entities, a part of the token, another encoding of it such as base64."""
+
+    def __init__(self, token: str):
+        self.token = token
+        # escaping never changes letters and digits, so a response without this part cannot contain the token;
+        # responses are read inside the measured time, and the search is much faster than the pattern
+        self._part = max(re.findall(r"[A-Za-z0-9]*", token), key=len).encode()
+
+        def char(c: str) -> str:
+            if c not in "+/=~":
+                return re.escape(c)
+            code = f"(?i:{ord(c):02x})"
+            return (rf"(?:\\{{0,4}}{re.escape(c)}|\\{{1,4}}u00{code}|%(?:25){{0,2}}{code}"
+                    rf"|&#(?:{ord(c)}|[xX]{code});)")
+
+        self._pattern = re.compile("".join(map(char, token)).encode())
+
+    def __call__(self, text: Any) -> Any:
+        raw = text.encode("latin-1", "replace") if isinstance(text, str) else text
+        if not raw or self._part not in raw or not self._pattern.search(raw):
+            return text
+        raw = self._pattern.sub(b"***", raw)
+        return raw.decode("latin-1") if isinstance(text, str) else raw
 
 
 class TokenAuth(requests.auth.AuthBase):
@@ -112,8 +136,13 @@ class TokenAuth(requests.auth.AuthBase):
         if scheme != "https" and not (scheme == "http" and _is_this_machine(host)):
             raise LoginError("a token is only sent over https (plain http only to localhost); the cluster's url is "
                              f"{scheme or '?'}://{host}")
+        url = requests.Request("GET", url).prepare().url or ""   # as requests writes it (international names)
+        self._origin = _origin(url)
+        if scheme == "http" and requests.utils.select_proxy(url, requests.utils.get_environ_proxies(url)):
+            raise LoginError(f"the proxy settings of the environment (HTTP_PROXY or ALL_PROXY) apply to {host}, so the "
+                             f"token would go to the proxy in clear text; add {host} to NO_PROXY")
         self._lock = threading.Lock()
-        self._sent: list[tuple[str, re.Pattern[bytes]]] = []   # the last tokens, newest first
+        self._sent: list[_Cleaner] = []   # the last tokens, newest first
         self._warned: set[str] = set()
         self._token()   # a missing token fails here, before anything runs
 
@@ -137,22 +166,24 @@ class TokenAuth(requests.auth.AuthBase):
             raise LoginError(f"{what} is empty or not set")
         if not _TOKEN.fullmatch(token):   # http.client would quote the header in its error
             raise LoginError(f"{what} does not contain a token")
+        if len(token) < MIN_TOKEN:
+            raise LoginError(f"{what} is shorter than {MIN_TOKEN} characters, too short for a token")
         return token
 
-    def _token(self) -> str:
-        """The current token. While a renewal rewrites the file it can be missing or empty for a moment: the last
-        token is used then."""
+    def _token(self) -> _Cleaner:
+        """The current token (with what removes it from responses). While something rewrites the file it can be
+        missing or empty for a moment: the last token is used then."""
         try:
             token = self._read()
         except LoginError as e:
             if not self._sent:
                 raise
             self._warn(f"{e}; using the last token")
-            return self._sent[0][0]
-        if not self._sent or self._sent[0][0] != token:
-            with self._lock:
-                self._sent = [(token, _pattern(token)), *(s for s in self._sent if s[0] != token)][:3]
-        return token
+            return self._sent[0]
+        with self._lock:
+            if not self._sent or self._sent[0].token != token:
+                self._sent = [_Cleaner(token), *(c for c in self._sent if c.token != token)][:3]
+            return self._sent[0]
 
     def _warn(self, msg: str) -> None:
         if msg not in self._warned:
@@ -165,25 +196,21 @@ class TokenAuth(requests.auth.AuthBase):
         if origin != self._origin:
             self._warn(f"the cluster at {self._address(self._origin)} answered with a link to "
                        f"{self._address(origin)}; the token is not sent there")
+            r.register_hook("response", partial(self._clean, None))
             return r
-        r.headers["Authorization"] = f"Bearer {self._token()}"
-        r.register_hook("response", self._clean)
+        current = self._token()
+        r.headers["Authorization"] = f"Bearer {current.token}"
+        r.register_hook("response", partial(self._clean, current))
         return r
 
     @staticmethod
     def _address(origin: tuple[str, str, int | None]) -> str:
         return f"{origin[0]}://{origin[1]}:{origin[2]}"
 
-    def _clean(self, r: requests.Response, *_args: Any, **_kw: Any) -> None:
-        """Remove the token from a response (body, headers, reason) before anybody sees it."""
-        for _, pattern in self._sent:
-            def clean(text: Any, pattern=pattern) -> Any:
-                raw = text.encode("latin-1", "replace") if isinstance(text, str) else text
-                if not raw or not pattern.search(raw):
-                    return text
-                raw = pattern.sub(b"***", raw)
-                return raw.decode("latin-1") if isinstance(text, str) else raw
-
+    def _clean(self, sent: _Cleaner | None, r: requests.Response, *_args: Any, **_kw: Any) -> None:
+        """Remove tokens from a response (body, headers, reason): the one its request sent, which may be older than
+        the last ones when the request was slow, and the last ones, which an error may repeat later."""
+        for clean in dict.fromkeys([*([sent] if sent else []), *self._sent]):
             r._content = clean(r.content)
             r.reason = clean(r.reason)
             for k, v in list(r.headers.items()):
