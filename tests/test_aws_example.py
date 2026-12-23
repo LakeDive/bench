@@ -79,6 +79,8 @@ elif command == "describe-instances":
 elif command == "describe-volumes":
     print("\\n".join(state["volumes"]))
 elif command == "terminate-instances":
+    if set(opts["--instance-ids"]) & set(state["protected"]):
+        sys.exit("An error occurred (OperationNotPermitted)")   # and then none is terminated
     for i in state["instances"]:
         if i["id"] in opts["--instance-ids"] and i["id"] not in state["stuck"]:
             i["state"] = "terminated"
@@ -115,7 +117,7 @@ class Aws:
             "LDBENCH_AWS_LOADGEN_PROFILE": "loadgen", "LDBENCH_AWS_INSTANCE_TYPE": "r6i.2xlarge",
             "LDBENCH_IMAGE": "trinodb/trino:484", "LDBENCH_WORKERS": "2", "LDBENCH_MEMORY": "24g",
             "LDBENCH_CPUS": "", "LDBENCH_CONFIG_DIR": str(self.config)}
-        self.set(calls=[], instances=[], volumes=[], fail=[], stuck=[], sent=[], setup="Success")
+        self.set(calls=[], instances=[], volumes=[], fail=[], stuck=[], protected=[], sent=[], setup="Success")
 
     @property
     def state(self) -> dict:
@@ -193,7 +195,7 @@ def test_trino_gets_the_rendered_configuration(aws):
     assert (aws.config / "deployment.yaml").read_text() == files["trino.yaml"]
     assert subprocess.run(["bash", "-n"], input=script, text=True, check=False).returncode == 0
 
-    aws.run("deploy.sh", LDBENCH_WORKERS="0")
+    aws.run("deploy.sh", LDBENCH_WORKERS="0", LDBENCH_RUN_ID="job-18-1")
     script, files = _sent(aws)
     assert "worker-config.properties" not in files and "DaemonSet" not in files["trino.yaml"]
 
@@ -273,6 +275,32 @@ def test_sweep_takes_only_what_has_expired(aws):
     r = aws.run("sweep.sh")
     assert r.returncode != 0 and "i-5" in r.stderr and "i-6" in r.stderr
     assert aws.running() == ["i-3", "i-4", "i-5", "i-6"]
+
+
+def test_sweep_goes_on_after_a_server_it_cannot_terminate(aws):
+    for run in "abc":
+        aws.add(run_id=run, role="cluster", expires_at=_utc(-60))
+    aws.set(protected=["i-2"])
+    assert aws.run("sweep.sh").returncode != 0 and aws.running() == ["i-2"]
+
+
+def test_a_run_id_is_used_once(aws):
+    assert aws.run("deploy.sh").returncode == 0
+    r = aws.run("deploy.sh")   # e.g. somebody else who copied the same id
+    assert r.returncode != 0 and "already has servers" in r.stderr
+    assert len(aws.running()) == 3 and len(aws.state["sent"]) == 1
+    aws.add(run_id=RUN, role="cluster", node="coordinator", expires_at=_utc(600))   # both launched at once
+    r = aws.run("restart.sh")
+    assert r.returncode != 0 and "several coordinator" in r.stderr and len(aws.state["sent"]) == 1
+
+
+@pytest.mark.parametrize("break_it", [{"setup": "Failed"}, {"fail": ["send-command"]}, {"fail": ["run-instances"]}, {}])
+def test_the_token_does_not_stay_on_the_load_generator(aws, tmp_path, break_it):
+    temp = tmp_path / "tmp"
+    temp.mkdir()
+    aws.set(**break_it)
+    r = aws.run("deploy.sh", TMPDIR=str(temp))
+    assert (r.returncode != 0) == bool(break_it) and list(temp.iterdir()) == []
 
 
 def test_profile_runs_the_scripts(aws, monkeypatch):

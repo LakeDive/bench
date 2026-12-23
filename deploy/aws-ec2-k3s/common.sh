@@ -2,6 +2,9 @@
 # Shared by the scripts of this folder. An example that has NOT been run on AWS: read README.md first.
 set -euo pipefail
 export AWS_PAGER=""
+umask 077 # the user data in $work holds the k3s token, which lives as long as the servers
+work=$(mktemp -d) # the only one, so that the trap removes everything
+trap 'rm -rf "$work"' EXIT
 
 AMI="resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
 
@@ -84,7 +87,7 @@ terminate() {
 # on_server INSTANCE_ID SCRIPT_FILE: run a script as root over Systems Manager (no SSH, no open port).
 on_server() {
   local command status params
-  params=$(mktemp)
+  params=$work/params.json
   printf '{"commands":["echo %s | base64 -d | bash"]}' "$(base64 -w0 "$2")" >"$params"
   for _ in $(seq 60); do # a new server registers itself after booting
     status=$(ssm describe-instance-information --filters "Key=InstanceIds,Values=$1" \
@@ -95,7 +98,6 @@ on_server() {
   [ "$status" = Online ] || die "server $1 did not register with Systems Manager"
   command=$(ssm send-command --instance-ids "$1" --document-name AWS-RunShellScript \
     --parameters "file://$params" --query Command.CommandId)
-  rm -f "$params"
   for _ in $(seq 720); do # Systems Manager stops the script after an hour
     sleep 5
     # right after sending, the invocation may not be known yet
@@ -118,7 +120,7 @@ on_server() {
 # after a restart, for the next ones.
 apply_trino() {
   need LDBENCH_IMAGE LDBENCH_WORKERS LDBENCH_MEMORY LDBENCH_CONFIG_DIR
-  local dir=$LDBENCH_CONFIG_DIR work found id ip memory limits files unit=Gi
+  local dir=$LDBENCH_CONFIG_DIR found id ip memory limits files unit=Gi
   # these values end up in a manifest and a script
   [[ "$LDBENCH_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || die "bad LDBENCH_IMAGE"
   [[ "$LDBENCH_WORKERS" =~ ^[0-9]+$ ]] || die "bad LDBENCH_WORKERS"
@@ -138,8 +140,8 @@ apply_trino() {
     "Reservations[].Instances[?Tags[?Key=='ldbench:node' && Value=='coordinator']][].[InstanceId,PrivateIpAddress]")
   read -r id ip <<<"$found"
   [ -n "${ip:-}" ] || die "run $LDBENCH_RUN_ID has no coordinator server"
+  [[ "$found" != *$'\n'* ]] || die "run $LDBENCH_RUN_ID has several coordinator servers: two runs use the same id"
 
-  work=$(mktemp -d)
   {
     trino_manifest coordinator Deployment "$limits"
     [ "$LDBENCH_WORKERS" -eq 0 ] || trino_manifest worker DaemonSet "$limits"
@@ -174,7 +176,6 @@ kubectl rollout status deployment/trino-coordinator --timeout=900s
 [ ! -e worker-config.properties ] || kubectl rollout status daemonset/trino-worker --timeout=900s
 EOF
   on_server "$id" "$work/setup.sh"
-  rm -rf "$work"
   echo "http://$ip:8080" >"$dir/coordinator-url"
 }
 

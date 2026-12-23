@@ -1,7 +1,8 @@
 # Example: temporary Trino servers on AWS (EC2 with k3s)
 
-**Not run on AWS yet.** The scripts pass shellcheck, their logic is tested against a fake `aws` command
-(`tests/test_aws_example.py`). Read them, and try them with small servers first. They are a starting point for your
+**Not run on AWS yet.** The scripts pass shellcheck, and their logic is tested against a fake `aws` command
+(`tests/test_aws_example.py`). Launching, finding and terminating servers was also tried once with the real AWS CLI
+(version 1) against a local simulator of EC2; k3s, Systems Manager and Trino on such servers were never tried. Read them, and try them with small servers first. They are a starting point for your
 own profile, not a supported product.
 
 For every run they launch one coordinator and `workers` worker servers, install k3s, start Trino with the
@@ -18,11 +19,13 @@ configuration ldbench rendered, and terminate the servers at the end. ldbench ru
 
 ## What keeps servers from staying
 
-1. ldbench runs the teardown when a run ends, fails or is cancelled, retries it and checks it.
+1. ldbench runs the teardown when a run ends, fails or is interrupted, retries it and checks it. After ldbench was
+   killed, `ldbench request cleanup` on the load generator does it, for a profile in `LDBENCH_PROFILES_DIR`.
 2. Every server shuts itself down at `LDBENCH_EXPIRES_AT`, and a shutdown terminates it together with its disk. This
    also works when the load generator is gone.
 3. `sweep.sh`, on a schedule somewhere else, terminates servers whose `ldbench:expires-at` tag has passed. It leaves
-   servers alone whose tag it cannot read, and fails so that somebody looks.
+   servers alone whose tag it cannot read, and fails for those and for servers it cannot terminate, so that somebody
+   looks.
 
 All servers and disks carry the tags `ldbench:run-id`, `ldbench:expires-at` and `ldbench:role`.
 
@@ -51,7 +54,9 @@ From a machine with short-lived credentials (`aws sso login`, or OpenID Connect 
 
 ```bash
 export LDBENCH_AWS_REGION=eu-west-1 LDBENCH_AWS_SUBNET=subnet-... LDBENCH_AWS_SECURITY_GROUP=sg-...
-export LDBENCH_AWS_LOADGEN_PROFILE=ldbench-loadgen LDBENCH_RUN_ID=trial-1
+export LDBENCH_AWS_LOADGEN_PROFILE=ldbench-loadgen
+export LDBENCH_RUN_ID=trial-$(date +%s)-$RANDOM   # one run only: a teardown removes everything with this id
+echo "$LDBENCH_RUN_ID"
 export LDBENCH_EXPIRES_AT=$(date -u -d '+6 hours' +%Y-%m-%dT%H:%M:%SZ)
 deploy/aws-ec2-k3s/loadgen.sh start          # prints the server's id and private address
 aws ssm start-session --region "$LDBENCH_AWS_REGION" --target i-...
@@ -64,7 +69,7 @@ export LDBENCH_AWS_REGION=eu-west-1 LDBENCH_AWS_SUBNET=subnet-... LDBENCH_AWS_SE
 export LDBENCH_AWS_INSTANCE_PROFILE=ldbench-trino LDBENCH_AWS_INSTANCE_TYPE=r6i.2xlarge
 export LDBENCH_STACK=external LDBENCH_S3_REGION=eu-west-1 LDBENCH_CATALOG_URI=http://catalog.example.com:8181
 export LDBENCH_WAREHOUSE_BUCKET=acme-bench-warehouse LDBENCH_RAW_BUCKET=acme-bench-raw
-export LDBENCH_RUN_ID=trial-1
+export LDBENCH_RUN_ID=trial-...   # the same id
 uv run ldbench compare 482 484 -b tpch --sf 100 --memory 48g --build-dataset \
   --cluster deploy/aws-ec2-k3s/profile.yaml
 ```
