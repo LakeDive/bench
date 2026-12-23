@@ -303,6 +303,9 @@ def markdown(result: dict, a: dict) -> str:
         if c.get("overrides_not_applied"):
             lines += [(f"> **{c['id']}** runs on an existing cluster that keeps its own settings; not applied: "
                       f"`{json.dumps(c['overrides_not_applied'])}`"), ""]
+        if c.get("benchmark_settings_not_applied"):
+            lines += [(f"> **{c['id']}** runs without the benchmark's Trino settings: "
+                       f"`{json.dumps(c['benchmark_settings_not_applied'])}`"), ""]
         translated = [q for q in result["queries"] if q["config_id"] == c["id"] and q.get("translated")]
         if translated:
             t = translated[0]["translated"]

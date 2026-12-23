@@ -17,6 +17,7 @@ from .engines import get as get_engine
 from .engines.base import Engine, ResolvedTarget, RunningEngine
 from .plans import plan_record
 from .runconfig import RunConfig, TargetSpec, Variant, access_family, access_settings, merged_overrides
+from .stack import mask_secrets
 from .stats import summarize
 from .telemetry import seconds
 from .util import PACKAGE_DIR, log, run, sha256_text, stable_hash, write_json
@@ -155,7 +156,7 @@ class _TimeLimit:
                     try:
                         self._session.cancel()
                     except Exception as e:  # noqa: BLE001 - tried again
-                        log.warning("cancel of a query over the time limit failed: %s", str(e)[:300])
+                        log.warning("cancel of a query over the time limit failed: %s", mask_secrets(str(e))[:300])
                 attempt += 1
                 wait_s = min(CANCEL_AGAIN_S * attempt, 10)
                 if attempt % 10 == 0:
@@ -256,28 +257,32 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
         # apply; what the benchmark or variant would have set is recorded instead of failing the run
         not_applied = {k: v for k, v in ov.as_dict().items() if k != "session"}
         ov = runconfig.Overrides(session=ov.session)
+    limit = engine.timeout_settings(timeout) if hasattr(engine, "timeout_settings") else None
+    limit_s = None if limit else seconds(timeout)
+    conf = sampler = None
     running = engine.start(target, ov.as_dict(), resources, catalogs=catalogs, label=label or config_id,
                            cluster=cluster, access_control=access_settings(bench, access_mode))
-    limit = engine.timeout_settings(timeout) if hasattr(engine, "timeout_settings") else None
-    props = {**(limit or {}), **ov.session, **(extra_session or {})}
-    version = target.version
-    if version == "external":
-        version = ((running.effective_config or {}).get("cluster") or {}).get("version") or "unknown"
-    record = {
-        "id": config_id, "target": t.name, "variant": v.name, "layout": layout, "engine": t.engine,
-        "target_spec": t.source, "version": version,
-        "version_number": target.version_number if target.version_number is not None else _version_number(version),
-        "image": target.image, "source": target.source,
-        "variant_description": v.description, "overrides": ov.as_dict(),
-        "session": props, "access_control": access_mode,
-        "effective_config": running.effective_config,
-    }
-    if not_applied:
-        record["overrides_not_applied"] = not_applied
-    conf = Configuration(config_id, engine, running, schema, props, access_mode, record,
-                         limit_s=None if limit else seconds(timeout))
-    sampler = None
     try:
+        props = {**(limit or {}), **ov.session, **(extra_session or {})}
+        effective_config = running.effective_config
+        version, version_number = target.version, target.version_number
+        if version == "external":
+            version = ((effective_config or {}).get("cluster") or {}).get("version") or "unknown"
+        if version_number is None and engine.name == "trino":   # other engines number their versions differently
+            version_number = _version_number(version)
+        record = {
+            "id": config_id, "target": t.name, "variant": v.name, "layout": layout, "engine": t.engine,
+            "target_spec": t.source, "version": version, "version_number": version_number,
+            "image": target.image, "source": target.source,
+            "variant_description": v.description, "overrides": ov.as_dict(),
+            "session": props, "access_control": access_mode,
+            "effective_config": effective_config,
+        }
+        if not_applied:
+            record["overrides_not_applied"] = not_applied
+        if bench.overrides and not bench.engine_overrides(t.engine):
+            record["benchmark_settings_not_applied"] = bench.overrides
+        conf = Configuration(config_id, engine, running, schema, props, access_mode, record, limit_s=limit_s)
         if cluster_profile is not None:
             from . import clusterprofile
 
@@ -293,7 +298,8 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
         if sampler:
             sampler.stop()
             conf.telemetry, conf.telemetry_info = sampler.samples, sampler.info()
-        conf.close()
+        if conf:
+            conf.close()
         running.stop()
 
 
@@ -311,7 +317,7 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
         try:
             rec.plan = _capture_plan(conf.engine, session, q)
         except Exception as e:  # noqa: BLE001
-            rec.plan = {"error": str(e)[:1000]}
+            rec.plan = {"error": mask_secrets(str(e))[:1000]}
     for i in range(warmup + repetitions):
         warm = i < warmup
         opa_before = conf.opa_request_count()
@@ -321,9 +327,9 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
             if opa_after is not None:  # policy queries this query sent to OPA
                 stats["opa_requests"] = opa_after - opa_before
         except Exception as e:  # noqa: BLE001
-            rec.status, rec.error = "error", str(e)[:2000]
+            rec.status, rec.error = "error", mask_secrets(str(e))[:2000]
             rec.executions.append({"round": rnd, "rep": i, "warmup": warm, "ok": False})
-            log.warning("%s %s failed: %s", conf.id, q.id, str(e)[:300])
+            log.warning("%s %s failed: %s", conf.id, q.id, rec.error[:300])
             return
         rec.executions.append({"round": rnd, "rep": i, "warmup": warm, "ok": True,
                                "wall_ms": round(wall, 3), "query_ids": ids, "stats": stats})
@@ -465,9 +471,10 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                                             if telemetry_cfg else None)
                 conf = opened.__enter__()
             except Exception as e:  # noqa: BLE001
-                log.error("could not start %s: %s", config_id, e)
+                error = mask_secrets(str(e))
+                log.error("could not start %s: %s", config_id, error)
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
-                                                      "layout": lay, "start_error": str(e)[:2000]})
+                                                      "layout": lay, "start_error": error[:2000]})
                 prog.advance(left)
                 continue
             configurations[config_id] = conf.record
@@ -499,7 +506,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                     log.info("  %s %s %s", qid, rec.status,
                              f"{rec.executions[-1].get('wall_ms', 0):.0f} ms" if rec.executions else "")
             except Exception:  # noqa: BLE001
-                log.error("run of %s aborted:\n%s", config_id, traceback.format_exc())
+                log.error("run of %s aborted:\n%s", config_id, mask_secrets(traceback.format_exc()))
             finally:
                 opened.__exit__(None, None, None)
                 prog.advance(max(left, 0))   # an aborted configuration's remaining queries
@@ -543,6 +550,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
     if cfg.raw.get("annotations"):
         results["annotations"] = cfg.raw["annotations"]
     out = output_dir / run_id / "result.json"
+    results = mask_secrets(results)
     write_json(out, results)
     if profile is not None:
         from .profiling import write_markdown

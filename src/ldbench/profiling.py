@@ -19,6 +19,7 @@ from typing import Any
 from . import benchmarks
 from .engines import get as get_engine
 from .runconfig import RunConfig, access_family
+from .stack import mask_secrets
 from .util import log
 
 TOP_FRAMES = 30
@@ -64,8 +65,9 @@ def run_profile_pass(cfg: RunConfig, bench: benchmarks.Benchmark, resolved: dict
                                                     f"profile-{config_id}", dest)
             out[config_id]["dir"] = str(dest.relative_to(run_dir))
         except Exception:  # noqa: BLE001 - profiling never fails the run
-            log.error("profile pass of %s failed:\n%s", config_id, traceback.format_exc())
-            out[config_id] = {"errors": [traceback.format_exc()[-1500:]]}
+            error = mask_secrets(traceback.format_exc())
+            log.error("profile pass of %s failed:\n%s", config_id, error)
+            out[config_id] = {"errors": [error[-1500:]]}
     return out
 
 
@@ -181,7 +183,8 @@ def write_markdown(results: dict, run_dir: Path) -> Path:
                             for o in r.get("operators", [])[:4])
             gc = f"{int(k.get('gc_count', 0))} / {k.get('gc_time_ms', 0):.0f}" if counted["gc"] else "n/a"
             jit = f"{k.get('jit_time_ms', 0):.0f} ms" if counted["jit"] else "n/a"
-            lines.append(f"| {_md(c)} | {r['wall_ms']:.0f} ms | {r.get('total_cpu_ms', 0):.0f} ms | {gc} | {jit} | "
+            cpu = f"{r['total_cpu_ms']:.0f} ms" if r.get("total_cpu_ms") is not None else "n/a"
+            lines.append(f"| {_md(c)} | {r['wall_ms']:.0f} ms | {cpu} | {gc} | {jit} | "
                          f"{_fmt_bytes(k.get('allocated_bytes')) if counted['alloc'] else 'n/a'} | {_s3_calls(k)} | "
                          f"{_md(ops)}{' **error**' if r.get('error') else ''} |")
         lines.append("")

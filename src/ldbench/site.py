@@ -107,13 +107,18 @@ def _peak_mem(summary: dict | None) -> float | None:
     return None
 
 
+def _is_trino(c: dict) -> bool:
+    """The release history is Trino's: its points are ordered by Trino's version number."""
+    return (c.get("engine") or "trino") == "trino"
+
+
 def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
     groups: dict[tuple, dict[int, dict]] = defaultdict(dict)
     meta: dict[tuple, dict] = {}
     for _, r in sorted(runs, key=lambda x: x[1]["started_at"]):
         b = r["benchmark"]
         for c in r["configurations"]:
-            if c.get("start_error") or c.get("variant") != "default":
+            if c.get("start_error") or c.get("variant") != "default" or not _is_trino(c):
                 continue
             layout = c.get("layout") or b["layout"]
             key = (r["machine"]["fingerprint"], b["name"], b["scale_factor"], layout)
@@ -712,7 +717,7 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
         b = r["benchmark"]
         bname = b["name"]
         for c in r.get("configurations") or []:
-            if c.get("start_error") or c.get("variant") != "default":
+            if c.get("start_error") or c.get("variant") != "default" or not _is_trino(c):
                 continue
             if (c.get("source") or {}).get("kind") != "release" or c.get("version_number") is None:
                 continue

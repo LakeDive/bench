@@ -9,6 +9,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import sqlglot
@@ -16,7 +17,7 @@ import sqlglot
 from .. import validate
 from ..benchmarks import CANONICAL_DIALECT, translate
 from ..stack import STACK
-from .base import CAPABILITIES, Engine
+from .base import CAPABILITIES, PULLED_SPEC, Engine
 
 TYPED = ("SELECT 7 AS an_int, CAST(12.34 AS DECIMAL(10, 2)) AS a_decimal, CAST(1.5 AS DOUBLE) AS a_double, "
          "'x' AS a_string, DATE '2020-02-29' AS a_date, TRUE AS a_bool, CAST(NULL AS INTEGER) AS a_null")
@@ -99,6 +100,10 @@ def _interface(engine: Engine) -> None:
 
 def _resolve(engine: Engine, spec: str):
     target = engine.resolve(spec)
+    if PULLED_SPEC.fullmatch(spec):
+        with ThreadPoolExecutor(2) as pool:
+            again = list(pool.map(engine.resolve, [spec] * 2))
+        _expect(again == [target] * 2, f"calls from two threads gave {again!r}, not {target!r}")
     _expect(target.engine == engine.name, f"target.engine is {target.engine!r}, not {engine.name!r}")
     _expect(target.version and isinstance(target.version, str), f"target.version is {target.version!r}")
     json.dumps([target.source, target.image, target.version_number])   # stored in result.json

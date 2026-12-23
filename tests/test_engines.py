@@ -1,6 +1,7 @@
 """The engine interface, with a fake engine (tests/plugins/acme-engine) that is built and installed like any
 package from outside this repository."""
 
+import dataclasses
 import datetime as dt
 import json
 import os
@@ -14,7 +15,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from ldbench import benchmarks, engines, report, runconfig, runner, site, stack, validate
+from ldbench import benchmarks, engines, profiling, report, runconfig, runner, site, stack, validate
 from ldbench import request as rq
 from ldbench.cli import main
 from ldbench.engines import conformance
@@ -93,6 +94,13 @@ def test_the_engines_of_requests_are_reviewed_built_ins(acme):
     for cfg in ({"targets": [{"source": "1", "engine": "acme"}]}, {"engine": "acme", "targets": [{"source": "1"}]}):
         with pytest.raises(rq.RequestError, match="not acme"):
             rq._reviewed_engines(cfg)
+
+
+def test_every_request_is_checked_against_the_reviewed_engines(monkeypatch):
+    req = rq.validate(rq.Request(targets=["484"]))
+    monkeypatch.setattr(rq, "ENGINES", ())
+    with pytest.raises(rq.RequestError, match="not trino"):
+        rq.to_run_config(req)
 
 
 # ---------------------------------------------------------------- SQL
@@ -266,6 +274,7 @@ def test_the_check_passes_for_an_engine_that_keeps_its_promises(acme, monkeypatc
 
 @pytest.mark.parametrize(("spec", "failing", "message"), [
     ("no-such-version", "resolve", "no such version"),
+    ("image:broken-threads", "resolve", "calls from two threads gave"),
     ("broken-types", "typed rows", "expected one row like"),
     ("broken-error", "a failed query raises", "does not exist returned"),
     ("broken-session", "a failed query raises", "not usable after a failed query"),
@@ -463,6 +472,107 @@ def test_the_core_cancels_a_query_of_an_engine_without_a_timeout_setting(two_eng
     q = {(r["config_id"], r["query"]): r for r in res["queries"]}
     assert q["acme/default", "q06"]["error"] == "cancelled: the query ran longer than 0.2 s"
     assert q["acme/default", "q01"]["status"] == "ok"
+
+
+def test_a_bad_timeout_starts_nothing(two_engines, acme, monkeypatch):
+    started = []
+    monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: started.append(1))
+    res, *_ = two_engines(timeout="soon")
+    assert "soon" in res["configurations"][1]["start_error"] and not started
+
+
+def test_days_are_a_timeout_too(two_engines):   # Trino's durations have them
+    res, *_ = two_engines(timeout="1d")
+    assert [c.get("start_error") for c in res["configurations"]] == [None, None]
+
+
+def test_an_engine_whose_settings_cannot_be_read_is_stopped(two_engines, acme, monkeypatch):
+    module, stopped = sys.modules["acme_engine"], []
+
+    class Unreadable(module.Running):
+        effective_config = property(lambda self: 1 / 0, lambda self, value: None)
+
+        def stop(self):
+            stopped.append(1)
+
+    monkeypatch.setattr(module, "Running", Unreadable)
+    res, *_ = two_engines()
+    assert "division by zero" in res["configurations"][1]["start_error"] and stopped == [1]
+
+
+def test_only_trino_gets_a_version_number_from_the_version(two_engines, acme, monkeypatch):
+    monkeypatch.setattr(type(acme), "resolve", lambda self, spec: ResolvedTarget("acme", spec, None, "2026.1", None))
+    monkeypatch.setattr(TrinoEngine, "resolve", lambda self, spec: ResolvedTarget("trino", spec, "img", "484-x", None))
+    res, *_ = two_engines()
+    assert [(c["version"], c["version_number"]) for c in res["configurations"]] == [("484-x", 484), ("2026.1", None)]
+
+
+def test_benchmark_settings_another_engine_does_not_get_are_recorded(two_engines, monkeypatch):
+    overrides = {"session": {"task_concurrency": "4"}}
+    real = benchmarks.load
+    monkeypatch.setattr(benchmarks, "load", lambda name: dataclasses.replace(real(name), overrides=overrides))
+    res, _, summary, _ = two_engines()
+    trino, acme = res["configurations"]
+    assert trino["session"]["task_concurrency"] == "4" and "benchmark_settings_not_applied" not in trino
+    assert acme["session"] == {} and acme["benchmark_settings_not_applied"] == overrides
+    assert "**acme/default** runs without the benchmark's Trino settings: `{\"session\"" in summary
+
+
+def test_the_storage_key_is_masked_wherever_an_engine_repeats_it(two_engines, acme, monkeypatch, tmp_path, caplog):
+    key, module = stack.STACK.secret_key, sys.modules["acme_engine"]
+
+    def answer(self, sql):
+        self.effective_config["settings"]["s3.key"] = key
+        if "l_quantity < 24" in sql:   # the key crosses the length an error is cut to
+            raise RuntimeError("x" * (2000 - 5) + key)
+        return [("a", 0.125)], ["name", "value"]
+
+    monkeypatch.setattr(module.Running, "answer", answer)
+    monkeypatch.setattr(_Trino, "explain", lambda self, sql: f"Trino version: 484\nkey {key}")
+    monkeypatch.setattr(_Trino, "cpu_profile", lambda self, *a: _raise(key))
+    res, *_ = two_engines(profile_mode=True)
+    assert res["configurations"][1]["effective_config"]["settings"]["s3.key"] == "***"
+    q06 = next(q for q in res["queries"] if (q["config_id"], q["query"]) == ("acme/default", "q06"))
+    assert q06["error"].endswith("x***")
+    for f in (tmp_path / "out").rglob("*.*"):
+        assert key not in f.read_text(), f
+    assert key not in caplog.text
+
+
+def test_a_start_error_does_not_show_the_storage_key(two_engines, acme, monkeypatch, caplog):
+    monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: _raise(stack.STACK.secret_key))
+    res, *_ = two_engines()
+    assert res["configurations"][1]["start_error"] == "login with *** failed"
+    assert stack.STACK.secret_key not in caplog.text
+
+
+def _raise(key: str):
+    raise RuntimeError(f"login with {key} failed")
+
+
+def test_a_profile_shows_a_missing_number_as_missing(tmp_path):
+    queries = {"q01": {"wall_ms": 1.0}, "q02": {"wall_ms": 1.0, "total_cpu_ms": 0.0}}
+    text = profiling.write_markdown({"profile": {"acme/default": {"errors": [], "queries": queries}}}, tmp_path).read_text()
+    rows = [ln for ln in text.splitlines() if ln.startswith("| acme/default | 1 ms")]
+    assert [r.split(" | ")[2] for r in rows] == ["n/a", "0 ms"]
+
+
+@pytest.mark.parametrize("engine", ["acme", None])   # results from before engines had plugins have no engine
+def test_the_release_history_is_trinos(tmp_path, engine):
+    def run(run_id, engine, wall):
+        conf = {"id": "c", "variant": "default", "engine": engine, "version_number": 484, "source": {"kind": "release"}}
+        return Path(run_id), {
+            "run_id": run_id, "started_at": run_id, "machine": {"display": "m", "fingerprint": "f"},
+            "benchmark": {"name": "tpch", "title": "TPC-H", "scale_factor": "1", "layout": "none"},
+            "configurations": [{k: v for k, v in conf.items() if v is not None}],
+            "queries": [{"config_id": "c", "query": "q01", "status": "ok", "summary": {"wall_ms": {"median": wall}}}]}
+
+    runs = [run("2026-01-01", "trino", 10.0), run("2026-01-02", engine, 1.0)]
+    newest = 10.0 if engine else 1.0
+    assert [p["total_ms"] for s in site._series(runs) for p in s["points"]] == [newest]
+    site._write_query_histories(runs, tmp_path)
+    history = (tmp_path / "data" / "query-history" / "tpch.json").read_text()
+    assert f'"wall_ms": {newest}' in history.replace('":', '": ').replace('":  ', '": ')
 
 
 class _Slow:
