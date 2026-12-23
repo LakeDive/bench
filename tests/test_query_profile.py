@@ -108,6 +108,11 @@ def test_what_breaks_the_format_is_refused(part, message):
         queryprofile.finish(part, "acme")
 
 
+def test_what_an_engine_writes_is_not_part_of_what_it_read():
+    requests = [{"op": "GET", "purpose": "data", "count": 1, "bytes": 6}, {"op": "PUT", "purpose": "write", "count": 1, "bytes": 5}]
+    queryprofile.finish({"wall_ms": 1, "io": {"storage_bytes": 6}, "storage": {"source": "engine", "requests": requests}}, "x")
+
+
 @pytest.mark.parametrize("part", [
     {"stages": [{"id": "a", "inputs": ["node-1.secret.example.com"]}]},
     {"workers": [{"id": "secret"}]},
