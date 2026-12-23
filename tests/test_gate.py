@@ -163,6 +163,49 @@ def test_wrong_result_without_a_reference_answer():
     assert found(run(rows=2), "note") == []
 
 
+def answers(base, change, sql="SELECT 1", **stored):
+    """Verdict on two results without an official answer."""
+    a, b = (query(c, validation="no-reference", rows=len(d), fingerprint=c) for c, d in
+            (("base/default", base), ("change/default", change)))
+    for q, data in ((a, base), (b, change)):
+        q["sql"] = sql
+        q["result"]["data"] = data
+        q["result"].update(stored)
+    g = judge(result(a, b))
+    return g["exit_code"], [f["reason"] for f in g["findings"] if f["status"] in ("regression", "note")]
+
+
+@pytest.mark.parametrize(("base", "change"), [
+    ([[100.0]], [[7.0]]), ([[20_000_000.0]], [[20_000_001.0]]), ([[1]], [[2]]), ([[2.5]], [[2.6]]), ([["a"]], [["b"]]),
+    ([[None]], [[0.0]]), ([[None]], [["None"]]), ([[True]], [[False]]), ([[1.5]], [[float("nan")]]),
+    ([["a", 1.0], ["b", 2.0]], [["a", 2.0], ["b", 1.0]]), ([["a"], ["a"], ["b"]], [["a"], ["b"], ["b"]]),
+    ([["a", 1.5]], [["a"]]), ([[1.5], [1.5], [3.5]], [[1.5], [3.5], [3.5]]),
+    ([[2.5e18]], [[2.500001e18]]), ([[2.0**53 - 1]], [[2.0**53 - 2]]),
+])
+def test_other_values_without_a_limit_are_a_wrong_result(base, change):
+    code, reasons = answers(base, change)
+    assert code == 1 and "other values" in reasons[0]
+    for cut in ("SELECT x FROM t ORDER BY y LIMIT 10", "SELECT 1 fetch first 10 rows only", "", None):
+        code, reasons = answers(base, change, cut)
+        assert code == 0 and "check the query" in reasons[0]
+    for no_cut in ("SELECT 1 -- LIMIT 10", "SELECT 'limit 10' /* limit 10 */", "SELECT 1 LIMIT ALL"):
+        assert answers(base, change, no_cut)[0] == 1
+
+
+@pytest.mark.parametrize(("base", "change"), [
+    ([["b", 2.0], ["a", 1.0]], [["a", 1.0], ["b", 2.0]]), ([[1e12 + 0.5]], [[1e12 + 0.75]]), ([[1]], [[1.0]]),
+    ([[1.049, "x"], [1.051, "x"]], [[1.052, "x"], [1.048, "x"]]), ([[float("nan"), 1.5]], [[float("nan"), 1.5]]),
+    ([[2.513100748937735e18]], [[2.5131007489380163e18]]),     # AVG(UserID) of one build in two runs
+])
+def test_the_same_values(base, change):
+    assert answers(base, change) == (0, [])
+
+
+def test_rows_that_were_not_stored_are_listed():
+    code, reasons = answers([[1.0]], [[2.0]], rows=2000)
+    assert code == 0 and "not stored" in reasons[0]
+
+
 def test_rows_that_differ_in_order_or_rounding_are_the_same():
     a, b = (query(c, validation="no-reference", rows=2, fingerprint=c) for c in ("base/default", "change/default"))
     a["result"]["data"] = [["x", 1.0], [None, 2.004]]

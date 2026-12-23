@@ -9,6 +9,8 @@ could not be compared is listed; it never counts as a pass.
 from __future__ import annotations
 
 import copy
+import json
+import math
 import re
 import statistics
 import unicodedata
@@ -168,14 +170,68 @@ def _runs(result: dict, config: dict, query: str) -> bool:
         return True
 
 
-def _same_rows(a: dict, b: dict) -> bool:
-    """Whether two recorded results agree, with the tolerance and tie handling of the answer check."""
+def _same_rows(a: dict, b: dict) -> bool | None:
+    """Whether two recorded results hold the same rows in any order; None: cannot be said from what was stored.
+    A column with fractions may differ by the tolerance of the answer check, everything else must be equal. Results
+    store integers as 2.0, so a column of whole numbers counts as integers, but only below 2^53: larger numbers are
+    rounded, or are an average that already varies between runs of one build (by 2e-13 in ClickBench q03)."""
     if a.get("fingerprint") == b.get("fingerprint"):
         return True
-    if "data" not in a or "data" not in b:
+    rows, others = a.get("data") or [], b.get("data") or []
+    if len(rows) != a["rows"] or len(others) != b["rows"]:
+        return None   # the runner stores up to 1,000 rows
+
+    def number(v) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+    if len({len(r) for r in (*rows, *others)}) != 1:
         return False
-    expected = [[None if c is None else str(c) for c in row] for row in a["data"]]
-    return validate.compare([tuple(row) for row in b["data"]], expected)["status"] == "match"
+    fractions = [any(number(v) and v != int(v) for v in column) for column in zip(*rows, *others)]
+    groups: dict[str, tuple[list, list]] = {}   # rows with equal exact cells
+    for side, all_rows in enumerate((rows, others)):
+        for r in all_rows:
+            tolerance = [None if not number(v) else validate.REL_TOL if f else 1e-9 if abs(v) >= 2**53 else None
+                         for v, f in zip(r, fractions)]
+            key = json.dumps([t or (float(v) if number(v) else v) for v, t in zip(r, tolerance)]
+                             + [t is None for t in tolerance])
+            groups.setdefault(key, ([], []))[side].append([(v, t) for v, t in zip(r, tolerance) if t])
+
+    def close(x: list, y: list) -> bool:
+        return all(abs(v - w) <= max(validate.ABS_TOL, t * abs(v)) for (v, t), (w, _) in zip(x, y))
+
+    certain = True
+    for ours, theirs in groups.values():
+        if len(ours) != len(theirs):
+            return False
+        left, unpaired = sorted(theirs), 0
+        for r in sorted(ours):
+            k = next((i for i, o in enumerate(left) if close(r, o)), None)
+            if k is None:
+                unpaired += 1
+            else:
+                left.pop(k)
+        if unpaired:   # rows that are close to each other, directly or through others, must be as many on both sides
+            rest = [(1, r) for r in ours] + [(-1, r) for r in theirs]
+            while rest:
+                todo, balance = [rest.pop()], 0
+                while todo:
+                    side, r = todo.pop()
+                    balance += side
+                    todo += [x for x in rest if close(r, x[1])]
+                    rest = [x for x in rest if not close(r, x[1])]
+                if balance:
+                    return False
+            certain = False   # as many, but not all could be paired
+    return True if certain else None
+
+
+_NOT_SQL = re.compile(r"--[^\n]*|/\*.*?\*/|'[^']*'|\"[^\"]*\"", re.DOTALL)
+_CUTS_ROWS = re.compile(r"\blimit\s+(?!all\b)|\boffset\s+\S|\bfetch\s+(?:first|next)\b", re.IGNORECASE)
+
+
+def _cuts_rows(q: dict) -> bool:
+    """Whether the query has a LIMIT, where ties may give other rows (also when the SQL was not recorded)."""
+    return not q.get("sql") or bool(_CUTS_ROWS.search(_NOT_SQL.sub(" ", q["sql"])))
 
 
 def compare(check: Check, base: Sequence[float], change: Sequence[float]) -> dict:
@@ -231,9 +287,14 @@ def _compare_query(result: dict, base: dict, change: dict, bq: dict | None, cq: 
             out += one("unknown", "no result recorded to compare")
         elif br["rows"] != cr["rows"]:
             return one("regression", f"wrong result: {cr['rows']} rows, the baseline returns {br['rows']}")
-        elif not _same_rows(br, cr):
-            out += one("note", "returns other rows than the baseline (as many); ties under a LIMIT can do that, "
-                               "check the query")
+        else:
+            same = _same_rows(br, cr)
+            if same is False and not _cuts_rows(bq) and not _cuts_rows(cq):
+                return one("regression", "wrong result: other values than the baseline, and no LIMIT explains it")
+            if not same:
+                out += one("note", "returns other rows than the baseline (as many); " + (
+                    "the rows were not stored or are too close to pair" if same is None else
+                    "ties under a LIMIT can do that") + ", check the query")
 
     values = {c.key: (_measured(bq, c.stat), _measured(cq, c.stat)) for c in checks}
     nb, nc = len(_measured(bq, "wall_ms")), len(_measured(cq, "wall_ms"))
