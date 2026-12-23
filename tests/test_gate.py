@@ -309,6 +309,11 @@ def test_queries_that_need_access_control():
     assert g["exit_code"] == 0 and ("j05_exists", "change/opa", None) in found(g, "note")
 
 
+def test_the_benchmark_name_is_not_used_as_a_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(gate.benchmarks, "load", lambda name: pytest.fail(f"loaded {name}"))
+    assert judge(result(query("base/default"), query("change/default"), bench=str(tmp_path)))["exit_code"] == 0
+
+
 # ---------------------------------------------------------------- command
 def run_cli(tmp_path, r, *args):
     p = tmp_path / "result.json"
@@ -431,6 +436,7 @@ def test_confirm_keeps_only_what_fails_again(rerun):
     g = rerun(result(query("base/default"), query("change/default")))
     assert (g["exit_code"], found(g, "regression")) == (0, [])
     assert "but not in the re-run" in gate.text(g) and "see confirm/r2" in gate.text(g)
+    assert "only in the re-run" not in json.dumps(g)
     # only the CPU time is up again
     g = rerun(result(query("base/default"), query("change/default", cpu=SLOW)))
     assert found(g, "regression") == [("q01", "change/default", "cpu")]
@@ -464,6 +470,16 @@ def test_confirm_shows_what_only_the_rerun_found(rerun):
     assert g["exit_code"] == 0 and "only in the re-run: returns other rows" in gate.text(g)
     b["result"]["rows"] = 5
     assert rerun(result(a, b), first)["exit_code"] == 1
+
+
+def test_confirm_judges_every_query_on_its_own(rerun):
+    def run(q01, q02):
+        return result(query("base/default"), query("change/default", wall=q01, cpu=FAST), query("base/default", "q02"),
+                      query("change/default", "q02", wall=q02, cpu=FAST))
+    first = run(SLOW, SLOW)
+    first.update(run_config=rerun.first["run_config"], machine=rerun.first["machine"])
+    for second, slow in ((run(FAST, SLOW), "q02"), (run(SLOW, FAST), "q01")):
+        assert found(rerun(second, first), "regression") == [(slow, "change/default", "wall")]
 
 
 def three(slow):
@@ -509,7 +525,8 @@ def test_confirm_that_cannot_tell(rerun):
     few = result(query("base/default"), query("change/default", wall=FAST[:2]))
     interrupted = result(query("base/default"), query("change/default", wall=FAST[:3]))
     for second in (RuntimeError("dataset is not built"), few, interrupted, result(query("base/default"))):
-        assert rerun(second)["exit_code"] == 2
+        g = rerun(second)
+        assert g["exit_code"] == 2 and "but not in the re-run" not in gate.text(g)
     assert rerun(result(query("base/default"), query("change/default", status="error")))["exit_code"] == 1
 
 
@@ -543,6 +560,10 @@ def test_confirm_refuses_another_build(rerun, monkeypatch):
     monkeypatch.setattr(trino_target, "source_of", lambda spec: {"commit": "newer"})
     g = rerun(RuntimeError("must not run"))
     assert g["exit_code"] == 2 and FakeEngine.resolved == [] and "another build" in g["confirm"]["error"]
+    # only trinodb/trino@<release> stands for a published image
+    first = copy.deepcopy(rerun.first)
+    first["run_config"]["targets"][1]["source"] = "github:xtrinodb/trino@484"
+    assert rerun(RuntimeError("must not run"), first)["exit_code"] == 2 and FakeEngine.resolved == []
 
 
 def refused(rerun, edit):
@@ -569,7 +590,7 @@ def test_confirm_never_runs_a_command_from_the_result(rerun, monkeypatch, tmp_pa
 
 @pytest.mark.parametrize("source", [
     "git:https://example.com/x.git@main", "tarball:/tmp/x.tar.gz", "tarball:https://example.com/x.tar.gz", "external",
-    "github:acme/trino@--upload-pack", "github:-acme/trino@x", "image:-v/x", "image:acme/-x", "484\n", "x" * 201, ""])
+    "github:acme/trino@--upload-pack", "github:-acme/trino@x", "image:-v/x", "image:acme/-x", "484\n", f"github:acme/{'x' * 200}@y", ""])
 def test_confirm_only_takes_reviewed_target_forms(rerun, source):
     assert "is not a release" in refused(rerun, lambda c: c["targets"][1].update(source=source))
 
@@ -617,6 +638,10 @@ def test_confirm_without_containers_takes_reviewed_variants(rerun, monkeypatch):
     {"variants": [{"name": "default", "init": "x"}]}, {"variants": [{"name": "a\n::error::b"}]}])
 def test_confirm_refuses_settings_it_does_not_know(rerun, change):
     refused(rerun, lambda c: c.update(change))
+
+
+def test_confirm_names_the_setting_it_does_not_know(rerun):
+    assert "does not know: storage_delay" in refused(rerun, lambda c: c.update(storage_delay="5ms"))
 
 
 def test_confirm_config_is_a_valid_run_config(rerun):

@@ -33,9 +33,9 @@ class GateError(ValueError):
 
 def clean(s: object) -> str:
     """Text of a result file for one line of a terminal or a CI log: no line breaks, no terminal escapes, no
-    workflow commands (`::error::` at the start of a line, `##[error]` anywhere)."""
+    workflow commands (`##[error]` anywhere; `::error::` only counts at the start of a line, which must be ours)."""
     out = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in str(s))
-    return re.sub(r"##+\[", "#[", " ".join(out.split())).lstrip(": ")
+    return re.sub(r"##+\[", "#[", " ".join(out.split()))
 
 
 @dataclass(frozen=True)
@@ -684,7 +684,7 @@ def _sections(gate: dict, checks: Sequence[Check]):
 
 
 def text(gate: dict, checks: Sequence[Check] = CHECKS) -> str:
-    """For a terminal or a CI log. Every line starts with text of ours: a log line that starts with `::` is a command."""
+    """For a terminal or a CI log."""
     lines = [f"gate: {_headline(gate)}", *_facts(gate, checks, clean)]
     for title, rows in _sections(gate, checks):
         lines += ["", f"{title}:"]
