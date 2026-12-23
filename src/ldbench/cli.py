@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import click
@@ -301,6 +302,19 @@ def _finish(result_path: Path) -> None:
     click.echo(f"report: {run_dir / 'report.html'}")
 
 
+@contextmanager
+def _cancellable(pool):
+    """Leaving a pool waits for its threads: when the run is cancelled, end a dataset build on Kubernetes first."""
+    try:
+        yield
+    except (KeyboardInterrupt, SystemExit):
+        from . import kube
+
+        pool.shutdown(wait=False, cancel_futures=True)
+        kube.interrupt_all()
+        raise
+
+
 def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     """Run a run config (benchmark, load or replay, on any cluster type); returns its result.json."""
     from . import runner
@@ -353,7 +367,7 @@ def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
     for t in cfg.targets:
         if not is_pull(t):
             get_engine(t.engine).resolve(t.source)
-    with ThreadPoolExecutor(max_workers=len(cfg.targets) + 1) as pool:
+    with ThreadPoolExecutor(max_workers=len(cfg.targets) + 1) as pool, _cancellable(pool):
         jobs = [pool.submit(get_engine(t.engine).resolve, t.source) for t in cfg.targets if is_pull(t)]
         if build_dataset and (cfg.cluster or {}).get("type") != "external":   # existing clusters: runner.prepare
             loaders = {key: t.source for key in cfg.layouts if (t := cfg.dataset_loader(key))}
@@ -1442,6 +1456,19 @@ def request_prepare(request_file: Path, out: Path) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(resolved, default=str))
     click.echo(f"prepared {len(resolved)} source target(s): {', '.join(resolved) or 'none'}")
+
+
+@request_cmd.command("cleanup")
+def request_cleanup() -> None:
+    """Remove what a killed run of this machine left in its Kubernetes namespace: a cancelled CI job ends before its
+    Trino is uninstalled. For the end of a CI job; does nothing when every run ended by itself."""
+    from . import kube
+
+    try:
+        if not kube.cleanup():
+            raise click.ClickException("not everything could be removed (see above); the next run tries again")
+    except (RuntimeError, ValueError) as e:
+        raise click.ClickException(str(e)) from e
 
 
 @request_cmd.command("run")

@@ -4,14 +4,20 @@ are small programs that keep one ConfigMap (the lock) and note what they are ask
 import json
 import logging
 import os
+import re
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
+import yaml
+from click.testing import CliRunner
 
 from ldbench import kube
+from ldbench.cli import main
+from ldbench.util import StopWaiting
 
 ROOT = Path(__file__).parent.parent
 TOOL = """#!{python}
@@ -93,6 +99,107 @@ def tools(monkeypatch, tmp_path):
     return Tools(tmp_path)
 
 
+def _start(tools, code: str, **env) -> subprocess.Popen:
+    """A run in a process of its own, once it holds the namespace and does something in it."""
+    return subprocess.Popen([sys.executable, "-c", "from ldbench import cli, kube\n"
+                             "k = kube.get({'namespace': 'bench', 'access': 'service'})\nk.acquire()\n" + code],
+                            env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def _gone(pid: int) -> bool:
+    return not kube._process_start(pid)
+
+
+# a dataset build in a thread of cli._execute's pool, waiting for Helm
+BUILD = """
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor() as pool, cli._cancellable(pool):
+    pool.submit(k.deploy_trino, {}).result()
+"""
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_a_cancelled_dataset_build_ends_and_cleans_up(tools, sig):
+    run = _start(tools, BUILD, INSTALL_SECONDS="60")
+    tools.wait("helm install")
+    time.sleep(0.3)
+    run.send_signal(sig)
+    started = time.monotonic()
+    out, _ = run.communicate(timeout=30)
+    assert time.monotonic() - started < 10, out   # it does not wait for Helm
+    assert run.returncode != 0
+    assert "helm uninstall" in tools.calls.split("helm install")[1]
+    assert _gone(int((tools.state / "pid").read_text()))
+    assert tools.owner == "" and not list((tools.state / "tmp").iterdir())   # lock, kubeconfig and Helm values
+
+
+def test_cleanup_after_a_killed_run(tools):
+    run = _start(tools, "k.deploy_trino({})", INSTALL_SECONDS="60")
+    tools.wait("helm install")
+    killed = tools.owner
+    before = tools.calls.count("uninstall")
+    res = CliRunner().invoke(main, ["request", "cleanup"])   # it is alive: its Trino and its lock stay
+    assert res.exit_code == 0 and tools.calls.count("uninstall") == before and tools.owner == killed
+    run.kill()
+    run.communicate()
+    os.kill(int((tools.state / "pid").read_text()), signal.SIGKILL)
+    [left] = (tools.state / "tmp").iterdir()
+    assert "s3cret-token" in (left / "kubeconfig").read_text()
+    res = CliRunner().invoke(main, ["request", "cleanup"])
+    assert res.exit_code == 0, res.output
+    assert tools.calls.count("uninstall") == before + 1 and "delete deployment/ldbench-opa" in tools.calls
+    assert tools.owner == "" and not list((tools.state / "tmp").iterdir())
+    calls = tools.calls
+    assert CliRunner().invoke(main, ["request", "cleanup"]).exit_code == 0 and tools.calls == calls   # nothing left
+
+
+def test_cleanup_leaves_the_next_run_alone(tools):
+    run = _start(tools, "import time; time.sleep(60)")
+    tools.wait("create configmap")
+    time.sleep(0.5)
+    run.kill()
+    run.communicate()
+    lock = json.loads((tools.state / "lock").read_text())
+    lock["data"]["owner"] = "next"
+    (tools.state / "lock").write_text(json.dumps(lock))
+    assert CliRunner().invoke(main, ["request", "cleanup"]).exit_code == 0
+    assert tools.owner == "next" and "uninstall" not in tools.calls and "replace" not in tools.calls
+
+
+def test_cleanup_reports_what_it_could_not_remove(tools, monkeypatch):
+    run = _start(tools, "import time; time.sleep(60)")
+    tools.wait("create configmap")
+    time.sleep(0.5)
+    run.kill()
+    run.communicate()
+    monkeypatch.setenv("UNINSTALL_FAILS", "1")
+    res = CliRunner().invoke(main, ["request", "cleanup"])
+    assert res.exit_code != 0 and tools.owner == ""   # the next run tries again
+
+
+def test_a_run_that_is_killed_after_losing_its_lock_leaves_no_secret_and_no_helm(tools):
+    """The main thread waits for Helm in a thread that does not end: the lock's thread exits for it."""
+    run = _start(tools, """
+import json, threading, time
+from pathlib import Path
+k.BEAT, k.GRACE = 0.2, 1
+threading.Event().wait(0.1)
+kube.threading.Thread(target=k._beat, daemon=True).start()   # one that uses the short times
+t = threading.Thread(target=lambda: (k._run(["helm", "install"], None, None, True), time.sleep(60)))
+t.start()
+t.join()
+""", INSTALL_SECONDS="60")
+    tools.wait("helm install")
+    time.sleep(0.3)
+    lock = json.loads((tools.state / "lock").read_text())
+    lock.update(metadata={"resourceVersion": "99"}, data={"owner": "other", "heartbeat": "0"})
+    (tools.state / "lock").write_text(json.dumps(lock))
+    out, _ = run.communicate(timeout=20)
+    assert run.returncode == 1 and "did not end within" in out
+    assert _gone(int((tools.state / "pid").read_text())) and not list((tools.state / "tmp").iterdir())
+    assert tools.owner == "other" and "uninstall" not in tools.calls
+
+
 # ---------------------------------------------------------------- commands that fail
 
 
@@ -168,3 +275,78 @@ def test_an_empty_kubeconfig_is_refused(tools, monkeypatch, value):
     with pytest.raises(ValueError, match="set but empty"):
         kube.Kube({})
 
+
+# ---------------------------------------------------------------- the engine and the workflows
+
+
+@pytest.fixture
+def start(k, monkeypatch):
+    """Start Trino in the namespace of `k` through the engine; the test gives k.deploy_trino."""
+    from ldbench.engines import get as get_engine
+    from ldbench.engines import trino as engine
+    from ldbench.engines.base import ResolvedTarget
+
+    monkeypatch.setenv("LDBENCH_RUNTIME", "process")
+    monkeypatch.setattr(engine.images, "pull", lambda ref: type("I", (), {"read": lambda self, p: ""})())
+    monkeypatch.setattr(kube, "image_etc", lambda ref: {})
+    monkeypatch.setattr(kube, "get", lambda cluster: k)
+
+    def unreachable(url):
+        raise ConnectionError(url)
+
+    monkeypatch.setattr(engine, "_cluster_info", unreachable)
+    return lambda: get_engine("trino").start(ResolvedTarget("trino", "484", "trinodb/trino:484", "484", 484), {}, {},
+                                             cluster={"type": "kubernetes"})
+
+
+def test_a_failed_deployment_is_removed(tools, k, start, monkeypatch):
+    def fails(values):
+        k.helm("install", "ldbench")
+        raise RuntimeError("pods never got ready")
+
+    monkeypatch.setattr(k, "deploy_trino", fails)
+    with pytest.raises(RuntimeError, match="never got ready"):
+        start()
+    assert "helm uninstall" in tools.calls.split("helm install")[1]
+
+
+def test_a_cancelled_run_does_not_wait_for_trino(k, start, monkeypatch):
+    def cancelled(values):
+        k.interrupt()
+        return "http://127.0.0.1:1"
+
+    monkeypatch.setattr(k, "deploy_trino", cancelled)
+    started = time.monotonic()
+    with pytest.raises(StopWaiting, match="ending"):
+        start()
+    assert time.monotonic() - started < 10
+
+
+def test_untrusted_runs_never_get_the_kubeconfig():
+    """bench-job.yml: only the step that measures and the one that cleans up have it, on trusted Kubernetes runs."""
+    flow = yaml.safe_load((ROOT / ".github" / "workflows" / "bench-job.yml").read_text())
+    job = flow["jobs"]["bench"]
+    assert "LDBENCH_KUBECONFIG" not in json.dumps({k: v for k, v in job.items() if k != "steps"})
+    steps = [s for s in job["steps"] if "KUBECONFIG" in json.dumps(s)]
+    assert [s["name"] for s in steps] == ["Run", "Remove what a cancelled run left in the namespace"]
+    for s in steps:
+        assert s["env"]["LDBENCH_KUBECONFIG"] == ("${{ !inputs.untrusted && inputs.cluster_type == 'kubernetes' && "
+                                                  "secrets.LDBENCH_KUBECONFIG || '' }}")
+        assert json.dumps(s).count("KUBECONFIG") == 2
+    assert steps[1]["if"] == "always() && inputs.cluster_type == 'kubernetes' && !inputs.untrusted"
+    assert steps[1]["run"] == "uv run ldbench request cleanup"
+    # the caller passes the untrusted flag for every request nobody approved
+    text = (ROOT / ".github" / "workflows" / "benchmark.yml").read_text()
+    jobs = [j for j in yaml.safe_load(text)["jobs"].values() if "bench-job.yml" in str(j.get("uses"))]
+    assert jobs
+    for j in jobs:
+        secrets = j.get("secrets") or {}
+        assert secrets != "inherit"
+        if j["with"].get("untrusted", True) is not False:
+            assert "LDBENCH_KUBECONFIG" not in secrets, j
+
+
+def test_the_gitlab_job_cleans_up_too():
+    job = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text())["issue-bot"]
+    assert job["after_script"] == ["ldbench request cleanup"]
+    assert re.search(r"after_script:", (ROOT / "src/ldbench/templates/gitlab-ci.yml").read_text())

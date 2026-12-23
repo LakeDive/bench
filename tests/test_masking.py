@@ -63,6 +63,7 @@ def test_no_secret_of_an_image_reaches_the_results(monkeypatch, tmp_path):
 
     class FakeKube:
         namespace, release, access, pull_secrets, security = "bench", "ldbench", "port-forward", [], {}
+        ending = False
 
         def deploy_trino(self, values):
             deployed.update(values)

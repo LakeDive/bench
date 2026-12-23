@@ -139,7 +139,7 @@ def test_bad_image_or_profile_writes_nothing(tmp_path, args):
 
 def test_workflows_of_a_kubernetes_profile(tmp_path):
     """The form names the targets; the kubeconfig and the registry login reach the measuring step only, which cannot
-    build code under test."""
+    build code under test; the step that cleans up after it has the kubeconfig too."""
     def init(out, *args):
         return CliRunner().invoke(main, ["init-onprem", "--provider", "github", "--profile", "k8s", "--image", IMAGE,
                                          "--kubernetes-namespace", "bench", "--out", str(out), *args])
@@ -158,7 +158,11 @@ def test_workflows_of_a_kubernetes_profile(tmp_path):
     assert steps["Check the request"]["REQ_CHANGE"] == "${{ inputs.change }}"
     assert steps["Run"] == {"LDBENCH_KUBECONFIG": "${{ secrets.LDBENCH_KUBECONFIG }}",
                             "DOCKER_AUTH_CONFIG": "${{ secrets.DOCKER_AUTH_CONFIG }}", "LDBENCH_NO_BUILDS": "1"}
-    assert [n for n, env in steps.items() if "secrets." in str(env)] == ["Run"]
+    clean = "Remove what a cancelled run left in the namespace"
+    assert steps[clean] == {"LDBENCH_KUBECONFIG": "${{ secrets.LDBENCH_KUBECONFIG }}"}
+    assert [n for n, env in steps.items() if "secrets." in str(env)] == ["Run", clean]
+    [step] = [s for _, s in _steps(flow) if s.get("name") == clean]
+    assert step["if"] == "always()" and step["run"] == "ldbench request cleanup"
     assert all("${{" not in s.get("run", "") for _, s in _steps(flow))
 
     assert init(tmp_path / "bad", "--image-registry", "x\n    env: {A: b}").exit_code != 0

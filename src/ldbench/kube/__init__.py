@@ -46,18 +46,22 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 from ..masking import MASK, mask_text, mask_tree
-from ..util import log, run, runtime, wait_until
+from ..util import StopWaiting, home, log, read_json, run, runtime, wait_until, write_json
 
 CHART = Path(__file__).resolve().parent / "charts" / "trino-1.45.0.tgz"
 FULLNAME = "ldbench-trino"   # the coordinator service; ldbench's rendered discovery.uri is http://ldbench-trino:8080
 OPA = "ldbench-opa"
+RECORDS = "kube-runs"          # in LDBENCH_HOME: the runs that use a namespace now
+TMP_PREFIX = "ldbench-kube-"
 LABELS = {"app.kubernetes.io/part-of": "ldbench"}
 DEFAULT_SECURITY = {"runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000}
 
@@ -263,11 +267,14 @@ class Kube:
             raise ValueError(f"{var} is neither a kubeconfig nor the path of one (its value is not shown here)")
         self.env["KUBECONFIG"] = str(Path(value.strip()).expanduser())
 
+    def _tmp_dir(self) -> Path:
+        if not self._tmp:
+            self._tmp = Path(tempfile.mkdtemp(prefix=TMP_PREFIX))
+        return self._tmp
+
     def _secret_file(self, name: str, text: str) -> Path:
         """A file only this user can read, removed when the run ends."""
-        if not self._tmp:
-            self._tmp = Path(tempfile.mkdtemp(prefix="ldbench-kube-"))
-        path = self._tmp / name
+        path = self._tmp_dir() / name
         path.unlink(missing_ok=True)
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
             f.write(text)
@@ -280,24 +287,48 @@ class Kube:
                 timeout: float | None = 600) -> subprocess.CompletedProcess:
         if args[0] in ("apply", "delete"):
             self._check_owner()
-        cmd = ["kubectl", "--namespace", self.namespace, *args]
-        log.debug("$ %s", " ".join(cmd))
-        r = subprocess.run(cmd, check=False, input=input, capture_output=True, encoding="utf-8",
-                           errors="replace", env=self._env(),
-                           timeout=timeout)
+        r = self._run(["kubectl", "--namespace", self.namespace, *args], input, timeout,
+                      deploys=args[0] in ("apply", "rollout"))
         if check and r.returncode != 0:
             raise RuntimeError(f"kubectl {' '.join(args[:3])} failed: {(r.stderr or r.stdout).strip()[-2000:]}")
         return r
 
     def helm(self, *args: str, check: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess:
         self._check_owner()
-        cmd = ["helm", *args, "--namespace", self.namespace]
-        log.debug("$ %s", " ".join(cmd))
-        r = subprocess.run(cmd, check=False, capture_output=True, encoding="utf-8",
-                           errors="replace", env=self._env(), timeout=timeout)
+        r = self._run(["helm", *args, "--namespace", self.namespace], None, timeout, deploys=args[0] == "install")
         if check and r.returncode != 0:
             raise RuntimeError(f"helm {args[0]} failed: {(r.stderr or r.stdout).strip()[-3000:]}")
         return r
+
+    def _run(self, cmd: list[str], input: str | None, timeout: float | None,
+             deploys: bool) -> subprocess.CompletedProcess:
+        """subprocess.run, but interrupt() can end it from another thread, and output that is not UTF-8 (a pod's
+        log) is no error."""
+        log.debug("$ %s", " ".join(cmd))
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                              errors="replace", env=self._env()) as p:
+            self._children[p] = deploys
+            try:
+                if self._lost or (deploys and self.ending):   # since the checks of the caller
+                    p.kill()
+                out, err = p.communicate(input, timeout=timeout)
+            except BaseException:
+                p.kill()
+                raise
+            finally:
+                self._children.pop(p, None)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+    def interrupt(self) -> None:
+        """End what other threads do in the namespace, so the run can end: no new deployment, the running ones and
+        the connections are cut. After the lock was lost this ends every command."""
+        self.ending = True
+        for p, deploys in list(self._children.items()):
+            if deploys or self._lost:
+                p.kill()
+        for name in list(self._forwards):
+            self.stop_forward(name)
 
     def apply(self, manifests: list[dict]) -> None:
         self.kubectl("apply", "-f", "-", input=json.dumps({"apiVersion": "v1", "kind": "List", "items": manifests}))
@@ -305,12 +336,16 @@ class Kube:
     def url(self, name: str, service: str, port: int) -> str:
         """How ldbench reaches a service of the namespace: a port-forward on 127.0.0.1, or the service name."""
         self._check_owner()
+        if self.ending:
+            raise StopWaiting("the run is ending")
         if self.access == "service":
             return f"http://{service}.{self.namespace}.svc:{port}"
         self.stop_forward(name)
         fw = _Forward(self, name, f"svc/{service}", port)
         self._forwards[name] = fw
-        self._check_owner()   # lost since the check above: _lose may have missed this forward
+        if self.ending:   # since the check above: interrupt() may have missed this forward
+            self.stop_forward(name)
+            raise StopWaiting("the run is ending")
         return fw.start()
 
     def stop_forward(self, name: str) -> None:
@@ -330,9 +365,8 @@ class Kube:
         release name, and every run removes what an earlier one left behind. Every change of an existing lock names
         the version it was read at, so the API server lets only one of several waiting runs take it. A lock is stale
         when this run saw no change of it for STALE seconds of its own clock: the clocks of two machines can differ."""
-        import uuid
-
-        owner = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        owner = _owner()
+        self._remember(owner)
         deadline = _now() + self.lock_timeout
         seen, since = "", 0.0   # the lock's version and when this run first saw it
         while True:
@@ -433,15 +467,17 @@ class Kube:
 
     def _stop_run(self) -> None:
         """The namespace may be another run's now: cut the connections, so no statement of this run reaches the other
-        one's Trino, and end the run as a cancelled job ends. _check_owner keeps its cleanup away from the namespace."""
+        one's Trino, end what is being deployed, and end the run as a cancelled job ends. _check_owner keeps its
+        cleanup away from the namespace."""
         log.error("namespace %s: stopping this run, %s. What it deployed is left to the next run in the namespace",
                   self.namespace, self._lost)
-        for name in list(self._forwards):
-            self.stop_forward(name)
+        self.interrupt()
         sig = signal.SIGTERM if callable(signal.getsignal(signal.SIGTERM)) else signal.SIGINT
         signal.pthread_kill(threading.main_thread().ident, sig)
         if not self._heartbeat.wait(self.GRACE):   # set by close(): a worker thread (a dataset build) still runs
             log.error("namespace %s: this run did not end within %s s; exiting", self.namespace, self.GRACE)
+            self.interrupt()
+            self._forget()
             logging.shutdown()
             os._exit(1)
 
@@ -460,13 +496,45 @@ class Kube:
             log.warning("namespace %s: could not give the lock back (%s)", self.namespace, e)
         self._lock_owner = None
 
+    def _remember(self, owner: str) -> None:
+        """Note this run on this machine, so `ldbench request cleanup` can remove what it leaves when it is killed."""
+        self._record = home() / RECORDS / f"{owner}.json"
+        write_json(self._record, {
+            "owner": owner, "host": socket.gethostname(), "pid": os.getpid(), "started": _process_start(os.getpid()),
+            "tmp": str(self._tmp_dir()),
+            "cluster": {"type": "kubernetes", "namespace": self.namespace, "release": self.release,
+                        "kubeconfig_env": self.cluster.get("kubeconfig_env")}})
+
+    def _forget(self) -> None:
+        """Remove what this run keeps on this machine: the files with secrets and the note of _remember."""
+        if self._tmp:
+            shutil.rmtree(self._tmp, ignore_errors=True)
+            self._tmp = None
+        if self._record:
+            self._record.unlink(missing_ok=True)
+            self._record = None
+
+    def adopt(self, owner: str) -> bool:
+        """Take the lock over from a run of this machine that was killed; False when the lock is not its any more."""
+        me = _owner()
+        for _ in range(3):
+            started = _now()
+            lock, err = self._read_lock()
+            if lock is None and "NotFound" not in err:
+                raise RuntimeError(f"cannot read the lock of namespace {self.namespace}: {err}")
+            if ((lock or {}).get("data") or {}).get("owner") != owner:
+                return False
+            err = self._write_lock(lock, me, int(time.time()))
+            if err is None:
+                self._lock_owner, self._confirmed = me, started
+                return True
+        raise RuntimeError(f"cannot take over the lock of namespace {self.namespace}: {err}")
+
     def close(self) -> None:
         for name in list(self._forwards):
             self.stop_forward(name)
         self.release_lock()
-        if self._tmp:
-            shutil.rmtree(self._tmp, ignore_errors=True)
-            self._tmp = None
+        self._forget()
 
     # ----------------------------------------------------------------- stack
     def stack_manifests(self, keys: tuple[str, str], storage_size: str, storage_class: str | None) -> list[dict]:
@@ -869,6 +937,61 @@ def prepare(cluster: dict) -> Kube:
             k.acquire()
         k.ensure_stack()
     return k
+
+
+def interrupt_all() -> None:
+    """The run was cancelled while other threads deploy or query (a dataset build): cut them off, so that they end and
+    the process can. The release goes at once, which also ends a query that runs without a port-forward."""
+    for k in list(_sessions.values()):
+        k.interrupt()
+        try:
+            if k._lock_owner:
+                k.uninstall()
+        except RuntimeError as e:   # the lock was lost
+            log.warning("%s", e)
+
+
+def _owner() -> str:
+    return f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def _process_start(pid: int) -> str:
+    """When a process started, to tell it from a later one with the same number; empty when it does not run."""
+    if sys.platform == "linux":
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            return ""
+        return "" if stat[0] == "Z" else stat[19]
+    r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], check=False, capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def cleanup() -> bool:
+    """Remove what runs of this machine that were killed left in their namespaces: the release and OPA, if the lock
+    is still theirs, then the lock, and their temporary files. The storage stays, as after every run. Runs that are
+    alive are left alone. Returns False when something could not be removed."""
+    done = True
+    for f in sorted((home() / RECORDS).glob("*.json")):
+        note = read_json(f)
+        if note["host"] != socket.gethostname():   # LDBENCH_HOME on a shared disk: another machine's run
+            continue
+        if note["started"] and _process_start(note["pid"]) == note["started"]:
+            log.info("run %s is still running", note["owner"])
+            continue
+        tmp = Path(note["tmp"])
+        if tmp.name.startswith(TMP_PREFIX) and tmp.parent == Path(tempfile.gettempdir()):
+            shutil.rmtree(tmp, ignore_errors=True)
+        k = Kube(note["cluster"])
+        try:
+            if k.adopt(note["owner"]):
+                log.info("namespace %s: removing what run %s left", k.namespace, note["owner"])
+                removed = k.uninstall("3m")   # a cancelled GitHub job has 5 minutes for its last steps
+                done = k._delete_opa() and removed and done
+        finally:
+            k.close()
+        f.unlink(missing_ok=True)
+    return done
 
 
 def close_all() -> None:

@@ -295,6 +295,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   named there, never copied: their settings can have any name.
 - **The namespace lock.** Change `ldbench-lock` only with `Kube._write_lock` (it names the `resourceVersion` that was
   read), and change the namespace only through `Kube.kubectl` / `Kube.helm`: they refuse once the run lost the lock.
+  A killed run leaves a note in `.ldbench/kube-runs/`; `ldbench request cleanup` works from it.
 - **Stack chosen at run time.** A kubernetes profile picks the stack after import (`stack.configure`), so code must
   read `stack.STACK` / `stack.EXTERNAL` when it runs, never `from .stack import STACK`.
 - **Parameters of the trino client.** `cursor.execute(sql, params)` binds `?` in text order; in a query that

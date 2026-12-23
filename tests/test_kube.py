@@ -418,7 +418,7 @@ def _run_until_stopped(k, monkeypatch, happens):
 def test_a_run_stops_when_another_one_took_its_lock(two_runs, monkeypatch):
     fake, a, _ = two_runs
     helm = []
-    monkeypatch.setattr(kube.subprocess, "run", lambda cmd, **kw: helm.append(cmd))
+    monkeypatch.setattr(kube.subprocess, "Popen", lambda cmd, **kw: helm.append(cmd))
 
     class Forward:
         stopped = False

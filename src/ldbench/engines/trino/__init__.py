@@ -654,6 +654,7 @@ class TrinoEngine:
         jvm_extra: list[str] = []
         teardown, env = None, {}
         deployment: dict | None = None
+        k: kube.Kube | None = None
         if ctype == "process":
             base_url = f"http://127.0.0.1:{HOST_PORT}"
             jvm_extra = self._start_process(target, workdir, resources, bool(access_props))
@@ -748,6 +749,8 @@ class TrinoEngine:
                        check=False).stdout.strip() == "false":
                     raise RuntimeError(f"{c} exited:\n" + (run(["docker", "logs", "--tail", "80", c],
                                                                  capture=True, check=False).stdout or ""))
+            if k and k.ending:
+                raise StopWaiting("the run is ending")
             info = _cluster_info(base_url)
             return not info["starting"] and info["nodes"] >= workers + 1
 
