@@ -299,6 +299,7 @@ def test_a_signal_that_does_not_wake_the_main_thread(place):
 def _in_terminal(where: Path, monkeypatch, teardown: str) -> tuple[subprocess.Popen, int]:
     """A run in a terminal of its own, while it measures; closing the returned file closes the terminal."""
     monkeypatch.setenv("LDBENCH_HOME", str(where / "home"))
+    monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)   # it hides output that could not be written
     code = DRIVER.format(tests=str(Path(__file__).parent), body=MEASURE,
                          change=f"teardown={teardown + SCRIPTS['teardown']!r}, teardown_attempts=1")
     ours, theirs = os.openpty()
@@ -314,7 +315,8 @@ def test_a_closed_terminal(place, monkeypatch):
     os.close(terminal)   # the kernel sends SIGHUP
     assert p.wait(timeout=20) == 129
     assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
-    assert "removing servers" in next((place / "home").glob("teardown-*.log")).read_text()
+    text = next((place / "home").glob("teardown-*.log")).read_text()
+    assert "removing servers" in text and "SIGHUP: tearing the cluster down" in text   # the scripts' and ldbench's own
 
 
 def test_a_terminal_closed_after_ctrl_c(place, monkeypatch):
@@ -323,9 +325,10 @@ def test_a_terminal_closed_after_ctrl_c(place, monkeypatch):
     os.write(terminal, b"\x03")
     _wait((place / "began").exists)
     os.close(terminal)
-    assert p.wait(timeout=20) != 0
+    assert p.wait(timeout=20) == -signal.SIGINT
     assert _calls(place) == ["deploy", "teardown", "verify"] and not _alive(place)
-    assert "removing servers" in next((place / "home").glob("teardown-*.log")).read_text()
+    text = next((place / "home").glob("teardown-*.log")).read_text()
+    assert "removing servers" in text and "SIGHUP: already stopping" in text
 
 
 def test_nohup_is_respected(place):

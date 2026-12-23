@@ -301,6 +301,18 @@ def _output():
         yield out
 
 
+def _leave_terminal(fds: list[int]) -> None:
+    """The terminal is gone: ldbench's own output goes where that of the scripts goes. Otherwise its last messages
+    are lost, and Python ends with exit code 120 because it cannot write them."""
+    try:
+        out = os.open(_output_file(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    except OSError:   # e.g. a full disk
+        out = os.open(os.devnull, os.O_WRONLY)
+    for fd in fds:
+        os.dup2(out, fd)
+    os.close(out)
+
+
 def _outcome(code: int | None) -> str:
     return "timed out" if code is None else f"exit code {code}"
 
@@ -439,6 +451,8 @@ def guard(sections: list[dict]):
     def stop(signum, frame):
         global _stopping
         name = signal.Signals(signum).name
+        if signum == signal.SIGHUP:
+            _leave_terminal(terminal)
         if _stopping:
             log.warning("%s: already stopping, waiting for the cluster teardown", name)
             return
@@ -455,6 +469,7 @@ def guard(sections: list[dict]):
             for d in _deployments:
                 d.close()
 
+    terminal = [fd for fd in (1, 2) if os.isatty(fd)]   # asked now: a closed terminal is none any more
     wake = threading.Event()
     watcher = threading.Thread(target=tear_down_on_signal, name="cluster-signals")
     main = threading.current_thread() is threading.main_thread()
