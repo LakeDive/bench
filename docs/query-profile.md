@@ -31,6 +31,30 @@ timed runs have. The timed numbers do not change. Files:
 - Large plans are cut: at most 300 stages, 3,000 operators (the most expensive ones, with all above them), 2,000 exchanges,
   50 tasks per stage and 2 MiB as JSON. `cut` says what is missing. Totals are made before cutting.
 
+## Findings
+
+The site shows what stands out in a profile, most time first. The rules only read the common format, so every engine gets
+them; they and their thresholds are in [`findings.py`](../src/ldbench/findings.py). They are computed when the site is
+built and are not part of the document, so a better rule also reaches old results. They are next to the file in
+`profile.json`, as `findings`: the text, the time behind it, and the fields it was made from with their values.
+
+| rule | says |
+|---|---|
+| `phase`, `planning` | a phase other than running took a large part of the wall time, or the engine does not say what happened |
+| `expensive_operator` | one operator used at least 40% of the scheduled time |
+| `reading`, `off_cpu` | much of the scheduled time was in read calls, or was not CPU time |
+| `scan_waited` | a scan was blocked for a large part of its stage |
+| `task_skew` | the slowest task of a stage took at least 1.75 times the average |
+| `exchange` | sending and receiving between stages took much of the scheduled time |
+| `spill`, `failed_tasks` | there were some |
+| `join_growth`, `estimate` | a join returned 10 times its input; a scan or join returned 10 times more or fewer rows than expected |
+| `low_selectivity`, `little_per_file`, `delete_files` | a scan kept at most 1% of many rows, read little from each of many files, or had to apply many delete files |
+| `cache_missed` | the file system cache was in use, but at least half of the bytes came from storage |
+| `small_requests`, `storage_pushback` | many small data requests; requests that were throttled or repeated |
+
+A rule states what was measured and names no cause the profile does not show. It is silent when a field it needs is null.
+Findings overlap: never add up their times. A rule without a finding does not mean that all is well.
+
 ## What is left out
 
 Profiles are published. They hold names of tables and columns, but no SQL text, no predicates or constants, no values of the

@@ -12,6 +12,7 @@ import pytest
 from ldbench import queryprofile, site, util
 from ldbench.engines.trino import _duration_ms
 from ldbench.engines.trino.queryprofile import _names, _stages, query_profile
+from ldbench.findings import findings
 
 DATA = Path(__file__).parent / "data"
 INFO = {v: json.loads((DATA / f"trino_{v}_query_info.json").read_text()) for v in ("405", "484")}
@@ -327,9 +328,21 @@ def test_the_site_gets_checked_profiles_only(tmp_path):
     index = json.loads((out / "profile.json").read_text())
     written = out / "profiles" / "base" / "default" / "queries" / "q01.json"
     assert json.loads(written.read_text()) == _trino()
+    found = index["base/default"]["query_profiles"]["queries"]["q01"].pop("findings")
+    assert found == findings(_trino()) and found
     assert index["base/default"]["query_profiles"]["queries"] == {
         "q01": {"file": "queries/q01.json", "bytes": written.stat().st_size}, "q03": {"error": "TrinoUserError"},
         **{q: {"error": "not a valid query profile"} for q in ("q02", "q04", "q05", "q06", "q07")}}
     assert {k: v for k, v in index.items() if k != "base/default"} == {k: v for k, v in prof.items() if k != "base/default"}
     assert [p.name for p in out.rglob("*") if p.is_file()] == ["profile.json", "q01.json"]
     assert entries["q01"]["file"] == "queries/q01.json.gz"   # the run's own index is not changed
+
+
+def test_findings_that_cannot_be_computed_do_not_stop_the_site(tmp_path):
+    doc = queryprofile.finish({"wall_ms": 100, "phases_ms": {"queued": 60, "running": 40},
+                               "time": {"scheduled_ms": 0.001, "cpu_ms": 0}, "io": {"read_ms": 1e307}}, "acme")
+    queryprofile.write(tmp_path / "run" / "profiles" / "q01.json.gz", doc)
+    prof = {"a": {"dir": "profiles", "query_profiles": {"queries": {"q01": {"file": "q01.json.gz"}}}}}
+    out = site._write_query_profiles(tmp_path / "run" / "profiles", prof, tmp_path / "out")
+    entry = out["a"]["query_profiles"]["queries"]["q01"]
+    assert entry["findings"] is None and (tmp_path / "out" / entry["file"]).is_file()

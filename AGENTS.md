@@ -60,6 +60,7 @@ src/ldbench/
   tags.py                query tags derived from the SQL (sqlglot) + manual tags from benchmark.yaml
   jmh.py                 JMH comparisons of two builds
   queryprofile.py        the common query profile: finish, check, cut, read; fields in query_profile.schema.yaml
+  findings.py            what stands out in a query profile (rules and thresholds), computed when the site is built
   validate.py stats.py   answer checks, fingerprints, bootstrap ratios
   report/ site.py        Markdown + HTML reports (report/loadreport.py: load and replay, resource groups, load.json
                          and CSV exports), results site (load runs in data/runs.json, runs/<id>/load.json + CSV)
