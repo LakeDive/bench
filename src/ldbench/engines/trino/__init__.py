@@ -18,7 +18,7 @@ import requests
 import trino
 
 from ... import images, kube, procs
-from ...masking import mask_manifests, mask_properties, mask_text
+from ...masking import mask_command, mask_manifests, mask_properties, mask_text
 from ...stack import NETWORK
 from ...util import StopWaiting, home, log, mirrored, run, runtime, wait_until
 from ..base import ResolvedTarget, StatementResult
@@ -778,7 +778,7 @@ class TrinoEngine:
             "resources": resources,
             "cluster": {"type": ctype, "workers": info["workers"], "nodes": info["nodes"],
                         "node_versions": info["node_versions"],
-                        **({"url": base_url} if ctype in ("command", "external") else {})},
+                        **({"url": mask_text(base_url)} if ctype in ("command", "external") else {})},
         }
         if groups:
             effective["resource-groups.json"] = groups
@@ -787,7 +787,7 @@ class TrinoEngine:
             effective["access_control"] = {"name": access_control["name"], "opa_image": OPA_IMAGE,
                                            "policy": Path(access_control.get("policy") or DEFAULT_POLICY).name}
         if ctype == "command":
-            effective["cluster"]["deploy"] = mask_text(cluster["deploy"])
+            effective["cluster"]["deploy"] = mask_command(cluster["deploy"])
             deployed = workdir / "deployment.yaml"
             if deployed.exists():
                 # what the deploy script actually applied (e.g. Helm values: heap, resources)
