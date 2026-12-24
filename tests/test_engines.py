@@ -266,7 +266,8 @@ def test_the_trino_settings_of_a_benchmark_stay_with_trino():
     assert hierarchy.engine_overrides("acme") == {}
 
 
-def test_queries_lists_what_an_engine_runs(acme):
+def test_queries_lists_what_an_engine_runs(acme, monkeypatch):
+    monkeypatch.setattr(type(acme), "sql_dialect", "postgres")   # no overrides for this dialect
     out = CliRunner().invoke(main, ["queries", "-b", "logistics", "-q", "i05,j05", "--engine", "acme"])
     assert out.exit_code == 0 and "write an override" in out.output and "j05 " in out.output
 
