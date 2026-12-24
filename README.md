@@ -60,10 +60,11 @@ benchmark to flatter its change. Branch and pull request runs are listed on the
 - **Table format: Iceberg only.** Every benchmark reads Iceberg tables (Parquet, format v2)
   through an Iceberg REST catalog on S3-compatible storage. Hive, Delta Lake or other
   connectors are not implemented yet.
-- **Engines: Trino, and DuckDB for local runs** ([how they compare](docs/how-to.md#trino-and-duckdb-in-one-run)).
+- **Engines: Trino, and for local runs DuckDB and DataFusion**
+  (how they compare: [DuckDB](docs/how-to.md#trino-and-duckdb-in-one-run), [DataFusion](docs/how-to.md#datafusion)).
   The rest (data, queries, validation, reports) is shared. Other engines can be installed next to ldbench as
   [plugins](#adding-an-engine-or-connector) for local runs; requests on bench.lakedive.org run Trino only, and so do
-  replays, JMH and `check-sql`. Load tests run Trino, DuckDB and plugins with the capability `concurrent_sessions`.
+  replays, JMH and `check-sql`. Load tests run Trino, DuckDB, DataFusion and plugins with the capability `concurrent_sessions`.
 - **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two ldbench benchmarks:
   **hierarchy** (20 queries: `WITH RECURSIVE` over 30-level trees, 15 to 22 joins of every kind, CTEs
   read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (34 queries: Trino
@@ -356,7 +357,7 @@ page and in Compare, on the hosted site and on an on-prem deployment. Details:
 | `by-tag.yml` | form (maintainers) | the queries with given tags from every benchmark that has them, one run each |
 | `jmh.yml` | form (maintainers) / called by `issue-jmh.yml` | a JMH benchmark of Trino's test sources, two builds on one runner, read-only token |
 | `site.yml` | after publishing / template changes | build the site from the `results` branch and deploy Pages |
-| `ci.yml` | push / PR | lint, tests, profile choices, plan every query on the latest Trino, DuckDB on TPC-H SF1 |
+| `ci.yml` | push / PR | lint, tests, profile choices, plan every query on the latest Trino, DuckDB and DataFusion on TPC-H SF1 |
 
 Requests only choose from reviewed options in `src/ldbench/profiles/`: **cluster profiles**
 (where Trino runs, nodes, memory, allowed scale factors), **presets** (warmup / repetitions /
@@ -409,6 +410,7 @@ src/ldbench/
   engines/trino/          target resolution and builds, version profiles, engine plugin, OPA default policy
   engines/_process.py     what engines that are a Python library share: packages, process, limits (and _worker.py)
   engines/duckdb/         DuckDB releases in a process of their own (worker.py)
+  engines/datafusion/     DataFusion releases, on the Parquet files of the tables (worker.py)
   profiles/               cluster profiles, presets, variants, access control (reviewed choices for requests)
   stack.py dataset.py     shared storage and catalog, dataset build
   storageproxy.py         optional S3 proxy: requests per query, simulated latency

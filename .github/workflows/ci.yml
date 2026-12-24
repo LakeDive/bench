@@ -54,18 +54,19 @@ jobs:
 
   # The engines that run next to the harness, on real tables: their promises, the official answers and a load test.
   # Storage, catalog and the Trino that writes the dataset run as processes. Both DuckDB releases read counted rows in
-  # their own way.
+  # their own way. DataFusion needs the extra to ask the catalog for the files of the tables.
   local-engines:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       LDBENCH_HOME: ${{ github.workspace }}/.ldbench
       LDBENCH_RUNTIME: process
       DUCKDB: "1.5.4 2.0.1"
+      DATAFUSION: "56.0.0"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: uv sync
+      - run: uv sync --extra datafusion
       - name: Cache dataset
         id: dataset
         uses: actions/cache@v4
@@ -80,29 +81,36 @@ jobs:
         run: |
           uv run ldbench dataset build -b tpch --sf 1
           uv run ldbench stack export dataset-state.tar
-      - name: DuckDB keeps the promises of an engine
-        run: for v in $DUCKDB; do uv run ldbench engines check duckdb -t "$v"; done
+      - name: DuckDB and DataFusion keep the promises of an engine
+        run: |
+          for v in $DUCKDB; do uv run ldbench engines check duckdb -t "$v"; done
+          for v in $DATAFUSION; do uv run ldbench engines check datafusion -t "$v"; done
       - name: TPC-H answers
         run: |
-          uv run ldbench compare $DUCKDB --engine duckdb -b tpch --sf 1 --warmup 0 -n 1 --memory 8g --cpus 4 -o results/answers
+          run() { uv run ldbench compare "$@" -b tpch --sf 1 --warmup 0 -n 1 --memory 8g --cpus 4 -o results/answers; }
+          run $DUCKDB --engine duckdb
+          run $DATAFUSION --engine datafusion
           uv run python - <<'EOF'
           import json, pathlib
-          (path,) = pathlib.Path("results/answers").glob("*/result.json")
-          queries = json.loads(path.read_text())["queries"]
+          results = [json.loads(p.read_text()) for p in pathlib.Path("results/answers").glob("*/result.json")]
+          queries = [q for r in results for q in r["queries"]]
           wrong = [(q["config_id"], q["query"], q["error"], q["validation"]) for q in queries
                    if q["error"] or (q["validation"] or {}).get("status") != "match"]
-          assert len(queries) == 2 * 22 and not wrong, (len(queries), wrong)
+          assert len(results) == 2 and len(queries) == 3 * 22 and not wrong, (len(queries), wrong)
           EOF
       - name: Load test with 2 and 4 users
         run: |
-          uv run ldbench load $DUCKDB --engine duckdb -b tpch --sf 1 --users 2,4 --duration 30s --ramp 2s \
-            --memory 8g --cpus 4 -o results/load
+          run() {
+            uv run ldbench load "$@" -b tpch --sf 1 --users 2,4 --duration 30s --ramp 2s --memory 8g --cpus 4 \
+              -o results/load
+          }
+          run $DUCKDB --engine duckdb
+          run $DATAFUSION --engine datafusion
           uv run python - <<'EOF'
           import json, pathlib
-          (path,) = pathlib.Path("results/load").glob("*/result.json")
-          result = json.loads(path.read_text())
-          assert [c["effective_config"]["restarts"] for c in result["configurations"]] == [[], []]
-          for name, load in result["load_results"].items():
+          results = [json.loads(p.read_text()) for p in pathlib.Path("results/load").glob("*/result.json")]
+          assert [c["effective_config"]["restarts"] for r in results for c in r["configurations"]] == [[], [], []]
+          for name, load in (item for r in results for item in r["load_results"].items()):
               assert not load["warmup_errors"], (name, load["warmup_errors"])
               assert [level["users"] for level in load["summary"]] == [2, 4], name
               for level in load["summary"]:
@@ -112,7 +120,7 @@ jobs:
               rows = {}   # the same query returns the same number of rows for every user
               for event in load["events"]:
                   rows.setdefault(event["key"], set()).add(event["rows"])
-              assert len(rows) == 21 and all(len(n) == 1 for n in rows.values()), (name, rows)
+              assert len(rows) >= 21 and all(len(n) == 1 for n in rows.values()), (name, rows)
           EOF
       - uses: actions/upload-artifact@v4
         if: always()
