@@ -3,6 +3,7 @@ import { NavLink, Link, useLocation } from 'react-router-dom';
 import { BarChart3, GitPullRequest, Columns2, List, Search, BookOpen, Database, LogIn, LogOut, Plus, User, Menu, X, ChevronRight } from 'lucide-react';
 import { SealLogo } from './SealLogo';
 import { CommandPalette } from './CommandPalette';
+import { RequestLink } from './RequestLink';
 import { useAuth } from '../auth';
 import { siteForge } from '../forge';
 import { SiteIndex } from '../types';
@@ -184,14 +185,13 @@ export function Layout({ children }: { children: ReactNode }) {
                 <span className="lg:hidden xl:inline">Sign in</span>
               </a>
             ) : null}
-            <Link
-              to="/request"
+            <RequestLink
               className="inline-flex items-center gap-1.5 h-9 sm:h-8 px-3 rounded-lg text-[13px] font-medium bg-accent text-on-accent hover:bg-accent-hover transition-colors shadow-[inset_0_1px_0_rgb(255_255_255/0.25)] whitespace-nowrap shrink-0"
               aria-label="Request a benchmark"
             >
               <Plus className="w-3.5 h-3.5 shrink-0" strokeWidth={2.5} />
               <span>Request</span>
-            </Link>
+            </RequestLink>
             <button
               ref={menuButtonRef}
               type="button"
@@ -311,7 +311,9 @@ export function Layout({ children }: { children: ReactNode }) {
           <div className="flex flex-col md:items-end gap-3">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
               <a href="/data/index.json" target="_blank" rel="noreferrer" className="hover:text-fg transition-colors">JSON API</a>
-              <a href={forge.repo_url} target="_blank" rel="noreferrer" className="hover:text-fg transition-colors">{forge.provider === 'gitlab' ? 'GitLab' : 'GitHub'}</a>
+              {forge && (
+                <a href={forge.repo_url} target="_blank" rel="noreferrer" className="hover:text-fg transition-colors">{forge.provider === 'gitlab' ? 'GitLab' : 'GitHub'}</a>
+              )}
               <a href="https://lakedive.org" className="hover:text-fg transition-colors">lakedive.org</a>
               <div className="sm:hidden">
                 <ThemeToggle />

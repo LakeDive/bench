@@ -660,6 +660,19 @@ It is published where the deployment publishes its runs: an on-prem deployment's
   regressions, filter by plan changes, and see the distribution of changes.
 - `data/runs.json` and `data/queries.json` on the site hold the same data for your own analysis.
 
+### Your own private site
+
+`ldbench publish-private-site` puts runs you measured yourself on a site of your own, behind your Cloudflare login:
+
+```bash
+uv run ldbench publish-private-site results/<run_id> --results-repo https://github.com/acme/bench-results --dry-run
+```
+
+It adds the run to a private repository or a folder, builds and deploys the site, and checks that nobody gets in without a
+login. `--dry-run` only builds. It needs Node.js, a domain on Cloudflare and an Access application; a real deploy has
+not been tested yet. Setup, settings and exit codes: [install: Without GitHub
+Actions](install.md#without-github-actions).
+
 ## Cluster profiles
 
 Requests choose a reviewed cluster profile; nobody sets worker counts, memory or Trino

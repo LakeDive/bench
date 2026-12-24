@@ -216,11 +216,11 @@ export interface Forge {
 export interface SiteIndex {
   schema_version: number;
   generated_at: string;
-  repo: string;
-  /** Where this site's requests go. `run_workflow`: a private GitHub install without the request
-   * form starts runs from this workflow. `writers_start`: with the form, a request starts at once when its author has
-   * write access to the repository, and otherwise not at all. */
-  forge?: Forge;
+  repo: string | null;
+  /** Where this site's requests go; null: nowhere (a private site without a repository). `run_workflow`:
+   * a private GitHub install without the request form starts runs from this workflow. `writers_start`: with the form, a
+   * request starts at once when its author has write access to the repository, and otherwise not at all. */
+  forge?: Forge | null;
   query_shards?: string[];
   stats: {
     runs: number;

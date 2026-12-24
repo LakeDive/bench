@@ -74,6 +74,8 @@ src/ldbench/
   private_site.py        private GitHub install: its workflows and form (templates/github-*.yml), who may start a
                          run, publish to its own results branch, the site as a Cloudflare Worker behind Access (templates/private-site/worker.mjs),
                          with the read-only `/mcp` (`siteMcp` in mcp/src/index.ts); --aws: templates/github-aws*.yml
+  private_publish.py     the same site from a computer (`ldbench publish-private-site`): private results, build, compare
+                         with what is deployed, deploy with the locked wrangler (templates/private-site/wrangler), check
   sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
   stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack (its
                          credentials, what results may show of it)

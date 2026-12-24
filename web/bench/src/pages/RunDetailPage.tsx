@@ -280,6 +280,10 @@ function BenchmarkRunDetail() {
   const lastId = configs[configs.length - 1]?.id || baseId;
   const manifestTargets = ready.run_config?.manifest?.targets || [];
   const reqInfo = ready.run_config?.request;
+  const forge = siteForge(siteIndex);
+  const issueHref = reqInfo?.issue
+    ? reqInfo.repo ? `https://github.com/${reqInfo.repo}/issues/${reqInfo.issue}` : forge && issueUrl(forge, reqInfo.issue)
+    : null;
   const bench = ready.benchmark || ({} as RawResult['benchmark']);
   const trend = cfgStats.map((s) => ({
     id: s.id,
@@ -469,9 +473,9 @@ function BenchmarkRunDetail() {
                 </span>
               </>
             )}
-            {reqInfo?.issue && (
+            {reqInfo?.issue && issueHref && (
               <a
-                href={reqInfo.repo ? `https://github.com/${reqInfo.repo}/issues/${reqInfo.issue}` : issueUrl(siteForge(siteIndex), reqInfo.issue)}
+                href={issueHref}
                 target="_blank"
                 rel="noreferrer"
                 className="rounded-md hover:opacity-80 transition-opacity"
