@@ -140,7 +140,8 @@ def test_settings_outside_the_list_are_refused(config, message, start):
         start(config)
 
 
-def test_the_settings_reach_datafusion_and_all_of_them_exist(start):
+def test_the_settings_reach_datafusion_and_all_of_them_exist(start, monkeypatch):
+    monkeypatch.setattr(_process, "spill_limit", lambda memory: 3 * memory)   # not the free disk of this moment
     r = start({"datafusion.execution.batch_size": 77, "datafusion.optimizer.prefer_hash_join": False}, cpus=1)
     settings = r.effective_config["settings"]
     assert (
@@ -149,12 +150,11 @@ def test_the_settings_reach_datafusion_and_all_of_them_exist(start):
     )
     assert settings["datafusion.optimizer.prefer_hash_join"] == "false" and None not in settings.values()
     assert settings["fair_spill_pool"] == str(int(2**30 * 0.8)) and settings["TOKIO_WORKER_THREADS"] == "2"
-    limit = _process.spill_limit(2**30)
-    assert settings["max_temp_directory_size"] == f"{limit // 1024}K"
+    assert settings["max_temp_directory_size"] == f"{3 * 2**20}K"
     shown = r.session("s", {}).execute(
         "SELECT value FROM information_schema.df_settings WHERE name LIKE '%temp_dir%size'"
     )
-    assert shown.rows != [("100G",)]  # DataFusion's default
+    assert shown.rows == [("3G",)]
 
 
 @pytest.mark.parametrize(
