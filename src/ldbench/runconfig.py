@@ -156,6 +156,17 @@ def access_family(mode: str | None) -> str | None:
     return profiles.access_control(mode)["family"] if mode else None
 
 
+def check_access_control(modes: list[str | None], engines: list[str]) -> None:
+    """ValueError when one of the engines cannot run with one of the access control modes."""
+    if any(modes):
+        supported = set.intersection(*(set(profiles.access_control(m)["engines"]) for m in modes if m))
+        unsupported = sorted(e for e in engines
+                             if e not in supported or "access_control" not in get_engine(e).capabilities)
+        if unsupported:
+            raise ValueError(f"access control {', '.join(m for m in modes if m)} is supported for engines "
+                             f"{sorted(supported)}, not {unsupported}")
+
+
 def access_settings(bench: benchmarks.Benchmark, mode: str | None) -> dict | None:
     """What an engine needs to start with access control `mode`: the profile plus the benchmark's policy file for
     the profile's family (None: the engine's permissive default policy)."""
@@ -320,12 +331,7 @@ def from_dict(d: dict) -> RunConfig:
     queries = [q for q in select_queries(bench, sf, d.get("queries", "all"), d.get("match"),
                                          next((m for m in modes if m), None))
                if (bench.user_queries.get(q) or {}).get("requires") in families | {None}]
-    if any(modes):
-        supported = set.intersection(*(set(profiles.access_control(m)["engines"]) for m in modes if m))
-        unsupported = sorted(e for e, c in capabilities.items() if e not in supported or "access_control" not in c)
-        if unsupported:
-            raise ValueError(f"access control {', '.join(m for m in modes if m)} is supported for engines "
-                             f"{sorted(supported)}, not {unsupported}")
+    check_access_control(modes, list(capabilities))
     names = d.get("layouts") or [d.get("layout")]
     if isinstance(names, str):
         names = [x.strip() for x in names.split(",") if x.strip()]

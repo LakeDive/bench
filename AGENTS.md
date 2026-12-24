@@ -76,7 +76,7 @@ src/ldbench/
                          with the read-only `/mcp` (`siteMcp` in mcp/src/index.ts); --aws: templates/github-aws*.yml
   private_publish.py     the same site from a computer (`ldbench publish-private-site`): private results, build, compare
                          with what is deployed, deploy with the locked wrangler (templates/private-site/wrangler), check
-  sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
+  sqlcheck.py            plan every query on empty tables, with any engine that has `explain`
   stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack (its
                          credentials, what results may show of it)
   storageproxy.py        optional HAProxy between engines and local storage (templates/storage-proxy*): S3 requests per
@@ -119,12 +119,13 @@ uv run pytest -q                             # the small unit tests in tests/
 uv run ldbench profiles check              # workflow and issue form choices match the profiles
 uv run python scripts/make_docs.py           # regenerate docs/benchmarks.md and the fields in query-profile.md
 uv run python scripts/make_generated_schemas.py   # after changing hiergen.py / loggen.py tables
-uv run ldbench check-sql -b <benchmark> -t latest [--access-control opa-batched]
+uv run ldbench check-sql -b <benchmark> -t latest [--access-control opa-batched] [--engine duckdb]
 LDBENCH_TEST_STORAGE_PROXY=1 uv run pytest -q tests/test_storage_proxy.py   # after storage proxy changes: real servers
 ```
 
 `tests/` holds a few unit tests (feature manifest, process runtime); most behavior has none. CI runs lint, the unit
-tests, `profiles check`, the docs check and `check-sql` for every benchmark (and logistics with access control).
+tests, `profiles check`, the docs check and `check-sql` for every benchmark (with Trino, DuckDB and DataFusion, and
+logistics with access control).
 Verify behavior changes by running the affected benchmark on a real Trino (below) and
 reading `summary.md` and `result.json`.
 
@@ -221,14 +222,43 @@ engines through the entry-point group `ldbench.engines` (example: `tests/plugins
 stay out of the results, never 0.
 A query profile ([docs/query-profile.md](docs/query-profile.md)) is published: names of tables and columns are fine; SQL,
 constants, values of the data, users, hosts and storage locations are not, also not in its error texts.
-Datasets are always written by Trino. Replay, JMH and `check-sql` are Trino-only and refuse other engines
-(`engines.trino_only`). Load tests need the capability `concurrent_sessions` (`engines.need`): all three
-have it. An engine that is a Python library builds on `engines/_process.py`. One that has to know the tables before it
+Load tests need the capability `concurrent_sessions`, `check-sql` needs `explain` (`engines.need`): all three
+have both. An engine that is a Python library builds on `engines/_process.py`. One that has to know the tables before it
 starts has the hooks `prepare_tables` and `tables_changed`. Changing the interface: update `conformance.py` and the
-fake engine with it.
+fake engine with it. A new command belongs in `test_a_plugin_goes_through_every_command_and_report`, which runs the
+fake engine through every command and report.
 An engine with the capability `command` gives the scripts `LDBENCH_ENGINE` and `command_cluster.sizes()`. A loop over
 configurations calls `command_cluster.tear_down_unused()` before each one (`TimeUse.next()` does), so that no paid
 servers wait for something else. The request-counting pass does not: it refuses command clusters.
+
+What only works with Trino, and why:
+
+| what | why |
+|---|---|
+| writing datasets (`dataset.py`), also the empty tables of `check-sql` | all engines have to read the same files, and one writer gives the same layouts every time |
+| replays | the audit table is that of a Trino cluster, and its queries are Trino's SQL |
+| JMH | the benchmarks are in Trino's own test sources |
+| `colab.py` | it runs requests, and it builds and checks the Trino images for them |
+| requests (`request.ENGINES`) | the hosted service only runs reviewed engines, never a plugin |
+| the settings in a benchmark's `overrides:` | they are Trino's settings; other engines get none, and the result says so |
+| `discover`, `ldbench external` | both speak Trino's protocol: `discover` asks a coordinator for its version, nodes and hardware, `external` also loads the data with Trino's SQL (`external.py`) |
+| `images list`, `images mirror` | they list container images; DuckDB and DataFusion come as packages from PyPI |
+| `sweep`, `targets releases`, the release history on the site | they go by Trino's release numbers |
+
+These are capabilities (`CAPABILITIES`): the core asks for them, and another engine can have them. Why only Trino does
+today:
+
+| capability | why |
+|---|---|
+| `external`; `kubernetes`, `command` (clusters that ldbench or your scripts deploy) | they need a server that is reached over the network; DuckDB and DataFusion run in a process next to ldbench |
+| `cluster_profile`, `telemetry` | they read the settings and the state of a cluster from its coordinator; a process has its settings in `effective_config`, and nothing outside of it that could be asked |
+| `cpu_profile` (flame graphs) | async-profiler attaches to a JVM |
+| `access_control` | the profiles in `profiles/access/` start OPA with policies for Trino's access control plugin |
+| `storage_proxy` | only Trino's start gives the engine the proxy's address; the others would read past it |
+
+`gate --confirm` repeats what a file says, so the engine must be built in, never a plugin (`gate._RERUN_ENGINES`).
+DuckDB and DataFusion are only repeated at an exact release whose files have the recorded hashes. They are compared
+before any of the files runs (`recorded` in `_process.py`).
 
 ## Using the benchmark system
 

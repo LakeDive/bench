@@ -52,7 +52,7 @@ WORKER = Path(__file__).with_name("worker.py")
 
 # ---------------------------------------------------------------- targets
 def _checked_version(spec: str) -> str:
-    if not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", spec):
+    if not _process.RELEASE.fullmatch(spec):
         raise ValueError(f"a DuckDB target is an exact release such as 2.0.1, or latest, not {spec!r}")
     if tuple(map(int, spec.split("."))) < MIN_VERSION:
         raise ValueError(f"DuckDB {spec} returns wrong rows for some Iceberg tables without an error (filters on "
@@ -65,12 +65,13 @@ def _build_dir(version: str) -> Path:
     return home() / "duckdb" / f"{version}-{sys.implementation.cache_tag}-{LAYOUT}"
 
 
-def _install(version: str) -> dict:
+def _install(version: str, recorded: dict[str, str] | None = None) -> dict:
     """The installed build. An extension can be published again under the same address, so what is recorded is what the
     directory holds."""
     def fill(tmp: Path) -> dict:
         wheels = _process.install_wheels(tmp / "site", {
-            "duckdb": version, "pyarrow": PYARROW, **({"pytz": PYTZ} if version.startswith("1.") else {})})
+            "duckdb": version, "pyarrow": PYARROW, **({"pytz": PYTZ} if version.startswith("1.") else {})},
+            recorded)
         probe = _ask_once(tmp, [])
         if probe["version"] != version:
             raise RuntimeError(f"the package duckdb {version} contains DuckDB {probe['version']}")
@@ -80,15 +81,16 @@ def _install(version: str) -> dict:
             r = requests.get(url, timeout=300)
             r.raise_for_status()
             data = gzip.decompress(r.content)
-            (tmp / f"{name}.duckdb_extension").write_bytes(data)
             extensions[name] = {"url": url, "sha256": hashlib.sha256(data).hexdigest()}
+            _process.check_hash(name, extensions[name]["sha256"], recorded)
+            (tmp / f"{name}.duckdb_extension").write_bytes(data)
         for name, commit in _ask_once(tmp, _extension_files(tmp))["extensions"].items():
             extensions[name]["commit"] = commit
         return {"kind": "pypi", "package": f"duckdb=={version}", "commit": probe["commit"],
                 "python": sys.implementation.cache_tag, "platform": probe["platform"],
                 "wheels": wheels, "extensions": extensions}
 
-    return _process.install_build(_build_dir(version), fill)
+    return _process.install_build(_build_dir(version), fill, recorded)
 
 
 def _extension_files(build: Path) -> list[str]:
@@ -118,6 +120,7 @@ class DuckDBEngine:
     sql_dialect = "duckdb"
     capabilities = frozenset({"explain", "concurrent_sessions"})
     single_node = True
+    release = _process.RELEASE
 
     def __init__(self) -> None:
         self._latest: str | None = None
@@ -126,18 +129,24 @@ class DuckDBEngine:
     def check_stack(self) -> None:
         _process.storage("DuckDB")
 
-    def resolve(self, spec: str) -> ResolvedTarget:
+    def resolve(self, spec: str, recorded: dict[str, str] | None = None) -> ResolvedTarget:
         version = str(spec).strip()
         if version == "latest":
             with self._lock:
                 version = self._latest = self._latest or _process.latest_release("duckdb")
-        return ResolvedTarget(self.name, spec, None, version, None, _install(_checked_version(version)))
+        build = _install(_checked_version(version), recorded)
+        return ResolvedTarget(self.name, spec, None, version, None, build)
+
+    def check_config(self, overrides: dict[str, Any]) -> dict[str, str]:
+        """The settings of a target or variant as texts; ValueError when a run config must not have them."""
+        _process.check_start("DuckDB", overrides)
+        return _process.checked_settings("DuckDB", SETTINGS, overrides.get("config") or {})
 
     def start(self, target: ResolvedTarget, overrides: dict[str, Any], resources: dict[str, Any], *,
               cluster: dict[str, Any] | None = None, catalogs: tuple[str, ...] = ("iceberg",), label: str = "run",
               access_control: dict[str, Any] | None = None) -> RunningDuckDB:
         _process.check_start("DuckDB", overrides, cluster, catalogs, access_control)
-        settings = _process.checked_settings("DuckDB", SETTINGS, overrides.get("config") or {})
+        settings = self.check_config(overrides)
         memory, cpus = resources.get("memory"), resources.get("cpus")
         memory_bytes = _process.memory_bytes(memory) if memory else None
         defaults: dict[str, Any] = {"max_temp_directory_size": f"{_process.spill_limit(memory_bytes)}B"}

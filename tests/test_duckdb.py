@@ -70,7 +70,7 @@ def test_only_exact_releases_are_targets(spec):
 
 @pytest.mark.parametrize("version", ["1.4.5", "1.5.3"])
 def test_versions_with_wrong_results_are_refused(version, monkeypatch):
-    monkeypatch.setattr(engine, "_install", lambda v: pytest.fail("installed"))
+    monkeypatch.setattr(engine, "_install", lambda *a: pytest.fail("installed"))
     with pytest.raises(ValueError, match="returns wrong rows"):
         engine.ENGINE.resolve(version)
 
@@ -78,7 +78,7 @@ def test_versions_with_wrong_results_are_refused(version, monkeypatch):
 def test_latest_becomes_an_exact_version_once(monkeypatch):
     versions = iter(["2.0.1", "2.0.2"])
     monkeypatch.setattr(_process, "latest_release", lambda package: next(versions))
-    monkeypatch.setattr(engine, "_install", lambda v: {"package": f"duckdb=={v}"})
+    monkeypatch.setattr(engine, "_install", lambda v, recorded: {"package": f"duckdb=={v}"})
     e = engine.DuckDBEngine()
     assert [e.resolve("latest").version for _ in range(2)] == ["2.0.1", "2.0.1"]
     assert e.resolve("latest").source == {"package": "duckdb==2.0.1"}
@@ -134,6 +134,17 @@ def test_a_wheel_with_another_hash_is_not_installed(pypi, tmp_path):
     assert not pypi.cmd
 
 
+def test_a_wheel_that_was_not_measured_is_not_installed(pypi, tmp_path):
+    for recorded, message in (({pypi.name: "0" * 64}, "is not the file that was measured"),
+                              ({"other.whl": "0" * 64}, "does not have the hash of thing"),
+                              ({}, "does not have the hash of thing")):
+        with pytest.raises(ValueError, match=message):
+            _process.install_wheels(tmp_path / "site", {"thing": "1.2"}, recorded)
+        assert not pypi.cmd
+    recorded = {pypi.name: hashlib.sha256(pypi.content).hexdigest()}
+    assert _process.install_wheels(tmp_path / "site", {"thing": "1.2"}, recorded) == recorded and pypi.cmd
+
+
 def test_a_package_without_a_wheel_for_this_python_is_refused(pypi, tmp_path, monkeypatch):
     monkeypatch.setattr(_process, "sys_tags", lambda: iter([]))
     with pytest.raises(ValueError, match="PyPI has no wheel of thing 1.2"):
@@ -145,8 +156,9 @@ def install(monkeypatch, tmp_path):
     """The downloads replaced: what `_install` asks for and what it records."""
     log = {"wheels": [], "urls": [], "version": "2.0.1"}
 
-    def wheels(site, packages):
+    def wheels(site, packages, recorded):
         log["wheels"].append(packages)
+        log["recorded"] = recorded
         return {f"{name}.whl": "hash" for name in packages}
 
     monkeypatch.setenv("LDBENCH_HOME", str(tmp_path))
@@ -168,6 +180,28 @@ def test_an_install_records_what_it_holds_and_is_not_repeated(install):
                                               "sha256": hashlib.sha256(b"extension").hexdigest()}
     assert build["kind"] == "pypi" and build["package"] == "duckdb==2.0.1" and build["commit"] == "abc"
     assert engine._install("2.0.1") == build and len(install["urls"]) == 3
+
+
+def test_an_extension_that_was_not_measured_is_not_loaded(install, monkeypatch, tmp_path):
+    build = engine._install("2.0.1")
+    recorded = _process.build_hashes(build)
+    assert set(recorded) == {"duckdb.whl", "pyarrow.whl", *engine.EXTENSIONS}
+    assert engine.ENGINE.resolve("2.0.1", recorded).source == build
+    loaded = []
+    ask = engine._ask_once
+    monkeypatch.setattr(engine, "_ask_once",
+                        lambda build, extensions: loaded.extend(extensions) or ask(build, extensions))
+    changed = {**recorded, "httpfs": "0" * 64}
+    with pytest.raises(ValueError, match="duckdb 2.0.1.* on this machine is not the build that was measured"):
+        engine._install("2.0.1", changed)
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "new"))
+    with pytest.raises(ValueError, match="httpfs is not the file that was measured"):
+        engine._install("2.0.1", changed)
+    assert not loaded and not list((tmp_path / "new" / "duckdb").iterdir())
+    assert engine._install("2.0.1", recorded) == build and install["recorded"] == recorded
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "newer"))
+    with pytest.raises(ValueError, match="^duckdb 2.0.1.* on this machine is not the build"):
+        engine._install("2.0.1", {**recorded, "one more.whl": "0" * 64})   # right after the download
 
 
 def test_a_build_of_an_older_ldbench_is_not_used(install, tmp_path):
@@ -258,7 +292,8 @@ def test_overrides_only_where_the_translation_changes_the_query():
                 found.setdefault(name, []).append(qid)
                 same = "\n".join(q.statements) == "\n".join(benchmarks._split_statements(q.canonical_sql))
                 assert same == ("canonical text as it is" in q.override["reason"])
-    assert found == {"tpcds": ["q21", "q34", "q47", "q57", "q73", "q78", "q83"], "clickbench": ["q28"]}
+    assert found == {"tpcds": ["q21", "q34", "q47", "q57", "q73", "q78", "q83"], "clickbench": ["q28"],
+                     "logistics": ["i05"]}
 
 
 def test_no_query_has_a_statement_that_a_session_refuses():
@@ -282,6 +317,8 @@ def test_queries_it_would_answer_wrongly_are_refused():
         with pytest.raises(benchmarks.TranslationError, match="not supported by duckdb: .*schema"):
             logistics.query(qid, "1", "duckdb")
         assert logistics.query(qid, "1", "trino").override is None
+    with pytest.raises(benchmarks.TranslationError, match="not supported by duckdb: DESCRIBE has"):
+        logistics.query("i06", "1", "duckdb")
 
 
 def test_q78_rounds_the_ratio_as_the_answers_do():
@@ -295,6 +332,10 @@ def test_q78_rounds_the_ratio_as_the_answers_do():
 
 def test_the_reasons_of_the_overrides_are_true():
     con = package.connect()
+    con.execute("CREATE TABLE b (x INTEGER, y DOUBLE); CREATE TABLE a (z VARCHAR)")
+    assert con.execute(benchmarks.load("logistics").query("i05", "1", "duckdb").statements[0]).fetchall() == [
+        ("a",), ("b",)]
+    assert [row[1] for row in con.execute("DESCRIBE b").fetchall()] == ["INTEGER", "DOUBLE"]
     assert con.execute("SELECT 3 / 2, 3::BIGINT / 2::BIGINT").fetchall() == [(1.5, 1.5)]
     regex = benchmarks.load("clickbench").query("q28", "1", "duckdb").sql.split("REGEXP_REPLACE(Referer, ")[1]
     regex = regex.split(") AS k")[0]

@@ -144,7 +144,7 @@ def _branches(query: exp.Expression) -> list[exp.Select]:
 
 # ---------------------------------------------------------------- targets
 def _checked_version(spec: str) -> str:
-    if not re.fullmatch(r"\d+\.\d+\.\d+", spec) or tuple(map(int, spec.split("."))) < MIN_VERSION:
+    if not _process.RELEASE.fullmatch(spec) or tuple(map(int, spec.split("."))) < MIN_VERSION:
         raise ValueError(f"DataFusion targets are a release of the Python package from "
                          f"{'.'.join(map(str, MIN_VERSION))} on, or `latest`, not {spec!r}")
     return spec
@@ -154,9 +154,9 @@ def _build_dir(version: str) -> Path:
     return home() / "datafusion" / f"{version}-{sys.implementation.cache_tag}-{LAYOUT}"
 
 
-def _install(version: str) -> dict:
+def _install(version: str, recorded: dict[str, str] | None = None) -> dict:
     def fill(tmp: Path) -> dict:
-        wheels = _process.install_wheels(tmp / "site", {"datafusion": version, **PACKAGES})
+        wheels = _process.install_wheels(tmp / "site", {"datafusion": version, **PACKAGES}, recorded)
         with tempfile.TemporaryDirectory(dir=tmp) as d:
             p = Process("DataFusion", WORKER, tmp / "site", Path(d))
             try:
@@ -168,7 +168,7 @@ def _install(version: str) -> dict:
         return {"kind": "pypi", "package": f"datafusion=={version}", "python": sys.implementation.cache_tag,
                 "wheels": wheels}
 
-    return _process.install_build(_build_dir(version), fill)
+    return _process.install_build(_build_dir(version), fill, recorded)
 
 
 # ---------------------------------------------------------------- tables
@@ -317,6 +317,7 @@ class DataFusionEngine:
     sql_dialect = "datafusion"
     capabilities = frozenset({"explain", "query_profile", "concurrent_sessions"})
     single_node = True
+    release = _process.RELEASE
 
     def __init__(self) -> None:
         self._latest: str | None = None
@@ -337,12 +338,13 @@ class DataFusionEngine:
                              "(LDBENCH_S3_PATH_STYLE=true)")
         return {**s, "bucket": stack.STACK.warehouse_bucket}
 
-    def resolve(self, spec: str) -> ResolvedTarget:
+    def resolve(self, spec: str, recorded: dict[str, str] | None = None) -> ResolvedTarget:
         version = str(spec).strip()
         if version == "latest":
             with self._lock:
                 version = self._latest = self._latest or _process.latest_release("datafusion")
-        return ResolvedTarget(self.name, spec, None, version, None, _install(_checked_version(version)))
+        build = _install(_checked_version(version), recorded)
+        return ResolvedTarget(self.name, spec, None, version, None, build)
 
     def prepare_tables(self, schemas: list[str]) -> None:
         started = time.perf_counter()
@@ -383,11 +385,16 @@ class DataFusionEngine:
                         "and DataFusion may have read files of both states")
         return None
 
+    def check_config(self, overrides: dict[str, Any]) -> dict[str, str]:
+        """The settings of a target or variant as texts; ValueError when a run config must not have them."""
+        _process.check_start("DataFusion", overrides)
+        return _process.checked_settings("DataFusion", SETTINGS, overrides.get("config") or {})
+
     def start(self, target: ResolvedTarget, overrides: dict[str, Any], resources: dict[str, Any], *,
               cluster: dict[str, Any] | None = None, catalogs: tuple[str, ...] = ("iceberg",),
               label: str = "run", access_control: dict[str, Any] | None = None) -> RunningDataFusion:
         _process.check_start("DataFusion", overrides, cluster, catalogs, access_control)
-        settings = _process.checked_settings("DataFusion", SETTINGS, overrides.get("config") or {})
+        settings = self.check_config(overrides)
         memory, cpus = resources.get("memory"), resources.get("cpus")
         limit = _process.memory_bytes(memory) if memory else None
         cpu_ids = _process.cpu_ids(cpus, "DataFusion") if cpus else None

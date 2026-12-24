@@ -64,6 +64,10 @@ class Session:
         count = 0 if spec == "broken-count" and not fetch else len(rows)
         return StatementResult(rows if fetch else None, columns, None, wall, {"planning_ms": 0.5}, count)
 
+    def explain(self, sql):
+        self.running.statements.append(f"EXPLAIN {sql}")
+        return "SCAN"
+
     def query_profile(self, sql):
         """A single node without stages: one operator, and most of the format is not reported."""
         spec, result = self.running.target.spec, self.execute(sql)
@@ -126,7 +130,7 @@ class Running:
 class Acme:
     name = "acme"
     sql_dialect = "duckdb"
-    capabilities = frozenset({"query_profile", "concurrent_sessions"})
+    capabilities = frozenset({"query_profile", "concurrent_sessions", "explain"})
     overrides_dir = Path(__file__).parent / "overrides"
     resolving = 0
 

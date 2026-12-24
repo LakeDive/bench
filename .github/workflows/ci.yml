@@ -82,6 +82,9 @@ jobs:
       # the queries with row filters and column masks only plan with access control
       - if: matrix.benchmark == 'logistics'
         run: uv run ldbench check-sql -b logistics -t latest --access-control opa-batched
+      # Trino creates the tables, the engine plans the queries
+      - run: uv run ldbench check-sql -b ${{ matrix.benchmark }} --engine duckdb -t 2.0.1
+      - run: uv run --extra datafusion ldbench check-sql -b ${{ matrix.benchmark }} --engine datafusion -t 56.0.0
 
   # The engines that run next to the harness, on real tables: their promises, the official answers and a load test.
   # Storage, catalog and the Trino that writes the dataset run as processes. Both DuckDB releases read counted rows in

@@ -89,6 +89,10 @@ class TranslationError(ValueError):
     """A canonical query that SQLGlot cannot express in an engine's dialect: it needs an override."""
 
 
+class NotSupported(TranslationError):
+    """An engine cannot answer the query in any form, as its override says."""
+
+
 @cache
 def column_types(benchmark: str) -> dict[str, dict[str, str]]:
     """Table -> column -> Trino type, from the benchmark's schema.yaml."""
@@ -448,7 +452,7 @@ class Benchmark:
                     if why := re.findall(r"^--\s*not supported:\s*(.+)$", sql, re.MULTILINE):
                         if _split_statements(sql):
                             raise ValueError(f"override {cand} says `not supported` and must not have SQL")
-                        raise TranslationError(f"not supported by {name}: {' '.join(why)}")
+                        raise NotSupported(f"not supported by {name}: {' '.join(why)}")
                     reason = re.findall(r"^--\s*reason:\s*(.+)$", sql, re.MULTILINE)
                     if not reason:
                         raise ValueError(f"override {cand} must state a '-- reason:' header")

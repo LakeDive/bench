@@ -82,7 +82,7 @@ def test_datafusion_is_a_built_in_engine():
     "spec", ["", "56.0", "v56.0.0", "56.0.0rc1", "main", "../56.0.0", "55.9.9", "9.0.0", "56.0.0\n"]
 )
 def test_only_releases_from_the_first_tested_one_on_are_targets(spec, monkeypatch):
-    monkeypatch.setattr(engine, "_install", lambda v: pytest.fail("installed"))
+    monkeypatch.setattr(engine, "_install", lambda *a: pytest.fail("installed"))
     with pytest.raises(ValueError, match="from 56.0.0 on"):
         engine._checked_version(spec)
     assert engine._checked_version("56.0.0") and engine._checked_version("57.1.0")
@@ -91,7 +91,7 @@ def test_only_releases_from_the_first_tested_one_on_are_targets(spec, monkeypatc
 def test_a_build_has_all_that_datafusion_imports_in_exact_versions(monkeypatch, tmp_path):
     asked = []
 
-    def wheels(site, packages):
+    def wheels(site, packages, recorded):
         asked.append(packages)
         site.symlink_to(Path(package.__file__).parents[1])
         return {name: "hash" for name in packages}
@@ -108,6 +108,18 @@ def test_a_build_has_all_that_datafusion_imports_in_exact_versions(monkeypatch, 
         sys.version_info < (3, 13)
     )  # what the package's metadata says
     assert engine._install(VERSION) == build and len(asked) == 1
+    # the build that a result was measured with, and another one: compared before anything runs
+    assert engine._install(VERSION, build["wheels"]) == build
+    other = {**build["wheels"], "datafusion": "other"}
+    with monkeypatch.context() as m:
+        m.setattr(engine, "Process", lambda *a: pytest.fail("ran"))
+        with pytest.raises(ValueError, match="is not the build that was measured"):
+            engine.ENGINE.resolve(VERSION, other)
+        m.setenv("LDBENCH_HOME", str(tmp_path / "new"))
+        m.setattr(_process, "install_wheels", lambda site, packages, recorded: _process.check_hash(
+            "datafusion", "hash", recorded))   # as the real one does before it installs
+        with pytest.raises(ValueError, match="datafusion is not the file that was measured"):
+            engine.ENGINE.resolve(VERSION, other)
     with pytest.raises(RuntimeError, match=f"contains DataFusion {VERSION}"):
         engine._install("999.0.0")
     assert [d.name for d in (tmp_path / "datafusion").iterdir()] == [engine._build_dir(VERSION).name]

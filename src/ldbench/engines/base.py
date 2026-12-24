@@ -56,6 +56,18 @@ class ResolvedTarget:
     source: dict[str, Any] = field(default_factory=dict)   # kind, repo, ref, commit, image digest...
 
 
+def build_hashes(source: dict[str, Any]) -> dict[str, str]:
+    """{file: SHA-256} of all that a build consists of, from its build.json or from the `source` in a result,
+    which can hold anything. Empty when it does not say."""
+    try:
+        extensions = (source.get("extensions") or {}).items()
+        found = {**(source.get("wheels") or {}), **{name: e["sha256"] for name, e in extensions}}
+        if all(isinstance(x, str) for x in found.values()):
+            return found
+    except (AttributeError, KeyError, TypeError):
+        pass
+    raise ValueError("the recorded hashes cannot be read")
+
 @dataclass
 class StatementResult:
     """One executed statement.
@@ -192,6 +204,13 @@ class Engine(Protocol):
     #   tables_changed(schemas) -> str | None            called once when everything was measured: why the engine may
     #                                                    have read other tables than prepare_tables() saw. The results
     #                                                    then count as failed
+    #   release, check_config(overrides), resolve(spec, recorded)
+    #                                                    only of built-in engines in a process of this
+    #                                                    machine, for `ldbench gate --confirm`, which does
+    #                                                    not trust the result it repeats: the pattern of an
+    #                                                    exact release; ValueError for settings a run config
+    #                                                    must not have; the build with exactly the `recorded`
+    #                                                    hashes, compared before any of it runs
     #   overrides_dir: Path                              the plugin's own query overrides,
     #                                                    <benchmark>/[sf<N>/]<query>.sql with a `-- reason:` line
     #   monitoring_catalogs: tuple[str, ...]             catalogs start() has to add for sampler() / cpu_profile()

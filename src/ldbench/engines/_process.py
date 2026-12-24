@@ -33,7 +33,7 @@ from packaging.utils import parse_wheel_filename
 
 from .. import stack
 from ..util import home, log, read_json, write_json
-from .base import ResolvedTarget, StatementResult
+from .base import ResolvedTarget, StatementResult, build_hashes
 
 PYPI = "https://pypi.org"
 MEMORY_CHECK_S = 0.01
@@ -42,6 +42,7 @@ DISK_SHARE = 0.9           # ... or this share of the free disk, whichever is le
 CANCEL_GRACE_S = 20        # a cancelled statement that still runs after this ends with its process
 WORKER = Path(__file__).with_name("_worker.py")
 SIZE = re.compile(r"\d+(\.\d+)?\s?([KMGT]i?B|B)", re.IGNORECASE)
+RELEASE = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
 
 _install_lock = threading.Lock()
 
@@ -67,7 +68,15 @@ def _wheel(package: str, version: str) -> dict:
     return found
 
 
-def install_wheels(site: Path, packages: dict[str, str]) -> dict[str, str]:
+def check_hash(name: str, sha256: str, recorded: dict[str, str] | None) -> None:
+    """Before a file is used. `recorded`: build_hashes() of the measured build, None for any build."""
+    if recorded is not None and recorded.get(name) != sha256:
+        raise ValueError(f"{name} is not the file that was measured" if name in recorded else
+                         f"the result does not have the hash of {name}")
+
+
+def install_wheels(site: Path, packages: dict[str, str],
+                   recorded: dict[str, str] | None = None) -> dict[str, str]:
     """Installs exactly these versions into `site`: wheels from PyPI, whatever index the environment configures, and
     nothing they depend on. Returns {file name: SHA-256}."""
     hashes = {}
@@ -79,6 +88,7 @@ def install_wheels(site: Path, packages: dict[str, str]) -> dict[str, str]:
             sha256 = hashlib.sha256(r.content).hexdigest()
             if sha256 != wheel["digests"]["sha256"]:
                 raise ValueError(f"{wheel['filename']} is not the file that PyPI announces")
+            check_hash(wheel["filename"], sha256, recorded)
             Path(d, wheel["filename"]).write_bytes(r.content)
             hashes[wheel["filename"]] = sha256
         p = subprocess.run(["uv", "pip", "install", "--no-config", "--no-index", "--no-deps", "--python", sys.executable,
@@ -89,9 +99,10 @@ def install_wheels(site: Path, packages: dict[str, str]) -> dict[str, str]:
     return hashes
 
 
-def install_build(target: Path, fill: Callable[[Path], dict]) -> dict:
+def install_build(target: Path, fill: Callable[[Path], dict], recorded: dict[str, str] | None = None) -> dict:
     """The build in the directory `target`: its build.json, which says what was installed from where, with hashes. When
-    there is none, `fill` installs it into another directory and returns what build.json says."""
+    there is none, `fill` installs it into another directory and returns what build.json says. A build without
+    exactly the `recorded` hashes is refused."""
     with _install_lock:
         if not (target / "build.json").exists():
             log.info("installing %s %s", target.parent.name, target.name)
@@ -106,7 +117,11 @@ def install_build(target: Path, fill: Callable[[Path], dict]) -> dict:
                         raise
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
-        return read_json(target / "build.json")
+        build = read_json(target / "build.json")
+    if recorded is not None and build_hashes(build) != recorded:
+        raise ValueError(f"{target.parent.name} {target.name} on this machine is not the build that was "
+                         "measured")
+    return build
 
 
 # ---------------------------------------------------------------- what a run config and the stack may ask for
@@ -132,8 +147,8 @@ def checked_settings(engine: str, known: dict[str, Any], config: dict[str, Any])
     return out
 
 
-def check_start(engine: str, overrides: dict, cluster: dict | None, catalogs: tuple[str, ...],
-                access_control: dict | None) -> None:
+def check_start(engine: str, overrides: dict, cluster: dict | None = None,
+                catalogs: tuple[str, ...] = ("iceberg",), access_control: dict | None = None) -> None:
     """Refuses what no engine in a process of the harness's machine has."""
     cluster = cluster or {}
     if cluster.get("type", "docker") not in ("docker", "process") or int(cluster.get("workers") or 0):

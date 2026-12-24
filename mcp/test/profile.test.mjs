@@ -47,7 +47,7 @@ const queries = {
 const PROFILES = {
   "a/default": { dir: "profiles/a/default", queries: {}, query_profiles: { queries } },
   "b/x y": { dir: "profiles/b/x y", query_profiles: { queries: { q03: { file: "queries/q03.json", findings: [] } } } },
-  old: { dir: "profiles/old", files: [], errors: [] },
+  old: { dir: "profiles/old", files: [], errors: [], not_supported: "acme has no CPU profile" },
 };
 const entry = (config_id, query, more = {}) => ({ config_id, query, status: "ok", summary: { wall_ms: { median: 10 } }, ...more });
 const translated = { from: "trino", to: "acme", by: "sqlglot 1" };
@@ -143,6 +143,7 @@ check("another version of the format", (await tool("get_query_profile", { run_id
 
 const listed = (await tool("get_run_profiling", { run_id: "r1" })).data.profiles;
 check("get_run_profiling lists the queries with a profile", listed[0].query_profiles.join() === "q2,q03,q10,q11" && listed[2].query_profiles.length === 0);
+check("get_run_profiling says what an engine does not have", listed[2].not_supported === "acme has no CPU profile" && !("not_supported" in listed[0]));
 
 // --- the SQL of a query in the run summary ---
 const sql = async (args) => (await tool("get_run_summary", { run_id: "r1", ...args })).data.queries[0];

@@ -29,7 +29,6 @@ from . import (
     stack,
 )
 from .engines import get as get_engine
-from .engines import trino_only
 from .engines.base import PULLED_SPEC
 from .engines.trino import target as trino_target
 
@@ -338,22 +337,23 @@ def tags_cmd() -> None:
 @main.command("check-sql")
 @click.option("--benchmark", "-b", default="tpch", show_default=True)
 @click.option("--target", "-t", default="latest", show_default=True)
-@click.option("--engine", default="trino", show_default=True)
+@click.option("--engine", default="trino", show_default=True, help="An engine with the capability explain.")
 @click.option("--access-control", default="none", show_default=True,
               help="Access control profile (profiles/access/), e.g. opa; also plans the queries that need it.")
 def check_sql(benchmark, target, engine, access_control) -> None:
-    """Plan every query on empty tables (no data, no execution) to find needed overrides."""
+    """Plan every query on empty tables (no data, no execution) to find needed overrides. Trino creates the
+    tables, also for another engine. Queries that an override calls not supported are listed (`-`) and are no
+    error."""
     from . import sqlcheck
 
     try:
-        trino_only("check-sql plans queries", {target: engine})
+        results = sqlcheck.check(benchmark, target, engine, access_control=access_control)
     except ValueError as e:
         raise click.ClickException(str(e)) from e
-    results = sqlcheck.check(benchmark, target, engine, access_control=access_control)
     for r in results:
-        mark = "ok " if r["status"] == "ok" else "ERR"
+        mark = {"ok": "ok ", "not supported": "-  "}.get(r["status"], "ERR")
         click.echo(f"{mark} {r['query']}{' (override)' if r['override'] else ''} {r.get('error', '')}")
-    sys.exit(1 if any(r["status"] != "ok" for r in results) else 0)
+    sys.exit(1 if any(r["status"] == "error" for r in results) else 0)
 
 
 # ---------------------------------------------------------------- running
