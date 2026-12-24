@@ -5,6 +5,8 @@ import { ArrowRight, ChevronRight, Clock, Code2, Cpu, Database, GitCompare, Hard
 import { QueryHistorySeries, RunSummary, SiteMeta, isLoadKind } from '../types';
 import { fmtBytes, fmtTime, useJson } from '../utils';
 import { usePageTitle } from '../export';
+import { useEngineChoice } from '../components/EngineChoice';
+import { reported } from '../releases';
 import { SqlBlock } from '../components/SqlBlock';
 import { useChartTheme } from '../ui/chartTheme';
 import { Badge, Button, PageHeader, SegmentedControl, buttonClass, tableHeadClass } from '../ui/controls';
@@ -40,11 +42,14 @@ export function QueryTimelinePage() {
     showSql && benchmark ? `/data/benchmarks/${encodeURIComponent(benchmark)}/sql.json` : null,
     null,
   );
-  const [metric, setMetric] = useState<HistMetric>('wall_ms');
+  const [wanted, setMetric] = useState<HistMetric>('wall_ms');
 
   const benchMeta = benchmark ? meta?.benchmarks?.[benchmark] : undefined;
   const qMeta = query ? benchMeta?.queries?.[query] : undefined;
-  const seriesList = useMemo(() => (query && historyMap ? historyMap[query] || [] : []), [historyMap, query]);
+  const allSeries = useMemo(() => (query && historyMap ? historyMap[query] || [] : []), [historyMap, query]);
+  const { series: seriesList, label: engine, choice: engineChoice } = useEngineChoice(allSeries);
+  const metrics = reported(METRICS, seriesList);
+  const metric = metrics.some((m) => m.key === wanted) ? wanted : 'wall_ms';
   const benchRuns = useMemo(() => runs.filter((r) => r.benchmark_id === benchmark && !isLoadKind(r.kind)), [runs, benchmark]);
   const activeMetric = METRICS.find((m) => m.key === metric) || METRICS[0];
   const color = chart.series[activeMetric.series];
@@ -148,12 +153,13 @@ export function QueryTimelinePage() {
           <h2 id="q-history" className="text-base font-semibold text-fg">
             Performance across official releases
           </h2>
+          {engineChoice}
           <div className="ld-scroll-x max-w-full">
             <SegmentedControl
               ariaLabel="Metric"
               value={metric}
               onChange={setMetric}
-              options={METRICS.map(({ key, label, icon: Icon }) => ({ value: key, label, icon: <Icon className="w-3.5 h-3.5" /> }))}
+              options={metrics.map(({ key, label, icon: Icon }) => ({ value: key, label, icon: <Icon className="w-3.5 h-3.5" /> }))}
             />
           </div>
         </div>
@@ -197,7 +203,7 @@ export function QueryTimelinePage() {
                         <span className="tabular-nums">{s.points.length} releases</span>
                         <span aria-hidden>·</span>
                         <span className="tabular-nums inline-flex items-center gap-1">
-                          Trino {first.version} <Arrow /> {last.version}
+                          {engine} {first.version} <Arrow /> {last.version}
                         </span>
                         <span aria-hidden>·</span>
                         <span className="inline-flex items-center gap-1.5">
@@ -241,7 +247,7 @@ export function QueryTimelinePage() {
                           itemStyle={chart.tooltipItem}
                           cursor={{ stroke: chart.ref, strokeDasharray: '3 3' }}
                           formatter={(v) => [v == null ? '–' : fmtVal(Number(v)), activeMetric.label]}
-                          labelFormatter={(v) => `Trino ${v}`}
+                          labelFormatter={(v) => `${engine} ${v}`}
                         />
                         <Line
                           type="monotone"
@@ -274,7 +280,7 @@ export function QueryTimelinePage() {
                     <table className="w-full min-w-[560px] text-left text-[13px]">
                       <thead className={tableHeadClass}>
                         <tr className="text-muted">
-                          <th scope="col" className="px-3 h-9 font-medium">Trino</th>
+                          <th scope="col" className="px-3 h-9 font-medium">{engine}</th>
                           <th scope="col" className="px-3 h-9 font-medium text-right">Wall</th>
                           <th scope="col" className="px-3 h-9 font-medium text-right">CPU</th>
                           <th scope="col" className="px-3 h-9 font-medium text-right">Input</th>

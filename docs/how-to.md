@@ -607,6 +607,10 @@ It is published where the deployment publishes its runs: an on-prem deployment's
 
 ## Exploring results
 
+- **Releases**: how the times change from release to release, on the start page per benchmark and on the page of a query.
+  It has the runs of official releases (Trino's numbers, exact DuckDB and DataFusion releases) with the default variant.
+  Every series is of one engine, machine class, scale factor and layout. With several engines the page shows one at a
+  time: choose it next to the other filters.
 - **Runs**: every published run; filter by benchmark, profile and kind, sort by change,
   improvements, regressions or total time.
 - **Explore queries**: every query of every comparison; find the biggest improvements and
