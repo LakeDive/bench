@@ -1061,7 +1061,14 @@ What to know before reading the numbers:
 - **Different answers.** The summary lists queries whose rows differ between the engines. On ClickBench expect about
   15 of the 43 (15 to 17 in a test with generated data) without either engine being wrong: their `LIMIT` cuts
   through rows with equal sort values, or they have no `ORDER BY`, and each engine picks other rows. The summary
-  says so for queries with a `LIMIT`.
+  says so for queries with a `LIMIT`. ldbench refuses SQL that would silently mean something else than in
+  Trino, as far as it is known. These differences are not refused:
+  - DuckDB: dividing a DECIMAL and `avg()` of one give a DOUBLE, in Trino a DECIMAL with few digits. A DECIMAL
+    divided by 0 is infinite, in Trino an error. `approx_percentile` interpolates between two values. NaN is
+    equal to itself and larger than all numbers, also in `max()`; in Trino it is equal to nothing.
+  - [DataFusion](#datafusion): dividing a DECIMAL and `avg()` of one give another number of digits. An integer
+    that overflows gives another number, in Trino an error. NaN is equal to itself, and `min()`, `max()` and
+    `ORDER BY` can treat it differently. `approx_percentile` fails.
 
 ### DataFusion
 

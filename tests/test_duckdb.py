@@ -509,8 +509,10 @@ def test_a_cancel_before_the_statement_runs_stops_it_and_not_the_next_one(start,
     with pytest.raises(RuntimeError, match="cancelled") as e:
         s.execute("SELECT 1")
     assert e.value.error_kind == "cancelled"
-    assert s.execute("SELECT 1").rows == [(1,)] and asked == {
-        "start": ["start", "open", "execute"], "open": ["start", "open", "open", "execute"]}[op]
+    assert s.execute("SELECT 1").rows == [(1,)]
+    once = ["start", "open", "execute"]
+    # the cancel may come after the session is open; then it does not need to be opened again
+    assert asked in ([once] if op == "start" else [once, ["start", "open", "open", "execute"]])
     assert len(s.running.effective_config["restarts"]) == 1
 
 
