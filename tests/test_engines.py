@@ -635,6 +635,8 @@ def test_a_plugin_goes_through_every_command_and_report(two_engines, acme, monke
         [query] = json.loads((tmp_path / command / "data" / "query-history" / "tpch.json").read_text())["q01"]
         for s in (series, query):
             assert (s["engine"], [p["version"] for p in s["points"]]) == ("acme", ["1.2.3"])
+        rows = json.loads((tmp_path / command / "data" / "queries.json").read_text())
+        assert rows and {q["engine"] for q in rows} == {"acme"}   # for the link from Explore to the history
     assert commands == EVERY_COMMAND - ({"load"} if with_trino else set())
     if not with_trino:   # nothing says that Trino ran; it wrote the dataset
         for page in ("merged.md", run / "summary.md", run / "profile.md", load_run / "summary.md",
@@ -1051,15 +1053,19 @@ def test_a_profile_shows_a_missing_number_as_missing(tmp_path):
     assert [r.split(" | ")[2] for r in rows] == ["n/a", "0 ms"]
 
 
-def _history(tmp_path, *configurations):
-    """[(engine, [(version, time)])]: the release history of runs with one query each, given as (configuration, time) or
-    (configuration, time, machine). The history of the benchmark and that of the query must agree."""
-    runs = [(Path("x"), {
-        "run_id": f"r{i}", "started_at": f"2026-01-{i + 1:02}", "machine": {"display": "m", "fingerprint": "f", **machine},
-        "benchmark": {"name": "tpch", "title": "TPC-H", "scale_factor": "1", "layout": "none"},
-        "configurations": [{"id": "c", "variant": "default", "source": {"kind": "pypi"}, **conf}],
-        "queries": [{"config_id": "c", "query": "q01", "status": "ok", "summary": {"wall_ms": {"median": wall}}}]})
-        for i, (conf, wall, machine) in enumerate((*c, {})[:3] for c in configurations)]
+def _history(tmp_path, *runs):
+    """[(engine, [(version, time)])]: the release history of runs with one configuration and one query each, given as
+    (configuration, time) or (configuration, time, what differs in the run). The history of the benchmark and that of the
+    query must agree."""
+    def run(i, conf, wall, *, fingerprint="f", scale_factor="1", **more):
+        return Path("x"), {
+            "run_id": f"r{i}", "started_at": f"2026-01-{i + 1:02}", "machine": {"display": "m", "fingerprint": fingerprint},
+            "benchmark": {"name": "tpch", "title": "TPC-H", "scale_factor": scale_factor, "layout": "none"},
+            "configurations": [{"id": "c", "target": "t", "variant": "default", "source": {"kind": "pypi"}, **conf}],
+            "queries": [{"config_id": "c", "query": "q01", "status": "ok", "summary": {"wall_ms": {"median": wall}}}],
+            **more}
+
+    runs = [run(i, conf, wall, **(more[0] if more else {})) for i, (conf, wall, *more) in enumerate(runs)]
     series = [(s["engine"], [(p["version"], p["total_ms"]) for p in s["points"]]) for s in site._series(runs)]
     site._write_query_histories(runs, tmp_path)
     file = tmp_path / "data" / "query-history" / "tpch.json"
@@ -1068,19 +1074,27 @@ def _history(tmp_path, *configurations):
     return series
 
 
+TRINO_484 = {"version": "484", "version_number": 484, "source": {"kind": "release"}}
+DUCKDB = {"engine": "duckdb", "version": "2.0.1"}
+
+
 def test_the_release_history_has_a_series_per_engine(tmp_path):
-    trino = {"version": "484", "version_number": 484, "source": {"kind": "release"}}
     assert _history(
         tmp_path,
-        ({**trino, "engine": "trino"}, 10.0),
-        (trino, 11.0),   # results from before other engines existed have no engine; the newest result counts
-        ({**trino, "version": "99", "version_number": 99}, 12.0),
-        ({"engine": "duckdb", "version": "1.10.0"}, 1.0),
-        ({"engine": "duckdb", "version": "1.9.2"}, 2.0),
-        ({"engine": "duckdb", "version": "1.9.2"}, 3.0, {"fingerprint": "other machine"}),
+        ({**TRINO_484, "engine": "trino"}, 10.0),
+        (TRINO_484, 11.0),   # results from before other engines existed have no engine; the newest result counts
+        ({**TRINO_484, "version": "99", "version_number": 99}, 12.0),
+        ({**DUCKDB, "version": "1.10.0"}, 1.0),
+        ({**DUCKDB, "version": "1.9.2"}, 2.0),
         ({"engine": "acme", "version": "484", "version_number": 483, "source": {"kind": "release"}}, 4.0),
-    ) == [("acme", [("484", 4.0)]), ("duckdb", [("1.9.2", 2.0), ("1.10.0", 1.0)]), ("duckdb", [("1.9.2", 3.0)]),
-          ("trino", [(99, 12.0), (484, 11.0)])]
+    ) == [("acme", [("484", 4.0)]), ("duckdb", [("1.9.2", 2.0), ("1.10.0", 1.0)]), ("trino", [(99, 12.0), (484, 11.0)])]
+
+
+@pytest.mark.parametrize("conf, run", [
+    ({}, {"fingerprint": "other machine"}), ({}, {"scale_factor": "10"}), ({"layout": "z-other"}, {})])
+def test_the_release_history_never_joins_what_is_not_comparable(tmp_path, conf, run):
+    assert _history(tmp_path, (DUCKDB, 1.0), ({**DUCKDB, "version": "1.5.4", **conf}, 2.0, run)) == [
+        ("duckdb", [("2.0.1", 1.0)]), ("duckdb", [("1.5.4", 2.0)])]
 
 
 @pytest.mark.parametrize("conf", [
@@ -1088,11 +1102,48 @@ def test_the_release_history_has_a_series_per_engine(tmp_path):
     {"engine": "acme", "version": "1.2.3", "source": None},
     {"engine": "acme", "version": "1.2.3-dirty"},   # no order
     {"engine": "acme", "version": None, "version_number": 1},
-    {"engine": "duckdb", "version": "2.0.1", "variant": "one-thread"},
-    {"version": "484", "version_number": 484, "source": {"kind": "git"}},
+    {**DUCKDB, "variant": "one-thread"},
+    {**DUCKDB, "start_error": "no memory"},
+    {**TRINO_484, "source": {"kind": "git"}},
+    {**TRINO_484, "source": {"kind": "image"}},
+    {**TRINO_484, "source": {"kind": "external"}},
+    {**TRINO_484, "access_control": "opa"},
 ])
 def test_only_official_releases_are_in_the_release_history(tmp_path, conf):
     assert _history(tmp_path, (conf, 1.0)) == []
+
+
+@pytest.mark.parametrize("settings", [
+    {"config": {"threads": 1}}, {"session": {"x": "1"}}, {"catalog": {"iceberg": {"x": None}}}, {"jvm": ["-Xmx1g"]},
+    {"resource_groups": {"rootGroups": []}}, {"cluster": {"type": "docker", "workers": 2}}])
+@pytest.mark.parametrize("config", [
+    lambda s: {"targets": ["484", {"name": "t", "source": "2.0.1", **s}]},
+    lambda s: {"targets": [{"source": "t", **s}]},   # the source is the name of a target without one
+    lambda s: {"targets": ["t"], "variants": [{"name": "default", **s}]},
+])
+def test_a_release_with_other_settings_does_not_replace_the_release(tmp_path, settings, config):
+    assert _history(tmp_path, (DUCKDB, 1.0), (DUCKDB, 2.0, {"run_config": config(settings)})) == [
+        ("duckdb", [("2.0.1", 1.0)])]
+
+
+@pytest.mark.parametrize("run_config", [
+    None, {}, {"targets": ["t"]}, {"targets": [{"name": "t", "source": "2.0.1", "label": "x", "config": {}}]},
+    {"targets": [{"name": "other", "source": "2.0.1", "config": {"threads": 1}}]},
+    {"targets": [{"name": "t", "source": "2.0.1"}], "cluster": {"type": "docker"},
+     "variants": [{"name": "default"}, {"name": "one-thread", "config": {"threads": 1}}]},
+])
+def test_a_release_without_settings_of_its_own_counts(tmp_path, run_config):
+    # what the benchmark itself needs is no setting of the target
+    conf = {**DUCKDB, "overrides": {"session": {"max_recursion_depth": 29}}}
+    assert _history(tmp_path, (conf, 1.0, {"run_config": run_config})) == [("duckdb", [("2.0.1", 1.0)])]
+
+
+def test_the_site_counts_the_releases_of_every_engine(tmp_path, monkeypatch):
+    points = [{"version": "1.0.0"}, {"version": "2.0.0"}]
+    monkeypatch.setattr(site, "_series", lambda runs: [
+        {"engine": e, "points": points} for e in ("duckdb", "duckdb", "acme")])
+    site.build_data(tmp_path, tmp_path / "out")
+    assert json.loads((tmp_path / "out" / "data" / "index.json").read_text())["stats"]["releases"] == 4
 
 
 class _Slow:

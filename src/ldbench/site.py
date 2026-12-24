@@ -12,7 +12,7 @@
     runs/<run_id>/result.json   raw run JSON (copied for client-side detail & side-by-side compare)
 
 Release history only combines runs of the same engine from the same machine class (cluster profile
-and hardware), benchmark, scale factor and layout, and only the default variant.
+and hardware), benchmark, scale factor and layout, and only the default variant without settings or access control.
 """
 
 from __future__ import annotations
@@ -113,9 +113,22 @@ def _engine(c: dict) -> str:
     return c.get("engine") or "trino"   # results from before other engines existed do not say it
 
 
-def _release(c: dict) -> int | str | None:
-    """The version of a configuration that ran an official release: Trino's number, or a text such as "2.0.1".
-    None for other builds and for versions that are not only numbers, which have no order."""
+_SETTINGS = ("catalog", "config", "session", "jvm", "resource_groups", "cluster")
+
+
+def _release(r: dict, c: dict) -> int | str | None:
+    """The version that a configuration adds to the release history: Trino's number, or a text such as "2.0.1".
+    None for other builds than official releases, for versions that are not only numbers, which have no order, and for
+    releases that ran with access control or with settings of the target or of a variant that is called `default`. Not
+    `overrides` in the configuration: they also have the settings that the benchmark needs."""
+    if c.get("start_error") or c.get("variant") != "default" or c.get("access_control"):
+        return None
+    rc = r.get("run_config") or {}
+    given = [t for t in rc.get("targets") or [] if isinstance(t, dict)
+             and str(t.get("name") or t.get("source")) == c.get("target")]
+    given += [v for v in rc.get("variants") or [] if isinstance(v, dict) and v.get("name") == "default"]
+    if any(x.get(k) for x in given for k in _SETTINGS):
+        return None
     version = c.get("version_number" if _engine(c) == "trino" else "version")
     official = (c.get("source") or {}).get("kind") in ("release", "pypi")
     return version if official and re.fullmatch(r"[0-9]+(\.[0-9]+)*", str(version)) else None
@@ -131,7 +144,8 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
     for _, r in sorted(runs, key=lambda x: x[1]["started_at"]):
         b = r["benchmark"]
         for c in r["configurations"]:
-            if c.get("start_error") or c.get("variant") != "default":
+            version = _release(r, c)
+            if version is None:
                 continue
             layout = c.get("layout") or b["layout"]
             key = (_engine(c), r["machine"]["fingerprint"], b["name"], b["scale_factor"], layout)
@@ -145,9 +159,6 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
                 "layout": layout,
                 "engine": _engine(c),
             }
-            version = _release(c)
-            if version is None:
-                continue
             per_q = {}
             for q in r.get("queries") or []:
                 s = q.get("summary") or {}
@@ -399,6 +410,7 @@ def _query_rows(r: dict, a: dict) -> list[dict]:
                 "input_ratio": cell.get("input_ratio"),
                 "plan_changed": bool(cell.get("plan_changed")),
                 "validation": cell.get("validation"),
+                **({"engine": c["engine"]} if _engine(c) != "trino" else {}),   # as in results: without it Trino
             })
     return rows
 
@@ -804,9 +816,7 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
         b = r["benchmark"]
         bname = b["name"]
         for c in r.get("configurations") or []:
-            if c.get("start_error") or c.get("variant") != "default":
-                continue
-            version = _release(c)
+            version = _release(r, c)
             if version is None:
                 continue
             layout = c.get("layout") or b["layout"]
