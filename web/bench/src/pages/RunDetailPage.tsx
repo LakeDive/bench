@@ -19,6 +19,7 @@ import {
 import { issueUrl, siteForge } from '../forge';
 import { isLoadKind, RawResult, SiteIndex, SiteMeta } from '../types';
 import { LoadRunPage } from './LoadRunPage';
+import { planChanges } from '../planChanges';
 import { useJson } from '../utils';
 import {
   aggregateMetric,
@@ -46,7 +47,7 @@ import { copyText, downloadCsv, useNoIndex, usePageTitle } from '../export';
 import { ChangeChart } from '../components/ChangeChart';
 import { ScatterCompareChart } from '../components/ScatterCompareChart';
 import { QueryDetail } from '../components/QueryDetail';
-import { computeConfigDiff, ConfigDiffPanel, DatasetPanel, MetricPicker } from '../components/RunMetaPanels';
+import { computeConfigDiff, ConfigDiffPanel, DatasetPanel, MetricPicker, TimeUsePanel } from '../components/RunMetaPanels';
 import { ProfilingPanel } from '../components/ProfilingPanel';
 import { SimulatedStorageNotice } from '../components/SimulatedStorageNotice';
 import { computeTagImpacts, TagBreakdown } from '../components/TagBreakdown';
@@ -170,11 +171,7 @@ function BenchmarkRunDetail() {
         gm: c.id === baseId ? null : geomean(ratios),
         faster: ratios.filter((r) => r != null && r <= 0.95).length,
         slower: ratios.filter((r) => r != null && r >= 1.05).length,
-        planChanges: queries.filter((q) => {
-          const a = base?.get(q)?.plan_hash;
-          const b = m.get(q)?.plan_hash;
-          return Boolean(a && b && a !== b);
-        }).length,
+        planChanges: planChanges(queries.map((q) => [base?.get(q), m.get(q)])),
         problems,
         ran: m.size,
       };
@@ -303,7 +300,7 @@ function BenchmarkRunDetail() {
       '|---|---:|---:|---:|---:|---:|---:|',
       ...cfgStats.map(
         (s) =>
-          `| \`${s.id}\` | ${fmt(s.total)} | ${s.id === baseId ? 'baseline' : fmtChange(s.gm)} | ${s.id === baseId ? '–' : s.faster} | ${s.id === baseId ? '–' : s.slower} | ${s.id === baseId ? '–' : s.planChanges} | ${s.problems} |`,
+          `| \`${s.id}\` | ${fmt(s.total)} | ${s.id === baseId ? 'baseline' : fmtChange(s.gm)} | ${s.id === baseId ? '–' : s.faster} | ${s.id === baseId ? '–' : s.slower} | ${s.id === baseId ? '–' : s.planChanges ?? 'plans not captured'} | ${s.problems} |`,
       ),
       '',
       `Report: ${window.location.href}`,
@@ -522,7 +519,8 @@ function BenchmarkRunDetail() {
               <Badge tone={primaryOther.slower > 0 ? 'bad' : 'neutral'} title="Queries at least 5% slower">
                 <span className="tabular-nums">{primaryOther.slower}</span> slower
               </Badge>
-              {primaryOther.planChanges > 0 && (
+              {primaryOther.planChanges === null && <Badge>plans not captured</Badge>}
+              {(primaryOther.planChanges ?? 0) > 0 && (
                 <Badge tone="warn">
                   <span className="tabular-nums">{primaryOther.planChanges}</span> plan {primaryOther.planChanges === 1 ? 'change' : 'changes'}
                 </Badge>
@@ -998,6 +996,7 @@ function BenchmarkRunDetail() {
       <ProfilingPanel runId={ready.run_id} basePath={basePath || undefined} hasProfile={ready.has_profile} />
       <ConfigDiffPanel rows={configDiffRows} columns={configs.map((c) => c.id)} />
       <DatasetPanel result={ready} />
+      <TimeUsePanel result={ready} />
     </div>
   );
 }

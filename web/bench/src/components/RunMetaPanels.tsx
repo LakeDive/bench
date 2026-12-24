@@ -1,7 +1,7 @@
-import { Database, SlidersHorizontal } from 'lucide-react';
+import { Clock, Database, SlidersHorizontal } from 'lucide-react';
 import { ConfigDiffRow, DatasetInfo, RawResult } from '../types';
 import { CORE_METRIC_KEYS, MetricDef, MetricGroup, MetricKey } from '../metrics';
-import { fmtBytes } from '../utils';
+import { fmtBytes, fmtTime } from '../utils';
 import { Badge, MonoId, SegmentedControl, Select, tableHeadClass } from '../ui/controls';
 
 const EXTRA_GROUPS: MetricGroup[] = ['Timing', 'Iceberg & Scan', 'Memory & I/O', 'Access Control'];
@@ -169,6 +169,53 @@ export function ConfigDiffPanel({
           </tbody>
         </table>
       </div>
+    </details>
+  );
+}
+
+/** `time_use` of a result: how much of the time queries ran, and what each configuration spent the rest on. */
+export function TimeUsePanel({ result }: { result: RawResult }) {
+  const use = result.time_use;
+  if (!use?.configurations?.length) return null;
+  const parts = [...new Set(use.configurations.flatMap((c) => Object.keys(c.parts)))];
+  const cell = 'px-3 py-1.5 text-right text-fg-2 whitespace-nowrap tabular-nums';
+  return (
+    <details className="ld-card p-4">
+      <summary className="cursor-pointer select-none flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-semibold text-fg">
+        <Clock className="w-4 h-4 text-accent-text shrink-0" aria-hidden />
+        Where the time went
+        <span className="text-xs font-normal text-muted">
+          {use.busy_share !== undefined && `Queries ran in ${Math.round(use.busy_share * 100)}% of the `}
+          {fmtTime(use.up_seconds * 1000)} in which an engine or its servers were up
+        </span>
+      </summary>
+      <div className="mt-3 overflow-x-auto rounded-lg border border-line">
+        <table className="w-full text-left text-xs">
+          <thead className={tableHeadClass}>
+            <tr>
+              {['Configuration', 'Round', 'Total', ...parts].map((h, i) => (
+                <th key={h} scope="col" className={`px-3 h-8 font-medium text-muted ${i ? 'text-right' : 'text-left'}`}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {use.configurations.map((c, i) => (
+              <tr key={i} className="hover:bg-raised/40 transition-colors">
+                <td className="px-3 py-1.5 whitespace-nowrap"><MonoId value={c.id} className="text-[11px]" /></td>
+                <td className={cell}>{c.round + 1}</td>
+                <td className={cell}>{fmtTime(c.seconds * 1000)}</td>
+                {parts.map((p) => (
+                  <td key={p} className={cell}>{c.parts[p] === undefined ? '–' : fmtTime(c.parts[p] * 1000)}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="mt-2 text-xs text-muted">
+        The whole run: {Object.entries(use.parts).map(([p, s]) => `${p.replace('_', ' ')} ${fmtTime(s * 1000)}`).join(', ')}.
+        {use.deployments?.map((d) => ` Servers of ${d.configurations.join(', ')}: ${fmtTime(d.seconds * 1000)} from deploy to teardown.`)}
+      </p>
     </details>
   );
 }

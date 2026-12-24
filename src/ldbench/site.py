@@ -261,7 +261,8 @@ def _summary(r: dict, a: dict) -> dict:
         main = cfgs[-1] if rc.get("kind") == "sweep" else cfgs[1]
     base_cfg = cfgs[0] if cfgs else None
     ch = [x for x in a["changes"] if main and x["config"] == main["id"]]
-    plan_changes = sum(1 for row in a["queries"] if main and (row["cells"].get(main["id"]) or {}).get("plan_changed"))
+    # None: no plans
+    plan_changes = a["totals"].get((main or base_cfg or {}).get("id"), {}).get("plan_changes")
     total_failed = sum(c["failed"] for c in cfgs)
     any_start_err = any(c.get("start_error") for c in r.get("configurations") or [])
     q_count = len({q["query"] for q in r["queries"]})
@@ -323,7 +324,7 @@ def _community_entries(summaries: list[dict]) -> list[dict]:
         io_saved_pct = ((1.0 - s["input_ratio"]) * 100.0) if s.get("input_ratio") else 0.0
         interesting = (
             s["improvements"] > 0
-            or s["plan_changes"] > 0
+            or (s["plan_changes"] or 0) > 0
             or abs(speedup_pct) >= 5.0
             or abs(cpu_saved_pct) >= 5.0
             or abs(io_saved_pct) >= 5.0
@@ -395,7 +396,7 @@ def _query_rows(r: dict, a: dict) -> list[dict]:
                 "significant": bool(rr.get("significant")),
                 "cpu_ratio": cr.get("ratio"),
                 "input_ratio": cell.get("input_ratio"),
-                "plan_changed": bool(cell.get("plan_changed")),
+                "plan_changed": cell.get("plan_changed"),
                 "validation": cell.get("validation"),
             })
     return rows
@@ -457,6 +458,7 @@ def _compact_result(r: dict, a: dict | None = None) -> dict:
         "name": r.get("name"),
         "started_at": r.get("started_at"),
         "duration_seconds": r.get("duration_seconds"),
+        **({"time_use": r["time_use"]} if r.get("time_use") else {}),
         "settings": r.get("settings"),
         "benchmark": r.get("benchmark"),
         "machine": r.get("machine"),

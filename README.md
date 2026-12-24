@@ -337,6 +337,9 @@ page and in Compare, on the hosted site and on an on-prem deployment. Details:
 - **Every commit is built once**: GitHub runs push each source-built image to
   `ghcr.io/<owner>/ldbench-trino:git-<commit>` and later runs pull it instead of building
   (`LDBENCH_IMAGE_CACHE` locally; a failed pull just builds, a failed push never fails a run).
+- **Little time without a query**: `time_use` in the results says where the time of a run went
+  ([how-to](docs/how-to.md#where-the-time-of-a-run-goes)), servers that a script started are removed as soon
+  as the next configuration does not use them, and `--no-plans` leaves query plans out of a run.
 - **Profile mode** (optional): after the measurements, one profiled pass per configuration with
   operator summaries, GC / allocation / S3 counters and async-profiler CPU and allocation flame
   graphs, summarized in `profile.md` ([how-to](docs/how-to.md#profiling-a-change-profile-mode)), and a
@@ -379,7 +382,7 @@ ldbench targets resolve SPEC... | targets releases --every 10
 ldbench run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
 ldbench compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m REGEX]
                   [--variants FILE] [--access-control opa|opa-batched] [--workers N | --cluster FILE]
-                  [--storage-requests] [--storage-delay s3-standard] [--engine NAME]
+                  [--storage-requests] [--storage-delay s3-standard] [--engine NAME] [--no-plans]
 ldbench sweep --every 10 [--from 405] [--to latest]
 ldbench jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
 ldbench load TARGET... [-b tpcds] [--users 1,4,16] [--duration 3m] [--mix 'tag:x=80,tag:y=20'] [--variants FILE]
@@ -416,6 +419,7 @@ src/ldbench/
   hiergen.py loggen.py    generated data of the hierarchy and logistics benchmarks (numpy, seeded)
   tags.py jmh.py          query tags (from the SQL), JMH comparisons
   runner.py validate.py   execution, metrics, plans, answer validation
+  timeuse.py              where the time of a run went
   queryprofile.py         where the time of a query went, one format for every engine (docs/query-profile.md)
   request.py              request parsing and validation (issues, forms)
   stats.py report/ site.py  statistics, reports, results site

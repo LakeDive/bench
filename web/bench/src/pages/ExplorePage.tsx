@@ -273,7 +273,10 @@ export function ExplorePage() {
                             Changed
                           </span>
                         ) : (
-                          <span className="text-faint text-xs" aria-label="Plan unchanged">–</span>
+                          <span
+                            className="text-faint text-xs"
+                            aria-label={r.plan_changed === null ? 'Plan not captured' : 'Plan unchanged'}
+                          >–</span>
                         )}
                       </td>
                     </tr>

@@ -49,6 +49,7 @@ src/ldbench/
   runconfig.py           run config model: targets, variants, overrides, access control, query selection
   runner.py              open_configuration() (one fresh cluster per configuration, sessions per user, telemetry,
                          cluster profile; shared by every run kind), measure_query(), plan capture, result.json
+  timeuse.py             `time_use` in result.json: clocks that give every moment of a run to one part
   profiling.py           optional profile pass (async-profiler, JMX, query profiles)
   telemetry.py           background sampler (jmx catalog, system.runtime.queries) -> telemetry[] in result.json
   clusterprofile.py      what a cluster shows about itself (+ what the user provides), diffs between runs
@@ -218,7 +219,11 @@ A query profile ([docs/query-profile.md](docs/query-profile.md)) is published: n
 constants, values of the data, users, hosts and storage locations are not, also not in its error texts.
 Datasets are always written by Trino. Replay, JMH and `check-sql` are Trino-only and refuse other engines
 (`engines.trino_only`). Load tests need the capability `concurrent_sessions` (`engines.need`): Trino has it, DuckDB
-does not. Changing the interface: update `conformance.py` and the fake engine with it.
+does not. An engine with the capability `command` gives the scripts `LDBENCH_ENGINE` and
+`command_cluster.sizes()`. A loop over configurations calls `command_cluster.tear_down_unused()` before
+each one (`TimeUse.next()` does), so that no paid servers wait for something else. The request-counting pass
+does not: it refuses command clusters. Changing the interface: update `conformance.py` and the fake engine with
+it.
 
 ## Using the benchmark system
 
@@ -234,6 +239,7 @@ does not. Changing the interface: update `conformance.py` and the fake engine wi
 | recursive / many-join planning | `-b hierarchy` |
 | a function or operator | `ldbench jmh BASE HEAD -m <module> -b <JMH regex>`; anyone: JMH issue form or MCP `open_jmh_issue` |
 | where time goes | `profile_mode: true` (flame graphs, operator summaries); issue form **Profile mode**; MCP `open_benchmark_issue(profile_mode=true)` then `get_run_profiling(share_token=...)`, `get_query_profile(share_token=..., query=...)` |
+| how much of a run is not queries | `time_use` in result.json (docs/how-to.md "Where the time of a run goes"); `ldbench compare --no-plans` |
 | many releases | `ldbench sweep --every 10` |
 | S3 requests per query | `ldbench compare ... --storage-requests`: `storage_requests` in result.json, table in summary.md |
 | effect of slow object storage | `ldbench compare ... --storage-delay s3-standard`; the result is marked as simulated |

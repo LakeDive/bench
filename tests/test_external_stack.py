@@ -485,11 +485,14 @@ def test_cold_and_warm():
     r = {"queries": [_query("a", [900, 100, 120, 140], rounds=2), _query("b", [500, 100, 200], warmup=0)]}
     cw = report.cold_and_warm(r, [_config("a"), _config("b")])
     assert cw["queries"]["q01"] == {"a": {"cold_ms": 900, "warm_ms": 120}, "b": {"cold_ms": 500, "warm_ms": 150}}
-    assert "900 ms / 120 ms (7.5x)" in "\n".join(report._cold_markdown(cw))
+    with_plans, without = ("\n".join(report._cold_markdown(cw, plans)) for plans in (True, False))
+    assert "900 ms / 120 ms (7.5x)" in with_plans and "900 ms / 120 ms (7.5x)" in without
+    assert "Its plan was read just before in the first round, and earlier queries may have" in with_plans
+    assert "after it. Earlier queries may have filled" in without and "plan was read" not in without
 
 
 def test_cold_needs_a_fresh_engine_and_both_kinds():
     r = {"queries": [_query("a", [900, 100])]}
     assert report.cold_and_warm(r, [_config("a", "external")])["totals"] == {}
     assert report.cold_and_warm({"queries": [_query("a", [900], warmup=0)]}, [_config("a")])["totals"] == {}
-    assert report._cold_markdown({"totals": {}}) == []
+    assert report._cold_markdown({"totals": {}}, True) == []

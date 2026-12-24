@@ -169,7 +169,15 @@ class Engine(Protocol):
         `overrides`: config / catalog / session / jvm / resource_groups of the configuration (`session` is also
         passed to every session). `resources`: {memory, cpus} per node. `cluster`: the run config's cluster
         section ({type, workers, ...}). `label`: names the configuration, e.g. for a work directory. Raise
-        ValueError for a setting, cluster or number of workers the engine does not have, instead of ignoring it."""
+        ValueError for a setting, cluster or number of workers the engine does not have, instead of ignoring it.
+
+        With "command": call command_cluster.start(cluster, env, label) and, from stop(), release() of the
+        deployment it returns. `env` is what the profile's scripts get: LDBENCH_ENGINE (the engine's name, so
+        that one `restart` script can start several engines on the same servers), LDBENCH_IMAGE,
+        LDBENCH_VERSION, LDBENCH_LABEL, LDBENCH_CONFIG_DIR and command_cluster.sizes(cluster, resources).
+        Configurations with the same cluster section and resources share a deployment if it has a `restart`,
+        also when their engines differ. When the engine does not get ready, call close() instead: the servers
+        are then not used again."""
 
     # Optional, looked up when they are needed:
     #   timeout_settings(timeout) -> dict | None         session properties that limit a query to `timeout` ("10m").
