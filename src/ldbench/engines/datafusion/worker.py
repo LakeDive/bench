@@ -73,6 +73,10 @@ def measured(node) -> dict:
     return {"metrics": sums, "partitions": len(partitions) or None}
 
 
+def spill_limit(request: dict) -> str | None:
+    return f"{request['spill_limit'] // 1024}K" if request.get("spill_limit") else None
+
+
 class Worker:
     def __init__(self, sessions) -> None:
         self.sessions = sessions
@@ -90,7 +94,8 @@ class Worker:
         settings = {r["name"]: r["value"] for r in self.context(None).sql(
             "SELECT name, value FROM information_schema.df_settings").to_pylist()}
         # what is not a setting of DataFusion, but was chosen here
-        chosen = {"fair_spill_pool": str(m.get("pool")), "TOKIO_WORKER_THREADS": os.environ["TOKIO_WORKER_THREADS"]}
+        chosen = {"fair_spill_pool": str(m.get("pool")), "max_temp_directory_size": spill_limit(m),
+                  "TOKIO_WORKER_THREADS": os.environ["TOKIO_WORKER_THREADS"]}
         return {"version": datafusion.__version__,
                 "settings": {k: settings.get(k) for k in m.get("report") or []} | chosen}
 
@@ -106,8 +111,8 @@ class Worker:
                     runtime = runtime.with_fair_spill_pool(m["pool"])
                 config = config.with_default_catalog_and_schema("iceberg", schema or "public")
                 ctx = df.SessionContext(config, runtime)
-                if m.get("spill_limit"):
-                    ctx.sql(f"SET datafusion.runtime.max_temp_directory_size = '{m['spill_limit'] // 1024}K'")
+                if limit := spill_limit(m):
+                    ctx.sql(f"SET datafusion.runtime.max_temp_directory_size = '{limit}'")
                 if schema:
                     self.register(ctx, schema)
                 self.contexts[schema] = ctx

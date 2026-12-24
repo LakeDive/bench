@@ -137,6 +137,8 @@ def test_the_settings_reach_datafusion_and_all_of_them_exist(start):
     )
     assert settings["datafusion.optimizer.prefer_hash_join"] == "false" and None not in settings.values()
     assert settings["fair_spill_pool"] == str(int(2**30 * 0.8)) and settings["TOKIO_WORKER_THREADS"] == "2"
+    limit = _process.spill_limit(2**30)
+    assert settings["max_temp_directory_size"] == f"{limit // 1024}K"
     shown = r.session("s", {}).execute(
         "SELECT value FROM information_schema.df_settings WHERE name LIKE '%temp_dir%size'"
     )
@@ -178,7 +180,7 @@ def test_on_an_external_stack_it_gets_the_keys_of_the_engines_and_no_wrong_addre
 
 def test_without_pyiceberg_the_message_says_what_to_install(monkeypatch):
     monkeypatch.setitem(sys.modules, "pyiceberg.catalog", None)
-    with pytest.raises(ValueError, match=r"lakedive-bench\[datafusion\]"):
+    with pytest.raises(ValueError, match="uv sync --extra datafusion"):
         runconfig.from_dict({"targets": [{"source": "56.0.0", "engine": "datafusion"}]})
 
 

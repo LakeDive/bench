@@ -20,7 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 datafusion = ["pyiceberg>=0.12"]   # finds the files of the tables for the engine datafusion
-dev = ["lakedive-bench[datafusion]", "datafusion>=56", "duckdb>=1.5.4", "pytest>=8", "ruff>=0.6"]
+dev = ["pyiceberg>=0.12", "datafusion>=56", "duckdb>=1.5.4", "pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
 lakedive-bench = "ldbench.cli:main"

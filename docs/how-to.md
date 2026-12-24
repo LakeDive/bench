@@ -1067,7 +1067,7 @@ targets:
 ```
 
 Apache DataFusion comes as its Python package, from release 56.0.0 on, on this machine only. ldbench needs PyIceberg
-to find the files of a table: `pip install 'lakedive-bench[datafusion]'`. It installs each version once below
+to find the files of a table: `uv sync --extra datafusion`. It installs each version once below
 `$LDBENCH_HOME/datafusion`, together with PyArrow, and records versions and hashes in the results. `config` takes the
 settings listed in `engines/datafusion/__init__.py` (`SETTINGS`), with their full names
 (`datafusion.execution.batch_size`). [What to know](#trino-and-duckdb-in-one-run) about one node, wall time, limits,

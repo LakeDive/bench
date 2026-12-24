@@ -177,7 +177,7 @@ def _pyiceberg():
         from pyiceberg.catalog import rest
     except ImportError as e:
         raise ValueError("DataFusion needs PyIceberg to find the files of a table: "
-                         "pip install 'lakedive-bench[datafusion]'") from e
+                         "uv sync --extra datafusion") from e
     return rest
 
 
