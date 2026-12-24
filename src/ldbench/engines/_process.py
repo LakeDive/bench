@@ -463,8 +463,7 @@ class RunningProcess:
         self.stopped = False
         self._keys = itertools.count(1)
         self._changed = threading.Condition()      # of all below; never held while a process starts or ends
-        self._starting = False                     # somebody ends the process and starts the next one
-        self._starter: ProcessSession | None = None
+        self._starter: ProcessSession | None = None   # it ends the process and starts the next one
         self._started: Process | None = None       # the process once it is ready
         self._open: set[ProcessSession] = set()    # the sessions that the process has heard of
         self._schemas: set[str | None] = set()     # of all its sessions so far
@@ -527,24 +526,25 @@ class RunningProcess:
         """The process, started when there is none, with the session open in it. One session starts it, the others
         wait. Each stops waiting when it is cancelled or closed."""
         while True:
-            with self._changed:
-                self._changed.wait_for(lambda: not self._starting or session.closed or session.cancelled)
-                session.check()
-                if self.stopped:
-                    raise RuntimeError(f"the {self.name} session is closed")
-                if self._usable(session):
-                    process = self.process
-                    self._open.add(session)
-                    self._schemas.add(session.schema)
-                    break
-                self._starting, self._starter = True, session
             try:
+                with self._changed:
+                    self._changed.wait_for(lambda: not self._starter or session.closed or session.cancelled)
+                    session.check()
+                    if self.stopped:
+                        raise RuntimeError(f"the {self.name} session is closed")
+                    if self._usable(session):
+                        process = self.process
+                        self._open.add(session)
+                        self._schemas.add(session.schema)
+                        break
+                    self._starter = session
                 self._end()
                 self._start(session)
             finally:
-                with self._changed:
-                    self._starting, self._starter = False, None
-                    self._changed.notify_all()
+                if self._starter is session:   # also after a Ctrl-C between two steps: stop() waits for this
+                    with self._changed:
+                        self._starter = None
+                        self._changed.notify_all()
         if session.process is not process:
             result(session.send(process, "open", session.key, schema=session.schema))
             session.process = process
@@ -592,6 +592,6 @@ class RunningProcess:
             if process := self.process:
                 process.stop()
             with self._changed:
-                if self._changed.wait_for(lambda: not self._starting, 0.1):
+                if self._changed.wait_for(lambda: not self._starter, 0.1):
                     break
         self._end()
