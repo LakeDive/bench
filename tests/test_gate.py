@@ -2,6 +2,8 @@
 
 import copy
 import json
+import subprocess
+import sys
 from dataclasses import replace
 
 import pytest
@@ -822,6 +824,20 @@ def test_confirm_needs_the_hashes_of_what_was_measured(local):
         error = not_run(local, lambda first: [first["configurations"][1]["source"].pop(k, 0)
                                               for k in ("wheels", "extensions")], engine)
         assert f"does not say which files of {engine} {RELEASES[engine][1]} were measured" in error
+
+
+@pytest.mark.parametrize("source", [
+    "abc", {"wheels": "abc"}, {"wheels": {"a": 5}}, {"wheels": ["a"]},
+    {"wheels": {"a": "b"}, "extensions": "abc"}, {"extensions": {"a": 5}},
+    {"extensions": {"a": {}}}, {"extensions": {"a": {"sha256": 5}}}])
+def test_confirm_says_when_the_hashes_cannot_be_read(local, source):
+    error = not_run(local, lambda first: first["configurations"][1].update(source=source))
+    assert error == "the recorded hashes cannot be read"
+
+
+def test_the_commands_need_nothing_that_only_unix_has_to_start():
+    code = "import sys; sys.modules['fcntl'] = None; import ldbench.cli, ldbench.gate"
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_confirm_refuses_a_plugin_and_a_cluster_for_the_engines_in_a_process(local):

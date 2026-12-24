@@ -33,7 +33,7 @@ from packaging.utils import parse_wheel_filename
 
 from .. import stack
 from ..util import home, log, read_json, write_json
-from .base import ResolvedTarget, StatementResult
+from .base import ResolvedTarget, StatementResult, build_hashes
 
 PYPI = "https://pypi.org"
 MEMORY_CHECK_S = 0.01
@@ -66,12 +66,6 @@ def _wheel(package: str, version: str) -> dict:
     if not found:
         raise ValueError(f"PyPI has no wheel of {package} {version} for this Python and machine")
     return found
-
-
-def build_hashes(source: dict) -> dict[str, str]:
-    """{file: SHA-256} of all that a build consists of, from its build.json or from the record in a result."""
-    return {**(source.get("wheels") or {}),
-            **{name: e.get("sha256") for name, e in (source.get("extensions") or {}).items()}}
 
 
 def check_hash(name: str, sha256: str, recorded: dict[str, str] | None) -> None:
@@ -125,7 +119,7 @@ def install_build(target: Path, fill: Callable[[Path], dict], recorded: dict[str
                 shutil.rmtree(tmp, ignore_errors=True)
         build = read_json(target / "build.json")
     if recorded is not None and build_hashes(build) != recorded:
-        raise ValueError(f"the installed {target.parent.name} {target.name} is not the build that was "
+        raise ValueError(f"{target.parent.name} {target.name} on this machine is not the build that was "
                          "measured")
     return build
 

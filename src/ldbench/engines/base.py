@@ -56,6 +56,18 @@ class ResolvedTarget:
     source: dict[str, Any] = field(default_factory=dict)   # kind, repo, ref, commit, image digest...
 
 
+def build_hashes(source: dict[str, Any]) -> dict[str, str]:
+    """{file: SHA-256} of all that a build consists of, from its build.json or from the `source` in a result,
+    which can hold anything. Empty when it does not say."""
+    try:
+        extensions = (source.get("extensions") or {}).items()
+        found = {**(source.get("wheels") or {}), **{name: e["sha256"] for name, e in extensions}}
+        if all(isinstance(x, str) for x in found.values()):
+            return found
+    except (AttributeError, KeyError, TypeError):
+        pass
+    raise ValueError("the recorded hashes cannot be read")
+
 @dataclass
 class StatementResult:
     """One executed statement.

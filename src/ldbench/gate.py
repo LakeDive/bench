@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import benchmarks, profiles, runconfig, stack, stats, validate
 from .engines import get as get_engine
-from .engines._process import build_hashes
+from .engines.base import build_hashes
 from .masking import MASK, mask_text
 from .report import _measured, fmt_bytes, fmt_ms
 from .report.loadreport import is_load
@@ -633,7 +633,8 @@ def _checked_config(recorded) -> dict:
 
 def _build(configuration: dict) -> tuple:
     source = configuration.get("source") or {}
-    return configuration.get("image"), source.get("commit"), source.get("digest"), build_hashes(source)
+    files = build_hashes(source)
+    return configuration.get("image"), source.get("commit"), source.get("digest"), files
 
 
 def _check_builds(result: dict, cfg: runconfig.RunConfig) -> None:

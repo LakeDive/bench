@@ -218,8 +218,8 @@ def write_markdown(results: dict, run_dir: Path) -> Path:
              "measurements. CPU and allocations are summed over all nodes; GC, allocation and S3 "
              "deltas come from JMX and include the small jmx queries between queries.") if cpu_profiles else
              ("One extra pass per configuration after the timed runs. No engine of this run has a CPU "
-              "profile. Query profiles are in the directory `queries` of each configuration that has "
-              "them."), ""]
+              "profile." + (" Query profiles are in the directory `queries` of each configuration that has "
+                            "them." if any(p.get("query_profiles") for p in profile.values()) else "")), ""]
     lines += ["| configuration | CPU event | CPU pass | files | problems |", "|---|---|---:|---|---|"]
     for c in configs:
         p = profile[c]
