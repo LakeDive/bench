@@ -478,11 +478,12 @@ one).
 ### Load tests of other engines
 
 A load test needs an engine that runs several sessions at the same time (the capability `concurrent_sessions`;
-`ldbench engines list` shows it). Trino has it and a [plugin](../README.md#adding-an-engine-or-connector) can have it.
-DuckDB does not have it, so ldbench refuses the load test before anything starts.
+`ldbench engines list` shows it). Trino and DuckDB have it and a
+[plugin](../README.md#adding-an-engine-or-connector) can have it. ldbench refuses the load test of an engine without
+it before anything starts.
 
 ```bash
-uv run ldbench load latest -b tpch --users 1,4 --engine myengine
+uv run ldbench load latest -b tpch --users 1,4 --engine duckdb
 ```
 
 For several engines in one load test write a run config with `engine:` on the targets and a `load:` section:
@@ -492,7 +493,7 @@ For several engines in one load test write a run config with `engine:` on the ta
 benchmark: tpch
 targets:
   - {name: trino, source: "484"}
-  - {name: other, engine: myengine, source: latest}
+  - {name: duckdb, engine: duckdb, source: "2.0.1"}
 load: {users: [1, 4], duration: 1m, ramp: 10s}
 ```
 
@@ -501,7 +502,7 @@ load: {users: [1, 4], duration: 1m, ramp: 10s}
   an error. A run of Trino alone is not changed by this. Runs have the same `workload_id` when they did the same work,
   also on different engines.
 - **Wall time** is measured by the client until the last row is read, including any wait inside the harness. For an
-  engine that runs in the harness's process there is no network in it; the report says so.
+  engine that runs on the harness's machine without a server there is no network in it; the report says so.
 - **Between queries** is what a user waits from the end of one query to the start of the next, without the think time
   (median). A Trino user fetches the statistics of the query in that time, about 30 to 100 ms. Another engine may need
   almost nothing, and then has more queries per second at the same wall times. So compare wall times too.
@@ -1120,6 +1121,15 @@ What to know before reading the numbers:
   (`max_temp_directory_size`).
 - **Restarts.** A query that ends the DuckDB process fails; the next one starts a new process with cold caches. The
   summary and the report say how often that happened and why.
+- **Load tests.** All users share one DuckDB process: its CPUs, its memory and its caches. DuckDB has no queue and no
+  resource groups: every query starts at once, and each of them uses all threads. So with more users the queries get
+  slower, while the queries per second stay about the same as soon as the CPUs are busy. When the queries together
+  need too much memory, two things can happen. DuckDB reaches its own `memory_limit` and refuses more to single
+  queries: they fail and count as `rejected`, the others go on. Or the process uses more than `memory` before that: it
+  ends, and all queries that run fail as `engine_restarted` ([restarts](#load-tests-of-other-engines)). `process_cpu_ms` and the peak memory count the whole process, so they are
+  missing while more than one session is open. Each session has a schema of its own for the views that a query creates.
+  Statements that change what all sessions share (`SET`, `PRAGMA`, `ATTACH`, `LOAD`, `INSTALL`, functions such as
+  `enable_logging`) are refused, and so is `EXPLAIN` of anything but a `SELECT`.
 - **Warm-up.** The same for all: `warmup` runs of each query that do not count. Trino needs them more (JIT compiler).
 - **Caches.** Both keep file data in memory by default (Trino's image up to 2 GB), so after a warm-up they may read
   nothing from storage. To compare them reading from storage, turn off both:
@@ -1138,7 +1148,8 @@ What to know before reading the numbers:
   `settings` show the option, and it still keeps a few KB of metadata.
 - **Statistics.** Planning and analysis time come from DuckDB's profile, spilled bytes only from 2.0, bytes read from
   storage only from 1.5: 2.0 also counts the catalog's answers and its spill files. The number of 1.5 has the data
-  files but not the Iceberg manifests.
+  files but not the Iceberg manifests. In load tests, 2.0 has no statistics for
+  queries that return 2000 rows or more.
   DuckDB does not report CPU time or input rows as Trino defines them, so the report shows none. `process_cpu_ms` in
   `result.json` is the CPU time of its process as the operating system measures it.
 - **Different answers.** The summary lists queries whose rows differ between the engines. On ClickBench expect about

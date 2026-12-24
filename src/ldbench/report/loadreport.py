@@ -946,7 +946,7 @@ def markdown(results: list[dict]) -> str:
     for e in es:
         missing = (e.get("config") or {}).get("overrides_not_applied")
         meta = [f"{engine_label(e['engine'])} {e['version']}" if e.get("version") else None,
-                "runs in the harness's process (no network)" if e["client"] == "in-process" else None,
+                "runs on the harness's machine (no network)" if e["client"] == "in-process" else None,
                 f"labels: {', '.join(e['labels'])}" if e["labels"] else None,
                 f"notes: {e['notes']}" if e.get("notes") else None,
                 ("**settings the benchmark needs that this cluster does not get** (an existing cluster keeps its "

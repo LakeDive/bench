@@ -111,12 +111,10 @@ def _restarting(monkeypatch, run, when) -> list[str]:
 
 # ---------------------------------------------------------------- which engines
 def test_an_engine_without_concurrent_sessions_is_refused_by_name(acme, monkeypatch):
-    message = r"load tests run only with engines that have the capability concurrent_sessions, not with duckdb \(duckdb\)"
-    with pytest.raises(ValueError, match=message):
-        runconfig.from_dict(_config("trino", "duckdb"))
-    assert runconfig.from_dict(_config("trino", "acme"))
+    assert runconfig.from_dict(_config("trino", "acme", "duckdb"))
     monkeypatch.setattr(type(acme), "capabilities", frozenset({"query_profile"}))
-    with pytest.raises(ValueError, match=r"not with acme \(acme\)"):
+    message = r"load tests run only with engines that have the capability concurrent_sessions, not with acme \(acme\)"
+    with pytest.raises(ValueError, match=message):
         runconfig.from_dict(_config("trino", "acme"))
     without = _config("trino", "acme")
     del without["load"]
@@ -684,7 +682,7 @@ def test_a_plugin_runs_a_load_test_next_to_trino(run, tmp_path):
 
     md, page = loadreport.markdown([res]), loadreport.html_report([res])
     assert "- **trino/default**: Trino 484\n" in md
-    assert "- **acme/default**: acme 1.2.3; runs in the harness's process (no network)" in md
+    assert "- **acme/default**: acme 1.2.3; runs on the harness's machine (no network)" in md
     assert "| QPS | between queries | p50 |" in md and "### SQL groups with the most wall time" in md
     assert "different engines: queries per second include what a user waits between two queries (trino/default " in md
     assert "Trino 1.2.3" not in md and "acme 1.2.3" in page

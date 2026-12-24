@@ -83,6 +83,82 @@ jobs:
       - if: matrix.benchmark == 'logistics'
         run: uv run ldbench check-sql -b logistics -t latest --access-control opa-batched
 
+  # The engines that run next to the harness, on real tables: their promises, the official answers and a load test.
+  # Storage, catalog and the Trino that writes the dataset run as processes. Both DuckDB releases read counted rows in
+  # their own way.
+  local-engines:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LDBENCH_HOME: ${{ github.workspace }}/.ldbench
+      LDBENCH_RUNTIME: process
+      LDBENCH_REGISTRY_MIRROR: mirror.gcr.io   # Docker Hub limits the pulls of the shared runners
+      DUCKDB: "1.5.4 2.0.1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - name: Cache dataset
+        id: dataset
+        uses: actions/cache@v4
+        with:
+          path: dataset-state.tar
+          key: ci-tpch-sf1-${{ hashFiles('src/ldbench/benchmarks/tpch/benchmark.yaml', 'src/ldbench/dataset.py', 'src/ldbench/stack.py') }}
+      - name: Import dataset
+        if: steps.dataset.outputs.cache-hit == 'true'
+        run: uv run ldbench stack import dataset-state.tar
+      - name: Build dataset
+        if: steps.dataset.outputs.cache-hit != 'true'
+        run: |
+          uv run ldbench dataset build -b tpch --sf 1
+          uv run ldbench stack export dataset-state.tar
+      - name: DuckDB keeps the promises of an engine
+        run: for v in $DUCKDB; do uv run ldbench engines check duckdb -t "$v"; done
+      - name: TPC-H answers
+        run: |
+          uv run ldbench compare $DUCKDB --engine duckdb -b tpch --sf 1 --warmup 0 -n 1 --memory 8g --cpus 4 -o results/answers
+          uv run python - <<'EOF'
+          import json, pathlib
+          (path,) = pathlib.Path("results/answers").glob("*/result.json")
+          queries = json.loads(path.read_text())["queries"]
+          wrong = [(q["config_id"], q["query"], q["error"], q["validation"]) for q in queries
+                   if q["error"] or (q["validation"] or {}).get("status") != "match"]
+          assert len(queries) == 2 * 22 and not wrong, (len(queries), wrong)
+          EOF
+      - name: Load test with 2 and 4 users
+        run: |
+          uv run ldbench load $DUCKDB --engine duckdb -b tpch --sf 1 --users 2,4 --duration 30s --ramp 2s \
+            --memory 8g --cpus 4 -o results/load
+          uv run python - <<'EOF'
+          import json, pathlib
+          (path,) = pathlib.Path("results/load").glob("*/result.json")
+          result = json.loads(path.read_text())
+          (path,) = pathlib.Path("results/answers").glob("*/result.json")
+          answers = {}   # {configuration: {query: number of rows}}
+          for q in json.loads(path.read_text())["queries"]:
+              answers.setdefault(q["config_id"], {})[q["query"]] = q["result"]["rows"]
+          assert [c["effective_config"]["restarts"] for c in result["configurations"]] == [[], []]
+          for name, load in result["load_results"].items():
+              assert not load["warmup_errors"], (name, load["warmup_errors"])
+              assert [level["users"] for level in load["summary"]] == [2, 4], name
+              for level in load["summary"]:
+                  print(name, level["users"], "users:", level["qps"], "queries/s")
+                  assert level["status"] == {"ok": level["executions"]} and level["executions"] >= 21, (name, level)
+                  assert "disturbed" not in level and "cpu_ms_total" not in level, (name, level)
+              rows = {(event["key"], event["rows"]) for event in load["events"]}
+              del answers[name]["q15"]   # it creates a view, so a load test leaves it out
+              assert rows == set(answers[name].items()), (name, rows ^ set(answers[name].items()))
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-engines
+          path: |
+            results/
+            .ldbench/engines/*/*.log
+          include-hidden-files: true   # .ldbench
+          if-no-files-found: ignore
+
   # The Helm chart renders with the documented values, with a Secret of its own and with the External Secrets option.
   chart:
     runs-on: ubuntu-24.04

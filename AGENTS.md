@@ -91,7 +91,9 @@ src/ldbench/
   engines/trino/         target resolution and source builds (target.py), version profiles (profiles.yaml,
                          config.py), engine start incl. OPA (__init__.py), profiler, query info -> query profile
                          (queryprofile.py), opa/default.rego
-  engines/duckdb/        installs, settings list, limits (__init__.py); the process that runs DuckDB (worker.py)
+  engines/_process.py    engines that are a Python library: packages from PyPI, the process and its limits, sessions,
+                         restarts; _worker.py is the side in that process and imports only the standard library
+  engines/duckdb/        installs, settings list (__init__.py); DuckDB's part in the process (worker.py)
   benchmarks/<name>/     benchmark.yaml, queries/{any,sfN}/, answers/, overrides/<engine>/, variants/,
                          descriptions.yaml, schema.yaml, opa/ (policy)
   profiles/              clusters/*.yaml, presets.yaml, variants/*.yaml, access/*.yaml, load/*.yaml, storage/*.yaml
@@ -218,12 +220,12 @@ stay out of the results, never 0.
 A query profile ([docs/query-profile.md](docs/query-profile.md)) is published: names of tables and columns are fine; SQL,
 constants, values of the data, users, hosts and storage locations are not, also not in its error texts.
 Datasets are always written by Trino. Replay, JMH and `check-sql` are Trino-only and refuse other engines
-(`engines.trino_only`). Load tests need the capability `concurrent_sessions` (`engines.need`): Trino has it, DuckDB
-does not. An engine with the capability `command` gives the scripts `LDBENCH_ENGINE` and
-`command_cluster.sizes()`. A loop over configurations calls `command_cluster.tear_down_unused()` before
-each one (`TimeUse.next()` does), so that no paid servers wait for something else. The request-counting pass
-does not: it refuses command clusters. Changing the interface: update `conformance.py` and the fake engine with
-it.
+(`engines.trino_only`). Load tests need the capability `concurrent_sessions` (`engines.need`): Trino and DuckDB have
+it. An engine that is a Python library builds on `engines/_process.py`. Changing the interface: update
+`conformance.py` and the fake engine with it.
+An engine with the capability `command` gives the scripts `LDBENCH_ENGINE` and `command_cluster.sizes()`. A loop over
+configurations calls `command_cluster.tear_down_unused()` before each one (`TimeUse.next()` does), so that no paid
+servers wait for something else. The request-counting pass does not: it refuses command clusters.
 
 ## Using the benchmark system
 
@@ -293,6 +295,10 @@ small wall-time differences; a change counts only when its 95% interval excludes
   range on month or date partitions, two filters on tables with several files), so they are refused
   (`engines/duckdb`, `MIN_VERSION`). Its `cpu_time` metric includes waiting for storage and is not CPU time. New
   entries in `SETTINGS` must not read files, load extensions or reach other hosts.
+- **DuckDB's results in Python.** `fetchall` holds Python's lock, so sessions wait for each other; rows that are only
+  counted are read as Arrow batches. 1.5 loses rows when `fetchmany` and Arrow read the same result. 2.0 has no
+  statistics after `execute(...).to_arrow_reader()`, and `sql(...)` plans the query twice (`Session._count` in
+  `engines/duckdb/worker.py`). Change `LAYOUT` when the content of a build changes, or old builds are used again.
 - **Image pulls** can hang on slow networks; `LDBENCH_TRINO_BASE_IMAGE` makes source and JMH builds use an image
   that is already local (only its JDK is used).
 
