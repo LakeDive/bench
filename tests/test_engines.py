@@ -529,22 +529,35 @@ def test_check_sql_refuses_access_control_an_engine_does_not_have(two_engines, a
 
 
 # every command that runs an engine or reads a result; the others know requests, images, the stack or Trino
-EVERY_COMMAND = {"engines", "targets", "queries", "check-sql", "run", "compare", "load", "gate", "report",
-                 "runs", "publish", "data", "site"}
-WITHOUT_ENGINES = {"chart", "colab", "compose", "dataset", "gitlab-issue", "images", "init-onprem", "layouts",
-                   "private-cloud", "private-request", "private-site", "profiles", "progress",
-                   "publish-github", "request", "serve", "setup", "stack", "tags",
-                   "discover", "external", "jmh", "jmh-request", "replay", "sweep"}   # Trino: see AGENTS.md
+EVERY_COMMAND = {"engines list", "engines check", "targets resolve", "queries", "check-sql", "run", "compare",
+                 "load", "gate", "report", "runs annotate", "runs export", "publish", "data build",
+                 "site build"}
+OF_TRINO = {"colab prepare", "dataset build", "discover", "external", "images list", "images mirror", "jmh",
+            "jmh-request from-inputs", "jmh-request from-issue", "jmh-request from-json", "jmh-request run",
+            "replay plan", "replay run", "request by-tag", "request from-inputs", "request from-issue",
+            "request from-json", "request prepare", "request run", "request sweep", "sweep",
+            "targets releases"}   # AGENTS.md says why
+WITHOUT_ENGINES = {"chart", "compose", "dataset list", "gitlab-issue poll", "init-onprem", "layouts",
+                   "private-cloud", "private-request", "private-site", "profiles check", "profiles list",
+                   "progress comment", "progress end", "progress fetch", "progress register",
+                   "publish-github", "request cleanup", "serve", "setup", "stack down", "stack export",
+                   "stack import", "stack up", "tags"}
+
+
+def _all_commands(group, *path) -> list[str]:
+    return [name for key, c in group.commands.items() for name in (
+        _all_commands(c, *path, key) if hasattr(c, "commands") else [" ".join((*path, key))])]
 
 
 @pytest.mark.parametrize("with_trino", [False, True])
 def test_a_plugin_goes_through_every_command_and_report(two_engines, acme, monkeypatch, tmp_path, with_trino):
-    assert set(main.commands) == EVERY_COMMAND | WITHOUT_ENGINES and not EVERY_COMMAND & WITHOUT_ENGINES
+    # a new command belongs in one of the three lists
+    assert sorted(_all_commands(main)) == sorted([*EVERY_COMMAND, *OF_TRINO, *WITHOUT_ENGINES])
 
     def ldbench(*args, code=0):
         out = CliRunner().invoke(main, [str(a) for a in args])
         assert out.exit_code == code, f"{args}: {out.output} {out.exception!r}"
-        commands.add(args[0])
+        commands.add(" ".join(args[:2]) if hasattr(main.commands[args[0]], "commands") else args[0])
         return out.output
 
     def the_run(folder):
@@ -553,6 +566,9 @@ def test_a_plugin_goes_through_every_command_and_report(two_engines, acme, monke
 
     commands: set[str] = set()
     monkeypatch.chdir(tmp_path)
+    # as like a release of Trino as a plugin can be
+    release = ResolvedTarget("acme", "latest", None, "1.2.3", 123, {"kind": "release"})
+    monkeypatch.setattr(type(acme), "resolve", lambda self, spec: dataclasses.replace(release, spec=spec))
     assert "supports concurrent_sessions, explain, query_profile" in ldbench("engines", "list")
     monkeypatch.setattr(conformance, "CANCEL_AFTER_S", 0.2)
     ldbench("engines", "check", "acme")
@@ -567,7 +583,9 @@ def test_a_plugin_goes_through_every_command_and_report(two_engines, acme, monke
     (tmp_path / "run.yaml").write_text(json.dumps(config))
     ldbench("run", "run.yaml", "-o", "run")
     run = the_run("run")
-    assert {q["status"] for q in json.loads((run / "result.json").read_text())["queries"]} == {"ok"}
+    queries = json.loads((run / "result.json").read_text())["queries"]
+    assert {q["status"] for q in queries} == {"ok"}
+    assert {q["plan"].get("engine") for q in queries if q["config_id"] == "acme/default"} == {"acme"}
     ldbench("compare", "latest", "1", "--engine", "acme", "-q", "q01", "-o", "compare")
     ldbench("report", run, the_run("compare"), "--html", "merged.html", "--markdown", "merged.md")
     ldbench("runs", "annotate", run, "--label", "x")
@@ -603,10 +621,15 @@ def test_a_plugin_goes_through_every_command_and_report(two_engines, acme, monke
         ldbench(command, "build", "--results", "results", "--out", command)
         assert {r["run_id"] for r in json.loads((tmp_path / command / "data" / "runs.json").read_text())} == {
             run.name, load_run.name}
+        # the release history is Trino's
+        assert json.loads((tmp_path / command / "data" / "series.json").read_text()) == []
+        assert not (tmp_path / command / "data" / "query-history").exists()
     assert commands == EVERY_COMMAND - ({"load"} if with_trino else set())
-    if not with_trino:   # nothing says that Trino ran (it wrote the dataset)
-        for page in ("merged.md", run / "summary.md", run / "profile.md", load_run / "summary.md"):
-            assert "Trino" not in (tmp_path / page).read_text()
+    if not with_trino:   # nothing says that Trino ran; it wrote the dataset
+        for page in ("merged.md", run / "summary.md", run / "profile.md", load_run / "summary.md",
+                     "merged.html", run / "report.html", load_run / "report.html", "loads.html"):
+            text = (tmp_path / page).read_text()
+            assert "acme" in text and "Trino" not in text.replace("written by Trino 484", ""), page
 
 
 def test_an_engine_without_explain_has_no_plans(two_engines, acme, monkeypatch):
@@ -694,6 +717,7 @@ def test_the_profile_without_a_cpu_profile(two_engines, acme, tmp_path, monkeypa
     page = next((tmp_path / "out").glob("*/profile.md")).read_text()
     assert f"| n/a | n/a | `{res['profile']['acme/default'].get('dir', '')}` | {text} |" in page
     assert not re.search("Java|JMX|JVM|Trino", page)
+    assert ("in the directory `queries`" in page) == ("query_profile" in capabilities)
     two_engines(profile_mode=True)   # next to Trino, which has one
     page = max((tmp_path / "out").glob("*/profile.md"), key=lambda p: p.stat().st_mtime_ns).read_text()
     assert "## Hottest Java frames: CPU" in page and text in page

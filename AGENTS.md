@@ -122,7 +122,7 @@ LDBENCH_TEST_STORAGE_PROXY=1 uv run pytest -q tests/test_storage_proxy.py   # af
 
 `tests/` holds a few unit tests (feature manifest, process runtime); most behavior has none. CI runs lint, the unit
 tests, `profiles check`, the docs check and `check-sql` for every benchmark (with Trino, DuckDB and DataFusion, and
-logistics with access control but not with DuckDB, which has no overrides for i05 and i06 yet).
+logistics with access control).
 Verify behavior changes by running the affected benchmark on a real Trino (below) and
 reading `summary.md` and `result.json`.
 
@@ -235,8 +235,20 @@ What only works with Trino, and why:
 | `colab.py` | it runs requests, and it builds and checks the Trino images for them |
 | requests (`request.ENGINES`) | the hosted service only runs reviewed engines, never a plugin |
 | the settings in a benchmark's `overrides:` | they are Trino's settings; other engines get none, and the result says so |
-| existing clusters (`external`, `discover`), access control, telemetry, storage proxy, flame graphs | capabilities that only Trino has today: the core asks for the capability |
+| `discover`, `ldbench external` | both speak Trino's protocol: `discover` asks a coordinator for its version, nodes and hardware, `external` also loads the data with Trino's SQL (`external.py`) |
+| `images list`, `images mirror` | they list container images; DuckDB and DataFusion come as packages from PyPI |
 | `sweep`, `targets releases`, the release history on the site | they go by Trino's release numbers |
+
+These are capabilities (`CAPABILITIES`): the core asks for them, and another engine can have them. Why only Trino does
+today:
+
+| capability | why |
+|---|---|
+| `external`; `kubernetes`, `command` (clusters that ldbench or your scripts deploy) | they need a server that is reached over the network; DuckDB and DataFusion run in a process next to ldbench |
+| `cluster_profile`, `telemetry` | they read the settings and the state of a cluster from its coordinator; a process has its settings in `effective_config`, and nothing outside of it that could be asked |
+| `cpu_profile` (flame graphs) | async-profiler attaches to a JVM |
+| `access_control` | the profiles in `profiles/access/` start OPA with policies for Trino's access control plugin |
+| `storage_proxy` | only Trino's start gives the engine the proxy's address; the others would read past it |
 
 `gate --confirm` repeats what a file says, so the engine must be built in, never a plugin (`gate._RERUN_ENGINES`).
 DuckDB and DataFusion are only repeated at an exact release whose files have the recorded hashes. They are compared
