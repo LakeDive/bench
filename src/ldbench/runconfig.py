@@ -159,22 +159,27 @@ def access_family(mode: str | None) -> str | None:
 def check_access_control(modes: list[str | None], engines: list[str]) -> None:
     """ValueError when one of the engines cannot run with one of the access control modes."""
     if any(modes):
-        supported = set.intersection(*(set(profiles.access_control(m)["engines"]) for m in modes if m))
-        unsupported = sorted(e for e in engines
-                             if e not in supported or "access_control" not in get_engine(e).capabilities)
+        named = [set(p["engines"]) for m in modes if m and (p := profiles.access_control(m))["engines"] != "any"]
+        supported = set.intersection(*named) if named else None   # None: any engine with the capability
+        unsupported = sorted(e for e in engines if (supported is not None and e not in supported)
+                             or "access_control" not in get_engine(e).capabilities)
         if unsupported:
-            raise ValueError(f"access control {', '.join(m for m in modes if m)} is supported for engines "
-                             f"{sorted(supported)}, not {unsupported}")
+            raise ValueError(f"access control {', '.join(m for m in modes if m)} is supported for "
+                             + ("engines with the capability access_control" if supported is None
+                                else f"engines {sorted(supported)}") + f", not {unsupported}")
 
 
-def access_settings(bench: benchmarks.Benchmark, mode: str | None) -> dict | None:
-    """What an engine needs to start with access control `mode`: the profile plus the benchmark's policy file for
-    the profile's family (None: the engine's permissive default policy)."""
+def access_settings(bench: benchmarks.Benchmark, mode: str | None, engine: str = "trino") -> dict | None:
+    """What `engine` needs to start with access control `mode`: the profile (`per_engine` can name another one for
+    an engine), `policy` (path of the benchmark's policy file for the profile's family; None: the engine's permissive
+    default policy) and `rules` (the same rules in neutral form, see engines/base.py; None: no user is restricted)."""
     if not mode:
         return None
-    prof = dict(profiles.access_control(mode))
-    policy = (bench.access_control.get(prof["family"]) or {}).get("policy")
-    prof["policy"] = str(bench.dir / policy) if policy else None
+    prof = profiles.access_control(mode)
+    prof = dict(profiles.access_control((prof.get("per_engine") or {}).get(engine, mode)))
+    ours = bench.access_control.get(prof["family"]) or {}
+    prof["policy"] = str(bench.dir / ours["policy"]) if ours.get("policy") else None
+    prof["rules"] = yaml.safe_load((bench.dir / ours["rules"]).read_text()) if ours.get("rules") else None
     return prof
 
 

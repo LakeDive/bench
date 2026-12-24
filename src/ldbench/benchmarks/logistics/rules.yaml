@@ -1,0 +1,51 @@
+# The access rules of the logistics benchmark, independent of any engine. An engine that is not Trino gets them parsed
+# as `access_control["rules"]` when a run uses the access control profile `rules`, and enforces them with its own
+# access control. The format is described in engines/base.py. Keep it in step with opa/trino.rego, which says the same
+# for Trino; tests/test_access_rules.py compares the two.
+#
+# Every user may see and read all tables and columns, metadata included. A user in `users` also gets that row filter
+# and those masks on every table of `tables`; everybody else (the harness user) is not restricted.
+tables: [shipments, bookings, billing, payments, customs, inspections, incidents, insurance_claims,
+         warehouse_logs, yard_positions, crane_moves, port_calls, vessel_assignments, rail_transfers,
+         truck_dispatches, seal_checks, documents, hazmat_declarations, damage_reports, demurrage, detention,
+         empty_returns, maintenance, delivery_orders, carrier_handoffs, fuel_surcharges, customer_feedback,
+         tracking_events, temperature_readings, gate_moves]
+
+row_filters:
+  # a column of the filtered table
+  active: {column: status, op: "=", value: ACTIVE}
+  # a row of `lookup` with the same key (filtered table's column: lookup column) that meets all of `where`
+  manifest: &manifest
+    lookup: access_manifest
+    keys: {container_id: manifest_container_id}
+    where: [{column: region, op: "=", value: EMEA}, {column: clearance_level, op: "<=", value: 3}]
+  manifest_narrow:
+    <<: *manifest
+    where: [{column: region, op: "=", value: EMEA}, {column: cargo_class, op: "=", value: HAZMAT},
+            {column: clearance_level, op: "=", value: 1}]
+  manifest_wide:
+    <<: *manifest
+    where: [{column: clearance_level, op: "<=", value: 4}]
+  # the same, among the rows whose `user_column` is the name of the current user
+  grants: {lookup: access_grants, user_column: grantee, keys: {container_id: granted_container_id}}
+
+# A mask applies to the columns with that name. `hash`: a one-way hash that is equal for equal values (Trino: SHA-256;
+# a keyed hash is fine). `keep_suffix`: only the last characters stay. No query returns a masked value itself, only
+# counts and joins, so engines whose hashes or fill characters differ still give the same answers.
+column_masks:
+  sensitive: {amount: {kind: "null"}, invoice_id: {kind: hash}, customer_ref: {kind: keep_suffix, keep: 4}}
+
+users:
+  bench_simple: {row_filter: active}
+  bench_exists: {row_filter: manifest}
+  bench_in: {row_filter: manifest}
+  bench_exists_narrow: {row_filter: manifest_narrow}
+  bench_in_narrow: {row_filter: manifest_narrow}
+  bench_exists_wide: {row_filter: manifest_wide}
+  bench_in_wide: {row_filter: manifest_wide}
+  bench_grants: {row_filter: grants}
+  bench_grants_narrow: {row_filter: grants}
+  bench_grants_wide: {row_filter: grants}
+  bench_mask: {column_masks: sensitive}
+  bench_mask_exists: {row_filter: manifest, column_masks: sensitive}
+  bench_mask_grants: {row_filter: grants, column_masks: sensitive}

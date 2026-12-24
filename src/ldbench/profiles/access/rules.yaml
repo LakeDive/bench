@@ -1,0 +1,11 @@
+name: rules
+title: The benchmark's rules, enforced by each engine in its own way
+# Which queries need access control is the same as with `opa`, so the family is the same.
+family: opa
+engines: any        # every engine with the capability access_control, plugins too
+per_engine: {trino: opa-batched}
+requests: false     # not in the request forms: hosted runs offer the Trino profiles by name
+description: >
+  For comparing engines. Trino runs with `opa-batched` and the benchmark's OPA policy. Every other engine gets the
+  same rules in neutral form (the benchmark's rules.yaml: users, row filters, column masks) and enforces them with
+  its own access control. All engines then show each user the same rows.

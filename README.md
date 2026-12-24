@@ -68,7 +68,7 @@ benchmark to flatter its change. Branch and pull request runs are listed on the
   `check-sql` those with `explain`.
 - **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two ldbench benchmarks:
   **hierarchy** (20 queries: `WITH RECURSIVE` over 30-level trees, 15 to 22 joins of every kind, CTEs
-  read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (34 queries: Trino
+  read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (42 queries: Trino
   with Open Policy Agent row filters, column masks and metadata access checks, a 1,000-column table
   and 1,000 empty tables). What the data is, how it is loaded and what each query does:
   [docs/benchmarks.md](docs/benchmarks.md).
@@ -207,6 +207,7 @@ it allows:
 |---|---|
 | `opa` | `access-control.name=opa`: one OPA request per check, row filters and per-column masks |
 | `opa-batched` | the same with `opa.policy.batched-uri` and `opa.policy.batch-column-masking-uri` |
+| `rules` | for comparing engines: Trino runs with `opa-batched`, every other engine enforces the same rules (`benchmarks/<name>/rules.yaml`) with its own access control. Not offered in request forms |
 
 ldbench starts an OPA server (`openpolicyagent/opa`, pinned) next to the coordinator with the benchmark's
 policy (`benchmarks/<name>/opa/*.rego`) or a permissive default that only allows; Trino only gets
@@ -215,8 +216,8 @@ filters and masks; queries that need access control (`requires: opa`) are skippe
 all other queries run in both modes. The `access-control` variants run the same targets without access control,
 with `opa` and with `opa-batched` in one run, so the difference is the cost of the checks. The OPA container
 publishes its `/metrics` on a free loopback port; the runner reads the count of policy queries (`v1/data`) before and
-after each execution, so every query records `opa_requests` (a metric in the report, and a table in `summary.md`). Only the Trino plugin
-supports it today.
+after each execution, so every query records `opa_requests` (a metric in the report, and a table in `summary.md`). Of the
+built-in engines only Trino supports access control; a plugin does with the capability `access_control`.
 
 ## Table layouts
 

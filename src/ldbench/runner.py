@@ -123,7 +123,8 @@ def _execute_statement(session, stmt: str, clock: timeuse.Clock, part: str):
             time.sleep(TRANSIENT_PAUSE)
 
 
-RETURNS_ROWS = re.compile(r"^\s*(with|select|\()", re.IGNORECASE)
+RETURNS_ROWS = re.compile(r"^\s*(with|select|\()", re.IGNORECASE)   # and can be explained and profiled
+HAS_ANSWER = re.compile(r"^\s*(with|select|show|\()", re.IGNORECASE)   # rows that are part of the result
 
 
 def _execute_query(session, q: benchmarks.Query, clock: timeuse.Clock,
@@ -135,7 +136,7 @@ def _execute_query(session, q: benchmarks.Query, clock: timeuse.Clock,
         stats.append(r.engine_stats)
         if r.query_id:
             ids.append(r.query_id)
-        if r.columns and RETURNS_ROWS.match(stmt):
+        if r.columns and HAS_ANSWER.match(stmt):
             result_sets.append(r.rows or [])
     return wall, _sum_stats(stats), result_sets, ids
 
@@ -318,7 +319,7 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
     limit_s = None if limit else seconds(timeout)
     conf = sampler = None
     running = engine.start(target, ov.as_dict(), resources, catalogs=catalogs, label=label or config_id,
-                           cluster=cluster, access_control=access_settings(bench, access_mode))
+                           cluster=cluster, access_control=access_settings(bench, access_mode, t.engine))
     try:
         props = {**(limit or {}), **ov.session, **(extra_session or {})}
         effective_config = running.effective_config

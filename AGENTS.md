@@ -255,7 +255,7 @@ today:
 | `external`; `kubernetes`, `command` (clusters that ldbench or your scripts deploy) | they need a server that is reached over the network; DuckDB and DataFusion run in a process next to ldbench |
 | `cluster_profile`, `telemetry` | they read the settings and the state of a cluster from its coordinator; a process has its settings in `effective_config`, and nothing outside of it that could be asked |
 | `cpu_profile` (flame graphs) | async-profiler attaches to a JVM |
-| `access_control` | the profiles in `profiles/access/` start OPA with policies for Trino's access control plugin |
+| `access_control` | `opa` and `opa-batched` in `profiles/access/` start OPA with policies for Trino's access control plugin; other engines use `rules` (a plugin with this capability; DuckDB and DataFusion have no access control) |
 | `storage_proxy` | only Trino's start gives the engine the proxy's address; the others would read past it |
 
 `gate --confirm` repeats what a file says, so the engine must be built in, never a plugin (`gate._RERUN_ENGINES`).

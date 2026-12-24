@@ -594,7 +594,7 @@ _compare_options = [
                  help="YAML file with a list of variants (config/catalog/session overrides)."),
     click.option("--name", default=None),
     click.option("--access-control", default="none", show_default=True,
-                 help="Access control profile (profiles/access/: opa, opa-batched); runs the queries that need it."),
+                 help="Access control profile (profiles/access/: opa, opa-batched, rules); runs the queries that need it."),
 ]
 
 # compare and sweep only: a load test runs many queries at a time
@@ -2001,7 +2001,7 @@ def profiles_check(repo_root: Path) -> None:
         "profile": [n for n, p in profiles.clusters().items() if p["status"] == "available"],
         "preset": list(profiles.presets()),
         "variants": ["none", *profiles.variants()],
-        "access_control": ["none", *profiles.access_controls()],
+        "access_control": ["none", *(n for n, a in profiles.access_controls().items() if a.get("requests", True))],
         "load_preset": ["no", *profiles.load_presets()],
     }
     from .replay import CLIENT_MODES

@@ -411,13 +411,41 @@ table in `summary.md`), which shows whether a change saves round trips even when
 
 | logistics queries | what they measure | access control |
 |---|---|---|
-| `i01`-`i06` | metadata discovery (`information_schema`, `SHOW`) over 1,032 tables and 22,000 columns | with and without |
+| `i01`-`i06` | metadata discovery (`information_schema`, `SHOW`) over 1,033 tables and 22,000 columns | with and without |
 | `w01`-`w03` | the 1,000-column table and a query over 140 empty tables | with and without |
 | `j01`, `j05`, `j15`, `j30`, `m05` | 1 to 30 operational tables, as the harness user (no filters) | with and without |
 | `j*_simple` | row filter on a column of the table (`status = 'ACTIVE'`) | needed |
 | `j*_exists`, `j*_in` | row filter with an `EXISTS` / `IN` sub-query on `access_manifest`, on every table | needed |
 | `j05_*_narrow`, `j05_*_wide` | the same at 0.3% and 78% selectivity (17% otherwise) | needed |
-| `j05_mask`, `m05_mask`, `*_mask_exists` | column masks (NULL, SHA-256, redaction), alone and with a row filter | needed |
+| `j*_grants` | row filter on `access_grants`, a table of (user, container) rows, for the rows of the current user | needed |
+| `j05_mask`, `m05_mask`, `*_mask_exists`, `*_mask_grants` | column masks (NULL, SHA-256, redaction), alone and with a row filter | needed |
+
+`bench_exists`, `bench_in` and `bench_grants` see exactly the same rows, so `j05_exists`, `j05_in` and `j05_grants`
+return the same answer: they compare three ways to write one rule.
+
+### Comparing engines
+
+The profile `rules` runs every engine with the same rules: Trino with `opa-batched`, any other engine with its own
+access control, configured from `benchmarks/logistics/rules.yaml`. The engine needs the capability `access_control`
+(a plugin; DuckDB and DataFusion have none). The subset `portable` leaves out the queries whose filters look the same
+for every user (`EXISTS` / `IN` on `access_manifest`), which not every engine can express:
+
+```yaml
+benchmark: logistics
+scale_factor: 1
+queries: portable
+targets:
+  - {name: trino, source: "484"}
+  - {name: mine, source: latest, engine: myengine}
+variants:
+  - {name: open, access_control: none}
+  - {name: rules, access_control: rules}
+```
+
+Read two numbers per engine: the time with rules, and what the rules add to its own time without them (compare `j05`
+with `j05_grants` in both variants; `j05` as the harness user shows what the checks alone cost). A filtered query
+reads fewer rows, so it can be faster than the same query without a filter. For a fair ratio look at
+`j05_grants_wide`, which keeps 78% of the containers.
 
 Compare the same query between configurations (planning time, CPU, peak memory) and in the query details the
 joins of the plan (e.g. how many `SemiJoin` and whether `REPLICATED` or `PARTITIONED`). Things found while
