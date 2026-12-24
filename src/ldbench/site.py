@@ -5,14 +5,14 @@
 `ldbench data build --results <dir> --out <dir>` writes pure JSON (no HTML):
 
     data/index.json       site metadata, stats, schema version
-    data/releases.json    official release time-series per benchmark x SF x layout x machine
+    data/releases.json    official release time-series per engine x benchmark x SF x layout x machine
     data/community.json   PR & branch improvements, ranked (PR + passing CI + verified + impact first)
     data/runs.json        every published run summary
     data/queries.json     flattened per-query comparisons for /explore
     runs/<run_id>/result.json   raw run JSON (copied for client-side detail & side-by-side compare)
 
-Release history only combines runs from the same machine class (cluster profile and
-hardware), benchmark, scale factor and layout, and only the default variant.
+Release history only combines runs of the same engine from the same machine class (cluster profile
+and hardware), benchmark, scale factor and layout, and only the default variant.
 """
 
 from __future__ import annotations
@@ -109,21 +109,32 @@ def _peak_mem(summary: dict | None) -> float | None:
     return None
 
 
-def _is_trino(c: dict) -> bool:
-    """The release history is Trino's: its points are ordered by Trino's version number."""
-    return (c.get("engine") or "trino") == "trino"
+def _engine(c: dict) -> str:
+    return c.get("engine") or "trino"   # results from before other engines existed do not say it
+
+
+def _release(c: dict) -> int | str | None:
+    """The version of a configuration that ran an official release: Trino's number, or a text such as "2.0.1".
+    None for other builds and for versions that are not only numbers, which have no order."""
+    version = c.get("version_number" if _engine(c) == "trino" else "version")
+    official = (c.get("source") or {}).get("kind") in ("release", "pypi")
+    return version if official and re.fullmatch(r"[0-9]+(\.[0-9]+)*", str(version)) else None
+
+
+def _version_key(version: int | str) -> list[int]:
+    return [int(n) for n in str(version).split(".")]
 
 
 def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
-    groups: dict[tuple, dict[int, dict]] = defaultdict(dict)
+    groups: dict[tuple, dict[int | str, dict]] = defaultdict(dict)
     meta: dict[tuple, dict] = {}
     for _, r in sorted(runs, key=lambda x: x[1]["started_at"]):
         b = r["benchmark"]
         for c in r["configurations"]:
-            if c.get("start_error") or c.get("variant") != "default" or not _is_trino(c):
+            if c.get("start_error") or c.get("variant") != "default":
                 continue
             layout = c.get("layout") or b["layout"]
-            key = (r["machine"]["fingerprint"], b["name"], b["scale_factor"], layout)
+            key = (_engine(c), r["machine"]["fingerprint"], b["name"], b["scale_factor"], layout)
             meta[key] = {
                 "machine": r["machine"]["display"],
                 "fingerprint": r["machine"]["fingerprint"],
@@ -132,8 +143,10 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
                 "benchmark_id": b["name"],
                 "scale_factor": b["scale_factor"],
                 "layout": layout,
+                "engine": _engine(c),
             }
-            if (c.get("source") or {}).get("kind") != "release" or c.get("version_number") is None:
+            version = _release(c)
+            if version is None:
                 continue
             per_q = {}
             for q in r.get("queries") or []:
@@ -146,7 +159,7 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
                         "input": (s.get("physical_input_bytes") or {}).get("median"),
                         "mem": _peak_mem(s),
                     }
-            groups.setdefault(key, {})[c["version_number"]] = {
+            groups.setdefault(key, {})[version] = {
                 "run_id": r["run_id"],
                 "config_id": c["id"],
                 "q": per_q,
@@ -158,7 +171,7 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
         if not common:
             continue
         rows = []
-        for v in sorted(points):
+        for v in sorted(points, key=_version_key):
             p = points[v]
             cpus = [p["q"][q]["cpu"] for q in common]
             inputs = [p["q"][q]["input"] for q in common]
@@ -182,7 +195,7 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
             "common_queries": len(common),
             "same_run": len({r["run_id"] for r in rows}) == 1,
         })
-    series.sort(key=lambda s: (s["benchmark"], _sf_sort_key(s["scale_factor"]), s["layout"]))
+    series.sort(key=lambda s: (s["benchmark"], _sf_sort_key(s["scale_factor"]), s["layout"], s["engine"]))
     return series
 
 
@@ -783,7 +796,7 @@ def _forge(run_workflow: str | None = None, request_form: bool = False) -> dict:
 def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
     """Write per-benchmark release history for every query: data/query-history/<benchmark>.json."""
     # bench -> query -> series_key -> version -> point
-    by_bench: dict[str, dict[str, dict[tuple, dict[int, dict]]]] = defaultdict(
+    by_bench: dict[str, dict[str, dict[tuple, dict[int | str, dict]]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(dict)),
     )
     series_meta: dict[tuple, dict] = {}
@@ -791,20 +804,21 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
         b = r["benchmark"]
         bname = b["name"]
         for c in r.get("configurations") or []:
-            if c.get("start_error") or c.get("variant") != "default" or not _is_trino(c):
+            if c.get("start_error") or c.get("variant") != "default":
                 continue
-            if (c.get("source") or {}).get("kind") != "release" or c.get("version_number") is None:
+            version = _release(c)
+            if version is None:
                 continue
             layout = c.get("layout") or b["layout"]
-            skey = (r["machine"]["fingerprint"], bname, b["scale_factor"], layout)
+            skey = (_engine(c), r["machine"]["fingerprint"], bname, b["scale_factor"], layout)
             series_meta[skey] = {
                 "machine": r["machine"]["display"],
                 "fingerprint": r["machine"]["fingerprint"],
                 "profile": r["machine"].get("profile"),
                 "sf": b["scale_factor"],
                 "layout": layout,
+                "engine": _engine(c),
             }
-            vnum = c["version_number"]
             for q in r.get("queries") or []:
                 if q.get("config_id") != c["id"] or q.get("status") != "ok":
                     continue
@@ -812,8 +826,8 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
                 wall = (s.get("wall_ms") or {}).get("median")
                 if wall is None:
                     continue
-                by_bench[bname][q["query"]][skey][vnum] = {
-                    "version": vnum,
+                by_bench[bname][q["query"]][skey][version] = {
+                    "version": version,
                     "run_id": r["run_id"],
                     "config_id": c["id"],
                     "started_at": r["started_at"],
@@ -832,10 +846,10 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
         for qid, smap in qmap.items():
             slist = []
             for skey, vmap in smap.items():
-                pts = [vmap[v] for v in sorted(vmap)]
+                pts = [vmap[v] for v in sorted(vmap, key=_version_key)]
                 if pts:
                     slist.append({**series_meta[skey], "points": pts})
-            slist.sort(key=lambda x: (_sf_sort_key(x["sf"]), x["layout"], x.get("profile") or ""))
+            slist.sort(key=lambda x: (_sf_sort_key(x["sf"]), x["layout"], x.get("profile") or "", x["engine"]))
             if slist:
                 payload[qid] = slist
         (hdir / f"{_safe_name(bname)}.json").write_text(json.dumps(payload, separators=(",", ":")))
@@ -888,7 +902,7 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workfl
         "community": len(community),
         "community_prs": sum(1 for c in community if c["has_pr"]),
         "queries": len(qrows),
-        "releases": len({p["version"] for s in series for p in s["points"]}),
+        "releases": len({(s["engine"], p["version"]) for s in series for p in s["points"]}),
     }
     (out / "data" / "meta.json").write_text(json.dumps(_build_meta(out), separators=(",", ":")))
     (out / "data" / "runs.json").write_text(json.dumps(summaries, indent=2))

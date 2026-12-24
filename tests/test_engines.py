@@ -567,7 +567,7 @@ def test_a_plugin_goes_through_every_command_and_report(two_engines, acme, monke
 
     commands: set[str] = set()
     monkeypatch.chdir(tmp_path)
-    # as like a release of Trino as a plugin can be
+    # the target says that it is an official release; the number is only for Trino
     release = ResolvedTarget("acme", "latest", None, "1.2.3", 123, {"kind": "release"})
     monkeypatch.setattr(type(acme), "resolve", lambda self, spec: dataclasses.replace(release, spec=spec))
     assert "supports concurrent_sessions, explain, query_profile" in ldbench("engines", "list")
@@ -622,9 +622,11 @@ def test_a_plugin_goes_through_every_command_and_report(two_engines, acme, monke
         ldbench(command, "build", "--results", "results", "--out", command)
         assert {r["run_id"] for r in json.loads((tmp_path / command / "data" / "runs.json").read_text())} == {
             run.name, load_run.name}
-        # the release history is Trino's
-        assert json.loads((tmp_path / command / "data" / "series.json").read_text()) == []
-        assert not (tmp_path / command / "data" / "query-history").exists()
+        # the release history has the plugin's release, under its own name
+        [series] = json.loads((tmp_path / command / "data" / "releases.json").read_text())
+        [query] = json.loads((tmp_path / command / "data" / "query-history" / "tpch.json").read_text())["q01"]
+        for s in (series, query):
+            assert (s["engine"], [p["version"] for p in s["points"]]) == ("acme", ["1.2.3"])
     assert commands == EVERY_COMMAND - ({"load"} if with_trino else set())
     if not with_trino:   # nothing says that Trino ran; it wrote the dataset
         for page in ("merged.md", run / "summary.md", run / "profile.md", load_run / "summary.md",
@@ -1041,22 +1043,48 @@ def test_a_profile_shows_a_missing_number_as_missing(tmp_path):
     assert [r.split(" | ")[2] for r in rows] == ["n/a", "0 ms"]
 
 
-@pytest.mark.parametrize("engine", ["acme", None])   # results from before engines had plugins have no engine
-def test_the_release_history_is_trinos(tmp_path, engine):
-    def run(run_id, engine, wall):
-        conf = {"id": "c", "variant": "default", "engine": engine, "version_number": 484, "source": {"kind": "release"}}
-        return Path(run_id), {
-            "run_id": run_id, "started_at": run_id, "machine": {"display": "m", "fingerprint": "f"},
-            "benchmark": {"name": "tpch", "title": "TPC-H", "scale_factor": "1", "layout": "none"},
-            "configurations": [{k: v for k, v in conf.items() if v is not None}],
-            "queries": [{"config_id": "c", "query": "q01", "status": "ok", "summary": {"wall_ms": {"median": wall}}}]}
-
-    runs = [run("2026-01-01", "trino", 10.0), run("2026-01-02", engine, 1.0)]
-    newest = 10.0 if engine else 1.0
-    assert [p["total_ms"] for s in site._series(runs) for p in s["points"]] == [newest]
+def _history(tmp_path, *configurations):
+    """[(engine, [(version, time)])]: the release history of runs with one query each, given as (configuration, time) or
+    (configuration, time, machine). The history of the benchmark and that of the query must agree."""
+    runs = [(Path("x"), {
+        "run_id": f"r{i}", "started_at": f"2026-01-{i + 1:02}", "machine": {"display": "m", "fingerprint": "f", **machine},
+        "benchmark": {"name": "tpch", "title": "TPC-H", "scale_factor": "1", "layout": "none"},
+        "configurations": [{"id": "c", "variant": "default", "source": {"kind": "pypi"}, **conf}],
+        "queries": [{"config_id": "c", "query": "q01", "status": "ok", "summary": {"wall_ms": {"median": wall}}}]})
+        for i, (conf, wall, machine) in enumerate((*c, {})[:3] for c in configurations)]
+    series = [(s["engine"], [(p["version"], p["total_ms"]) for p in s["points"]]) for s in site._series(runs)]
     site._write_query_histories(runs, tmp_path)
-    history = (tmp_path / "data" / "query-history" / "tpch.json").read_text()
-    assert f'"wall_ms": {newest}' in history.replace('":', '": ').replace('":  ', '": ')
+    file = tmp_path / "data" / "query-history" / "tpch.json"
+    queries = json.loads(file.read_text())["q01"] if file.exists() else []
+    assert series == [(s["engine"], [(p["version"], p["wall_ms"]) for p in s["points"]]) for s in queries]
+    return series
+
+
+def test_the_release_history_has_a_series_per_engine(tmp_path):
+    trino = {"version": "484", "version_number": 484, "source": {"kind": "release"}}
+    assert _history(
+        tmp_path,
+        ({**trino, "engine": "trino"}, 10.0),
+        (trino, 11.0),   # results from before other engines existed have no engine; the newest result counts
+        ({**trino, "version": "99", "version_number": 99}, 12.0),
+        ({"engine": "duckdb", "version": "1.10.0"}, 1.0),
+        ({"engine": "duckdb", "version": "1.9.2"}, 2.0),
+        ({"engine": "duckdb", "version": "1.9.2"}, 3.0, {"fingerprint": "other machine"}),
+        ({"engine": "acme", "version": "484", "version_number": 483, "source": {"kind": "release"}}, 4.0),
+    ) == [("acme", [("484", 4.0)]), ("duckdb", [("1.9.2", 2.0), ("1.10.0", 1.0)]), ("duckdb", [("1.9.2", 3.0)]),
+          ("trino", [(99, 12.0), (484, 11.0)])]
+
+
+@pytest.mark.parametrize("conf", [
+    {"engine": "acme", "version": "1.2.3", "source": {"kind": "package"}},
+    {"engine": "acme", "version": "1.2.3", "source": None},
+    {"engine": "acme", "version": "1.2.3-dirty"},   # no order
+    {"engine": "acme", "version": None, "version_number": 1},
+    {"engine": "duckdb", "version": "2.0.1", "variant": "one-thread"},
+    {"version": "484", "version_number": 484, "source": {"kind": "git"}},
+])
+def test_only_official_releases_are_in_the_release_history(tmp_path, conf):
+    assert _history(tmp_path, (conf, 1.0)) == []
 
 
 class _Slow:
