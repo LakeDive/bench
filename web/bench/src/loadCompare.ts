@@ -1,4 +1,10 @@
-import { LoadEntry, LoadLevel, MetricChange } from './types';
+import type { LoadEntry, LoadLevel, MetricChange, SqlGroupRow } from './types';
+
+/** How an engine is written; others by their name. The same as ENGINE_LABELS in src/ldbench/report/loadreport.py. */
+const ENGINE_LABELS: Record<string, string> = { trino: 'Trino', duckdb: 'DuckDB' };
+const engineOf = (e: { engine?: string }) => e.engine || 'trino'; // runs from before other engines existed do not say it
+export const engineLabel = (engine?: string) => ENGINE_LABELS[engine || 'trino'] ?? engine!;
+export const isTrino = (e: { engine?: string }) => engineOf(e) === 'trino';
 
 /** What a comparison of load tests and replays looks at per level: [name, label, path in the level, unit, which way
  * is better]. The same list as COMPARE_METRICS in src/ldbench/report/loadreport.py and the MCP server. */
@@ -12,6 +18,7 @@ export const COMPARE_METRICS: Array<[string, string, string, Unit, 'higher' | 'l
   ['queued_p50_ms', 'queued p50', 'summary.queued_ms.p50', 'ms', 'lower'],
   ['queued_p95_ms', 'queued p95', 'summary.queued_ms.p95', 'ms', 'lower'],
   ['lag_p95_ms', 'harness lag p95', 'summary.lag_ms.p95', 'ms', 'lower'],
+  ['between_ms', 'between queries', 'summary.between_ms', 'ms', null],
   ['analysis_p95_ms', 'analysis p95', 'summary.phases.analysis.p95', 'ms', 'lower'],
   ['planning_p95_ms', 'planning p95', 'summary.phases.planning.p95', 'ms', 'lower'],
   ['execution_p95_ms', 'execution p95', 'summary.phases.execution.p95', 'ms', 'lower'],
@@ -60,6 +67,28 @@ export function change(base: number | null, other: number | null, better: 'highe
   return out;
 }
 
+/** Whether these SQL groups are ranked by CPU, else by wall time: every group with a query that worked has CPU time
+ * (sorted_by_cpu in src/ldbench/sqlgroups.py). */
+export function sortedByCpu(groups: SqlGroupRow[]): boolean {
+  const has = (g: SqlGroupRow) => g.cpu_ms !== undefined && g.cpu_ms !== null;
+  return groups.every((g) => has(g) || g.errors >= g.count) && groups.some(has);
+}
+
+/** Why a level of two runs cannot be compared, e.g. the engine restarted in one of them (not_comparable in loadreport.py). */
+export function notComparable(a?: LoadLevel, b?: LoadLevel): string | null {
+  const why = [a, b].map((l) => l?.summary?.disturbed).filter(Boolean);
+  return [...new Set(why)].join('; ') || null;
+}
+
+/** What else makes queries per second of different engines different (between_note in loadreport.py). */
+export function betweenNote(entries: Array<LoadEntry & { label: string }>, level: string): string | null {
+  const known = entries
+    .map((e) => ({ label: e.label, ms: e.levels.find((l) => l.name === level)?.summary?.between_ms }))
+    .filter((x) => typeof x.ms === 'number');
+  if (new Set(entries.map(engineOf)).size < 2 || !known.length) return null;
+  return `Different engines: queries per second include what a user waits between two queries (${known.map((x) => `${x.label} ${x.ms} ms`).join(', ')}), wall times do not.`;
+}
+
 export interface Highlight {
   run: string;
   metric: string;
@@ -79,7 +108,7 @@ export function highlights(entries: Array<LoadEntry & { label: string }>, level:
   const out: Highlight[] = [];
   for (const e of entries.slice(1)) {
     const lv = at(e);
-    if (!lv) continue;
+    if (!lv || notComparable(base, lv)) continue;
     for (const [metric, label, path, unit, better] of COMPARE_METRICS) {
       const c = change(pathNum(base, path), pathNum(lv, path), better);
       if (better && typeof c.change === 'number' && Math.abs(c.change) >= minChange) {

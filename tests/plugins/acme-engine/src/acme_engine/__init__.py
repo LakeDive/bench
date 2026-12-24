@@ -13,17 +13,29 @@ TYPED = (7, Decimal("12.34"), 1.5, "x", datetime.date(2020, 2, 29), True, None)
 TYPED_COLUMNS = ["an_int", "a_decimal", "a_double", "a_string", "a_date", "a_bool", "a_null"]
 
 
+class Restarted(RuntimeError):
+    error_kind = "engine_restarted"
+
+
 class Session:
     def __init__(self, running, schema, properties):
         self.running, self.schema, self.properties = running, schema, properties
         self.cancelled = threading.Event()
         self.busy = False
-        self.dead = False
+        self.dead = self.closed = False
 
     def execute(self, sql, fetch=True):
         spec, t0 = self.running.target.spec, time.perf_counter()
         if self.running.stopped or self.dead:
             raise RuntimeError("connection closed")
+        if self.closed:
+            raise RuntimeError("the session is closed")
+        if spec == "broken-queue":   # one statement after the other
+            with self.running.queue:
+                return self._execute(sql, fetch, spec, t0)
+        return self._execute(sql, fetch, spec, t0)
+
+    def _execute(self, sql, fetch, spec, t0):
         self.running.statements.append(sql)
         columns = ["x"]
         if "ldbench_no_such_table" in sql:
@@ -33,11 +45,12 @@ class Session:
             raise RuntimeError("no such table")
         if "d12" in sql or "sleep" in sql:
             self.cancelled.clear()
+            self.restarted = False
             self.busy = True
             done = self.cancelled.wait(0 if spec == "broken-slow" else 30)
             self.busy = False
             if done:
-                raise RuntimeError("interrupted")
+                raise (Restarted if self.restarted and spec != "broken-restart" else RuntimeError)("interrupted")
             rows = [(0,)]
         elif "an_int" in sql:
             rows, columns = [TYPED], TYPED_COLUMNS
@@ -48,7 +61,8 @@ class Session:
         else:
             rows, columns = self.running.answer(sql)
         wall = (time.perf_counter() - t0) * 1000 + 0.01
-        return StatementResult(rows if fetch else None, columns, None, wall, {"planning_ms": 0.5}, len(rows))
+        count = 0 if spec == "broken-count" and not fetch else len(rows)
+        return StatementResult(rows if fetch else None, columns, None, wall, {"planning_ms": 0.5}, count)
 
     def query_profile(self, sql):
         """A single node without stages: one operator, and most of the format is not reported."""
@@ -67,10 +81,15 @@ class Session:
 
     def cancel(self):
         if self.busy and self.running.target.spec != "broken-cancel":
+            if self.running.target.spec in ("restarts-on-cancel", "broken-restart", "broken-record"):
+                self.running.restart("cancelled a query", self)
             self.cancelled.set()
 
     def close(self):
-        pass
+        self.closed = True
+        self.running.sessions.remove(self)
+        if self.running.target.spec == "broken-close" and not self.running.sessions:
+            self.running.restart("the last session was closed")
 
 
 class Running:
@@ -80,13 +99,25 @@ class Running:
         if target.spec == "broken-secret":
             self.effective_config["settings"]["s3.key"] = "ldbench-secret"
         self.statements = []
+        self.sessions = []
+        self.queue = threading.Lock()
         self.stopped = False
+
+    def restart(self, why, by=None):
+        """What an engine does that can only stop everything: the statements of the other sessions end too."""
+        if self.target.spec != "broken-record":
+            self.effective_config.setdefault("restarts", []).append(why)
+        for s in list(self.sessions):
+            if s is not by and s.busy:
+                s.restarted = True
+                s.cancelled.set()
 
     def answer(self, sql):
         return [("a", 0.12500001)], ["name", "value"]
 
     def session(self, schema, session_properties, user=None):
-        return Session(self, schema, session_properties)
+        self.sessions.append(Session(self, schema, session_properties))
+        return self.sessions[-1]
 
     def stop(self):
         self.stopped = self.target.spec != "broken-stop"
@@ -95,7 +126,7 @@ class Running:
 class Acme:
     name = "acme"
     sql_dialect = "duckdb"
-    capabilities = frozenset({"query_profile"})
+    capabilities = frozenset({"query_profile", "concurrent_sessions"})
     overrides_dir = Path(__file__).parent / "overrides"
     resolving = 0
 

@@ -2,7 +2,7 @@ import { ReactNode, useMemo, useState } from 'react';
 import { Bar, BarChart, CartesianGrid, LabelList, Legend, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { AlertTriangle, ArrowDown, ArrowUp, Download } from 'lucide-react';
 import { ConfigDiffRow, DrillGroup, ExperienceDim, ExperienceRow, Pcts, DrillQuery, LevelQueries, LoadAnalysis, LoadEntry, LoadLevel, Latency, PhaseName, TableRead } from '../types';
-import { attributeRows, change, COMPARE_METRICS, highlights, pathNum, Unit } from '../loadCompare';
+import { attributeRows, betweenNote, change, COMPARE_METRICS, engineLabel, highlights, isTrino, notComparable, pathNum, sortedByCpu, Unit } from '../loadCompare';
 import { fmtBytes, fmtTime } from '../utils';
 import { ChartTheme, useChartTheme } from '../ui/chartTheme';
 import { Badge, MonoId, Select, shortId, tableHeadClass } from '../ui/controls';
@@ -369,7 +369,8 @@ const levelName = (n: string) => {
 const sentence = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 const listText = (xs: string[], and = 'and') => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} ${and} ${xs[xs.length - 1]}`);
 
-function ChartGrid({ title, specs, span, cols = 3 }: { title?: string; specs: ChartSpec[]; span?: number; cols?: 2 | 3 }) {
+function ChartGrid({ title, specs: given, span, cols = 3, quiet }: { title?: string; specs: ChartSpec[]; span?: number; cols?: 2 | 3; /** say nothing about charts without data */ quiet?: boolean }) {
+  const specs = quiet ? given.filter((s) => flatOf(s, span) !== 'none') : given;
   const drawn = specs.filter((s) => !flatOf(s, span));
   const zero = specs.filter((s) => flatOf(s, span) === 'zero').map((s) => s.title.toLowerCase());
   const none = specs.filter((s) => flatOf(s, span) === 'none').map((s) => s.title.toLowerCase());
@@ -462,14 +463,18 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
   if (!entries.length) return <div className="ld-card p-6 text-sm text-muted">This run has no load results.</div>;
 
   const runs = entries.filter((e) => !e.original);
+  // other engines report less: what no run reports is left out instead of listed as missing
+  const quiet = !runs.some(isTrino);
+  const between = entries.some((e) => at(e)?.summary?.between_ms !== undefined);
   const levelRows = entries.map((e) => {
     const s = at(e)?.summary;
     const cl = (s?.cluster || {}) as Record<string, number>;
     return [
-      e.original ? <span className="font-medium">original</span> : <span title={e.key}>{e.label}</span>,
+      e.original ? <span className="font-medium">original</span> : <span title={e.key}>{e.label}{s?.disturbed && <span className="text-warn" title={s.disturbed}> (disturbed)</span>}</span>,
       num(s?.executions),
       pct(s?.success_rate),
       num(s?.qps, 2),
+      ...(between ? [<span title={s?.between_share !== undefined ? `${pct(s.between_share)} of the time of a user` : undefined}>{fmtTime(s?.between_ms)}</span>] : []),
       ci(s?.wall_ms, 50),
       ci(s?.wall_ms, 95),
       fmtTime(s?.wall_ms?.p99),
@@ -480,9 +485,11 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
       fmtTime(cl.gc_ms),
       fmtBytes(cl.spilled_bytes),
       fmtBytes(s?.input_bytes_total),
-      (() => { const h = s?.cache_hit_ratio ?? (typeof cl.cache_hit_ratio === 'number' ? cl.cache_hit_ratio : null); return h === null && !e.original ? <span className="text-muted">off</span> : pct(h); })(),
+      (() => { const h = s?.cache_hit_ratio ?? (typeof cl.cache_hit_ratio === 'number' ? cl.cache_hit_ratio : null); return h === null && !e.original && isTrino(e) ? <span className="text-muted">off</span> : pct(h); })(),
     ];
   });
+  const levelHead = ['run', 'queries', 'ok', 'QPS', ...(between ? ['between queries'] : []), 'p50', 'p95', 'p99', 'queued p95', 'peak run / queue', 'peak CPU', 'peak heap', 'GC', 'spill', 'read', 'cache hit'];
+  const kept = levelHead.map((_, i) => !quiet || levelRows.some((r) => r[i] !== '–'));
   const xOf = (l: LoadLevel) => (isReplay ? l.speed ?? 1 : l.users ?? 0);
   const overview = (pick: (l: LoadLevel) => number | null | undefined) =>
     entries.map((e) => ({
@@ -528,7 +535,12 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
       .filter((e) => at(e)?.timeline?.groups?.[group || ''])
       .map((e) => ({ name: e.label, color: e.color, data: (at(e)!.timeline!.groups[group!] || []).map((p) => ({ x: p.t, y: p[key] })) }));
   const notes = runs.some((e) => at(e)?.compare?.note);
-  const topGroups = [...new Set(runs.flatMap((e, i) => e.sql_groups.slice(0, i === 0 ? 15 : 5).map((g) => g.group)))];
+  // by CPU time when every run reports it (the order of the file), else by wall time
+  const byCpu = runs.every((e) => !e.sql_groups.length || sortedByCpu(e.sql_groups));
+  const ranked = (e: Entry) => (byCpu ? e.sql_groups : [...e.sql_groups].sort((a, b) => (b.wall_ms_total ?? 0) - (a.wall_ms_total ?? 0)));
+  const topGroups = [...new Set(runs.flatMap((e, i) => ranked(e).slice(0, i === 0 ? 15 : 5).map((g) => g.group)))];
+  const most = byCpu ? 'CPU' : 'wall time';
+  const leftOut = sources.flatMap((s) => s.analysis.load?.left_out || []).filter((x, i, xs) => xs.findIndex((y) => y.query === x.query && y.configuration === x.configuration) === i);
 
   return (
     <div className="space-y-5">
@@ -614,7 +626,7 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
         hint={[
           isReplay && level ? levelText(entries.map(at).find(Boolean)) : '',
           entries.length > 1 ? 'one row per run and configuration' : '',
-          'CPU and heap peaks are of the busiest node',
+          !quiet && 'CPU and heap peaks are of the busiest node',
         ].filter(Boolean).join(' · ') || undefined}
         actions={
           <Select aria-label="Level" value={level} onChange={(e) => setLevel(e.target.value)}>
@@ -627,8 +639,8 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
         }
       >
         <Table
-          head={['run', 'queries', 'ok', 'QPS', 'p50', 'p95', 'p99', 'queued p95', 'peak run / queue', 'peak CPU', 'peak heap', 'GC', 'spill', 'read', 'cache hit']}
-          rows={levelRows}
+          head={levelHead.filter((_, i) => kept[i])}
+          rows={levelRows.map((r) => r.filter((_, i) => kept[i]))}
         />
         <p className="text-xs text-muted pt-1">
           Seconds from the start{runs.length > 1 ? ', one line per run' : ''}.
@@ -636,6 +648,7 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
         </p>
         <ChartGrid
           title="Throughput and latency"
+          quiet={quiet}
           span={span}
           specs={[
             { title: 'Queries finished per second', series: tl((p) => p.qps, 'latency') },
@@ -658,6 +671,7 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
         />
         <ChartGrid
           title="Cluster"
+          quiet={quiet}
           span={span}
           specs={[
             { title: 'Running queries', integer: true, series: tl((p) => p.running) },
@@ -674,11 +688,14 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
               : []),
           ]}
         />
-        <button className="text-xs text-accent-text hover:underline" onClick={() => setMoreCluster(!moreCluster)}>
-          {moreCluster ? 'Fewer cluster metrics' : 'More cluster metrics: memory pool, query memory, splits, blocked queries'}
-        </button>
+        {!quiet && (
+          <button className="text-xs text-accent-text hover:underline" onClick={() => setMoreCluster(!moreCluster)}>
+            {moreCluster ? 'Fewer cluster metrics' : 'More cluster metrics: memory pool, query memory, splits, blocked queries'}
+          </button>
+        )}
         <ChartGrid
           title="Data and cache"
+          quiet={quiet}
           span={span}
           specs={[
             { title: 'Data read by the queries', yFormat: (v: number) => bps(v), series: tl((p) => p.input_bps, 'latency') },
@@ -695,9 +712,11 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
               : { title: 'Read from storage with the cache on (cluster)', yFormat: (v: number) => bps(v), series: cached(tl((p) => p.external_read_bps)) },
           ]}
         />
-        <p className="text-xs text-muted">
-          The cluster reports cache numbers only with the file system cache on, and only on Trino versions that expose its metrics.
-        </p>
+        {!quiet && (
+          <p className="text-xs text-muted">
+            The cluster reports cache numbers only with the file system cache on, and only on Trino versions that expose its metrics.
+          </p>
+        )}
       </Card>
 
       {entries.length > 1 && level && <ChangesCard entries={entries} level={level} />}
@@ -818,9 +837,9 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
       {level && runs.some((e) => at(e)?.queries) && <DrillDown entries={runs} level={level} />}
 
       {topGroups.length > 0 && (
-        <Card title={isReplay ? 'SQL groups with the most CPU' : 'Queries with the most CPU'} hint={isReplay ? 'statements that differ only in literals are one group' : undefined}>
+        <Card title={`${isReplay ? 'SQL groups' : 'Queries'} with the most ${most}`} hint={isReplay ? 'statements that differ only in literals are one group' : undefined}>
           <Table
-            head={[isReplay ? 'group' : 'query', ...runs.map((e) => (runs.length > 1 ? shortLabel(e, entries) : 'CPU, p95 wall')), ...(isReplay ? ['template'] : [])]}
+            head={[isReplay ? 'group' : 'query', ...runs.map((e) => (runs.length > 1 ? shortLabel(e, entries) : `${most}, p95 wall`)), ...(isReplay ? ['template'] : [])]}
             rows={topGroups.map((gid) => [
               <code className="font-mono">{gid}</code>,
               ...runs.map((e) => {
@@ -830,10 +849,10 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
                 return (
                   <span className="inline-flex flex-col items-end leading-tight">
                     <span>
-                      CPU {fmtTime(g.cpu_ms)} <span className="text-fg-2">· p95 {fmtTime(g.wall_ms_p95)}</span>
+                      {byCpu && g.cpu_ms !== undefined ? `CPU ${fmtTime(g.cpu_ms)}` : `wall ${fmtTime(g.wall_ms_total)}`} <span className="text-fg-2">· p95 {fmtTime(g.wall_ms_p95)}</span>
                     </span>
                     <span className="text-[11px] text-muted">
-                      {num(g.count)} queries · {pct(g.cpu_share)} of CPU{orig}
+                      {num(g.count)} queries{byCpu && g.cpu_share !== undefined && ` · ${pct(g.cpu_share)} of CPU`}{orig}
                       {g.errors ? <span className="text-bad"> · {g.errors} failed</span> : ''}
                     </span>
                   </span>
@@ -845,9 +864,15 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
         </Card>
       )}
 
+      {leftOut.length > 0 && (
+        <Card title="Left out" hint="queries that a configuration cannot run">
+          <Table left={3} head={['query', 'configuration', 'reason']} rows={leftOut.map((x) => [<code className="font-mono">{x.query}</code>, x.configuration, <span className="whitespace-normal">{x.reason}</span>])} />
+        </Card>
+      )}
+
       {diff.length > 0 && <div id="profile-diff" className="scroll-mt-20"><ProfileDiffCard diff={diff} runs={runs} /></div>}
 
-      <Card title="Cluster and notes">
+      <Card title={quiet ? 'Engine and notes' : 'Cluster and notes'}>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {runs.map((e) => {
             const prov = (e.cluster_profile?.provided || {}) as Record<string, unknown>;
@@ -857,7 +882,8 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
               <div key={e.key} className="rounded-lg border border-line p-3 space-y-1.5 text-xs min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="font-medium text-fg">{e.label}</span>
-                  {e.version && <Badge>Trino {e.version}</Badge>}
+                  {e.version && <Badge>{engineLabel(e.engine)} {e.version}</Badge>}
+                  {e.client === 'in-process' && <Badge title="without a network in between">in the harness's process</Badge>}
                   {(e.labels || []).map((l) => (
                     <Badge key={l} tone="accent">
                       {l}
@@ -986,6 +1012,12 @@ function ProfileDiffCard({ diff, runs }: { diff: ConfigDiffRow[]; runs: Entry[] 
       )}
     </Card>
   );
+}
+
+/** A metric of a level against the same level of another run: values only when they cannot be compared. */
+function against(base: LoadLevel | undefined, other: LoadLevel | undefined, path: string, better: 'higher' | 'lower' | null) {
+  const [b, o] = [pathNum(base, path), pathNum(other, path)];
+  return notComparable(base, other) ? { baseline: b, value: o } : change(b, o, better);
 }
 
 /** The verdict first, the way a benchmark run opens: for several runs (the original window first for replays)
@@ -1123,15 +1155,21 @@ function VerdictCard({ entries, level, diff, lenders }: { entries: Entry[]; leve
     </div>
   );
   if (!others.length) {
+    const restarted = at(base)?.summary?.disturbed;
     return (
-      <section className="ld-card p-4 grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2.5" aria-label={`Level ${level}`}>
-        {kpis.map(([label, path, unit]) => tile(label, fmtUnit(pathNum(at(base), path), unit)))}
+      <section className="ld-card p-4 space-y-2.5" aria-label={`Level ${level}`}>
+        {restarted && <p className="text-xs text-warn">Not comparable: {restarted}.</p>}
+        <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2.5">
+          {kpis.map(([label, path, unit]) => tile(label, fmtUnit(pathNum(at(base), path), unit)))}
+        </div>
       </section>
     );
   }
+  const whyNot = (o: Entry) => notComparable(at(base), at(o));
+  const engines = betweenNote(entries, level);
   const p95 = (e: Entry) => pathNum(at(e), 'summary.wall_ms.p95');
   // two or more runs next to the original window: how the runs compare with each other, fastest against slowest
-  const timed = others.filter((o) => p95(o)).sort((a, b) => p95(a)! - p95(b)!);
+  const timed = others.filter((o) => p95(o) && !at(o)?.summary?.disturbed).sort((a, b) => p95(a)! - p95(b)!);
   const pair = base.original && timed.length >= 2 && p95(timed[timed.length - 1])! / p95(timed[0])! >= 1.05
     ? (() => {
         const fast = timed[0], slow = timed[timed.length - 1];
@@ -1157,21 +1195,24 @@ function VerdictCard({ entries, level, diff, lenders }: { entries: Entry[]; leve
       <div className={pair ? 'space-y-1.5 border-t border-line pt-3' : 'space-y-3.5'}>
         {others.map((o) => {
           const b = p95(base), v = p95(o);
-          const ratio = b && v !== null ? v / b : null;
+          const no = whyNot(o);
+          const ratio = b && v !== null && !no ? v / b : null;
           const words = ratio === null ? 'not comparable' : Math.abs(ratio - 1) < 0.05 ? 'about the same' : ratio < 1 ? `${(1 / ratio).toFixed(1)}× faster` : `${ratio.toFixed(1)}× slower`;
           return (
             <div key={o.key} className={`flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-5 ${pair ? 'text-[13px]' : 'text-sm font-semibold'}`}>
               <Times ratio={ratio} small={!!pair} />
               <div className="text-fg leading-relaxed min-w-0">
                 <MonoId value={o.label} className="text-[13px]" /> is{' '}
-                <span className={ratio === null || Math.abs(ratio - 1) < 0.05 ? 'text-fg-2' : ratio < 1 ? 'text-good' : 'text-bad'}>{words}</span> than{' '}
+                <span className={ratio === null || Math.abs(ratio - 1) < 0.05 ? 'text-fg-2' : ratio < 1 ? 'text-good' : 'text-bad'}>{words}</span> {ratio === null ? 'with' : 'than'}{' '}
                 <MonoId value={base.label} className="text-[13px]" />{' '}
                 <span className="font-normal text-muted">p95 wall time {fmtTime(v)} against {fmtTime(b)}</span>
+                {no && <span className="block font-normal text-warn">{sentence(no)}.</span>}
               </div>
             </div>
           );
         })}
       </div>
+      {engines && <p className="text-xs text-muted">{engines}</p>}
       {why.length > 0 && (
         <div className="space-y-2 text-[13px] text-fg-2 border-t border-line pt-3" aria-label="Why">
           {[...new Set(why.map((w) => w.run))].map((run) => (
@@ -1211,9 +1252,9 @@ function VerdictCard({ entries, level, diff, lenders }: { entries: Entry[]; leve
         {kpis.map(([label, path, unit, better]) => {
           const bv = pathNum(at(base), path);
           // a run without the file system cache has no hit ratio: n/a, said so under the number
-          const off = (v: number | null | undefined) => (v === null || v === undefined) && path === 'summary.cache_hit_ratio';
+          const off = (v: number | null | undefined) => (v === null || v === undefined) && path === 'summary.cache_hit_ratio' && entries.every(isTrino);
           const show = (v: number | null | undefined) => (off(v) ? <span className="text-muted" title="the file system cache was off">n/a</span> : pairUnit(v, unit, bv));
-          const cs = others.map((o) => ({ o, c: change(bv, pathNum(at(o), path), better) }));
+          const cs = others.map((o) => ({ o, c: against(at(base), at(o), path, better) }));
           const chip = (c: ReturnType<typeof change>) =>
             c.change !== undefined && Math.abs(c.change) >= 0.005 ? <span className={`text-xs font-semibold ${toneOf(c.better)}`}>{signed(c.change, unit)}</span> : null;
           return others.length === 1
@@ -1340,7 +1381,7 @@ function ChangesCard({ entries: all0, level }: { entries: Entry[]; level: string
     label,
     fmtUnit(pathNum(base, path), unit),
     ...entries.slice(1).map((e) => {
-      const c = change(pathNum(base, path), pathNum(at(e), path), better);
+      const c = against(base, at(e), path, better);
       return (
         <span className={toneOf(c.better)}>
           {pairUnit(c.value, unit, pathNum(base, path))} {c.change !== undefined && <span className="text-[11px]">{signed(c.change, unit)}</span>}
@@ -1384,7 +1425,7 @@ function ChangesCard({ entries: all0, level }: { entries: Entry[]; level: string
                       const e = entries.find((x) => x.label === run);
                       if (!def || !e) return <span className="text-faint">n/a</span>;
                       const [, , path, unit, better] = def;
-                      const c = change(pathNum(base, path), pathNum(at(e), path), better);
+                      const c = against(base, at(e), path, better);
                       return (
                         <span className="tabular-nums text-fg-2">
                           {pairUnit(pathNum(base, path), unit, c.value)} → {pairUnit(c.value, unit, pathNum(base, path))}{' '}
@@ -1404,7 +1445,11 @@ function ChangesCard({ entries: all0, level }: { entries: Entry[]; level: string
             );
           })()
         ) : (
-          <p className="text-xs text-muted">No metric changed by 10% or more at this level.</p>
+          <p className="text-xs text-muted">
+            {entries.slice(1).every((e) => notComparable(base, at(e)))
+              ? `Not comparable: ${[...new Set(entries.slice(1).map((e) => notComparable(base, at(e))))].join('; ')}.`
+              : 'No metric changed by 10% or more at this level.'}
+          </p>
         )
       ) : (
         <Table head={['metric', entries[0].label, ...entries.slice(1).map((e) => e.label)]} rows={rows} />
@@ -1449,6 +1494,7 @@ function ExperienceCard({ entries, level, span, isReplay }: { entries: Entry[]; 
   const [measure, setMeasure] = useState<Measure>('wall_ms');
   const [pickRaw, setPick] = useState<Pick>('p95');
   const pick: Pick = picksOf(measure).includes(pickRaw) ? pickRaw : 'p95';
+  const measures = MEASURES.filter(([m]) => m === measure || shown.some((e) => (exp(e)?.by[dim] || []).some((r) => r[m])));
   const [fmtM, label] = [MEASURES.find(([m]) => m === measure)![2], MEASURES.find(([m]) => m === measure)![1]];
   const runsOnly = shown.filter((e) => !e.original);
   const [baseKey, setBase] = useState<string | null>(null);
@@ -1473,6 +1519,7 @@ function ExperienceCard({ entries, level, span, isReplay }: { entries: Entry[]; 
   // who got faster and who got slower against the base, in one line per run
   const moved = (e: Entry) => {
     const out: Array<{ name: string; from: number; to: number; c: number }> = [];
+    if (whyNot(e)) return out;
     for (const n of names) {
       const from = val(base, n);
       const to = val(e, n);
@@ -1484,6 +1531,7 @@ function ExperienceCard({ entries, level, span, isReplay }: { entries: Entry[]; 
     return out.sort((a, b) => Math.abs(b.c) - Math.abs(a.c));
   };
   const others = shown.filter((e) => e !== base);
+  const whyNot = (e: Entry) => notComparable(...([base, e].map((x) => x.levels.find((l) => l.name === level)) as [LoadLevel?, LoadLevel?]));
   const phrase = (xs: Array<{ name: string; from: number; to: number }>) =>
     listText(xs.slice(0, 3).map((x) => `${x.name} (${fmtM(x.from)} → ${fmtM(x.to)})`));
 
@@ -1511,7 +1559,7 @@ function ExperienceCard({ entries, level, span, isReplay }: { entries: Entry[]; 
             </Select>
           )}
           <Select aria-label="Measure" value={measure} onChange={(ev) => setMeasure(ev.target.value as Measure)}>
-            {MEASURES.map(([m, l]) => <option key={m} value={m}>{l}</option>)}
+            {measures.map(([m, l]) => <option key={m} value={m}>{l}</option>)}
           </Select>
           <Select aria-label="Percentile" value={pick} onChange={(ev) => setPick(ev.target.value as Pick)}>
             {picksOf(measure).map((p) => <option key={p} value={p}>{p}</option>)}
@@ -1533,7 +1581,7 @@ function ExperienceCard({ entries, level, span, isReplay }: { entries: Entry[]; 
             return (
               <li key={e.key}>
                 <span className="font-medium text-fg">{e.label}</span> against {base.label}, {pick} {label}:{' '}
-                {!m.length && 'no ' + dimLabel + ' moved by 10% or more.'}
+                {!m.length && (whyNot(e) ? 'not comparable.' : 'no ' + dimLabel + ' moved by 10% or more.')}
                 {better.length > 0 && <span className="text-good">lower for {phrase(better)}</span>}
                 {better.length > 0 && worse.length > 0 && '; '}
                 {worse.length > 0 && <span className="text-bad">higher for {phrase(worse)}</span>}
@@ -1576,7 +1624,7 @@ function ExperienceCard({ entries, level, span, isReplay }: { entries: Entry[]; 
           ...shown.map((e) => {
             const v = val(e, n);
             if (e === base || !others.length) return v === null ? '–' : fmtM(v);
-            const c = change(val(base, n), v, 'lower');
+            const c = whyNot(e) ? {} : change(val(base, n), v, 'lower');
             return (
               <span className={toneOf(c.better)}>
                 {v === null ? '–' : fmtM(v)} {c.change !== undefined && <span className="text-[11px]">{signed(c.change, 'ms')}</span>}

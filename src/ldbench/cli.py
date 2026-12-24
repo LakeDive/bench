@@ -425,7 +425,7 @@ def _run(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
         if cfg_dict.get("load"):   # check the load section before anything is pulled or built
             from . import load as load_mod
 
-            load_mod.LoadSpec.from_dict(cfg_dict["load"])
+            load_mod.job_lists(cfg)
         sections = [cfg.cluster or {"type": "docker"}, *(t.cluster for t in cfg.targets if t.cluster)]
         for cl in sections:
             command_cluster.check(cl)
@@ -544,7 +544,7 @@ def run_cmd(config, output, queries, match, warmup, repetitions, rounds, build_d
 
 
 def _compare_dict(targets, benchmark, sf, layout, memory, cpus, variants, name, kind, workers=0,
-                  cluster_file=None) -> dict:
+                  cluster_file=None, engine=None) -> dict:
     cluster = yaml.safe_load(Path(cluster_file).read_text()) if cluster_file else {"type": "docker"}
     cluster = cluster.get("cluster", cluster)
     if workers:
@@ -554,11 +554,30 @@ def _compare_dict(targets, benchmark, sf, layout, memory, cpus, variants, name, 
                "resources": {k: v for k, v in (("memory", memory), ("cpus", cpus)) if v},
                "targets": [{"name": f"t{i}-{t.split('@')[-1].split(':')[-1].split('/')[-1]}"[:40], "source": t}
                            for i, t in enumerate(targets)]}
+    if engine:
+        d["engine"] = engine
     if variants:
         extra = yaml.safe_load(Path(variants).read_text())
         d["variants"] = extra["variants"] if isinstance(extra, dict) else extra
     return d
 
+
+def _one_engine(ctx, param, names: tuple[str, ...]) -> str | None:
+    """The engine of every target. Targets of different engines need more settings than fit on a command line."""
+    if len(set(names)) > 1 or any("," in n for n in names):
+        raise click.BadParameter("one engine for every target; to compare different engines, write a run config with "
+                                 "an `engine` per target and use `ldbench run` (docs/how-to.md, configs/)")
+    if names:
+        try:
+            get_engine(names[0])
+        except ValueError as e:
+            raise click.BadParameter(str(e)) from e
+    return names[0] if names else None
+
+
+_engine_option = click.option("--engine", multiple=True, callback=_one_engine, metavar="NAME",
+                              help="Engine of every target (default: trino), see `ldbench engines list`. Different "
+                                   "engines in one run need a run config.")
 
 _compare_options = [
     click.option("--benchmark", "-b", default="tpch", show_default=True),
@@ -602,12 +621,13 @@ def _apply_compare_options(d: dict, kw: dict) -> dict:
 def compare_cmd(targets, kind, output, queries, match, warmup, repetitions, rounds, build_dataset, **kw) -> None:
     """Compare targets, e.g. `ldbench compare 483 github:me/trino@my-branch`. The first is the baseline."""
     d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"],
-                      kw["variants"], kw["name"] or " vs ".join(targets), kind, kw["workers"], kw["cluster_file"])
+                      kw["variants"], kw["name"] or " vs ".join(targets), kind, kw["workers"], kw["cluster_file"],
+                      kw["engine"])
     _apply_compare_options(d, kw)
     _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
 
 
-for _opt in reversed(_compare_options + _storage_options):
+for _opt in reversed([_engine_option, *_compare_options, *_storage_options]):
     compare_cmd = _opt(compare_cmd)
 
 
@@ -702,11 +722,13 @@ def _attr_labels(attrs) -> list[str]:
 def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, queries, match, warmup, rounds, timeout,
              build_dataset, **kw) -> None:
     """Concurrent users running benchmark queries, one level of users after the other, on a fresh cluster per
-    target x variant, e.g. `ldbench load 484 -b tpcds --users 1,4,16 --duration 5m`."""
+    target x variant, e.g. `ldbench load 484 -b tpcds --users 1,4,16 --duration 5m`. The engine needs the capability
+    concurrent_sessions (`ldbench engines list`)."""
     ann = _annotations(kw, kw.get("name"))
     interval = kw.pop("telemetry_interval")
     d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"], kw["variants"],
-                      kw["name"] or f"load {' vs '.join(targets)}", "load", kw["workers"], kw["cluster_file"])
+                      kw["name"] or f"load {' vs '.join(targets)}", "load", kw["workers"], kw["cluster_file"],
+                      kw["engine"])
     d["access_control"] = kw["access_control"]
     d["timeout"] = timeout
     d["telemetry"] = {"interval": interval}
@@ -721,7 +743,7 @@ def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, quer
     _execute(_apply(d, queries, None, None, rounds, match), output, build_dataset)
 
 
-for _opt in reversed(_compare_options):
+for _opt in reversed([_engine_option, *_compare_options]):
     load_cmd = _opt(load_cmd)
 
 

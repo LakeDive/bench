@@ -661,7 +661,7 @@ function sanitizeProgress(raw: unknown): Record<string, unknown> | null {
 }
 
 const LIVE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})?$/;
-const LIVE_STATUSES = ["ok", "error", "timeout", "rejected", "cancelled", "not_started"];
+const LIVE_STATUSES = ["ok", "error", "timeout", "rejected", "cancelled", "engine_restarted", "not_started"];
 
 /**
  * The live view of a running load test or replay level (src/ldbench/live.py, sanitized there too): known fields,
@@ -1022,7 +1022,7 @@ const TOOLS = [
   {
     name: "compare_load_runs",
     description:
-      "Compare 2 to 6 load tests or replays (published or unlisted) to see what changed between them and what it did. Returns: attributes_diff (the runs' key=value attributes side by side by key, e.g. cache=on / cache=off, differing keys first) and profile_diff (cluster settings that differ); replay windows; comparison against the first run per level with every metric (throughput, success rate, wall and queued percentiles, harness lag, CPU, input / cache / storage bytes, cache hit ratio, peak running and queued, CPU load, heap, memory pool, cluster memory, GC, spill, OOM kills, replay slowdown against the original, phase p95s, read time, network and output bytes) as baseline, value, delta, relative change and whether it is better, per table (bytes, rows, read time, cache hit ratio), the same per resource group (queued and wall p95, peak queued, time at its limit, rejections), and highlights (the largest changes); for replays of one window also comparison_with_original, every run against the window as it originally ran; experience_comparison, every run side by side per user, source, resource group and SQL group (total, queued and running time p50 / p90 / p95, CPU and memory p95, share of CPU and of time queued, change against the first run), to see who a setting helped or hurt (e.g. a resource group limit on one heavy user); and each run's levels. Add sections timeline for the series over time of every run to overlay, or queries for each run's drill-down. Levels with the same name ran the same work when the runs have the same workload_id (the same replay window, filters and levels). Typical loop: open_benchmark_issue with a replay and run_labels like cache=off, wait with get_my_benchmark_request, then compare_load_runs with the earlier run.",
+      "Compare 2 to 6 load tests or replays (published or unlisted) to see what changed between them and what it did. Returns: attributes_diff (the runs' key=value attributes side by side by key, e.g. cache=on / cache=off, differing keys first) and profile_diff (cluster settings that differ); replay windows; comparison against the first run per level with every metric (throughput, success rate, wall and queued percentiles, harness lag, CPU, input / cache / storage bytes, cache hit ratio, peak running and queued, CPU load, heap, memory pool, cluster memory, GC, spill, OOM kills, replay slowdown against the original, phase p95s, read time, network and output bytes) as baseline, value, delta, relative change and whether it is better, per table (bytes, rows, read time, cache hit ratio), the same per resource group (queued and wall p95, peak queued, time at its limit, rejections), and highlights (the largest changes); for replays of one window also comparison_with_original, every run against the window as it originally ran; experience_comparison, every run side by side per user, source, resource group and SQL group (total, queued and running time p50 / p90 / p95, CPU and memory p95, share of CPU and of time queued, change against the first run), to see who a setting helped or hurt (e.g. a resource group limit on one heavy user); and each run's levels. Add sections timeline for the series over time of every run to overlay, or queries for each run's drill-down. Levels with the same name ran the same work when the runs have the same workload_id (the same replay window, filters and levels), also on different engines: note then says how long a user of each waits between two queries, which queries per second include. A level with not_comparable has values only, because the engine restarted or cancelled queries still ran. Typical loop: open_benchmark_issue with a replay and run_labels like cache=off, wait with get_my_benchmark_request, then compare_load_runs with the earlier run.",
     inputSchema: {
       type: "object",
       required: ["runs"],
@@ -1400,6 +1400,7 @@ const COMPARE_METRICS: Array<[string, string, string, "higher" | "lower" | null]
   ["queued_p50_ms", "summary.queued_ms.p50", "ms", "lower"],
   ["queued_p95_ms", "summary.queued_ms.p95", "ms", "lower"],
   ["lag_p95_ms", "summary.lag_ms.p95", "ms", "lower"],
+  ["between_ms", "summary.between_ms", "ms", null],
   ["analysis_p95_ms", "summary.phases.analysis.p95", "ms", "lower"],
   ["planning_p95_ms", "summary.phases.planning.p95", "ms", "lower"],
   ["execution_p95_ms", "summary.phases.execution.p95", "ms", "lower"],
@@ -1446,7 +1447,7 @@ const MAX_COMPARE_TABLES = 25;
 type TableRow = Record<string, unknown> & { table: string };
 
 /** Per table of either side (largest baseline reads first): each TABLE_METRICS value with its change. */
-function compareTables(base: unknown, other: unknown) {
+function compareTables(base: unknown, other: unknown, changed: typeof change) {
   const rows = (v: unknown) => new Map((Array.isArray(v) ? (v as TableRow[]) : []).filter((t) => t && t.table).map((t) => [String(t.table), t]));
   const b = rows(base), o = rows(other);
   const size = (n: string) => Number((b.get(n) ?? o.get(n))?.bytes) || 0;
@@ -1455,7 +1456,7 @@ function compareTables(base: unknown, other: unknown) {
     const row: Record<string, unknown> = { table: name };
     for (const [metric, key, better] of TABLE_METRICS) {
       const bv = pathNum(b.get(name), key), ov = pathNum(o.get(name), key);
-      if (bv !== null || ov !== null) row[metric] = { baseline: bv, value: ov, ...change(bv, ov, better) };
+      if (bv !== null || ov !== null) row[metric] = { baseline: bv, value: ov, ...changed(bv, ov, better) };
     }
     return row;
   });
@@ -1483,7 +1484,8 @@ const expPick = (r: ExpRow | undefined) => r ? {
 } : null;
 
 /** What every user, source, resource group and SQL group went through in each run, side by side per level:
- *  total, queued and running time percentiles, with the change of p50 / p95 against the first run
+ *  total, queued and running time percentiles, with the change of p50 / p95 against the first run (unless the engine
+ *  restarted at the level)
  *  (for replays of one window the original executions come first). Null when no run carries the data. */
 function compareExperience(entries: LoadEntryJson[], levelFilter: string | null, top = 10) {
   const windows = new Set(entries.map((e) => JSON.stringify(e.replay_window ?? null)));
@@ -1492,7 +1494,8 @@ function compareExperience(entries: LoadEntryJson[], levelFilter: string | null,
   const names = [...new Set(all.flatMap((e) => e.levels.map((l) => String(l.name))))].filter((n) => !levelFilter || n === levelFilter);
   const levels = [];
   for (const level of names) {
-    const exps = all.map((e) => (e.levels.find((l) => l.name === level)?.experience ?? null) as { by?: Record<string, ExpRow[]> } | null);
+    const at = (e: LoadEntryJson) => e.levels.find((l) => l.name === level);
+    const exps = all.map((e) => (at(e)?.experience ?? null) as { by?: Record<string, ExpRow[]> } | null);
     if (!exps.some((x) => x?.by)) continue;
     const dims: Record<string, unknown[]> = {};
     for (const dim of EXP_DIMS) {
@@ -1507,7 +1510,7 @@ function compareExperience(entries: LoadEntryJson[], levelFilter: string | null,
           runs: Object.fromEntries(all.map((e, i) => {
             const r = maps[i].get(n);
             const v = expPick(r);
-            if (!v || i === 0 || !base) return [e.label, v];
+            if (!v || i === 0 || !base || notComparable(at(all[0]), at(e))) return [e.label, v];
             return [e.label, { ...v, vs_first: {
               wall_p50: change(pathNum(base, "wall_ms.p50"), v.wall_ms.p50, "lower").change ?? null,
               wall_p95: change(pathNum(base, "wall_ms.p95"), v.wall_ms.p95, "lower").change ?? null,
@@ -1547,7 +1550,22 @@ function change(base: number | null, other: number | null, better: "higher" | "l
   return out;
 }
 
-/** Every entry against the first, level by level (levels with the same name ran the same work). */
+/** Why a level of two runs cannot be compared, e.g. the engine restarted in one of them (not_comparable in loadreport.py). */
+function notComparable(base: unknown, other: unknown): string | null {
+  const why = [base, other].map((lv) => (lv as { summary?: { disturbed?: unknown } } | undefined)?.summary?.disturbed).filter(Boolean);
+  return [...new Set(why)].join("; ") || null;
+}
+
+/** What else makes queries per second of different engines different (between_note in loadreport.py). */
+function betweenNote(levels: Array<[LoadEntryJson, unknown]>): string | null {
+  const known = levels.map(([e, lv]) => [e.label, pathNum(lv, "summary.between_ms")]).filter(([, ms]) => ms !== null);
+  if (new Set(levels.map(([e]) => e.engine || "trino")).size < 2 || !known.length) return null;
+  return "different engines: queries per second include what a user waits between two queries (" +
+    known.map(([label, ms]) => `${label} ${ms} ms`).join(", ") + "), wall times do not";
+}
+
+/** Every entry against the first, level by level (levels with the same name ran the same work). A level that e.g. a
+ * restart of the engine disturbed says not_comparable and has values only. */
 function compareLoadEntries(entries: LoadEntryJson[], levelFilter: string | null, minChange = 0.1) {
   const base = entries[0];
   return {
@@ -1560,10 +1578,12 @@ function compareLoadEntries(entries: LoadEntryJson[], levelFilter: string | null
           const b = base.levels.find((x) => x.name === lv.name);
           if (!b) return [];
           const metrics: Record<string, unknown> = {};
+          const why = notComparable(b, lv), note = betweenNote([[base, b], [e, lv]]);
+          const changed: typeof change = why ? () => ({}) : change;
           for (const [name, path, unit, better] of COMPARE_METRICS) {
             const bv = pathNum(b, path), ov = pathNum(lv, path);
             if (bv === null && ov === null) continue;
-            const c = change(bv, ov, better);
+            const c = changed(bv, ov, better);
             metrics[name] = { baseline: bv, value: ov, unit, ...c };
             if (better && typeof c.change === "number" && Math.abs(c.change) >= minChange) {
               highlights.push({ level: lv.name, metric: name, baseline: bv, value: ov, unit, change: c.change, better: c.better });
@@ -1575,12 +1595,12 @@ function compareLoadEntries(entries: LoadEntryJson[], levelFilter: string | null
             const row: Record<string, unknown> = { group: g.group };
             for (const [name, path, better] of GROUP_METRICS) {
               const bv = pathNum(ref, path), ov = pathNum(g, path);
-              if (bv !== null || ov !== null) row[name] = { baseline: bv, value: ov, ...change(bv, ov, better) };
+              if (bv !== null || ov !== null) row[name] = { baseline: bv, value: ov, ...changed(bv, ov, better) };
             }
             return row;
           });
           const sum = (x: Record<string, unknown>) => (x.summary as Record<string, unknown> | undefined)?.tables;
-          return [{ level: lv.name, metrics, resource_groups: groups, tables: compareTables(sum(b), sum(lv)) }];
+          return [{ level: lv.name, ...(why ? { not_comparable: why } : {}), ...(note ? { note } : {}), metrics, resource_groups: groups, tables: compareTables(sum(b), sum(lv), changed) }];
         });
       highlights.sort((x, y) => Math.abs(Number(y.change)) - Math.abs(Number(x.change)));
       return { label: e.label, run_id: e.run_id, attributes: e.attributes || {}, levels, highlights: highlights.slice(0, 20) };
@@ -1655,7 +1675,7 @@ async function loadRunsView(
     return s;
   };
   const shape = (e: LoadEntryJson) => ({
-    label: e.label, run_id: e.run_id, config_id: e.config_id, version: e.version, labels: e.labels,
+    label: e.label, run_id: e.run_id, config_id: e.config_id, engine: e.engine || "trino", client: e.client, version: e.version, labels: e.labels,
     attributes: e.attributes, notes: e.notes, replay_window: e.replay_window,
     levels: e.levels.filter((lv) => !levelFilter || lv.name === levelFilter).map((lv) => ({
       name: lv.name, users: lv.users, speed: lv.speed, multiplier: lv.multiplier,

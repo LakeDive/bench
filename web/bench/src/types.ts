@@ -373,6 +373,12 @@ export interface LoadLevelStats {
   wall_ms?: Latency;
   queued_ms?: Latency;
   lag_ms?: Latency;
+  /** what a virtual user waits between two queries besides the think time (median), and its share of the time */
+  between_ms?: number;
+  between_share?: number;
+  /** why the numbers of the level say nothing about the engine, e.g. it restarted */
+  disturbed?: string;
+  /** absent when the engine does not report CPU time */
   cpu_ms_total?: number;
   started_qps?: number;
   span_s?: number;
@@ -609,7 +615,7 @@ export interface LoadCompare {
     run_id: string;
     config_id?: string;
     attributes?: Record<string, string>;
-    levels: Array<{ level: string; metrics: Record<string, MetricChange>; resource_groups: Array<Record<string, MetricChange | string>> }>;
+    levels: Array<{ level: string; not_comparable?: string; note?: string; metrics: Record<string, MetricChange>; resource_groups: Array<Record<string, MetricChange | string>> }>;
     highlights: Array<{ level: string; metric: string; baseline: number | null; value: number | null; unit?: string; change: number; better?: boolean }>;
   }>;
 }
@@ -647,8 +653,8 @@ export interface SqlGroupRow {
   group: string;
   count: number;
   errors: number;
-  cpu_ms: number;
-  cpu_share: number;
+  cpu_ms?: number;
+  cpu_share?: number;
   wall_ms_total?: number;
   wall_ms_p50?: number | null;
   wall_ms_p95?: number | null;
@@ -665,6 +671,10 @@ export interface LoadEntry {
   label: string;
   run_id: string;
   config_id: string;
+  /** absent in runs from before other engines existed: Trino */
+  engine?: string;
+  /** "in-process": the engine runs in the harness's process, without a network in between */
+  client?: string;
   version?: string | null;
   labels: string[];
   /** key=value attributes of the run (e.g. cache=on), lined up by key when runs are compared */
@@ -684,6 +694,13 @@ export interface LoadEntry {
   original?: boolean;
 }
 
+/** A query that no user of a load test runs, because a configuration cannot. */
+export interface LeftOut {
+  query: string;
+  configuration: string;
+  reason: string;
+}
+
 export interface LoadAnalysis {
   schema: string;
   kind: 'load' | 'replay';
@@ -691,7 +708,7 @@ export interface LoadAnalysis {
   runs: string[];
   names: string[];
   benchmark?: { name?: string; title?: string; scale_factor?: string; layout?: string } | null;
-  load?: { users?: number[]; duration?: number; ramp?: number; think_time?: number; seed?: number; mix?: Record<string, number> } | null;
+  load?: { users?: number[]; duration?: number; ramp?: number; think_time?: number; seed?: number; mix?: Record<string, number>; left_out?: LeftOut[] } | null;
   replay?: { table?: string; from?: string; to?: string; selected?: number; window_queries?: number; identity?: string; source_from?: string; client_tags_from?: string; speeds?: number[]; multipliers?: number[]; removed_by_filters?: Record<string, number> } | null;
   machine?: { display?: string } | null;
   entries: LoadEntry[];

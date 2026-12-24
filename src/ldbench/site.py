@@ -969,8 +969,8 @@ def _load_summary(r: dict) -> dict:
     starts = {c["id"]: c for c in r.get("configurations") or []}
     for c in r.get("configurations") or []:
         res = (r.get("load_results") or {}).get(c["id"]) or {}
-        configs.append({"id": c["id"], "version": c.get("version"), "spec": c.get("target_spec"),
-                        "layout": c.get("layout"), "variant": c.get("variant"),
+        configs.append({"id": c["id"], "version": c.get("version"), "engine": c.get("engine") or "trino",
+                        "spec": c.get("target_spec"), "layout": c.get("layout"), "variant": c.get("variant"),
                         "failed": 1 if c.get("start_error") else 0})
         for sm in res.get("summary") or []:
             cl = sm.get("cluster") or {}
@@ -981,7 +981,8 @@ def _load_summary(r: dict) -> dict:
                            "p50_ms": (sm.get("wall_ms") or {}).get("p50"), "p95_ms": (sm.get("wall_ms") or {}).get("p95"),
                            "queued_p95_ms": (sm.get("queued_ms") or {}).get("p95"),
                            "peak_running": cl.get("peak_running"), "peak_queued": cl.get("peak_queued"),
-                           "peak_cpu": cl.get("peak_cpu_load")})
+                           "peak_cpu": cl.get("peak_cpu_load"),
+                           **{k: sm[k] for k in ("between_ms", "between_share", "disturbed") if k in sm}})
     groups = {g["group"] for res in (r.get("load_results") or {}).values() for g in res.get("groups") or []}
     failed = sum(c["failed"] for c in configs)
     rp = r.get("replay") or {}

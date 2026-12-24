@@ -104,19 +104,80 @@ def group_name(table: str) -> str:
     return m.group(1) if m else table
 
 
-class Sampler:
-    def __init__(self, running, interval: Any = "5s", in_flight: Callable[[], int] | None = None):
-        self.running = running
+class _Loop:
+    """Takes a sample every `interval` in a background thread and adds the harness's own load to it: its CPU (for an
+    engine that runs in this process, the engine's too), threads and queries in flight."""
+
+    first_cpu = True   # sample() takes long enough to measure the CPU during the first one
+
+    def __init__(self, interval: Any, in_flight: Callable[[], int] | None = None):
         self.interval = max(1.0, seconds(interval))
         self.in_flight = in_flight
         self.samples: list[dict] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._overhead: list[float] = []
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, name="ldbench-telemetry", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=self.interval + 30)
+
+    def info(self) -> dict:
+        return {"interval_s": self.interval, "samples": len(self.samples)}
+
+    def sample(self) -> dict[str, Any]:
+        return {"ts": round(time.time(), 3)}
+
+    def _before_sample(self, now: float) -> None:
+        pass
+
+    def _loop(self) -> None:
+        cpu0, t0 = _cpu_seconds(), time.monotonic()
+        next_at = time.monotonic()
+        while not self._stop.is_set():
+            started = time.monotonic()
+            self._before_sample(started)
+            sample = self.sample()
+            cpu1, t1 = _cpu_seconds(), time.monotonic()
+            if self.samples or self.first_cpu:
+                sample["client_cpu_cores"] = round((cpu1 - cpu0) / (t1 - t0), 3) if t1 > t0 else None
+            cpu0, t0 = cpu1, t1
+            sample["client_threads"] = threading.active_count()
+            if self.in_flight:
+                try:
+                    sample["client_in_flight"] = self.in_flight()
+                except Exception:  # noqa: BLE001
+                    sample["client_in_flight"] = None
+            sample["sample_ms"] = round((time.monotonic() - started) * 1000, 1)
+            self._overhead.append(sample["sample_ms"])
+            self.samples.append(sample)
+            next_at += self.interval
+            self._stop.wait(max(0.0, next_at - time.monotonic()))
+
+
+class HarnessSampler(_Loop):
+    """For an engine without the capability `telemetry`: only what the harness knows about itself."""
+
+    first_cpu = False
+
+    def info(self) -> dict:
+        return {**super().info(), "only": "harness"}
+
+
+class Sampler(_Loop):
+    def __init__(self, running, interval: Any = "5s", in_flight: Callable[[], int] | None = None):
+        super().__init__(interval, in_flight)
+        self.running = running
         self.errors: list[str] = []
         self.missing: list[str] = []
         self.tables: dict[str, list[str]] = {}
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
         self._session = None
-        self._overhead: list[float] = []
+        self._groups_at = 0.0
         self._limits_seen: set[str] = set()
 
     # ------------------------------------------------------------ lifecycle
@@ -130,13 +191,11 @@ class Sampler:
             self._error(f"session: {e}")
             return
         self._discover()
-        self._thread = threading.Thread(target=self._loop, name="ldbench-telemetry", daemon=True)
-        self._thread.start()
+        self._groups_at = time.monotonic()
+        super().start()
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread:
-            self._thread.join(timeout=self.interval + 30)
+        super().stop()
         if self._session:
             try:
                 self._session.close()
@@ -215,29 +274,10 @@ class Sampler:
                     out[group_name(g)] = lim
         return out
 
-    def _loop(self) -> None:
-        cpu0, t0 = _cpu_seconds(), time.monotonic()
-        next_at = groups_at = time.monotonic()
-        while not self._stop.is_set():
-            started = time.monotonic()
-            if started - groups_at >= GROUPS_EVERY_S and "jmx catalog" not in " ".join(self.missing):
-                groups_at = started
-                self._rediscover_groups()
-            sample = self.sample()
-            cpu1, t1 = _cpu_seconds(), time.monotonic()
-            sample["client_cpu_cores"] = round((cpu1 - cpu0) / (t1 - t0), 3) if t1 > t0 else None
-            cpu0, t0 = cpu1, t1
-            sample["client_threads"] = threading.active_count()
-            if self.in_flight:
-                try:
-                    sample["client_in_flight"] = self.in_flight()
-                except Exception:  # noqa: BLE001
-                    sample["client_in_flight"] = None
-            sample["sample_ms"] = round((time.monotonic() - started) * 1000, 1)
-            self._overhead.append(sample["sample_ms"])
-            self.samples.append(sample)
-            next_at += self.interval
-            self._stop.wait(max(0.0, next_at - time.monotonic()))
+    def _before_sample(self, now: float) -> None:
+        if now - self._groups_at >= GROUPS_EVERY_S and "jmx catalog" not in " ".join(self.missing):
+            self._groups_at = now
+            self._rediscover_groups()
 
     def sample(self) -> dict[str, Any]:
         s: dict[str, Any] = {"ts": round(time.time(), 3)}

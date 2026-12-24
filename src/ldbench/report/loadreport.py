@@ -14,11 +14,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .. import attributes, clusterprofile, command_cluster, stats, telemetry
+from .. import attributes, clusterprofile, command_cluster, sqlgroups, stats, telemetry
 from ..util import read_json, result_file
-from . import config_diff, fmt_bytes, fmt_ms
+from . import config_diff, fmt_bytes, fmt_ms, restart_notes
 
 MAX_GROUPS = 15
+# others by their name; web/bench/src/loadCompare.ts has the same
+ENGINE_LABELS = {"trino": "Trino", "duckdb": "DuckDB"}
 
 
 def is_load(result: dict) -> bool:
@@ -27,6 +29,11 @@ def is_load(result: dict) -> bool:
 
 def _short(run_id: str) -> str:
     return run_id.split("-")[0][4:13]   # MMDDTHHMM
+
+
+def engine_label(engine: str | None) -> str:
+    name = engine or "trino"   # results from before other engines existed do not say it
+    return ENGINE_LABELS.get(name, name)
 
 
 def entries(results: list[dict]) -> list[dict]:
@@ -48,6 +55,8 @@ def entries(results: list[dict]) -> list[dict]:
                 label = cid
             out.append({"run_id": r["run_id"], "run_name": r.get("name"), "config_id": cid, "label": label,
                         "kind": (r.get("run_config") or {}).get("kind"), "version": c.get("version"),
+                        "engine": c.get("engine") or "trino",
+                        "client": (c.get("effective_config") or {}).get("client"),
                         "labels": plain, "attributes": attrs, "notes": ann.get("notes"),
                         "started_at": r["started_at"],
                         "summary": res.get("summary") or [], "groups": res.get("groups") or [],
@@ -102,7 +111,7 @@ def level_rows(es: list[dict]) -> list[dict]:
 
 def verdict(s: dict, compare: dict | None = None) -> list[str]:
     """Why a level did or did not hold: the rules of docs/how-to.md (load and replay)."""
-    notes = []
+    notes = [f"not comparable: {s['disturbed']}"] if s.get("disturbed") else []
     if compare:   # replay: queries that failed originally are expected to fail again
         if compare.get("newly_failed"):
             notes.append(f"{compare['newly_failed']} queries failed that succeeded originally")
@@ -113,6 +122,8 @@ def verdict(s: dict, compare: dict | None = None) -> list[str]:
         notes.append(f"{st['rejected']} rejected (queue full or out of memory)")
     if st.get("timeout"):
         notes.append(f"{st['timeout']} timed out")
+    if st.get("engine_restarted"):
+        notes.append(f"{st['engine_restarted']} failed because the engine restarted while they ran")
     if st.get("not_started") or st.get("cancelled"):
         notes.append(f"{st.get('not_started', 0)} never started and {st.get('cancelled', 0)} were cancelled at the "
                      "drain timeout (the cluster or the harness, see lag and max_in_flight, could not keep up)")
@@ -134,6 +145,11 @@ def verdict(s: dict, compare: dict | None = None) -> list[str]:
     if compare and compare.get("note"):
         notes.append(compare["note"])
     return notes
+
+
+def _reported(events: list[dict], keys: tuple[str, ...], prefix: str = "") -> set[str]:
+    """The numbers that at least one of the events has. The others are left out, never shown as 0."""
+    return {k for k in keys if any(isinstance(ev.get(prefix + k), (int, float)) for ev in events)}
 
 
 def timeline(e: dict) -> dict:
@@ -163,6 +179,7 @@ def timeline(e: dict) -> dict:
             prev = s
             tel.append({k: v for k, v in p.items() if v is not None})
         size = max(1, min(60, round((t1 - t0) / 30)))   # about 30 buckets per level
+        has = _reported([ev for ev in e["events"] if ev.get("level") == lv["name"]], _SUMS)
         buckets: dict[int, dict] = {}
         groups: dict[str, dict[int, list[float]]] = {}
         for ev in e["events"]:
@@ -183,7 +200,7 @@ def timeline(e: dict) -> dict:
                 b["walls"].append(ev.get("wall_ms") or 0)
             else:
                 b["failed"] += 1
-            for k in ("input_bytes", "cache_bytes", "storage_bytes", "cpu_ms"):
+            for k in _SUMS:
                 if isinstance(ev.get(k), (int, float)):
                     b[k] += ev[k]
             b["cached"] |= isinstance(ev.get("cache_bytes"), (int, float))
@@ -194,8 +211,10 @@ def timeline(e: dict) -> dict:
             row = {"t": k * size, "done": len(b["walls"]) * 60 / size, "p95": _round(stats.percentile(sorted(b["walls"]), 95)),
                    "qps": round(b["finished"] / size, 3), "started_qps": round(b["started"] / size, 3),
                    "failed": b["failed"], "queued_p95": _round(stats.percentile(sorted(b["queued"]), 95)),
-                   "input_bps": round(b["input_bytes"] / size), "cache_bps": round(b["cache_bytes"] / size),
-                   "storage_bps": round(b["storage_bytes"] / size), "cpu_cores": round(b["cpu_ms"] / 1000 / size, 3),
+                   "input_bps": round(b["input_bytes"] / size) if "input_bytes" in has else None,
+                   "cache_bps": round(b["cache_bytes"] / size) if "cache_bytes" in has else None,
+                   "storage_bps": round(b["storage_bytes"] / size) if "storage_bytes" in has else None,
+                   "cpu_cores": round(b["cpu_ms"] / 1000 / size, 3) if "cpu_ms" in has else None,
                    "cache_hit": telemetry.cache_hit_ratio(b["cache_bytes"] if b["cached"] else None, b["storage_bytes"])}
             lat.append({k2: v for k2, v in row.items() if v is not None})
         orig = _original_series(e, lv, size)
@@ -212,6 +231,7 @@ def _original_series(e: dict, lv: dict, size: int) -> list[dict]:
     (the original arrival, scaled by the speed) and takes its original wall time from the audit table, bucketed as
     the replay's own latency series is. Empty for load tests and events without the original's numbers."""
     t0 = lv["start"]
+    has = _reported([ev for ev in e["events"] if ev.get("level") == lv["name"]], _SUMS, "orig_")
     buckets: dict[int, dict] = {}
     for ev in e["events"]:
         if ev.get("level") != lv["name"] or not isinstance(ev.get("sched"), (int, float)):
@@ -229,7 +249,7 @@ def _original_series(e: dict, lv: dict, size: int) -> list[dict]:
             b["walls"].append(ow)
         else:
             b["failed"] += 1
-        for k in ("input_bytes", "cache_bytes", "storage_bytes", "cpu_ms"):
+        for k in _SUMS:
             if isinstance(ev.get(f"orig_{k}"), (int, float)):
                 b[k] += ev[f"orig_{k}"]
     out = []
@@ -239,9 +259,13 @@ def _original_series(e: dict, lv: dict, size: int) -> list[dict]:
         row = {"t": k * size, "done": len(b["walls"]) * 60 / size, "p95": _round(stats.percentile(sorted(b["walls"]), 95)),
                "qps": round(b["finished"] / size, 3), "started_qps": round(b["started"] / size, 3),
                "failed": b["failed"], "queued_p95": _round(stats.percentile(sorted(b["queued"]), 95)),
-               "input_bps": round(b["input_bytes"] / size), "cpu_cores": round(b["cpu_ms"] / 1000 / size, 3)}
+               "input_bps": round(b["input_bytes"] / size) if "input_bytes" in has else None,
+               "cpu_cores": round(b["cpu_ms"] / 1000 / size, 3) if "cpu_ms" in has else None}
         out.append({k2: v for k2, v in row.items() if v is not None})
     return out
+
+
+_SUMS = ("input_bytes", "cache_bytes", "storage_bytes", "cpu_ms")
 
 
 def _bucket() -> dict:
@@ -265,6 +289,7 @@ def drilldown(e: dict, lv: dict) -> dict:
     failures, the ones that got much slower than originally (replay), and every query broken down by user, source,
     resource group and status. Small enough for load.json and the MCP server; every event is in events.csv."""
     evs = [ev for ev in e["events"] if ev.get("level") == lv["name"]]
+    has = _reported(evs, (*_SUMS, "queued_ms"))
     t0 = lv["start"]
 
     def brief(ev: dict) -> dict:
@@ -295,21 +320,25 @@ def drilldown(e: dict, lv: dict) -> dict:
                 r["walls"].append(ev.get("wall_ms") or 0)
             if isinstance(ev.get("queued_ms"), (int, float)):
                 r["queued"].append(ev["queued_ms"])
-            for k in ("cpu_ms", "input_bytes", "cache_bytes", "storage_bytes"):
+            for k in _SUMS:
                 r[k] += ev.get(k) or 0
             r["cached"] |= ev.get("cache_bytes") is not None
         out = []
-        for r in sorted(rows.values(), key=lambda r: (-r["cpu_ms"], -r["queries"]))[:20]:
+        cost = (lambda r: r["cpu_ms"]) if "cpu_ms" in has else (lambda r: sum(r["walls"]))
+        for r in sorted(rows.values(), key=lambda r: (-cost(r), -r["queries"]))[:20]:
             w, q = sorted(r.pop("walls")), sorted(r.pop("queued"))
             r.update({"wall_p50_ms": stats.percentile(w, 50), "wall_p95_ms": stats.percentile(w, 95),
                       "queued_p95_ms": stats.percentile(q, 95),
                       "cache_hit_ratio": telemetry.cache_hit_ratio(r["cache_bytes"] if r.pop("cached") else None,
                                                                    r["storage_bytes"])})
-            out.append({k: (round(v, 1) if isinstance(v, float) else v) for k, v in r.items() if v is not None})
+            out.append({k: (round(v, 1) if isinstance(v, float) else v) for k, v in r.items()
+                        if v is not None and (k in has or k not in _SUMS)})
         return out
 
-    return {"slowest": top(ok, num("wall_ms")), "longest_queued": top(evs, num("queued_ms")),
-            "most_input": top(ok, num("input_bytes")), "most_cpu": top(ok, num("cpu_ms")),
+    return {"slowest": top(ok, num("wall_ms")),
+            "longest_queued": top(evs, num("queued_ms")) if "queued_ms" in has else [],
+            "most_input": top(ok, num("input_bytes")) if "input_bytes" in has else [],
+            "most_cpu": top(ok, num("cpu_ms")) if "cpu_ms" in has else [],
             "failed": [brief(ev) for ev in evs if ev.get("status") not in ("ok", "not_started")][:DRILL_TOP],
             "slower_than_original": top(slower, lambda ev: ev["wall_ms"] / ev["orig_wall_ms"]) if slower else [],
             "by_user": breakdown("user"), "by_source": breakdown("source"),
@@ -354,8 +383,9 @@ def _pcts(vals: list[float], ps: tuple = (50, 90, 95, 99)) -> dict | None:
     return out
 
 
-def _exp_rows(items: list[tuple[str, dict, dict]], total_cpu: float, ratios: bool) -> list[dict]:
-    """items: (name, measures, event); `ratios`: also each query's wall time against its original (replays)."""
+def _exp_rows(items: list[tuple[str, dict, dict]], total_cpu: float, ratios: bool, has: set[str]) -> list[dict]:
+    """items: (name, measures, event); `has`: the numbers that the level reports (_reported); `ratios`: also each
+    query's wall time against its original (replays)."""
     rows: dict[str, dict] = {}
     for name, m, ev in items:
         r = rows.setdefault(name, {"name": name, "queries": 0, "failed": 0, "wall": [], "queued": [], "run": [],
@@ -385,10 +415,11 @@ def _exp_rows(items: list[tuple[str, dict, dict]], total_cpu: float, ratios: boo
         row = {"name": r["name"], "queries": r["queries"], "failed": r["failed"],
                "wall_ms": _pcts(r["wall"]), "queued_ms": _pcts(r["queued"]), "run_ms": _pcts(r["run"]),
                "cpu_ms": _pcts(r["cpu"], (50, 95)), "peak_mem": _pcts(r["mem"], (50, 95)),
-               "cpu_ms_total": _round(r["cpu_ms"]), "input_bytes_total": round(r["input_bytes"]),
+               "cpu_ms_total": _round(r["cpu_ms"]) if "cpu_ms" in has else None,
+               "input_bytes_total": round(r["input_bytes"]) if "input_bytes" in has else None,
                "cpu_share": round(r["cpu_ms"] / total_cpu, 4) if total_cpu else None,
                # of the time this user's queries took, the part they spent waiting in the queue
-               "queued_share": round(r["queued_sum"] / r["wall_sum"], 4) if r["wall_sum"] else None,
+               "queued_share": round(r["queued_sum"] / r["wall_sum"], 4) if r["queued"] and r["wall_sum"] else None,
                "slowdown_vs_original": _pcts(r["ratios"], (50, 95)) if r["ratios"] else None}
         out.append({k: v for k, v in row.items() if v is not None})
     return out
@@ -418,11 +449,12 @@ def experience(e: dict, lv: dict, orig: bool = False) -> dict | None:
     size = max(1, min(60, round((lv["end"] - t0) / 30)))
     measured = [(ev, _exp_measures(ev, orig)) for ev in evs]
     total_cpu = sum(m.get("cpu_ms", 0.0) for _, m in measured)
+    has = _reported([m for _, m in measured], ("cpu_ms", "input_bytes"))
     dims, series = {}, {}
     for dim, field in EXP_DIMS:
         key = ("orig_resource_group" if orig and dim == "resource_group" else field)
         items = [(str(ev.get(key) or "–"), m, ev) for ev, m in measured]
-        rows = _exp_rows(items, total_cpu, ratios=not orig)
+        rows = _exp_rows(items, total_cpu, ratios=not orig, has=has)
         dims[dim] = rows
         top = [r["name"] for r in rows[:EXP_SERIES]]
         per: dict[str, dict[int, list[dict]]] = {n: {} for n in top}
@@ -467,6 +499,7 @@ def analysis(results: list[dict]) -> dict:
         tl = timeline(e)["levels"]
         out_entries.append({
             "label": e["label"], "run_id": e["run_id"], "config_id": e["config_id"], "version": e.get("version"),
+            "engine": e["engine"], **({"client": e["client"]} if e["client"] else {}),
             "labels": e["labels"], "attributes": e.get("attributes") or {}, "notes": e.get("notes"),
             "started_at": e["started_at"],
             "replay_window": ({"from": (e.get("source") or {}).get("from"), "to": (e.get("source") or {}).get("to")}
@@ -524,6 +557,7 @@ COMPARE_METRICS = [
     ("queued_p50_ms", "summary.queued_ms.p50", "ms", "lower"),
     ("queued_p95_ms", "summary.queued_ms.p95", "ms", "lower"),
     ("lag_p95_ms", "summary.lag_ms.p95", "ms", "lower"),
+    ("between_ms", "summary.between_ms", "ms", None),
     ("analysis_p95_ms", "summary.phases.analysis.p95", "ms", "lower"),
     ("planning_p95_ms", "summary.phases.planning.p95", "ms", "lower"),
     ("execution_p95_ms", "summary.phases.execution.p95", "ms", "lower"),
@@ -580,7 +614,7 @@ def original_entry(e: dict) -> dict | None:
             "replay_window": e.get("replay_window"), "levels": levels}
 
 
-def compare_tables(base: list[dict] | None, other: list[dict] | None) -> list[dict]:
+def compare_tables(base: list[dict] | None, other: list[dict] | None, change=None) -> list[dict]:
     """Per table of either side (largest baseline reads first): each TABLE_METRICS value with its change."""
     b = {t["table"]: t for t in base or []}
     o = {t["table"]: t for t in other or []}
@@ -591,7 +625,7 @@ def compare_tables(base: list[dict] | None, other: list[dict] | None) -> list[di
         for metric, key, better in TABLE_METRICS:
             bv, ov = _get(b.get(name), key), _get(o.get(name), key)
             if bv is not None or ov is not None:
-                row[metric] = {"baseline": bv, "value": ov, **_change(bv, ov, better)}
+                row[metric] = {"baseline": bv, "value": ov, **(change or _change)(bv, ov, better)}
         rows.append(row)
     return rows
 
@@ -616,10 +650,27 @@ def _change(base: float | None, other: float | None, better: str | None) -> dict
     return out
 
 
+def not_comparable(base: dict | None, other: dict | None) -> str | None:
+    """Why the numbers of a level say nothing about the engines: the summaries of a level in two runs."""
+    why = [s["disturbed"] for s in (base, other) if s and s.get("disturbed")]
+    return "; ".join(dict.fromkeys(why)) or None
+
+
+def between_note(engines: list[tuple[str, str | None, dict | None]]) -> str | None:
+    """What makes queries per second of different engines different besides the engines: how long their users wait
+    between two queries. `engines`: (label, engine, summary of the level)."""
+    known = [(label, s["between_ms"]) for label, _, s in engines if s and s.get("between_ms") is not None]
+    if len({engine or "trino" for _, engine, _ in engines}) < 2 or not known:
+        return None
+    return ("different engines: queries per second include what a user waits between two queries ("
+            + ", ".join(f"{label} {ms:g} ms" for label, ms in known) + "), wall times do not")
+
+
 def compare_entries(es: list[dict], min_change: float = 0.1) -> dict:
     """Every run (and configuration) against the first, level by level: each metric of COMPARE_METRICS with the
     values, the change and whether it is better; every resource group; the attributes and profile fields that
-    differ; and the highlights (changes of at least `min_change`, largest first) that tell what happened."""
+    differ; and the highlights (changes of at least `min_change`, largest first) that tell what happened. A level that
+    a restart of the engine or a query that did not stop disturbed says `not_comparable` and has values only."""
     base = es[0]
     out = {"baseline": base["label"], "others": []}
     for e in es[1:]:
@@ -629,11 +680,13 @@ def compare_entries(es: list[dict], min_change: float = 0.1) -> dict:
             if b is None:
                 continue
             metrics = {}
+            why = not_comparable(b.get("summary"), lv.get("summary"))
+            change = (lambda *_: {}) if why else _change
             for name, path, unit, better in COMPARE_METRICS:
                 bv, ov = _get(b, path), _get(lv, path)
                 if bv is None and ov is None:
                     continue
-                metrics[name] = {"baseline": bv, "value": ov, "unit": unit, **_change(bv, ov, better)}
+                metrics[name] = {"baseline": bv, "value": ov, "unit": unit, **change(bv, ov, better)}
                 c = metrics[name].get("change")
                 if c is not None and abs(c) >= min_change and better:
                     highlights.append({"level": lv["name"], "metric": name, "baseline": bv, "value": ov, "unit": unit,
@@ -646,11 +699,13 @@ def compare_entries(es: list[dict], min_change: float = 0.1) -> dict:
                 for name, path, better in GROUP_METRICS:
                     bv, ov = _get(ref, path), _get(g, path)
                     if bv is not None or ov is not None:
-                        row[name] = {"baseline": bv, "value": ov, **_change(bv, ov, better)}
+                        row[name] = {"baseline": bv, "value": ov, **change(bv, ov, better)}
                 groups.append(row)
-            levels.append({"level": lv["name"], "metrics": metrics, "resource_groups": groups,
+            note = between_note([(x["label"], x.get("engine"), y.get("summary")) for x, y in ((base, b), (e, lv))])
+            levels.append({"level": lv["name"], **({"not_comparable": why} if why else {}),
+                           **({"note": note} if note else {}), "metrics": metrics, "resource_groups": groups,
                            "tables": compare_tables((b.get("summary") or {}).get("tables"),
-                                                    (lv.get("summary") or {}).get("tables"))})
+                                                    (lv.get("summary") or {}).get("tables"), change)})
         highlights.sort(key=lambda h: -abs(h["change"]))
         out["others"].append({"label": e["label"], "run_id": e["run_id"], "config_id": e["config_id"],
                               "attributes": e.get("attributes") or {}, "levels": levels,
@@ -778,6 +833,7 @@ def resource_groups(e: dict, level: dict) -> list[dict]:
     limits = group_limits(e)
     names = {g for s in samples for g in s["groups"]}
     evs = [ev for ev in e["events"] if ev.get("level") == level["name"] and ev["start"] >= t0]
+    has = _reported(evs, ("cpu_ms",))
     names |= {ev["resource_group"] for ev in evs if ev.get("resource_group")}
     rows = []
     for g in sorted(names):
@@ -797,7 +853,7 @@ def resource_groups(e: dict, level: dict) -> list[dict]:
                "rejected": sum(1 for ev in gev if ev.get("status") == "rejected"),
                "queued_ms": stats.latency([ev["queued_ms"] for ev in ok if isinstance(ev.get("queued_ms"), (int, float))]),
                "wall_ms": stats.latency([ev["wall_ms"] for ev in ok]),
-               "cpu_ms": round(sum(ev.get("cpu_ms") or 0 for ev in ok), 1)}
+               "cpu_ms": round(sum(ev.get("cpu_ms") or 0 for ev in ok), 1) if "cpu_ms" in has else None}
         moved = [ev for ev in gev if ev.get("orig_resource_group") and ev["orig_resource_group"] != g]
         if moved:
             row["from_other_group"] = len(moved)
@@ -805,12 +861,18 @@ def resource_groups(e: dict, level: dict) -> list[dict]:
     return rows
 
 
+def by_cpu(es: list[dict]) -> bool:
+    """Whether the SQL groups of every entry are sorted by CPU (sqlgroups.aggregate)."""
+    return all(sqlgroups.sorted_by_cpu(e["groups"]) for e in es if e["groups"])
+
+
 def group_rows(es: list[dict]) -> list[dict]:
     if not es:
         return []
-    top = [g["group"] for g in es[0]["groups"][:MAX_GROUPS]]
-    for e in es[1:]:
-        for g in e["groups"][:5]:
+    sorted_groups = [e["groups"] if by_cpu(es) else sorted(e["groups"], key=lambda g: -g["wall_ms_total"]) for e in es]
+    top = [g["group"] for g in sorted_groups[0][:MAX_GROUPS]]
+    for groups in sorted_groups[1:]:
+        for g in groups[:5]:
             if g["group"] not in top:
                 top.append(g["group"])
     templates = {}
@@ -836,6 +898,24 @@ def _md(s: Any) -> str:
     return str(s).replace("|", "\\|").replace("\n", " ")
 
 
+def left_out_notes(results: list[dict]) -> list[str]:
+    """The queries that a load test left out, one line per configuration and reason."""
+    rows: dict[tuple, list[str]] = {}
+    for r in results:
+        for x in (r.get("load") or {}).get("left_out") or []:
+            queries = rows.setdefault((x["configuration"], x["reason"]), [])
+            if x["query"] not in queries:
+                queries.append(x["query"])
+    if not rows:
+        return []
+    shared = any((c.get("engine") or "trino") != "trino" for r in results for c in r.get("configurations") or [])
+    return ["Left out for every configuration, so that all of them do the same work:" if shared else
+            "Left out of the load test:", "",
+            *(f"- {', '.join(f'`{q}`' for q in qs)}: {_md(cid)} cannot run "
+              f"{'it' if len(qs) == 1 else 'them'}: {_md(why)}"
+              for (cid, why), qs in rows.items()), ""]
+
+
 def markdown(results: list[dict]) -> str:
     es = entries(results)
     r0 = results[0]
@@ -856,9 +936,13 @@ def markdown(results: list[dict]) -> str:
     if len(wids) > 1:
         lines += ["> **Warning:** these runs have different workloads; levels are not comparable.", ""]
     lines += [line for r in results for line in command_cluster.notes(r)]
+    for cid, text in restart_notes([{**e["config"], "id": e["label"]} for e in es]):
+        lines += [f"> **{_md(cid)}**: {_md(text)}", ""]
+    lines += left_out_notes(results)
     for e in es:
         missing = (e.get("config") or {}).get("overrides_not_applied")
-        meta = [f"Trino {e['version']}" if e.get("version") else None,
+        meta = [f"{engine_label(e['engine'])} {e['version']}" if e.get("version") else None,
+                "runs in the harness's process (no network)" if e["client"] == "in-process" else None,
                 f"labels: {', '.join(e['labels'])}" if e["labels"] else None,
                 f"notes: {e['notes']}" if e.get("notes") else None,
                 ("**settings the benchmark needs that this cluster does not get** (an existing cluster keeps its "
@@ -867,17 +951,22 @@ def markdown(results: list[dict]) -> str:
                      f"- **{_md(e['label'])}**")
     lines.append("")
     for row in level_rows(es):
+        between = any(s and s.get("between_ms") is not None for s in row["cells"].values())   # not in older results
         lines += [f"### {row['title']} (`{row['level']}`)", "",
-                  ("| run | executions | ok | QPS | p50 | p95 [95% CI] | p99 | queued p95 | lag p95 | peak running "
+                  ("| run | executions | ok | QPS | " + ("between queries | " if between else "")
+                   + "p50 | p95 [95% CI] | p99 | queued p95 | lag p95 | peak running "
                   "/ queued | peak CPU | peak heap | GC | spill |"),
-                  "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+                  "|---|" + "---:|" * (14 if between else 13)]
         for e in es:
             s = row["cells"].get(e["label"])
             if not s:
                 continue
             cl = s.get("cluster") or {}
+            share = f" ({_pct(s['between_share'])})" if s.get("between_share") is not None else ""
             lines.append(
-                f"| {_md(e['label'])} | {s['executions']} | {_pct(s.get('success_rate'))} | {s['qps']:.2f} | "
+                f"| {_md(e['label'])}{' (disturbed)' if s.get('disturbed') else ''} | {s['executions']} | "
+                f"{_pct(s.get('success_rate'))} | {s['qps']:.2f} | "
+                f"{fmt_ms(s.get('between_ms')) + share + ' | ' if between else ''}"
                 f"{_ci(s.get('wall_ms'), 50)} | {_ci(s.get('wall_ms'), 95)} | "
                 f"{fmt_ms((s.get('wall_ms') or {}).get('p99'))} | {fmt_ms((s.get('queued_ms') or {}).get('p95'))} | "
                 f"{fmt_ms((s.get('lag_ms') or {}).get('p95'))} | "
@@ -889,6 +978,9 @@ def markdown(results: list[dict]) -> str:
             notes = verdict(s, (e.get("compare") or {}).get(row["level"])) if s else []
             if notes:
                 lines.append(f"- {_md(e['label'])}: " + "; ".join(notes))
+        note = between_note([(_md(e["label"]), e["engine"], row["cells"].get(e["label"])) for e in es])
+        if note:
+            lines.append(f"- {note}")
         lines.append("")
         rg = [(e, g) for e in es for lv in e["levels"] if lv["name"] == row["level"] for g in resource_groups(e, lv)]
         if rg:
@@ -923,7 +1015,8 @@ def markdown(results: list[dict]) -> str:
         lines += ["Skipped (not replayed): " + ", ".join(f"{k} {v}" for k, v in sorted(sk.items())), ""]
     groups = group_rows(es)
     if groups:
-        lines += ["### SQL groups with the most CPU", "",
+        cpu = by_cpu(es)
+        lines += [f"### SQL groups with the most {'CPU' if cpu else 'wall time'}", "",
                   "| group | " + " | ".join(_md(e["label"]) for e in es) + " | template |",
                   "|---|" + "---:|" * len(es) + "---|"]
         for g in groups:
@@ -934,7 +1027,9 @@ def markdown(results: list[dict]) -> str:
                     cells.append("–")
                     continue
                 orig = f", orig {c['orig_cpu_share'] * 100:.0f}%" if c.get("orig_cpu_share") is not None else ""
-                cells.append(f"{c['count']}x, CPU {fmt_ms(c['cpu_ms'])} ({c['cpu_share'] * 100:.0f}%{orig}), "
+                cost = (f"CPU {fmt_ms(c['cpu_ms'])} ({c['cpu_share'] * 100:.0f}%{orig})" if cpu and "cpu_ms" in c else
+                        f"wall {fmt_ms(c['wall_ms_total'])}")
+                cells.append(f"{c['count']}x, {cost}, "
                              f"p95 {fmt_ms(c.get('wall_ms_p95'))}" + (f", {c['errors']} err" if c["errors"] else ""))
             tpl = (g.get("template") or "")[:160]
             lines.append(f"| `{g['group']}` | " + " | ".join(cells) + f" | {('`' + _md(tpl) + '`') if tpl else ''} |")

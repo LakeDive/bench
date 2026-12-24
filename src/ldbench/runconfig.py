@@ -46,7 +46,7 @@ import yaml
 
 from . import benchmarks, login, profiles, stack, tags
 from .engines import get as get_engine
-from .engines import trino_only
+from .engines import need, trino_only
 
 
 @dataclass
@@ -307,9 +307,10 @@ def from_dict(d: dict) -> RunConfig:
     if "kubernetes" not in [(c or {}).get("type") for c in (d.get("cluster"), *(t.cluster for t in targets))]:
         for name in capabilities:   # else the stack is the one in the namespace, which start() finds later
             getattr(get_engine(name), "check_stack", lambda: None)()
-    for section, what in (("load", "load tests run"), ("replay", "a replay runs")):
-        if d.get(section):
-            trino_only(what, engines)
+    if d.get("load"):
+        need("concurrent_sessions", "load tests run", engines)
+    if d.get("replay"):
+        trino_only("a replay runs", engines)
     variants = [Variant(str(v["name"]), Overrides.from_dict(v), v.get("description", ""),
                         access_control_mode(v["access_control"]) if "access_control" in v else "inherit")
                 for v in (d.get("variants") or [{"name": "default"}])]

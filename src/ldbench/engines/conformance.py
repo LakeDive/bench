@@ -5,17 +5,20 @@ speed, benchmark tables or how complete the engine's statistics are."""
 
 from __future__ import annotations
 
+import functools
 import json
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any
 
 import sqlglot
 
 from .. import queryprofile, stack, validate
 from ..benchmarks import CANONICAL_DIALECT, translate
+from ..runner import _TimeLimit
 from .base import CAPABILITIES, PULLED_SPEC, Engine
 
 TYPED = ("SELECT 7 AS an_int, CAST(12.34 AS DECIMAL(10, 2)) AS a_decimal, CAST(1.5 AS DOUBLE) AS a_double, "
@@ -29,6 +32,7 @@ SLOW = ("WITH d (x) AS (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9))
         + " WHERE (" + " + ".join(f"d{i}.x * {i + 1}" for i in range(13)) + ") % 1009 = 1")
 CANCEL_AFTER_S = 3
 CANCEL_WITHIN_S = 60
+SESSIONS = 4   # at the same time
 
 
 class Failed(Exception):
@@ -70,6 +74,7 @@ def check(engine: Engine, spec: str, cluster: dict | None = None, resources: dic
         limit = engine.timeout_settings("10m") if hasattr(engine, "timeout_settings") else None
         session = run("open a session", lambda: running.session(None, limit or {}))
         if session is not None:
+            @functools.cache
             def sql(text: str) -> str:
                 return text if engine.sql_dialect == CANONICAL_DIALECT else translate(text, engine.sql_dialect)
 
@@ -81,10 +86,18 @@ def check(engine: Engine, spec: str, cluster: dict | None = None, resources: dic
             if "query_profile" in engine.capabilities:
                 run("query profile", lambda: _query_profile(session, engine, sql(THREE_ROWS)))
             for owner, hook in (CAPABILITIES[c] for c in sorted(engine.capabilities & set(CAPABILITIES))):
-                if owner == "running":
+                if owner == "running" and hook != "session":
                     run(hook, lambda hook=hook: _expect(callable(getattr(running, hook, None)),
                                                         f"the running engine has no {hook}()"))
             run("close the session", session.close)
+            if "concurrent_sessions" in engine.capabilities:   # without the session above: these close all sessions
+                def sessions(**limits):
+                    return _sessions(running, {**(limit or {}), **limits})
+
+                run("concurrent sessions", lambda: _concurrent_sessions(sessions, sql))
+                run("closing sessions", lambda: _closing_sessions(running, sessions, sql))
+                run("time limit in every session", lambda: _time_limit(engine, running, sessions, sql))
+                run("cancel one of several sessions", lambda: _cancel_one(running, sessions, sql))
     finally:
         run("stop", lambda: _stop(running, external))
     return passed
@@ -169,6 +182,189 @@ def _cancel(session, sql: Callable[[str], str]) -> None:
     _expect(outcome == ["raised"], f"the cancelled query {outcome[0]} instead of raising "
                                    f"({time.monotonic() - started:.1f} s after cancel())")
     _usable(session, sql, "a cancelled query")
+
+
+@contextmanager
+def _sessions(running, properties: dict):
+    """SESSIONS sessions, opened at the same time."""
+    with ThreadPoolExecutor(SESSIONS) as pool:
+        opened = list(pool.map(lambda _: running.session(None, properties), range(SESSIONS)))
+    try:
+        yield opened
+    finally:
+        for s in opened:
+            s.close()
+
+
+def _together(fn: Callable[[Any], Any], sessions: list, within_s: float) -> list:
+    """fn(session) in a thread for each session; Failed when one is not back in time."""
+    results: list = [None] * len(sessions)
+
+    def call(i: int) -> None:
+        try:
+            results[i] = fn(sessions[i])
+        except Exception as e:  # noqa: BLE001 - looked at by the caller
+            results[i] = e
+
+    threads = [threading.Thread(target=call, args=(i,), daemon=True) for i in range(len(sessions))]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + within_s
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    _expect(not any(t.is_alive() for t in threads), f"a session did not answer within {within_s:g} s")
+    return results
+
+
+def _values(result) -> list:
+    return [validate.norm_cell(x) for (x,) in result.rows]
+
+
+def _concurrent_sessions(sessions, sql: Callable[[str], str]) -> None:
+    def right(session) -> None:
+        for _ in range(5):
+            _expect(_values(r := session.execute(sql(THREE_ROWS))) == [1.0, 2.0, 3.0],
+                    f"a session returned {r.rows!r} while others ran")
+            count = session.execute(sql(THREE_ROWS), fetch=False).row_count
+            _expect(count == 3, f"row_count is {count!r} for 3 rows with fetch=False")
+
+    with sessions() as opened:
+        for e in _together(right, opened, CANCEL_WITHIN_S):
+            if e:
+                raise e if isinstance(e, Failed) else Failed(f"a query failed while others ran: {e}")
+        slow = _LongQuery(opened[0], sql)
+        try:
+            next_to_it = _together(right, opened[1:], CANCEL_WITHIN_S)
+            still_running = slow.running()
+        finally:
+            if slow.running():
+                slow.cancel()
+        for e in next_to_it:
+            if e:
+                raise e if isinstance(e, Failed) else Failed(f"a query failed next to a long one: {e}")
+        _expect(still_running, "the other sessions waited until the long query ended")
+
+
+class _LongQuery:
+    """SLOW in a session, in its own thread."""
+
+    def __init__(self, session, sql: Callable[[str], str]):
+        self.session, self.error, self.rows = session, None, None
+
+        def run() -> None:
+            try:
+                self.rows = session.execute(sql(SLOW)).rows
+            except Exception as e:  # noqa: BLE001
+                self.error = e
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+        self.thread.join(CANCEL_AFTER_S)
+
+    def running(self) -> bool:
+        return self.thread.is_alive()
+
+    def cancel(self) -> None:
+        self.session.cancel()
+        self.thread.join(CANCEL_WITHIN_S)
+        _expect(not self.running(), f"a query still runs {CANCEL_WITHIN_S} s after cancel()")
+        _expect(self.error is not None, f"the cancelled query returned {self.rows!r}")
+
+
+def _closing_sessions(running, sessions, sql: Callable[[str], str]) -> None:
+    before = json.dumps(running.effective_config, sort_keys=True)
+    with sessions() as opened:
+        opened.pop().close()
+        for s in opened:
+            _usable(s, sql, "another one was closed")
+    with sessions() as opened:   # a load test closes every session between its levels
+        _usable(opened[0], sql, "all sessions were closed")
+    _expect(json.dumps(running.effective_config, sort_keys=True) == before,
+            "the engine is not the same after its sessions were closed (effective_config, e.g. a restart)")
+
+
+def _restart_said(running) -> Callable[[Exception | None], str | None]:
+    """A function that says what is wrong with the error of a statement which another one ended, None if nothing: it
+    has the error_kind, and the restart is recorded when it fails."""
+    def restarts() -> int:
+        return len((running.effective_config or {}).get("restarts") or [])
+
+    before = restarts()
+
+    def wrong(e: Exception | None) -> str | None:
+        if getattr(e, "error_kind", None) != "engine_restarted":
+            return f"failed without the error_kind engine_restarted: {e}"
+        return None if restarts() > before else \
+            f"failed with engine_restarted, but effective_config['restarts'] has no entry for it: {e}"
+    return wrong
+
+
+def _time_limit(engine: Engine, running, sessions, sql: Callable[[str], str]) -> None:
+    """Every session reaches the limit, or fails because the engine had to restart for the limit of another one."""
+    not_restarted, reached = _restart_said(running), []
+    settings = engine.timeout_settings(f"{CANCEL_AFTER_S}s") if hasattr(engine, "timeout_settings") else None
+    with sessions(**(settings or {})) as opened:
+        def limited(session):
+            started = time.monotonic()
+            try:
+                rows = (session if settings else _TimeLimit(session, CANCEL_AFTER_S)).execute(sql(SLOW)).rows
+            except Exception as e:  # noqa: BLE001 - this is what should happen
+                if getattr(e, "error_kind", None) == "engine_restarted":
+                    return not_restarted(e)
+                if time.monotonic() - started < CANCEL_AFTER_S / 2:
+                    return f"failed at once: {e}"
+                if settings and getattr(e, "error_kind", None) != "timeout":
+                    return f"failed without the error_kind timeout: {e}"
+                if not settings and not hasattr(e, "time_limit_s"):   # another one's limit ended it
+                    return not_restarted(e)
+                reached.append(session)
+                return None
+            return f"returned {rows!r}"
+
+        for wrong in _together(limited, opened, CANCEL_AFTER_S + CANCEL_WITHIN_S):
+            _expect(not wrong, f"a query over the time limit {wrong}")
+        _expect(reached, "no query over the time limit failed because of it; all failed because of a restart")
+        for s in opened:
+            _usable(s, sql, "a query over the time limit")
+
+
+def _cancel_one(running, sessions, sql: Callable[[str], str]) -> None:
+    """The others go on, or fail because the engine had to restart; they never get a wrong result."""
+    not_restarted = _restart_said(running)
+
+    with sessions() as opened:
+        cancelled, other = (_LongQuery(s, sql) for s in opened[:2])
+        done = threading.Event()
+
+        def work(session) -> str | None:
+            if session is opened[0]:
+                try:
+                    cancelled.cancel()
+                finally:
+                    done.set()
+                return None
+            while not done.is_set():
+                try:
+                    rows = _values(session.execute(sql(THREE_ROWS)))
+                except Exception as e:  # noqa: BLE001
+                    if wrong := not_restarted(e):
+                        return wrong
+                else:
+                    if rows != [1.0, 2.0, 3.0]:
+                        return f"returned {rows!r}"
+            return None
+
+        for wrong in _together(work, [opened[0], *opened[2:]], 2 * CANCEL_WITHIN_S):
+            if isinstance(wrong, Exception):
+                raise wrong
+            _expect(not wrong, f"when another session was cancelled, a query {wrong}")
+        if other.running():
+            other.cancel()
+        else:
+            wrong = f"returned {other.rows!r}" if other.error is None else not_restarted(other.error)
+            _expect(not wrong, f"when another session was cancelled, the long query {wrong}")
+        for s in opened:
+            _usable(s, sql, "another one was cancelled")
 
 
 def _query_profile(session, engine: Engine, statement: str) -> None:

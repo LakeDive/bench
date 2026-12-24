@@ -66,6 +66,14 @@ def listing() -> list[dict]:
     return out
 
 
+def need(capability: str, what: str, used: dict[str, str]) -> None:
+    """Refuse a feature that an engine of the run cannot do; `used`: target name -> engine."""
+    without = [f"{target} ({engine})" for target, engine in used.items() if capability not in get(engine).capabilities]
+    if without:
+        raise ValueError(f"{what} only with engines that have the capability {capability}, not with "
+                         f"{', '.join(without)}")
+
+
 def trino_only(what: str, used: dict[str, str]) -> None:
     """Refuse a feature that only exists for Trino; `used`: target name -> engine."""
     other = [f"{target} ({engine})" for target, engine in used.items() if engine != "trino"]
