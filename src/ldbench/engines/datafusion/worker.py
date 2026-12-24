@@ -91,7 +91,7 @@ class Worker:
             "SELECT name, value FROM information_schema.df_settings").to_pylist()}
         # what is not a setting of DataFusion, but was chosen here
         chosen = {"fair_spill_pool": str(m.get("pool")), "TOKIO_WORKER_THREADS": os.environ["TOKIO_WORKER_THREADS"]}
-        return {"version": datafusion.__version__, "extensions": {},
+        return {"version": datafusion.__version__,
                 "settings": {k: settings.get(k) for k in m.get("report") or []} | chosen}
 
     def context(self, schema: str | None):
@@ -201,6 +201,10 @@ class Session:
             return self.measure(sql, fetch)
         except asyncio.CancelledError:
             pass   # what holds the stream is gone after this block
+        except Exception as e:
+            if "Resources exhausted" in str(e) and self.worker.sessions.alone() is None:
+                e.error_kind = "rejected"   # the others have the memory
+            raise
         finally:
             self.worker.count(-1)
         self.worker.wait_until_idle()

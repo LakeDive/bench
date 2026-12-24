@@ -534,6 +534,24 @@ def test_what_does_not_fit_into_the_pool_is_spilled_and_the_limit_of_the_process
     assert not list(r.spill.rglob("*.*")) and not r.effective_config["restarts"]
 
 
+def test_a_query_without_memory_left_by_the_others_is_rejected(start, monkeypatch):
+    monkeypatch.setattr(engine, "MEMORY_SHARE", 0.3)
+    r = start(memory="1g")
+    s = r.session(None, {})
+    sort = (
+        "SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY value % 1000, value) AS r FROM range(20000000))"
+    )
+
+    def kind():
+        with pytest.raises(RuntimeError, match="Resources exhausted") as e:
+            s.execute(sort)
+        return e.value.error_kind
+
+    assert kind() is None   # alone it is the query's own fault
+    r.session(None, {}).execute("SELECT 1")
+    assert kind() == "rejected" and not r.effective_config["restarts"]
+
+
 def test_the_storage_secret_is_nowhere_to_be_seen(start, monkeypatch):
     r = start()
     s = r.session("s", {})

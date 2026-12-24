@@ -688,7 +688,7 @@ def test_a_plugin_runs_a_load_test_next_to_trino(run, tmp_path):
 
     md, page = loadreport.markdown([res]), loadreport.html_report([res])
     assert "- **trino/default**: Trino 484\n" in md
-    assert "- **acme/default**: acme 1.2.3; runs in the harness's process (no network)" in md
+    assert "- **acme/default**: acme 1.2.3; runs on the harness's machine (no network)" in md
     assert "| QPS | between queries | p50 |" in md and "### SQL groups with the most wall time" in md
     assert "different engines: queries per second include what a user waits between two queries (trino/default " in md
     assert "Trino 1.2.3" not in md and "acme 1.2.3" in page

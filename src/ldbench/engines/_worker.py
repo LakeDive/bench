@@ -8,11 +8,12 @@ packages of that directory, never ldbench. It ends when stdin closes, so it neve
 The engine's file has a class `Worker`:
   Worker(sessions)      `sessions`: how many are open (Sessions)
   .secret               a text that no error may show, or None
-  .start(m) -> dict     load the library and prepare it, with the limits of the request
+  .start(m) -> dict     load the library and prepare it, with the limits of the request; the answer has `settings`
   .open(m) -> session   with execute(m) -> dict, explain(m) -> dict, close() -> {"clean": nothing is left of it},
                         and interrupt(), which another thread calls until the statement ended; optionally
                         profile(m) -> dict
-An exception with the attribute `end_process`, a text, ends the process for this reason.
+An exception may have an `error_kind` (base.ERROR_KINDS), or `end_process`, a text: the process then ends for this
+reason.
 """
 
 from __future__ import annotations
@@ -81,6 +82,10 @@ class Sessions:
             return self.changes if self.count == 1 else None
 
 
+def failed(m: dict, error: str, kind: str | None = None) -> dict:
+    return {"id": m["id"], "ok": False, "error": error, "error_kind": kind}
+
+
 class Requests:
     """The requests of one session (or of none: start), one after the other in a thread."""
 
@@ -118,6 +123,8 @@ class Requests:
                 return self.session.close() if self.session else {"clean": True}
             finally:
                 self.sessions.add(-1)
+        if self.session is None:
+            raise RuntimeError("the session is not open")
         if m["op"] in ("explain", "profile"):
             return getattr(self.session, m["op"])(m)
         out = self.session.execute(m)
@@ -128,19 +135,18 @@ class Requests:
 
     def answer(self, m: dict) -> dict:
         try:
-            out = {"ok": True, **self.run(m)}
-        except Exception as e:  # noqa: BLE001 - the error is the answer
+            out = {"id": m["id"], "ok": True, **self.run(m)}
+        except BaseException as e:  # noqa: BLE001 - the error is the answer, also a panic of a library in Rust
             if why := getattr(e, "end_process", None):
-                return {"end": why}
-            out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+                return {"id": m["id"], "end": why}
+            text = f"{type(e).__name__}: {e}"
             if self.worker.secret:
-                out["error"] = out["error"].replace(self.worker.secret, "***")
+                text = text.replace(self.worker.secret, "***")
+            out = failed(m, text, getattr(e, "error_kind", None))
         with self.lock:
             if self.running == m["id"]:
                 self.running = None
-        if self.cancelled == m["id"]:
-            out = {"ok": False, "error": "the statement was cancelled", "cancelled": True}
-        return {"id": m["id"], **out}
+        return failed(m, "the statement was cancelled", "cancelled") if self.cancelled == m["id"] else out
 
     def cancel(self, request: int) -> None:
         if self.running == request != self.cancelled:
@@ -168,10 +174,13 @@ def main(site: str, engine: str) -> None:
     sessions, lock = Sessions(), threading.Lock()
     worker = module.Worker(sessions)
 
-    def send(answer: dict) -> None:
-        line = json.dumps(answer) + "\n"
+    def send(answer: dict) -> None:   # always something: somebody waits for it
+        try:
+            line = json.dumps(answer)
+        except Exception as e:  # noqa: BLE001 - what the engine returned is no JSON
+            line = json.dumps(failed(answer, f"{type(e).__name__}: {e}"))
         with lock:
-            out.write(line)
+            out.write(line + "\n")
             out.flush()
 
     requests: dict[int | None, Requests] = {}
@@ -181,7 +190,11 @@ def main(site: str, engine: str) -> None:
         if m["op"] == "cancel":
             if key in requests:
                 requests[key].cancel(m["id"])
-        elif m["op"] in ("start", "open", "execute", "explain", "profile", "close"):
+        elif m["op"] not in ("start", "open", "execute", "explain", "profile", "close"):
+            send(failed(m, f"unknown operation {m['op']!r}"))
+        elif key not in requests and m["op"] not in ("start", "open"):
+            send(failed(m, "the session is not open"))
+        else:
             if key not in requests:
                 requests[key] = Requests(worker, send, sessions, key)
             (requests.pop(key) if m["op"] == "close" else requests[key]).put(m)

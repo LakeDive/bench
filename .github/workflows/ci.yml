@@ -61,6 +61,7 @@ jobs:
     env:
       LDBENCH_HOME: ${{ github.workspace }}/.ldbench
       LDBENCH_RUNTIME: process
+      LDBENCH_REGISTRY_MIRROR: mirror.gcr.io   # Docker Hub limits the pulls of the shared runners
       DUCKDB: "1.5.4 2.0.1"
       DATAFUSION: "56.0.0"
     steps:
@@ -108,19 +109,27 @@ jobs:
           run $DATAFUSION --engine datafusion
           uv run python - <<'EOF'
           import json, pathlib
-          results = [json.loads(p.read_text()) for p in pathlib.Path("results/load").glob("*/result.json")]
-          assert [c["effective_config"]["restarts"] for r in results for c in r["configurations"]] == [[], [], []]
-          for name, load in (item for r in results for item in r["load_results"].items()):
+          def results(kind):
+              return [json.loads(p.read_text()) for p in pathlib.Path("results", kind).glob("*/result.json")]
+          answers = {}   # {(engine, version): {query: number of rows}}
+          for r in results("answers"):
+              versions = {c["id"]: (c["engine"], c["version"]) for c in r["configurations"]}
+              for q in r["queries"]:
+                  answers.setdefault(versions[q["config_id"]], {})[q["query"]] = q["result"]["rows"]
+          loads = [(c, r["load_results"][c["id"]]) for r in results("load") for c in r["configurations"]]
+          assert [c["effective_config"]["restarts"] for c, _ in loads] == [[], [], []]
+          for c, load in loads:
+              name = c["engine"], c["version"]
               assert not load["warmup_errors"], (name, load["warmup_errors"])
               assert [level["users"] for level in load["summary"]] == [2, 4], name
               for level in load["summary"]:
                   print(name, level["users"], "users:", level["qps"], "queries/s")
                   assert level["status"] == {"ok": level["executions"]} and level["executions"] >= 21, (name, level)
                   assert "disturbed" not in level and "cpu_ms_total" not in level, (name, level)
-              rows = {}   # the same query returns the same number of rows for every user
-              for event in load["events"]:
-                  rows.setdefault(event["key"], set()).add(event["rows"])
-              assert len(rows) >= 21 and all(len(n) == 1 for n in rows.values()), (name, rows)
+              rows = {(event["key"], event["rows"]) for event in load["events"]}
+              if c["engine"] == "duckdb":
+                  del answers[name]["q15"]   # it creates a view, so a load test leaves it out
+              assert rows == set(answers[name].items()), (name, rows ^ set(answers[name].items()))
           EOF
       - uses: actions/upload-artifact@v4
         if: always()

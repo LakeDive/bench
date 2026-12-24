@@ -27,8 +27,12 @@ WHOLE_PROCESS = ("peak_buffer_memory_bytes",)   # and process_cpu_ms: they count
 # They change what all sessions share, or could: the settings are locked, but not those of the profile.
 REFUSED = {"SET", "VARIABLE_SET", "PRAGMA", "ATTACH", "DETACH", "LOAD"}
 # A view that goes to the schema of the session, because its name has no other one.
-OWN_VIEW = re.compile(r'(\s|--[^\n]*\n|/\*.*?\*/)*CREATE\s+(OR\s+REPLACE\s+)?(TEMP(ORARY)?\s+)?VIEW\s+(\w+|"[^"]+")\s*(\(|AS\b)',
+GAP = r"(\s|--[^\n]*\n|/\*.*?\*/)*"
+OWN_VIEW = re.compile(rf'{GAP}CREATE\s+(OR\s+REPLACE\s+)?(TEMP(ORARY)?\s+)?VIEW\s+(\w+|"[^"]+")\s*(\(|AS\b)',
                       re.IGNORECASE | re.DOTALL)
+EXPLAINED = re.compile(rf"{GAP}EXPLAIN\b{GAP}(ANALY[SZ]E\b|\(\s*(ANALY[SZ]E|FORMAT)\b[^)]*\))?", re.IGNORECASE | re.DOTALL)
+# Functions that change what all sessions share, and that a SELECT can call.
+REFUSED_FUNCTIONS = re.compile(r'\b(((enable|disable)_\w+|truncate_duckdb_logs)"?\s*\()', re.IGNORECASE)
 FIRST_ROWS = 2000
 BATCH_ROWS = 10_000
 
@@ -132,11 +136,16 @@ class Session:
         self.con.interrupt()
 
     def _check(self, sql: str) -> None:
+        if found := REFUSED_FUNCTIONS.search(sql):
+            raise RuntimeError(f"the function {found[2]} is not allowed: it changes what all sessions share")
         for statement in self.con.extract_statements(sql):
             kind = statement.type.name
             if kind in REFUSED:
                 raise RuntimeError(f"statements of the type {kind} are not allowed: all sessions share the settings, "
                                    "the extensions and the databases")
+            if kind == "EXPLAIN" and {x.type.name for x in self.con.extract_statements(
+                    EXPLAINED.sub("", statement.query, count=1))} != {"SELECT"}:   # with ANALYZE it runs
+                raise RuntimeError("EXPLAIN is only allowed for a SELECT")
             if kind not in ("SELECT", "EXPLAIN", "DROP") and not OWN_VIEW.match(statement.query):
                 self.clean = False
 
@@ -144,16 +153,24 @@ class Session:
         self._check(m["sql"])
         alone = self.sessions.alone()
         cpu, started = time.process_time(), time.perf_counter()
-        cur = self.con.execute(m["sql"])
-        rows = cur.fetchall() if m["fetch"] else None
-        count = len(rows) if m["fetch"] else self._count(cur)
+        try:
+            cur = self.con.execute(m["sql"])
+            rows = cur.fetchall() if m["fetch"] else None
+            count = len(rows) if m["fetch"] else self._count(cur)
+        except Exception as e:
+            if type(e).__name__ == "OutOfMemoryException" and not self._still(alone):
+                e.error_kind = "rejected"   # the others have the memory
+            raise
         wall, cpu = time.perf_counter() - started, time.process_time() - cpu
         columns = cur.description or []
         stats = {**self._stats(), "process_cpu_ms": cpu * 1000}
-        if alone is None or alone != self.sessions.alone():
+        if not self._still(alone):
             stats = {k: v for k, v in stats.items() if k not in (*WHOLE_PROCESS, "process_cpu_ms")}
         return {"wall_ms": wall * 1000, "columns": [c[0] for c in columns], "kinds": [c[1] for c in columns],
                 "row_count": count, "rows": rows, "stats": stats}
+
+    def _still(self, alone: int | None) -> bool:
+        return alone is not None and alone == self.sessions.alone()
 
     def _count(self, cur) -> int:
         """Reads all rows as Arrow batches: Python values would hold Python's lock, and the sessions would wait for each

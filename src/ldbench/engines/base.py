@@ -107,8 +107,8 @@ class RunningEngine(Protocol):
     target: ResolvedTarget
     # Stored in result.json and published, like the text of every exception and plan: no secrets. The core masks only
     # the key of the storage (stack.mask_secrets). The report compares `settings` ({name: value}) between
-    # configurations; `client` says how the harness reaches the engine when that is not HTTP ("in-process"),
-    # because wall time includes fetching the result.
+    # configurations; `client` says how the harness reaches the engine when that is not HTTP ("in-process":
+    # in its own process or a child of it), because wall time includes fetching the result.
     # `restarts`: a list of texts, one for each time the engine ended and was started again between start() and stop()
     # (a crash, too much memory); the engine adds to it, and the reports show it.
     # `notes`: a list of texts, what a reader must know to compare this engine; the reports show them.
