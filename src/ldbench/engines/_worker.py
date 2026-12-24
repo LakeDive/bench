@@ -10,7 +10,9 @@ The engine's file has a class `Worker`:
   .secret               a text that no error may show, or None
   .start(m) -> dict     load the library and prepare it, with the limits of the request
   .open(m) -> session   with execute(m) -> dict, explain(m) -> dict, close() -> {"clean": nothing is left of it},
-                        and interrupt(), which another thread calls until the statement ended
+                        and interrupt(), which another thread calls until the statement ended; optionally
+                        profile(m) -> dict
+An exception with the attribute `end_process`, a text, ends the process for this reason.
 """
 
 from __future__ import annotations
@@ -116,8 +118,8 @@ class Requests:
                 return self.session.close() if self.session else {"clean": True}
             finally:
                 self.sessions.add(-1)
-        if m["op"] == "explain":
-            return self.session.explain(m)
+        if m["op"] in ("explain", "profile"):
+            return getattr(self.session, m["op"])(m)
         out = self.session.execute(m)
         kinds = out.pop("kinds")
         if out["rows"]:
@@ -128,6 +130,8 @@ class Requests:
         try:
             out = {"ok": True, **self.run(m)}
         except Exception as e:  # noqa: BLE001 - the error is the answer
+            if why := getattr(e, "end_process", None):
+                return {"end": why}
             out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
             if self.worker.secret:
                 out["error"] = out["error"].replace(self.worker.secret, "***")
@@ -177,7 +181,7 @@ def main(site: str, engine: str) -> None:
         if m["op"] == "cancel":
             if key in requests:
                 requests[key].cancel(m["id"])
-        elif m["op"] in ("start", "open", "execute", "explain", "close"):
+        elif m["op"] in ("start", "open", "execute", "explain", "profile", "close"):
             if key not in requests:
                 requests[key] = Requests(worker, send, sessions, key)
             (requests.pop(key) if m["op"] == "close" else requests[key]).put(m)
