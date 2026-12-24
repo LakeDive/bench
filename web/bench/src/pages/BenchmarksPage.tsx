@@ -15,6 +15,7 @@ import {
   SearchX,
   Sparkles,
 } from 'lucide-react';
+import { RequestLink } from '../components/RequestLink';
 import { RunSummary, SiteMeta } from '../types';
 import { useJson } from '../utils';
 import { queryOrder } from '../metrics';
@@ -63,9 +64,9 @@ function BenchmarkCatalogView() {
           </>
         }
         actions={
-          <Link to="/request" className={buttonClass('primary', 'md')}>
+          <RequestLink className={buttonClass('primary', 'md')}>
             <Sparkles className="w-3.5 h-3.5" /> Request a benchmark
-          </Link>
+          </RequestLink>
         }
       />
 
@@ -171,9 +172,9 @@ function BenchmarkCatalogView() {
                         View runs
                       </Link>
                     )}
-                    <Link to={`/request?bench=${encodeURIComponent(id)}`} className={buttonClass('secondary', 'sm')}>
+                    <RequestLink to={`/request?bench=${encodeURIComponent(id)}`} className={buttonClass('secondary', 'sm')}>
                       Benchmark it
-                    </Link>
+                    </RequestLink>
                   </div>
                 </div>
               </article>
@@ -297,9 +298,9 @@ function BenchmarkDetailView({ benchmarkId }: { benchmarkId: string }) {
               <Link to={`/explore?bench=${encodeURIComponent(benchmarkId)}`} className={buttonClass('secondary', 'md')}>
                 Explore results
               </Link>
-              <Link to={`/request?bench=${encodeURIComponent(benchmarkId)}`} className={buttonClass('primary', 'md')}>
+              <RequestLink to={`/request?bench=${encodeURIComponent(benchmarkId)}`} className={buttonClass('primary', 'md')}>
                 <Sparkles className="w-3.5 h-3.5" /> Run this benchmark
-              </Link>
+              </RequestLink>
             </>
           }
         >
