@@ -64,7 +64,8 @@ benchmark to flatter its change. Branch and pull request runs are listed on the
   (how they compare: [DuckDB](docs/how-to.md#trino-and-duckdb-in-one-run), [DataFusion](docs/how-to.md#datafusion)).
   The rest (data, queries, validation, reports) is shared. Other engines can be installed next to ldbench as
   [plugins](#adding-an-engine-or-connector) for local runs; requests on bench.lakedive.org run Trino only, and so do
-  replays, JMH and `check-sql`. Load tests run Trino, DuckDB, DataFusion and plugins with the capability `concurrent_sessions`.
+  replays and JMH. Load tests run Trino, DuckDB, DataFusion and plugins with the capability `concurrent_sessions`,
+  `check-sql` those with `explain`.
 - **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two ldbench benchmarks:
   **hierarchy** (20 queries: `WITH RECURSIVE` over 30-level trees, 15 to 22 joins of every kind, CTEs
   read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (34 queries: Trino
@@ -357,7 +358,7 @@ page and in Compare, on the hosted site and on an on-prem deployment. Details:
 | `by-tag.yml` | form (maintainers) | the queries with given tags from every benchmark that has them, one run each |
 | `jmh.yml` | form (maintainers) / called by `issue-jmh.yml` | a JMH benchmark of Trino's test sources, two builds on one runner, read-only token |
 | `site.yml` | after publishing / template changes | build the site from the `results` branch and deploy Pages |
-| `ci.yml` | push / PR | lint, tests, profile choices, plan every query on the latest Trino, DuckDB and DataFusion on TPC-H SF1 |
+| `ci.yml` | push / PR | lint, tests, profile choices, plan every query on the latest Trino, on DuckDB and on DataFusion, both also on TPC-H SF1 |
 
 Requests only choose from reviewed options in `src/ldbench/profiles/`: **cluster profiles**
 (where Trino runs, nodes, memory, allowed scale factors), **presets** (warmup / repetitions /
@@ -374,7 +375,7 @@ ldbench dataset list
 ldbench layouts [-b BENCHMARK]
 ldbench queries -b tpcds|all [-q quick|tag:window] [-t TAG] [-m REGEX] [--show]   # selection and tags
 ldbench tags                                      # query tags and their counts per benchmark
-ldbench check-sql -b tpcds -t latest [--access-control opa]   # plan all queries on empty tables
+ldbench check-sql -b tpcds -t latest [--engine NAME] [--access-control opa]   # plan all queries on empty tables
 ldbench targets resolve SPEC... | targets releases --every 10
 ldbench run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
 ldbench compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m REGEX]
@@ -435,7 +436,7 @@ docs/                     the docs (also rendered at bench.lakedive.org/docs), b
 
 1. Implement `Engine`, `RunningEngine` and `EngineSession` of [`engines/base.py`](src/ldbench/engines/base.py) and
    expose the engine as `ENGINE`. What an engine cannot do (plans, telemetry, profiles, ...) it leaves out of
-   `capabilities`; results then say "not supported". Load tests need `concurrent_sessions`.
+   `capabilities`; results then say "not supported". Load tests need `concurrent_sessions`, `check-sql` needs `explain`.
 2. Announce it in your own package, which can stay private, and install that next to ldbench:
 
    ```toml
@@ -453,6 +454,8 @@ docs/                     the docs (also rendered at bench.lakedive.org/docs), b
    the directory the plugin names in `overrides_dir`, or `benchmarks/<b>/overrides/<name>/` for a built-in engine.
    If the engine cannot answer a query correctly in any form, write a file with only comments and the line
    `-- not supported: <why>`: the query is then reported as an error with that text and never runs.
+   `ldbench check-sql -b <b> -t <version> --engine <name>` plans every query on empty tables, which Trino creates, and
+   shows the queries that still need an override.
 
 After changing benchmark definitions, regenerate `docs/benchmarks.md` with
 `uv run python scripts/make_docs.py` (and `scripts/make_generated_schemas.py` after changing a data generator).

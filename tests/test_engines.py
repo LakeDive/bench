@@ -29,6 +29,7 @@ from ldbench import (
     runconfig,
     runner,
     site,
+    sqlcheck,
     stack,
     storageproxy,
     validate,
@@ -252,11 +253,6 @@ def test_the_trino_settings_of_a_benchmark_stay_with_trino():
     assert hierarchy.engine_overrides("acme") == {}
 
 
-def test_check_sql_refuses_another_engine(acme):
-    out = CliRunner().invoke(main, ["check-sql", "--engine", "acme", "-t", "latest"])
-    assert out.exit_code == 1 and "check-sql plans queries only with the engine trino" in out.output
-
-
 def test_queries_lists_what_an_engine_runs(acme):
     out = CliRunner().invoke(main, ["queries", "-b", "logistics", "-q", "i05,j05", "--engine", "acme"])
     assert out.exit_code == 0 and "write an override" in out.output and "j05 " in out.output
@@ -352,6 +348,7 @@ def test_the_check_finds_a_broken_promise(acme, monkeypatch, spec, failing, mess
     ({"telepathy"}, "unknown capabilities"), ({"external"}, "no prepare_external"), ({"telemetry"}, "no sampler"),
     ({"explain"}, "no attribute 'explain'")])
 def test_the_check_finds_a_capability_without_its_hook(acme, monkeypatch, capabilities, message):
+    monkeypatch.delattr(sys.modules["acme_engine"].Session, "explain")
     monkeypatch.setattr(type(acme), "capabilities", frozenset(capabilities))
     out, errors = _check(monkeypatch, "acme")
     assert out.exit_code == 1 and any(message in e for e in errors), out.output
@@ -458,19 +455,66 @@ def test_a_plugin_runs_next_to_trino(two_engines):
     assert trino["cluster_profile"]["discovered"] == {"version": "484"} and list(res["telemetry"]) == ["base/default"]
     # the plugin: translated SQL, no Trino settings, and "not supported" instead of zeros or failures
     assert theirs["status"] == "ok" and theirs["translated"]["to"] == "duckdb" and theirs["sql"] != ours["sql"]
-    assert acme["session"] == {} and theirs["plan"] is None
-    assert acme["not_supported"] == ["cluster_profile", "telemetry", "explain"]
+    assert acme["session"] == {} and theirs["plan"]["text"] == "SCAN"
+    assert acme["not_supported"] == ["cluster_profile", "telemetry"]
     assert acme["cluster_profile"]["discovered"] is None
     assert "not_supported" in res["profile"]["acme/default"] and "queries" in res["profile"]["base/default"]
     assert "total_cpu_ms" not in theirs["summary"]
     assert analysis["totals"]["acme/default"]["total_cpu_ms"] is None
     assert analysis["totals"]["base/default"]["total_cpu_ms"] == 10.0
-    assert "the engine acme does not support cluster_profile, telemetry, explain" in summary
+    assert "the engine acme does not support cluster_profile, telemetry" in summary
     # 0.125 and 0.12500001 are the same answer, although their fingerprints (2 decimals) differ
     assert ours["result"]["fingerprint"] != theirs["result"]["fingerprint"]
     agreement = theirs["result"]["agreement"]
     assert (agreement["status"], agreement["with"]) == ("match", "base/default")
     assert not any(r["results_differ"] for r in analysis["queries"]) and "Result sets differ" not in summary
+
+
+def test_check_sql_lets_trino_create_the_tables_and_the_engine_plan_the_queries(two_engines, acme, monkeypatch, tmp_path):
+    prepared, started = [], []
+    monkeypatch.setattr(type(acme), "prepare_tables", lambda self, schemas: prepared.append(schemas), raising=False)
+    real = type(acme).start
+    monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: started.append((a, real(self, *a, **kw))) or started[-1][1])
+    monkeypatch.setattr(benchmarks, "translate", _refuse("l_shipdate > date", benchmarks.translate))   # q03
+    overrides = tmp_path / "tpch"
+    overrides.mkdir()
+    (overrides / "q06.sql").write_text("-- not supported: no sums\n")
+    monkeypatch.setattr(type(acme), "overrides_dir", tmp_path)
+    created: dict = {}
+    monkeypatch.setattr(TrinoEngine, "start", lambda self, target, *a, **kw: _Trino(target, created))
+    got = {r["query"]: r for r in sqlcheck.check("tpch", "latest", "acme", queries=["q01", "q03", "q06", "q15"])}
+    assert {q: r["status"] for q, r in got.items()} == {"q01": "ok", "q03": "error", "q06": "not supported", "q15": "ok"}
+    assert "write an override" in got["q03"]["error"] and "no sums" in got["q06"]["error"]
+    # Trino has all the tables before the engine looks at them, and plans nothing
+    assert created["sql"][0] == "CREATE SCHEMA IF NOT EXISTS iceberg.tpch_empty"
+    assert len(created["sql"]) == 9 and all(x.startswith("CREATE ") for x in created["sql"])
+    [((_, settings, _), running)] = started
+    assert prepared == [["tpch_empty"]] and settings == {} and running.stopped and not running.sessions
+    assert sum(x.startswith("EXPLAIN ") for x in running.statements) == 2
+    out = CliRunner().invoke(main, ["check-sql", "--engine", "acme", "-t", "latest"])
+    assert out.exit_code == 1 and "\nok  q01" in "\n" + out.output and "\n-   q06 " in out.output, out.output
+    assert "\nERR q03" in out.output
+
+
+def test_check_sql_with_trino_plans_in_the_cluster_that_creates_the_tables(two_engines):
+    out = CliRunner().invoke(main, ["check-sql", "-b", "hierarchy", "-t", "484"])
+    *_, seen = two_engines(queries="q01")   # the log of both
+    assert out.exit_code == 0, out.output
+    planned = [x for x in seen["sql"] if x.startswith("EXPLAIN (TYPE VALIDATE) ")]
+    assert len(planned) == len(out.output.splitlines()) == len(benchmarks.load("hierarchy").queries)
+
+
+def test_check_sql_refuses_access_control_an_engine_does_not_have(two_engines, acme):
+    out = CliRunner().invoke(main, ["check-sql", "--engine", "acme", "-t", "latest", "--access-control", "opa"])
+    assert out.exit_code == 1 and "access control opa is supported for engines" in out.output
+
+
+def test_an_engine_without_explain_has_no_plans(two_engines, acme, monkeypatch):
+    monkeypatch.setattr(type(acme), "capabilities", frozenset({"query_profile"}))
+    res, *_ = two_engines(targets=[{"name": "acme", "engine": "acme", "source": "latest"}])
+    assert {q["plan"] for q in res["queries"]} == {None} and res["configurations"][0]["not_supported"] == ["explain"]
+    out = CliRunner().invoke(main, ["check-sql", "--engine", "acme", "-t", "latest"])
+    assert out.exit_code == 1 and "that have the capability explain, not with latest (acme)" in out.output
 
 
 def test_an_engine_can_look_at_the_tables_before_the_start_and_after_the_run(two_engines, acme, tmp_path, monkeypatch):

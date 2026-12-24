@@ -30,8 +30,9 @@ what it does and [GOVERNANCE.md](GOVERNANCE.md) for the principles behind it.
    uv run python scripts/make_docs.py      # after benchmark changes; commit docs/benchmarks.md
    ```
 
-   For query or benchmark changes also run `uv run ldbench check-sql -b <benchmark> -t latest`, and a real run as
-   described in [AGENTS.md](AGENTS.md#running-locally-without-touching-shared-state).
+   For query or benchmark changes also run `uv run ldbench check-sql -b <benchmark> -t latest` (also with
+   `--engine duckdb` and `--engine datafusion`), and a real run as described in
+   [AGENTS.md](AGENTS.md#running-locally-without-touching-shared-state).
 3. Keep one topic per pull request and leave unrelated code alone.
 4. Describe what changed, why, and how you verified it. Say what you did not test.
 5. CI must pass (`lint` and all `sql-check` jobs). A maintainer reviews and merges with squash.
