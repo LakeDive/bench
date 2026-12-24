@@ -704,7 +704,7 @@ class TrinoEngine:
         if ctype == "process" and runtime() != "process":
             raise ValueError("cluster type process needs the process runtime (LDBENCH_RUNTIME=process): the "
                              "stack must listen on the host too")
-        workers = int(cluster.get("workers", 0))
+        workers = int(cluster.get("workers") or 0)
         if ctype == "process" and workers:
             raise ValueError("the process runtime runs a single node (workers: 0)")
         workdir = home() / "engines" / re.sub(r"[^A-Za-z0-9._-]", "_", label)
@@ -809,10 +809,9 @@ class TrinoEngine:
             log.info("starting Trino %s (%s): coordinator + %d worker(s)", target.version, target.image, workers)
         elif ctype == "command":
             base_url = ""   # known after the deploy
-            env = {"LDBENCH_IMAGE": target.image, "LDBENCH_VERSION": target.version,
-                   "LDBENCH_WORKERS": str(workers), "LDBENCH_CONFIG_DIR": str(workdir),
-                   "LDBENCH_LABEL": label, "LDBENCH_MEMORY": str(resources.get("memory", "")),
-                   "LDBENCH_CPUS": str(resources.get("cpus", ""))}
+            env = {"LDBENCH_ENGINE": self.name, "LDBENCH_IMAGE": target.image, "LDBENCH_LABEL": label,
+                   "LDBENCH_VERSION": target.version, "LDBENCH_CONFIG_DIR": str(workdir),
+                   **command_cluster.sizes(cluster, resources)}
             for f in ("deployment.yaml", "coordinator-url"):   # written by the deploy script
                 (workdir / f).unlink(missing_ok=True)
             deployed = command_cluster.start(cluster, env, label)
@@ -858,8 +857,8 @@ class TrinoEngine:
             for c in containers:
                 if run(["docker", "inspect", "-f", "{{.State.Running}}", c], capture=True,
                        check=False).stdout.strip() == "false":
-                    raise RuntimeError(f"{c} exited:\n" + (run(["docker", "logs", "--tail", "80", c],
-                                                                 capture=True, check=False).stdout or ""))
+                    raise StopWaiting(f"{c} exited:\n" + (run(["docker", "logs", "--tail", "80", c],
+                                                                capture=True, check=False).stdout or ""))
             if k and k.ending:
                 raise StopWaiting("the run is ending")
             info = _cluster_info(base_url)
@@ -868,7 +867,8 @@ class TrinoEngine:
         try:
             if deployed:
                 base_url = deployed.url()
-            wait_until(ready, float(cluster.get("startup_timeout", 300)), interval=2,
+            wait_until(ready, float(cluster.get("startup_timeout", 300)),
+                       interval=0.25 if containers or processes else 2,   # often only on this machine
                        what=f"Trino {target.version} with {workers} worker(s)")
             if deployed and deployed.restarted_at:
                 _check_restarted(base_url, time.monotonic() - deployed.restarted_at)

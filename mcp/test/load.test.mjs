@@ -77,6 +77,21 @@ LOADS["/runs/engines/load.json"] = { kind: "load", workload_id: "load-1",
     { label: "acme/default", run_id: "engines", config_id: "acme/default", engine: "acme", client: "in-process", version: "1.2", levels: [users("u1", { qps: 4, between_ms: 0.1 }), users("u2", { qps: 9, between_ms: 0.1, disturbed: why })] },
   ] };
 LOADS["/runs/acme/load.json"] = { ...LOADS["/runs/engines/load.json"], entries: [{ ...LOADS["/runs/engines/load.json"].entries[1], run_id: "acme" }] };
+// a benchmark run has no load.json; results of older versions have no time_use
+const timeUse = { seconds: 9, parts: { configurations: 9 }, configurations: [], up_seconds: 9, busy_share: 0.8 };
+const bench = { run_id: "bench", started_at: "2026-12-13T18:22:00Z", benchmark: { name: "tpch" }, configurations: [], queries: [] };
+LOADS["/runs/bench/result.json"] = { ...bench, time_use: timeUse };
+LOADS["/runs/timed/load.json"] = { ...LOADS["/runs/acme/load.json"], time_use: timeUse };
+// two configurations, two queries: with plans, without, and with a second configuration that did not start
+const planned = (run_id, a, b, status = "ok") => {
+  const rows = (config_id, hashes, st) => hashes.map((plan_hash, i) => (
+    { config_id, query: `q0${i}`, status: st, plan_hash, summary: { wall_ms: { median: 100 } }, executions: [] }));
+  return { ...bench, run_id, configurations: [{ id: "a" }, { id: "b" }], queries: [...rows("a", a, "ok"), ...rows("b", b, status)] };
+};
+LOADS["/runs/plans/result.json"] = planned("plans", ["1", "2"], ["1", "3"]);
+LOADS["/runs/noplans/result.json"] = planned("noplans", [null, null], [undefined, undefined]);
+LOADS["/runs/broken/result.json"] = planned("broken", ["1", "2"], [null, null], "failed");
+LOADS["/runs/old/result.json"] = { ...bench, run_id: "old" };
 const fetched = [];
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init = {}) => {
@@ -117,6 +132,9 @@ check("sections offer queries", tools.get_run_summary.inputSchema.properties.sec
 fetched.length = 0;
 const one = await tool("get_run_summary", { run_id: "on" });
 check("get_run_summary reads load.json, not result.json", !one.error && fetched.includes("/runs/on/load.json") && !fetched.some((p) => p.endsWith("result.json")));
+const [timed, old] = [await tool("get_run_summary", { run_id: "bench" }), await tool("get_run_summary", { run_id: "old" })];
+check("get_run_summary has time_use", timed.data?.time_use?.busy_share === 0.8 && old.data && !("time_use" in old.data));
+check("get_run_summary has time_use of a load run", (await tool("get_run_summary", { run_id: "timed" })).data.time_use.busy_share === 0.8 && !("time_use" in one.data));
 const e = one.data.entries[0];
 check("attributes, notes and replay window", e.attributes.cache === "on" && e.notes === "Alluxio cache on" && e.replay_window.from.startsWith("2026-12-13T18:22"));
 check("level window and speed", e.levels[1].speed === 2 && e.levels[0].window_to.startsWith("2026-12-13T18:23"));
@@ -157,6 +175,16 @@ check("compare: missing run is an error", (await tool("compare_load_runs", { run
 fetched.length = 0;
 const cc = await tool("compare_configs", { run_a: "on", run_b: "off" });
 check("compare_configs on replays: comparison from load.json", !cc.error && cc.data.comparison.others.length === 1 && !fetched.some((p) => p.endsWith("result.json")));
+
+// --- plan changes are unknown without plans ---
+for (const [run, count, each] of [["plans", 1, [false, true]], ["noplans", null, [null, null]], ["broken", 0, [null, null]]]) {
+  const s = await tool("get_run_summary", { run_id: run, include_queries: true });
+  check(`${run}: plan changes of a run`, s.data?.configurations.find((c) => c.id === "b").plan_changes === count);
+  const d = await tool("compare_configs", { run_a: run, config_a: "a", run_b: run, config_b: "b" });
+  check(`${run}: plan changes of a comparison`, d.data?.plan_changes === count && JSON.stringify(d.data.queries.map((q) => q.plan_changed)) === JSON.stringify(each));
+}
+const half = await tool("compare_configs", { run_a: "plans", config_a: "a", run_b: "noplans", config_b: "b" });
+check("one run without plans", half.data?.plan_changes === null);
 
 // --- tables, phases and the original window ---
 const t1 = one.data.entries[0].levels[0].summary;

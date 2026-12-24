@@ -47,7 +47,7 @@ export interface RunSummary {
   mem_ratio?: number | null;
   improvements: number;
   regressions: number;
-  plan_changes: number;
+  plan_changes: number | null;
   failed: number;
   verified: boolean;
   pr?: PrInfo | null;
@@ -141,7 +141,8 @@ export interface QueryRow {
   significant: boolean;
   cpu_ratio?: number | null;
   input_ratio?: number | null;
-  plan_changed: boolean;
+  /** null: a side has no plan. */
+  plan_changed: boolean | null;
   /** of the target; absent: Trino */
   engine?: string;
   validation?: string | { status?: string; [k: string]: unknown } | null;
@@ -221,11 +222,11 @@ export interface Forge {
 export interface SiteIndex {
   schema_version: number;
   generated_at: string;
-  repo: string;
-  /** Where this site's requests go. `run_workflow`: a private GitHub install without the request
-   * form starts runs from this workflow. `writers_start`: with the form, a request starts at once when its author has
-   * write access to the repository, and otherwise not at all. */
-  forge?: Forge;
+  repo: string | null;
+  /** Where this site's requests go; null: nowhere (a private site without a repository). `run_workflow`:
+   * a private GitHub install without the request form starts runs from this workflow. `writers_start`: with the form, a
+   * request starts at once when its author has write access to the repository, and otherwise not at all. */
+  forge?: Forge | null;
   query_shards?: string[];
   stats: {
     runs: number;
@@ -297,11 +298,26 @@ export interface SimulatedStorage {
   source: string;
 }
 
+/** Seconds per part; the parts add up to `seconds`. */
+export interface TimeParts {
+  seconds: number;
+  parts: Record<string, number>;
+}
+
+/** Where the time of a run went; older results have none. */
+export interface TimeUse extends TimeParts {
+  configurations: Array<TimeParts & { id: string; round: number }>;
+  deployments?: Array<{ configurations: string[]; seconds: number }>;
+  up_seconds: number;
+  busy_share?: number;
+}
+
 export interface RawResult {
   run_id: string;
   name: string;
   started_at: string;
   duration_seconds?: number | null;
+  time_use?: TimeUse;
   settings?: { repetitions?: number; warmup?: number; rounds?: number; storage?: SimulatedStorage | null } | null;
   benchmark: { name: string; title: string; scale_factor: string | number; layout: string };
   machine: { display: string; fingerprint: string; profile?: string | null };

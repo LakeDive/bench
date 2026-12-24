@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { BarChart3, BookOpen, Columns2, CornerDownLeft, Database, GitPullRequest, History, List, Search, Sparkles } from 'lucide-react';
-import { RunSummary, SiteMeta } from '../types';
+import { siteForge } from '../forge';
+import { RunSummary, SiteIndex, SiteMeta } from '../types';
 import { useJson } from '../utils';
 
 interface PaletteItem {
@@ -41,6 +42,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
   // Lazy load runs & meta only once the palette is opened
   const { data: runs } = useJson<RunSummary[]>(open ? '/data/runs.json' : null, []);
   const { data: meta } = useJson<SiteMeta | null>(open ? '/data/meta.json' : null, null);
+  const { data: index } = useJson<SiteIndex | null>(open ? '/data/index.json' : null, null);
 
   useEffect(() => {
     if (!open) {
@@ -54,6 +56,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
     const out: PaletteItem[] = [];
 
     for (const p of STATIC_PAGES) {
+      if (p.to === '/request' && !siteForge(index)) continue;
       if (!q || `${p.label} ${p.sub || ''}`.toLowerCase().includes(q)) out.push(p);
     }
 
@@ -112,7 +115,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
     }
 
     return out;
-  }, [term, runs, meta]);
+  }, [term, runs, meta, index]);
 
   useEffect(() => {
     setActive((a) => (items.length === 0 ? 0 : Math.min(a, items.length - 1)));
