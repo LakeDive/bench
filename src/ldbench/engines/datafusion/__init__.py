@@ -253,13 +253,18 @@ def _check_columns(table, path: str) -> None:
     import pyarrow.parquet as pq
     from pyiceberg.io.pyarrow import pyarrow_to_schema
 
-    columns = pq.read_schema(path.partition("://")[2], filesystem=stack.s3_filesystem())
+    try:
+        columns = pq.read_schema(path.partition("://")[2], filesystem=stack.s3_filesystem())
+    except Exception as e:
+        raise _refused(table, f"cannot read the footer of {path}: {e}") from e
     try:
         found = _columns(pyarrow_to_schema(columns).as_struct())
     except ValueError:
-        raise _refused(table, "the columns in its files have no field IDs") from None
+        raise _refused(table, f"the columns in {path} have no field IDs") from None
+    except Exception as e:   # a type that PyIceberg does not know, such as a TIMESTAMP with nanoseconds
+        raise _refused(table, f"cannot compare the columns in {path}: {e}") from e
     if found != _columns(table.schema().as_struct()):
-        raise _refused(table, "its files have other columns than the table: another name, type or order")
+        raise _refused(table, f"{path} has other columns than the table: another name, type or order")
 
 
 def _columns(of) -> Any:

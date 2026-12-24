@@ -174,6 +174,10 @@ def test_what_a_dialect_cannot_express_is_refused_and_not_dropped():
     ("SELECT s_store_sk / no_such_column FROM store", "may divide integers"),
     ("SELECT CAST(a AS varchar(5)) FROM t", "shortens"), ("SELECT CAST(a AS char) FROM t", "shortens"),
     ("SELECT CAST(1e0 AS varchar)", "another text"), ("SELECT CAST(a AS varchar) FROM t", "another text"),
+    ("SELECT CAST(d_date + INTERVAL '1' DAY AS varchar) FROM date_dim", "text of a TIMESTAMP"),
+    ("SELECT CAST(date_add('day', 1, d_date) AS varchar) FROM date_dim", "text of a TIMESTAMP"),
+    ("SELECT array_position(a, 1) FROM t", "array_position"),
+    ("SELECT sum(CAST(a AS real)) FROM t", "of a REAL"),
     ("SELECT corr(a, b) FROM t", "corr"), ("SELECT repeat(a, 2) FROM t", "an array in Trino"),
     ("SELECT a FROM t ORDER BY a FETCH FIRST 2 ROWS WITH TIES", "lose the ties"),
 ])
@@ -189,10 +193,14 @@ def test_what_only_some_engines_do_is_refused_only_for_these():
                 benchmarks.translate(sql, dialect)
         assert "(a, b)" in benchmarks.translate(sql, "snowflake")
     assert "VARCHAR(5)" in benchmarks.translate("SELECT CAST(a AS varchar(5)) FROM t", "postgres")
+    for dialect in ("postgres", "mysql", "redshift"):   # they have no function for day_of_week
+        assert "EXTRACT(DOW FROM d)" in benchmarks.translate("SELECT EXTRACT(DOW FROM d) FROM t", dialect)
 
 
 @pytest.mark.parametrize("sql", [
     "SELECT substr(s_store_name, 1, 2) FROM store", "SELECT d_date - INTERVAL '1' DAY FROM date_dim",
+    "SELECT CAST(d_date AS varchar) FROM date_dim WHERE d_date < DATE '2000-01-01' + INTERVAL '1' DAY",
+    "SELECT CAST(CAST(d_date + INTERVAL '1' DAY AS date) AS varchar) FROM date_dim",
     "SELECT CAST(s_store_sk AS BIGINT), CAST(s_store_id AS INTEGER) FROM store",
     "SELECT CAST(s_tax_precentage AS DOUBLE), CAST(s_tax_precentage AS INTEGER), s_store_sk - 1 FROM store"])
 def test_what_means_the_same_is_translated(sql):

@@ -755,6 +755,21 @@ def test_a_file_with_other_columns_than_the_table_is_refused(data, prepare, monk
         prepare(t)
 
 
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        (b"x" * SIZE, "cannot read the footer of"),
+        (parquet({**COLUMNS, "at": (4, pa.timestamp("ns"))}), "cannot compare the columns in .*timestamp"),
+    ],
+    ids=["damaged", "type"],
+)
+def test_the_error_for_a_file_names_it_and_its_table(data, monkeypatch, content, message):
+    (data / "part=1" / "b.parquet").write_bytes(content)
+    with pytest.raises(ValueError, match=f"the table s.t as .*{message}") as e:
+        engine._check_columns(table(), "s3://lake/s/t-1/data/part=1/b.parquet")
+    assert "s3://lake/s/t-1/data/part=1/b.parquet" in str(e.value)
+
+
 def test_a_file_that_was_replaced_is_refused(data, prepare):
     (data / "a.parquet").write_bytes(b"x")
     with pytest.raises(ValueError, match="other files than its current snapshot"):
