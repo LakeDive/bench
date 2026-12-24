@@ -192,13 +192,16 @@ def test_an_extension_that_was_not_measured_is_not_loaded(install, monkeypatch, 
     monkeypatch.setattr(engine, "_ask_once",
                         lambda build, extensions: loaded.extend(extensions) or ask(build, extensions))
     changed = {**recorded, "httpfs": "0" * 64}
-    with pytest.raises(ValueError, match="the installed duckdb 2.0.1.* is not the build that was measured"):
+    with pytest.raises(ValueError, match="duckdb 2.0.1.* on this machine is not the build that was measured"):
         engine._install("2.0.1", changed)
     monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "new"))
     with pytest.raises(ValueError, match="httpfs is not the file that was measured"):
         engine._install("2.0.1", changed)
     assert not loaded and not list((tmp_path / "new" / "duckdb").iterdir())
     assert engine._install("2.0.1", recorded) == build and install["recorded"] == recorded
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "newer"))
+    with pytest.raises(ValueError, match="^duckdb 2.0.1.* on this machine is not the build"):
+        engine._install("2.0.1", {**recorded, "one more.whl": "0" * 64})   # right after the download
 
 
 def test_a_build_of_an_older_ldbench_is_not_used(install, tmp_path):
@@ -289,7 +292,8 @@ def test_overrides_only_where_the_translation_changes_the_query():
                 found.setdefault(name, []).append(qid)
                 same = "\n".join(q.statements) == "\n".join(benchmarks._split_statements(q.canonical_sql))
                 assert same == ("canonical text as it is" in q.override["reason"])
-    assert found == {"tpcds": ["q21", "q34", "q47", "q57", "q73", "q78", "q83"], "clickbench": ["q28"]}
+    assert found == {"tpcds": ["q21", "q34", "q47", "q57", "q73", "q78", "q83"], "clickbench": ["q28"],
+                     "logistics": ["i05"]}
 
 
 def test_no_query_has_a_statement_that_a_session_refuses():
@@ -313,6 +317,8 @@ def test_queries_it_would_answer_wrongly_are_refused():
         with pytest.raises(benchmarks.TranslationError, match="not supported by duckdb: .*schema"):
             logistics.query(qid, "1", "duckdb")
         assert logistics.query(qid, "1", "trino").override is None
+    with pytest.raises(benchmarks.TranslationError, match="not supported by duckdb: DESCRIBE has"):
+        logistics.query("i06", "1", "duckdb")
 
 
 def test_q78_rounds_the_ratio_as_the_answers_do():
@@ -326,6 +332,10 @@ def test_q78_rounds_the_ratio_as_the_answers_do():
 
 def test_the_reasons_of_the_overrides_are_true():
     con = package.connect()
+    con.execute("CREATE TABLE b (x INTEGER, y DOUBLE); CREATE TABLE a (z VARCHAR)")
+    assert con.execute(benchmarks.load("logistics").query("i05", "1", "duckdb").statements[0]).fetchall() == [
+        ("a",), ("b",)]
+    assert [row[1] for row in con.execute("DESCRIBE b").fetchall()] == ["INTEGER", "DOUBLE"]
     assert con.execute("SELECT 3 / 2, 3::BIGINT / 2::BIGINT").fetchall() == [(1.5, 1.5)]
     regex = benchmarks.load("clickbench").query("q28", "1", "duckdb").sql.split("REGEXP_REPLACE(Referer, ")[1]
     regex = regex.split(") AS k")[0]

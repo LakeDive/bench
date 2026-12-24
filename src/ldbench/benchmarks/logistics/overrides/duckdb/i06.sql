@@ -1,0 +1,2 @@
+-- DuckDB and i06 (canonical: queries/any/i06.sql)
+-- not supported: DESCRIBE has DuckDB's own names of the types and no comments of the columns, so the rows are not those of SHOW COLUMNS
