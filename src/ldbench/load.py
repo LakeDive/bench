@@ -808,6 +808,9 @@ def run_load(cfg_dict: dict, output: Path) -> Path:
                 continue
             out["telemetry"] = out.get("telemetry", []) + conf.telemetry
             out["telemetry_info"] = conf.telemetry_info
+    for config_id, why in runner.tables_changed(configurations, manifests).items():
+        for level in per_config.get(config_id, {}).get("levels", []):
+            level["disturbed"] = "; ".join(x for x in (level.get("disturbed"), why) if x)
     for out in per_config.values():
         out["summary"] = [summarize_level(out["events"], lv, out.get("telemetry")) for lv in out["levels"]]
         out["groups"] = sqlgroups.aggregate(out["events"], key="group")

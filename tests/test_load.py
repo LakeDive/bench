@@ -537,6 +537,12 @@ def test_a_level_is_not_warm_when_the_second_warmup_fails(run, monkeypatch):
     assert r["warmup_errors"] == {"q03": "no such file"}
 
 
+def test_levels_that_may_have_read_other_tables_are_disturbed(run, acme, monkeypatch):
+    monkeypatch.setattr(type(acme), "tables_changed", lambda self, schemas: "t changed", raising=False)
+    result = run(_config("acme", load={**SPEC, "users": [1, 2], "duration": "200ms"}))
+    assert [lv["disturbed"] for lv in result["load_results"]["acme/default"]["summary"]] == ["t changed"] * 2
+
+
 @pytest.mark.parametrize("statement", [2, 5])
 def test_a_restart_that_only_the_failed_query_tells_of_counts_too(run, monkeypatch, statement):
     """The second statement is part of the warmup, the fifth of the first level."""

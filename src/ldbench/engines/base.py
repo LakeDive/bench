@@ -111,6 +111,7 @@ class RunningEngine(Protocol):
     # because wall time includes fetching the result.
     # `restarts`: a list of texts, one for each time the engine ended and was started again between start() and stop()
     # (a crash, too much memory); the engine adds to it, and the reports show it.
+    # `notes`: a list of texts, what a reader must know to compare this engine; the reports show them.
     # On an existing cluster: `cluster` {version, environment, workers, nodes, url}, for the version and the machine
     # of the run (target.version is only "external" there).
     effective_config: dict[str, Any]
@@ -177,6 +178,12 @@ class Engine(Protocol):
     #   single_node: bool                                True: a run config with workers is refused before it starts
     #   check_stack() -> None                            ValueError when the engine cannot read `ldbench.stack.STACK`,
     #                                                    e.g. without keys for it; called before a run starts
+    #   prepare_tables(schemas) -> None                  for an engine that has to know the tables before it starts:
+    #                                                    called once per run, before anything starts, with the schemas
+    #                                                    of the run, which are built. ValueError refuses the run
+    #   tables_changed(schemas) -> str | None            called once when everything was measured: why the engine may
+    #                                                    have read other tables than prepare_tables() saw. The results
+    #                                                    then count as failed
     #   overrides_dir: Path                              the plugin's own query overrides,
     #                                                    <benchmark>/[sf<N>/]<query>.sql with a `-- reason:` line
     #   monitoring_catalogs: tuple[str, ...]             catalogs start() has to add for sampler() / cpu_profile()

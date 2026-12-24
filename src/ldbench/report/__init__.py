@@ -374,7 +374,7 @@ def markdown(result: dict, a: dict) -> str:
                        f"{t['to']} by {t['by']}: {names}{f' and {more} more' if more > 0 else ''}"), ""]
         if c.get("not_supported"):
             lines += [f"> **{c['id']}**: the engine {c['engine']} does not support {', '.join(c['not_supported'])}", ""]
-    lines += [x for cid, text in restart_notes(a["configs"]) for x in (f"> **{cid}**: {text}", "")]
+    lines += [x for cid, text in engine_notes(a["configs"]) for x in (f"> **{cid}**: {text}", "")]
     features = feature_manifest.markdown(result.get("manifest"))
     if features:
         lines += [features]
@@ -461,10 +461,12 @@ def _env() -> Environment:
     return env
 
 
-def restart_notes(configs: list[dict]) -> list[tuple[str, str]]:
-    """(configuration, text) for engines that ended during the run and were started again."""
+def engine_notes(configs: list[dict]) -> list[tuple[str, str]]:
+    """(configuration, text): what the engine says about itself, and that it ended during the run and was started
+    again."""
     out = []
     for c in configs:
+        out += [(c["id"], f"the engine {note}") for note in (c.get("effective_config") or {}).get("notes") or []]
         why = (c.get("effective_config") or {}).get("restarts") or []
         if why:
             reasons = "; ".join(f"{w} ({n}x)" if (n := why.count(w)) > 1 else w for w in dict.fromkeys(why))
@@ -477,7 +479,7 @@ def html_report(result: dict, a: dict, root: str | None = None, repo: str | None
     data = payload(result, a)
     return _env().get_template("run.html").render(
         r=result, a=a, root=root, repo=repo, page="run", markdown=markdown(result, a),
-        restarts=restart_notes(a["configs"]),
+        engine_notes=engine_notes(a["configs"]),
         data_json=json.dumps(data, separators=(",", ":"), default=str).replace("</", "<\\/"))
 
 
