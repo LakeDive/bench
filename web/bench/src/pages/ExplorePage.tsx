@@ -5,6 +5,7 @@ import { QueryRow, SiteIndex, SiteMeta } from '../types';
 import { fmtTime, useJson } from '../utils';
 import { queryOrder } from '../metrics';
 import { usePageTitle } from '../export';
+import { historyHref } from '../releases';
 import { Badge, buttonClass, Checkbox, PageHeader, SearchInput, SegmentedControl, Select, SortHeader, tableHeadClass, Toolbar, shortId } from '../ui/controls';
 import { Delta, Percentile } from '../ui/Delta';
 import { EmptyState, ErrorState, SkeletonRows } from '../ui/states';
@@ -130,7 +131,6 @@ export function ExplorePage() {
   };
   const benchName = (id: string) => meta?.benchmarks?.[id]?.title || id;
   const runHref = (r: QueryRow) => `/runs/${encodeURIComponent(r.run_id)}?q=${encodeURIComponent(r.query)}`;
-  const historyHref = (r: QueryRow) => `/queries/${encodeURIComponent(r.benchmark)}/${encodeURIComponent(r.query)}`;
   const sh = (key: SortKey, label: string, align: 'left' | 'right' = 'left', className = '') => (
     <SortHeader label={label} align={align} active={sortKey === key} desc={sortDesc} onClick={() => toggleSort(key)} className={className} />
   );
@@ -233,7 +233,7 @@ export function ExplorePage() {
                           {r.query}
                         </Link>
                         <Link
-                          to={historyHref(r)}
+                          to={historyHref(r.benchmark, r.query, r.engine)}
                           title="Query description, SQL & release history"
                           aria-label={`${r.query} release history`}
                           className="ml-1.5 inline-flex text-faint hover:text-accent-text align-middle"
@@ -292,7 +292,7 @@ export function ExplorePage() {
                         {benchName(r.benchmark)} SF{r.sf}
                       </span>
                     </Link>
-                    <Link to={historyHref(r)} aria-label={`${r.query} release history`} className="text-faint hover:text-accent-text shrink-0 -ml-1">
+                    <Link to={historyHref(r.benchmark, r.query, r.engine)} aria-label={`${r.query} release history`} className="text-faint hover:text-accent-text shrink-0 -ml-1">
                       <History className="w-3.5 h-3.5" />
                     </Link>
                     <span className="flex-1" />

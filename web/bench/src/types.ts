@@ -142,6 +142,8 @@ export interface QueryRow {
   cpu_ratio?: number | null;
   input_ratio?: number | null;
   plan_changed: boolean;
+  /** of the target; absent: Trino */
+  engine?: string;
   validation?: string | { status?: string; [k: string]: unknown } | null;
 }
 
@@ -307,6 +309,7 @@ export interface RawResult {
   datasets?: Record<string, DatasetInfo> | null;
   configurations: Array<{
     id: string;
+    engine?: string;
     version?: string | null;
     target_spec?: string | null;
     layout?: string | null;

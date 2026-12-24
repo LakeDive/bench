@@ -14,7 +14,7 @@ interface PaletteItem {
 }
 
 const STATIC_PAGES: PaletteItem[] = [
-  { id: 'p-releases', label: 'Releases overview', sub: 'Official Trino version trends', to: '/', group: 'Pages', icon: BarChart3 },
+  { id: 'p-releases', label: 'Releases overview', sub: 'Official version trends', to: '/', group: 'Pages', icon: BarChart3 },
   { id: 'p-benchmarks', label: 'Benchmarks and query catalog', sub: 'What every benchmark and query examines, with SQL', to: '/benchmarks', group: 'Pages', icon: Database },
   { id: 'p-community', label: 'Community PRs and branches', sub: 'Ranked upstream PR benchmarks', to: '/community', group: 'Pages', icon: GitPullRequest },
   { id: 'p-compare', label: 'Compare configurations', sub: 'Side-by-side run comparison', to: '/compare', group: 'Pages', icon: Columns2 },

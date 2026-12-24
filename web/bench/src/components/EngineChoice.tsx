@@ -1,16 +1,14 @@
 import { useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { engineLabel, engineOf } from '../loadCompare';
-import { enginesOf } from '../releases';
+import { engineLabel } from '../loadCompare';
+import { ofEngine } from '../releases';
 import { Select } from '../ui/controls';
 
 /** Release series of one engine at a time, Trino's when it has any. `choice` is there only with several engines. */
 export function useEngineChoice<T extends { engine?: string }>(all: T[]) {
   const [params, setParams] = useSearchParams();
-  const engines = useMemo(() => enginesOf(all), [all]);
   const wanted = params.get('engine') || '';
-  const engine = engines.includes(wanted) ? wanted : engines[0];
-  const series = useMemo(() => all.filter((s) => engineOf(s) === engine), [all, engine]);
+  const { engines, engine, series } = useMemo(() => ofEngine(all, wanted), [all, wanted]);
 
   const choose = (value: string) => {
     const next = new URLSearchParams(params);
@@ -27,5 +25,5 @@ export function useEngineChoice<T extends { engine?: string }>(all: T[]) {
       ))}
     </Select>
   );
-  return { series, label: engineLabel(engine), choice };
+  return { series, engine, label: engineLabel(engine), choice };
 }

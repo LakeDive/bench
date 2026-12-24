@@ -15,6 +15,7 @@ import { CommunityRun, ReleasePoint, ReleaseSeries, SiteIndex } from '../types';
 import { fmtBytes, fmtDelta, fmtTime, makeAxisBytesFormatter, makeAxisTimeFormatter, useJson } from '../utils';
 import { usePageTitle } from '../export';
 import { useEngineChoice } from '../components/EngineChoice';
+import { isTrino } from '../loadCompare';
 import { reported, versionRange } from '../releases';
 import { useChartTheme } from '../ui/chartTheme';
 import { Badge, Checkbox, chipClass, Select, SegmentedControl, SortHeader, buttonClass, tableHeadClass } from '../ui/controls';
@@ -91,7 +92,7 @@ export function ReleasesPage() {
   const chart = useChartTheme();
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
   const { data: allSeries, loading, error } = useJson<ReleaseSeries[]>('/data/releases.json', []);
-  const { series, label: engine, choice: engineChoice } = useEngineChoice(allSeries);
+  const { series, engine: engineId, label: engine, choice: engineChoice } = useEngineChoice(allSeries);
   const { data: community, loading: communityLoading } = useJson<CommunityRun[]>('/data/community.json', []);
   const [params, setParams] = useSearchParams();
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: 'suite', desc: false });
@@ -214,7 +215,7 @@ export function ReleasesPage() {
   const versionsRange = useMemo(() => versionRange(versions), [versions]);
 
   const stats: Array<{ label: string; value: number | string | undefined; hint?: string; icon: typeof Layers }> = [
-    { label: 'Versions tracked', value: loading ? undefined : versions.length, hint: versionsRange ? `${engine} ${versionsRange[0]} to ${versionsRange[1]}` : undefined, icon: Layers },
+    { label: 'Versions tracked', value: loading || error ? index?.stats.releases : versions.length, hint: versionsRange ? `${engine} ${versionsRange[0]} to ${versionsRange[1]}` : undefined, icon: Layers },
     { label: 'Verified runs', value: index?.stats.verified, hint: index ? `of ${index.stats.runs} published` : undefined, icon: CheckCircle2 },
     {
       label: 'Community runs',
@@ -241,12 +242,14 @@ export function ReleasesPage() {
               )}
             </div>
             <h1 className="text-[24px] sm:text-[32px] leading-[1.12] font-semibold tracking-[-0.025em] text-fg">
-              {engine} performance &amp; resource trends
+              {engineId || !loading ? engine : <span className="invisible">{engine}</span>} performance &amp; resource trends
             </h1>
             <p className="text-sm text-muted mt-2 leading-relaxed">
-              Reproducible benchmarks on shared Apache Iceberg tables — tracking wall time, CPU seconds, peak memory,
-              storage I/O, query plans, and official answer validation. Working on Trino? Benchmark your own branch or
-              pull request against its base on the shared runners.
+              Reproducible benchmarks on shared Apache Iceberg tables — tracking{' '}
+              {isTrino({ engine: engineId })
+                ? 'wall time, CPU seconds, peak memory, storage I/O, query plans, and official answer validation'
+                : metrics.map((m) => m.label.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())).join(', ')}
+              . Working on Trino? Benchmark your own branch or pull request against its base on the shared runners.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -365,8 +368,14 @@ export function ReleasesPage() {
             <ErrorState detail={error} />
           ) : rows.length === 0 ? (
             <EmptyState title="No published release sweeps yet">
-              Run the <code className="text-accent-text">sweep</code> workflow with{' '}
-              <code className="text-accent-text">publish: true</code> to populate official version trends here.
+              {isTrino({ engine: engineId }) ? (
+                <>
+                  Run the <code className="text-accent-text">sweep</code> workflow with{' '}
+                  <code className="text-accent-text">publish: true</code> to populate official version trends here.
+                </>
+              ) : (
+                <>Publish runs of official {engine} releases to see their trends here.</>
+              )}
             </EmptyState>
           ) : (
             <>

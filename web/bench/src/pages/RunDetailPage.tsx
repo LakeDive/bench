@@ -43,6 +43,7 @@ import {
   toneClass,
 } from '../metrics';
 import { copyText, downloadCsv, useNoIndex, usePageTitle } from '../export';
+import { historyHref } from '../releases';
 import { ChangeChart } from '../components/ChangeChart';
 import { ScatterCompareChart } from '../components/ScatterCompareChart';
 import { QueryDetail } from '../components/QueryDetail';
@@ -108,6 +109,7 @@ function BenchmarkRunDetail() {
   const index = useMemo(() => indexQueries(ready), [ready]);
   const availMetrics = useMemo(() => availableMetrics(ready), [ready]);
   const baseId = configs.some((c) => c.id === params.get('base')) ? params.get('base')! : configs[0]?.id || '';
+  const baseEngine = configs.find((c) => c.id === baseId)?.engine;
   const rawMetric = params.get('m') || 'wall';
   const metric: MetricKey = availMetrics.some((m) => m.key === rawMetric) ? rawMetric : 'wall';
   const metricDef = getMetricDef(metric);
@@ -879,7 +881,7 @@ function BenchmarkRunDetail() {
                               <span className="font-mono font-medium text-fg">{q}</span>
                               {bench.name && (
                                 <Link
-                                  to={`/queries/${encodeURIComponent(bench.name)}/${encodeURIComponent(q)}`}
+                                  to={historyHref(bench.name, q, baseEngine)}
                                   onClick={(e) => e.stopPropagation()}
                                   title="Release history for this query"
                                   aria-label={`Release history for ${q}`}
@@ -942,6 +944,7 @@ function BenchmarkRunDetail() {
                               <QueryDetail
                                 query={q}
                                 benchmarkId={bench.name}
+                                engine={baseEngine}
                                 about={queryMeta?.[q]?.about}
                                 tags={queryMeta?.[q]?.tags}
                                 tagDescriptions={meta?.tags}

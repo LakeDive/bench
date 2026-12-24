@@ -174,7 +174,7 @@ export function QueryTimelinePage() {
           <div className="ld-card">
             <EmptyState title={`No release history yet for ${benchmark} ${query}`}>
               Publish official release runs for <code className="font-mono text-fg">{benchmark}</code> to track this
-              query across Trino versions.
+              query across versions.
             </EmptyState>
           </div>
         ) : (
