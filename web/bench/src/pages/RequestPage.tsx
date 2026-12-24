@@ -112,7 +112,21 @@ const REPLAY_DOCS = 'https://github.com/LakeDive/bench/blob/main/docs/how-to.md#
 export function RequestPage() {
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
   const forge = siteForge(index);
+  if (!forge) return <NoRequests />;
   return forge.run_workflow ? <RunFromWorkflow url={forge.run_workflow} /> : <RequestForm />;
+}
+
+function NoRequests() {
+  usePageTitle('Request a run');
+  return (
+    <div className="space-y-6 max-w-4xl">
+      <PageHeader
+        icon={<Sparkles />}
+        title="Request a run"
+        description="This site shows results only. Its runs are measured and added by the people who publish it."
+      />
+    </div>
+  );
 }
 
 function RunFromWorkflow({ url }: { url: string }) {

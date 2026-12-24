@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .. import attributes, clusterprofile, command_cluster, sqlgroups, stats, telemetry
+from .. import attributes, clusterprofile, command_cluster, sqlgroups, stats, telemetry, timeuse
 from ..util import read_json, result_file
 from . import config_diff, fmt_bytes, fmt_ms, restart_notes
 
@@ -531,6 +531,7 @@ def analysis(results: list[dict]) -> dict:
             "workload_id": r0.get("workload_id"), "runs": [r["run_id"] for r in results],
             "names": [r.get("name") for r in results], "benchmark": r0.get("benchmark"), "load": r0.get("load"),
             "replay": r0.get("replay"), "machine": r0.get("machine"), "entries": out_entries,
+            **({"time_use": r0["time_use"]} if len(results) == 1 and r0.get("time_use") else {}),
             "profile_diff": profile_diff(es), "sql_templates": templates,
             "attributes_diff": attributes.diff({e["label"]: e.get("attributes") or {} for e in es}),
             "compare": compare_entries(out_entries) if len(out_entries) > 1 else None,
@@ -936,6 +937,9 @@ def markdown(results: list[dict]) -> str:
     if len(wids) > 1:
         lines += ["> **Warning:** these runs have different workloads; levels are not comparable.", ""]
     lines += [line for r in results for line in command_cluster.notes(r)]
+    for r in results:
+        if used := timeuse.text(r):
+            lines += [f"{_md(r['name'])}: {used}" if len(results) > 1 else used, ""]
     for cid, text in restart_notes([{**e["config"], "id": e["label"]} for e in es]):
         lines += [f"> **{_md(cid)}**: {_md(text)}", ""]
     lines += left_out_notes(results)

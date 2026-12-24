@@ -12,7 +12,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import __version__, benchmarks, command_cluster, dataset, machine, progress, runconfig, stack, validate
+from . import (
+    __version__,
+    benchmarks,
+    command_cluster,
+    dataset,
+    machine,
+    progress,
+    runconfig,
+    stack,
+    timeuse,
+    validate,
+)
 from .engines import get as get_engine
 from .engines.base import Engine, ResolvedTarget, RunningEngine
 from .masking import mask_text, mask_tree
@@ -98,10 +109,13 @@ def is_transient(e: Exception) -> bool:
     return any(t in str(e) for t in TRANSIENT_ERRORS)
 
 
-def _execute_statement(session, stmt: str):
+def _execute_statement(session, stmt: str, clock: timeuse.Clock, part: str):
     for attempt in range(TRANSIENT_ATTEMPTS):
         try:
-            return session.execute(stmt)
+            with clock.part(part):
+                r = session.execute(stmt)
+                clock.switch("statistics", r.wall_ms / 1000)   # what the client did after the last row
+                return r
         except Exception as e:
             if attempt == TRANSIENT_ATTEMPTS - 1 or not is_transient(e):
                 raise
@@ -112,10 +126,11 @@ def _execute_statement(session, stmt: str):
 RETURNS_ROWS = re.compile(r"^\s*(with|select|\()", re.IGNORECASE)
 
 
-def _execute_query(session, q: benchmarks.Query) -> tuple[float, dict, list[list[tuple]], list[str]]:
+def _execute_query(session, q: benchmarks.Query, clock: timeuse.Clock,
+                   part: str) -> tuple[float, dict, list[list[tuple]], list[str]]:
     wall, stats, result_sets, ids = 0.0, [], [], []
     for stmt in q.statements:
-        r = _execute_statement(session, stmt)
+        r = _execute_statement(session, stmt, clock, part)
         wall += r.wall_ms
         stats.append(r.engine_stats)
         if r.query_id:
@@ -215,6 +230,7 @@ class Configuration:
         self.access_mode = access_mode
         self.record = record
         self.storage_proxy = None   # storageproxy.Proxy while one runs
+        self.clock = timeuse.Clock()   # the run's, when it records its time_use
         self.telemetry: list[dict] = []
         self.telemetry_info: dict = {}
         self.sampler = None
@@ -361,14 +377,16 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
     session = conf.session(q.user)
     if capture_plans and rec.plan is None and conf.supports("explain"):
         try:
-            rec.plan = _capture_plan(conf.engine, session, q)
+            with conf.clock.part("plans"):
+                rec.plan = _capture_plan(conf.engine, session, q)
         except Exception as e:  # noqa: BLE001
             rec.plan = {"error": mask_secrets(str(e))[:1000]}
     for i in range(warmup + repetitions):
         warm = i < warmup
         opa_before = conf.opa_request_count()
         try:
-            wall, stats, result_sets, ids = _execute_query(session, q)
+            wall, stats, result_sets, ids = _execute_query(session, q, conf.clock,
+                                                           "warmup" if warm else "measured")
             opa_after = conf.opa_request_count() if opa_before is not None else None
             if opa_after is not None:  # policy queries this query sent to OPA
                 stats["opa_requests"] = opa_after - opa_before
@@ -380,17 +398,23 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
         rec.executions.append({"round": rnd, "rep": i, "warmup": warm, "ok": True,
                                "wall_ms": round(wall, 3), "query_ids": ids, "stats": stats})
         if rec.validation is None:
-            rows = [r for rs in result_sets for r in rs]
-            rec.result = {"rows": len(rows), "fingerprint": validate.fingerprint(rows),
-                          "sample": [[validate.norm_cell(c) for c in r] for r in rows[:3]]}
-            if len(rows) <= RESULT_ROWS_KEPT:  # full result for diagnosing mismatches
-                rec.result["data"] = [[validate.exact_cell(c) for c in r] for r in rows]
-            rec.validation = validate.validate(bench, q.id, sf, result_sets)
-            if rec.validation["status"] == "mismatch":
-                rec.status = "wrong_result"
-            if rec.keep_rows:
-                rec.result["exact"] = validate.exact_hash(rows)
-                rec.rows = [[validate.exact_cell(c) for c in r] for r in rows[:ENGINE_ROWS_COMPARED]]
+            with conf.clock.part("results"):
+                _check_result(bench, q, rec, sf, result_sets)
+
+
+def _check_result(bench: benchmarks.Benchmark, q: benchmarks.Query, rec: QueryRecord, sf: str,
+                  result_sets: list[list[tuple]]) -> None:
+    rows = [r for rs in result_sets for r in rs]
+    rec.result = {"rows": len(rows), "fingerprint": validate.fingerprint(rows),
+                  "sample": [[validate.norm_cell(c) for c in r] for r in rows[:3]]}
+    if len(rows) <= RESULT_ROWS_KEPT:  # full result for diagnosing mismatches
+        rec.result["data"] = [[validate.exact_cell(c) for c in r] for r in rows]
+    rec.validation = validate.validate(bench, q.id, sf, result_sets)
+    if rec.validation["status"] == "mismatch":
+        rec.status = "wrong_result"
+    if rec.keep_rows:
+        rec.result["exact"] = validate.exact_hash(rows)
+        rec.rows = [[validate.exact_cell(c) for c in r] for r in rows[:ENGINE_ROWS_COMPARED]]
 
 
 def _keep_restarts(record: dict, earlier: dict | None) -> None:
@@ -506,7 +530,9 @@ def _planned_queries(cfg: RunConfig, bench: benchmarks.Benchmark, t: TargetSpec,
     return out
 
 
-def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
+def run_benchmark(cfg: RunConfig, output_dir: Path, began: float | None = None) -> Path:
+    """`began`: when the preparation of the run started (time.monotonic()), if that was before this call."""
+    times = timeuse.TimeUse(began)
     started = time.time()
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started)) + "-" + stable_hash(cfg.raw, 6)
     bench, resolved, manifests = prepare(cfg)
@@ -533,6 +559,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
             log.info("round %d/%d: %s (%s %s)", rnd + 1, cfg.rounds, config_id, t.engine, target.version)
             prog.at(round=rnd + 1, configuration=config_id, index=i + 1)
             left = len(planned[i])   # units of this configuration not counted yet (a failed start skips them)
+            clock = times.next(config_id, rnd, t.cluster or cfg.cluster, cfg.resources)
             try:
                 opened = open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources,
                                             cfg.timeout, manifest["schema"], mode, layout=lay,
@@ -542,12 +569,15 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                                             storage_proxy=proxy_settings(cfg, rnd))
                 conf = opened.__enter__()
             except Exception as e:  # noqa: BLE001
+                times.done()
                 error = mask_text(mask_secrets(str(e)))
                 log.error("could not start %s: %s", config_id, error)
                 configurations.setdefault(config_id, {"id": config_id, "target": t.name, "variant": v.name,
                                                       "layout": lay, "start_error": error[:2000]})
                 prog.advance(left)
                 continue
+            clock.switch("other")
+            conf.clock = clock
             _keep_restarts(conf.record, configurations.get(config_id))
             configurations[config_id] = conf.record
             try:
@@ -572,7 +602,8 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
                     prog.at(round=rnd + 1, configuration=config_id, index=i + 1, query=qid)
                     measure_query(conf, bench, q, rec, rnd, cfg.warmup, cfg.repetitions, cfg.capture_plans,
                                   cfg.scale_factor)
-                    compare_engines(t.engine, rec, answers)
+                    with clock.part("results"):
+                        compare_engines(t.engine, rec, answers)
                     left -= 1
                     prog.advance(1)
                     log.info("  %s %s %s", qid, rec.status,
@@ -580,7 +611,9 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
             except Exception:  # noqa: BLE001
                 log.error("run of %s aborted:\n%s", config_id, mask_secrets(traceback.format_exc()))
             finally:
+                clock.switch("stop")
                 opened.__exit__(None, None, None)
+                times.done()
                 prog.advance(max(left, 0))   # an aborted configuration's remaining queries
             if conf.telemetry:
                 telemetry.setdefault(config_id, []).append({"round": rnd, "info": conf.telemetry_info,
@@ -622,17 +655,21 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
         from .storageproxy import run_count_pass
 
         pending = {"storage_requests_pending": True, **({"profile_pending": True} if cfg.profile_mode else {})}
-        write_json(out, mask_secrets({**results, **pending}))   # not in the last write
+        write_json(out, mask_secrets({**results, **pending,   # not in the last write
+                                      "time_use": times.record()}))
         prog.phase("profiling", "storage requests")
-        results["storage_requests"] = run_count_pass(cfg, bench, resolved, manifests)
+        with times.extra_pass():
+            results["storage_requests"] = run_count_pass(cfg, bench, resolved, manifests)
     if cfg.profile_mode:
         from .profiling import run_profile_pass
 
-        write_json(out, mask_secrets({**results, "profile_pending": True}))   # not in the last write
+        write_json(out, mask_secrets({**results, "profile_pending": True,   # not in the last write
+                                      "time_use": times.record()}))
         prog.phase("profiling")
-        results["profile"] = run_profile_pass(cfg, bench, resolved, manifests, out.parent)
+        with times.extra_pass():
+            results["profile"] = run_profile_pass(cfg, bench, resolved, manifests, out.parent)
     results["duration_seconds"] = round(time.time() - started, 1)
-    out, results = write_result(output_dir, results)
+    out, results = write_result(output_dir, results, times)
     if cfg.profile_mode:
         from .profiling import write_markdown
 
@@ -643,15 +680,19 @@ def run_benchmark(cfg: RunConfig, output_dir: Path) -> Path:
     return out
 
 
-def write_result(output_dir: Path, results: dict) -> tuple[Path, dict]:
+def write_result(output_dir: Path, results: dict, times: timeuse.TimeUse) -> tuple[Path, dict]:
     """The end of every kind of run (benchmark, load, replay): tear down what is left, record it, and write the
     result without the storage's keys and, of a shared one, its addresses. Returns its path and what was written."""
     out = output_dir / results["run_id"] / "result.json"
+    results = {**results, "time_use": times.record()}
     write_json(out, mask_secrets(results))   # first, in case this process is killed during a long teardown
-    deployments = command_cluster.finish()
+    with times.teardown():
+        deployments = command_cluster.finish()
     if deployments:
-        results = {**results, "deployments": deployments}
+        results.update(deployments=deployments, time_use=times.record())
     results = mask_secrets(results)
     write_json(out, results)
+    if used := timeuse.text(results):
+        log.info("%s", used)
     log.info("results written to %s", out)
     return out, results

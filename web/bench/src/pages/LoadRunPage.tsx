@@ -4,6 +4,7 @@ import { isLoadKind, LoadAnalysis, RawResult, RunSummary } from '../types';
 import { useJson } from '../utils';
 import { usePageTitle } from '../export';
 import { LoadView } from '../components/LoadView';
+import { TimeUsePanel } from '../components/RunMetaPanels';
 import { useLoadAnalyses } from './LoadComparePage';
 import { Badge, buttonClass, PageHeader } from '../ui/controls';
 import { ErrorState, SkeletonRows } from '../ui/states';
@@ -105,6 +106,7 @@ export function LoadRunPage({ res, basePath, unlisted }: { res: RawResult; baseP
       ) : (
         <LoadView sources={[{ analysis, basePath }]} peers={peerSources.length > 1 ? peerSources : undefined} />
       )}
+      <TimeUsePanel result={res} />
     </div>
   );
 }

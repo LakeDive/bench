@@ -10,6 +10,7 @@ import {
   CartesianGrid,
   ReferenceLine,
 } from 'recharts';
+import { RequestLink } from '../components/RequestLink';
 import { Activity, ArrowRight, CheckCircle2, Clock, Columns2, Cpu, GitPullRequest, HardDrive, Layers, MemoryStick, Search, Zap } from 'lucide-react';
 import { CommunityRun, ReleasePoint, ReleaseSeries, SiteIndex } from '../types';
 import { fmtBytes, fmtDelta, fmtTime, makeAxisBytesFormatter, makeAxisTimeFormatter, useJson } from '../utils';
@@ -248,9 +249,9 @@ export function ReleasesPage() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <Link to="/request" className={buttonClass('primary', 'md')}>
+            <RequestLink className={buttonClass('primary', 'md')}>
               <GitPullRequest className="w-3.5 h-3.5" aria-hidden /> Benchmark your PR
-            </Link>
+            </RequestLink>
             <Link to="/compare" className={buttonClass('secondary', 'md')}>
               <Columns2 className="w-3.5 h-3.5" aria-hidden /> Compare runs
             </Link>
