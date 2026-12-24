@@ -512,7 +512,9 @@ def test_site_runs_the_login_check_before_every_file(tmp_path, app, results):
     assert cfg["workers_dev"] is False and cfg["preview_urls"] is False
     assert cfg["routes"] == [{"pattern": "bench.example.com", "custom_domain": True}]
     assert (cfg["name"], cfg["account_id"]) == ("bench-private", SETTINGS["CLOUDFLARE_ACCOUNT_ID"])
-    assert cfg["vars"] == {"ACCESS_TEAM_DOMAIN": "https://example.cloudflareaccess.com", "ACCESS_AUD": "a" * 64}
+    assert cfg["vars"] == {"ACCESS_TEAM_DOMAIN": "https://example.cloudflareaccess.com", "ACCESS_AUD": "a" * 64,
+                           "LAKEDIVE_RESULTS_SOURCE": private_site.repository_source("github.com", "acme/bench"),
+                           "LAKEDIVE_RUNS": "0"}
     assert cfg["observability"]["logs"]["invocation_logs"] is False
     assert (out / cfg["main"]).read_text() == (private_site.TEMPLATES / "private-site" / "worker.mjs").read_text()
     assert (out / "mcp.mjs").read_text() == "export const siteMcp = null;\n", "next to the Worker, not in public/"
@@ -606,6 +608,23 @@ def test_too_many_files_are_refused(tmp_path, monkeypatch):
         (tmp_path / f"{i}.json").write_text("1")
     with pytest.raises(private_site.InstallError, match="3 files"):
         private_site.check_assets(tmp_path)
+
+
+def test_the_worker_lists_its_runs_within_cloudflares_limits():
+    """5 KB for a variable, 64 variables for a Worker: https://developers.cloudflare.com/workers/platform/limits/"""
+    runs = [f"runs/{i}" for i in range(private_site.HASHES_PER_VAR * private_site.MAX_HASH_VARS + 1)]
+    for count in (0, 1, 600, 601, len(runs) - 1):
+        found = private_site.run_variables(runs[:count])
+        assert found["LAKEDIVE_RUNS"] == str(count) and len(private_site.run_hashes(found)) == count
+        assert len(found) + 4 <= 64 and all(len(k) + len(v) <= 5000 for k, v in found.items())
+    assert private_site.HASH_CHARS * 6 >= 48   # bits
+    with pytest.raises(private_site.InstallError, match="30001 runs, and a site takes up to 30000"):
+        private_site.run_variables(runs)
+    # a list that is not whole is no list
+    whole = private_site.run_variables(runs[:1300])
+    assert private_site.run_hashes({k: v for k, v in whole.items() if k != "LAKEDIVE_RUNS_2"}) is None
+    assert private_site.run_hashes(whole | {"LAKEDIVE_RUNS_3": whole["LAKEDIVE_RUNS_3"][:-8]}) is None
+    assert private_site.run_hashes(whole | {"LAKEDIVE_RUNS_3": whole["LAKEDIVE_RUNS_3"][:-1]}) is None
 
 
 # ---------------------------------------------------------------- other installs

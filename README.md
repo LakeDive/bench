@@ -23,7 +23,7 @@ request a benchmark of its change, read the verified results and plan diffs, and
 |---|---|
 | benchmark a Trino change on bench.lakedive.org | [request a benchmark](docs/getting-started.md), then [every option](docs/how-to.md) |
 | connect an AI agent | [AI agents](docs/ai-agents.md), all tools in [mcp/README.md](mcp/README.md) |
-| run LakeDive next to my own Trino, also without internet | [install](docs/install.md): Helm, Docker Compose, GitLab only, or a private GitHub repository with the site behind your Cloudflare login |
+| run LakeDive next to my own Trino, also without internet | [install](docs/install.md): Helm, Docker Compose, GitLab only, a private GitHub repository with the site behind your Cloudflare login, or that site published from your computer |
 | upgrade my install | [upgrading](docs/upgrade.md) |
 | add a cluster, Trino user, variant or preset | [adding a profile](docs/profiles.md) |
 | know what the benchmarks, data and queries are | [benchmarks](docs/benchmarks.md) |
@@ -161,7 +161,8 @@ bench.lakedive.org) and **on-prem installs** next to a company's own Trino clust
 - **Or GitHub and Cloudflare.** `lakedive-bench init-onprem --provider github` writes the workflows for a private
   repository: they run what a person with write access requests on the site, push it to that repository's `results`
   branch and deploy the site to your own Cloudflare account, with a read-only MCP server. A Worker checks the Cloudflare Access login before every file and refuses everything when the
-  login is not set up.
+  login is not set up. Without GitHub Actions, `ldbench publish-private-site` publishes
+  [the same site from your computer](docs/install.md#without-github-actions).
 
 Setup: [install](docs/install.md) · [upgrading](docs/upgrade.md) · [adding a profile](docs/profiles.md).
 
@@ -391,6 +392,7 @@ ldbench request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by t
 ldbench profiles list|check
 ldbench publish RUN_DIR --results-repo PATH
 ldbench init-onprem --provider github ... | private-request | publish-github | private-site   # private GitHub install
+ldbench publish-private-site RUN_DIR... --results-repo URL|FOLDER [--dry-run]   # the same site, from your computer
 ldbench site build --results PATH --out _site
 ```
 

@@ -23,6 +23,37 @@ jobs:
           uv run ldbench profiles list
           uv run ldbench profiles check
 
+  # The private site from a checkout, with the real npm packages, build and wrangler. Nothing is pushed or deployed.
+  publish-private-site:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"   # the command asks for 22.19 or newer
+      - run: uv sync
+      - name: Dry run with an invented run and settings
+        env:
+          CLOUDFLARE_ACCOUNT_ID: 0123456789abcdef0123456789abcdef
+          LAKEDIVE_SITE_NAME: ci-test
+          LAKEDIVE_SITE_DOMAIN: bench.example.com
+          LAKEDIVE_ACCESS_TEAM: example.cloudflareaccess.com
+        run: |
+          set -euo pipefail
+          run="$RUNNER_TEMP/20261201-101500-abc123"
+          mkdir -p "$run" "$RUNNER_TEMP/results"
+          cat > "$run/result.json" <<'EOF'
+          {"run_id": "20261201-101500-abc123", "name": "test", "started_at": "2026-12-01T10:15:00Z",
+           "machine": {"display": "test", "fingerprint": "test"}, "configurations": [], "queries": [],
+           "benchmark": {"name": "tpch", "title": "TPC-H", "scale_factor": 1, "layout": "unpartitioned"}}
+          EOF
+          LAKEDIVE_ACCESS_AUD=$(printf 'a%.0s' {1..64})
+          export LAKEDIVE_ACCESS_AUD
+          uv run ldbench publish-private-site "$run" --results-repo "$RUNNER_TEMP/results" --dry-run 2>&1 | tee log
+          grep -q 'runs on the site: 1$' log
+          test -z "$(ls -A "$RUNNER_TEMP/results")"
+
   # The storage proxy (HAProxy) in front of a real S3 server: signatures, streaming, counts and delays.
   storage-proxy:
     runs-on: ubuntu-24.04
