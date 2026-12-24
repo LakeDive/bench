@@ -218,7 +218,8 @@ A query profile ([docs/query-profile.md](docs/query-profile.md)) is published: n
 constants, values of the data, users, hosts and storage locations are not, also not in its error texts.
 Datasets are always written by Trino. Replay, JMH and `check-sql` are Trino-only and refuse other engines
 (`engines.trino_only`). Load tests need the capability `concurrent_sessions` (`engines.need`): Trino and DuckDB have
-it. An engine that is a Python library builds on `engines/_process.py`. Changing the interface: update `conformance.py` and the fake engine with it.
+it. An engine that is a Python library builds on `engines/_process.py`. Changing the interface: update
+`conformance.py` and the fake engine with it.
 
 ## Using the benchmark system
 
