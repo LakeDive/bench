@@ -510,6 +510,87 @@ def test_check_sql_refuses_access_control_an_engine_does_not_have(two_engines, a
     assert out.exit_code == 1 and "access control opa is supported for engines" in out.output
 
 
+# every command that runs an engine or reads a result; the others only know requests, images, the stack or Trino
+EVERY_COMMAND = {"engines", "targets", "queries", "check-sql", "run", "compare", "load", "gate", "report", "runs",
+                 "publish", "data", "site"}
+WITHOUT_ENGINES = {"chart", "colab", "compose", "dataset", "gitlab-issue", "images", "init-onprem", "layouts",
+                   "private-cloud", "private-request", "private-site", "profiles", "progress", "publish-github",
+                   "request", "serve", "setup", "stack", "tags",
+                   "discover", "external", "jmh", "jmh-request", "replay", "sweep"}      # of Trino: see AGENTS.md
+
+
+@pytest.mark.parametrize("with_trino", [False, True])
+def test_a_plugin_goes_through_every_command_and_report(two_engines, acme, monkeypatch, tmp_path, with_trino):
+    assert set(main.commands) == EVERY_COMMAND | WITHOUT_ENGINES and not EVERY_COMMAND & WITHOUT_ENGINES
+
+    def ldbench(*args, code=0):
+        out = CliRunner().invoke(main, [str(a) for a in args])
+        assert out.exit_code == code, f"{args}: {out.output} {out.exception!r}"
+        commands.add(args[0])
+        return out.output
+
+    def the_run(folder):
+        [path] = (tmp_path / folder).glob("*/result.json")
+        return path.parent
+
+    commands: set[str] = set()
+    monkeypatch.chdir(tmp_path)
+    assert "supports concurrent_sessions, explain, query_profile" in ldbench("engines", "list")
+    monkeypatch.setattr(conformance, "CANCEL_AFTER_S", 0.2)
+    ldbench("engines", "check", "acme")
+    assert '"version": "1.2.3"' in ldbench("targets", "resolve", "latest", "--engine", "acme")
+    ldbench("queries", "-q", "quick", "--engine", "acme")
+    ldbench("check-sql", "-t", "latest", "--engine", "acme")
+
+    # a run and its reports
+    other = {"source": "484"} if with_trino else {"source": "latest", "engine": "acme"}
+    config = _cfg(profile_mode=True, telemetry=True, repetitions=3, queries="q01,q06,q15", targets=[
+        {"name": "base", **other}, {"name": "acme", "source": "latest", "engine": "acme"}])
+    (tmp_path / "run.yaml").write_text(json.dumps(config))
+    ldbench("run", "run.yaml", "-o", "run")
+    run = the_run("run")
+    assert {q["status"] for q in json.loads((run / "result.json").read_text())["queries"]} == {"ok"}
+    ldbench("compare", "latest", "1", "--engine", "acme", "-q", "q01", "-o", "compare")
+    ldbench("report", run, the_run("compare"), "--html", "merged.html", "--markdown", "merged.md")
+    ldbench("runs", "annotate", run, "--label", "x")
+
+    # the gate: a plugin's result is judged, but it cannot choose what runs here
+    assert "gate: pass" in ldbench("gate", run)
+    slow = json.loads((run / "result.json").read_text())
+    for q in slow["queries"]:
+        if q["config_id"] == "acme/default":
+            q["executions"] = [{**r, "wall_ms": r["wall_ms"] + 5000} for r in q["executions"]]
+    del slow["run_config"]["telemetry"]   # not in a re-run
+    (tmp_path / "slow.json").write_text(json.dumps(slow))
+    ldbench("gate", "slow.json", code=1)
+    assert "can be re-run, not 'acme'" in ldbench("gate", "slow.json", "--confirm", code=2)
+
+    # a load test and its reports
+    if not with_trino:
+        ldbench("load", "latest", "--engine", "acme", "-q", "q01,q06", "--users", "1,2", "--duration", "300ms",
+                "--ramp", "0s", "-o", "load")
+    else:   # different engines need a run config
+        (tmp_path / "load.yaml").write_text(json.dumps({
+            **{k: v for k, v in config.items() if k not in ("profile_mode", "warmup", "repetitions")}, "kind": "load",
+            "load": {"users": "1,2", "duration": "300ms", "ramp": "0s"}}))
+        ldbench("run", "load.yaml", "-o", "load")
+    load_run = the_run("load")
+    ldbench("report", load_run, load_run, "--html", "loads.html")
+    ldbench("runs", "export", load_run, "--out", "export")
+    ldbench("gate", load_run, code=2)
+
+    for x in (run, load_run):
+        ldbench("publish", x, "--results-repo", "results")
+    for command in ("site", "data"):
+        ldbench(command, "build", "--results", "results", "--out", command)
+        assert {r["run_id"] for r in json.loads((tmp_path / command / "data" / "runs.json").read_text())} == {
+            run.name, load_run.name}
+    assert commands == EVERY_COMMAND - ({"load"} if with_trino else set())
+    if not with_trino:   # nothing says that Trino ran (it wrote the dataset)
+        for page in ("merged.md", run / "summary.md", run / "profile.md", load_run / "summary.md"):
+            assert "Trino" not in (tmp_path / page).read_text()
+
+
 def test_an_engine_without_explain_has_no_plans(two_engines, acme, monkeypatch):
     monkeypatch.setattr(type(acme), "capabilities", frozenset({"query_profile"}))
     res, *_ = two_engines(targets=[{"name": "acme", "engine": "acme", "source": "latest"}])
