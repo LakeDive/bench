@@ -230,7 +230,8 @@ A query fails a check when its median grew by more than the limit **and** by at 
   of 50 ms can get twice as slow and still pass.
 - A metric that the run does not report is named as not checked. If you set a limit for it, the gate can't tell.
 - Two different engines are compared by the metrics that both report. DuckDB has no CPU time and bytes read as Trino
-  defines them, so these are listed as not compared, and the wall time and the results decide.
+  defines them, and DataFusion no CPU time, so these are listed as not compared, and the wall time and the results
+  decide.
 
 **How often does it fail an unchanged build?** The defaults come from published runs on the free GitHub runners. No run
 measures the same build twice, so the rounds of one configuration, each on a fresh cluster, were compared with each
@@ -317,9 +318,9 @@ doubles the number of small reads looks free locally. An optional proxy between 
 in two independent ways. Both are off by default, and then no request passes through a proxy.
 
 They are options of `ldbench compare`, `ldbench sweep` and run configs, not of hosted requests, and need the local
-storage and a cluster that ldbench starts on this machine. Load tests and replays refuse them, and so does DuckDB,
-which would read past the proxy. In the Docker runtime ldbench reads the proxy's counters through a socket in a mounted
-folder; Docker Desktop for macOS may not support that (not tested).
+storage and a cluster that ldbench starts on this machine. Load tests and replays refuse them, and so do DuckDB and
+DataFusion, which would read past the proxy. In the Docker runtime ldbench reads the proxy's counters through a socket
+in a mounted folder; Docker Desktop for macOS may not support that (not tested).
 
 ### Count the requests of every query
 
@@ -478,7 +479,7 @@ one).
 ### Load tests of other engines
 
 A load test needs an engine that runs several sessions at the same time (the capability `concurrent_sessions`;
-`ldbench engines list` shows it). Trino and DuckDB have it and a
+`ldbench engines list` shows it). Trino, DuckDB and DataFusion have it and a
 [plugin](../README.md#adding-an-engine-or-connector) can have it. ldbench refuses the load test of an engine without
 it before anything starts.
 
@@ -1155,4 +1156,63 @@ What to know before reading the numbers:
 - **Different answers.** The summary lists queries whose rows differ between the engines. On ClickBench expect about
   15 of the 43 (15 to 17 in a test with generated data) without either engine being wrong: their `LIMIT` cuts
   through rows with equal sort values, or they have no `ORDER BY`, and each engine picks other rows. The summary
-  says so for queries with a `LIMIT`.
+  says so for queries with a `LIMIT`. ldbench refuses SQL that would silently mean something else than in
+  Trino, as far as it is known. These differences are not refused:
+  - DuckDB: dividing a DECIMAL and `avg()` of one give a DOUBLE, in Trino a DECIMAL with few digits. A DECIMAL
+    divided by 0 is infinite, in Trino an error. `approx_percentile` interpolates between two values. NaN is
+    equal to itself and larger than all numbers, also in `max()`; in Trino it is equal to nothing.
+  - [DataFusion](#datafusion): dividing a DECIMAL and `avg()` of one give another number of digits. An integer
+    that overflows gives another number, in Trino an error. NaN is equal to itself, and `min()`, `max()` and
+    `ORDER BY` can treat it differently. `approx_percentile` fails.
+
+### DataFusion
+
+```yaml
+# uv run ldbench run compare.yaml
+benchmark: tpch
+scale_factor: 1
+resources: {memory: 10g, cpus: 4}
+targets:
+  - {name: trino, source: "484"}
+  - {name: datafusion, engine: datafusion, source: "56.0.0"}    # an exact release, or latest
+```
+
+Apache DataFusion comes as its Python package, from release 56.0.0 on, on this machine only. ldbench needs PyIceberg
+to find the files of a table: `uv sync --extra datafusion`. It installs each version once below
+`$LDBENCH_HOME/datafusion`, together with PyArrow, and records versions and hashes in the results. `config` takes the
+settings listed in `engines/datafusion/__init__.py` (`SETTINGS`), with their full names
+(`datafusion.execution.batch_size`). [What to know](#trino-and-duckdb-in-one-run) about one node, wall time, limits,
+restarts and load tests with DuckDB is true for DataFusion too. The differences:
+
+- **It reads the Parquet files of the Iceberg snapshot directly and does not use Iceberg metadata to skip files.** The
+  report says so for every run. Before the start ldbench asks the catalog for the files of all tables of the run; the
+  time is `table_resolution_ms` in the result and not part of any query. DataFusion lists the directory of a table and
+  skips files and row groups by the statistics in the Parquet files. So with a partitioned layout it opens the footer
+  of every file, where an engine that reads Iceberg skips whole partitions first.
+- **Tables it cannot read are refused before the run**: with delete files, with files outside of the data
+  directory or without the ending `.parquet`, or with other files in that directory than the current snapshot
+  has. ldbench also reads the footer of every file: its columns must be those of the table, with the same
+  field IDs, names, types and order. So a table whose schema was changed after files were written is refused.
+  When a table or a file in its directory changes during the run, the results of DataFusion count as failed,
+  and levels of a load test as disturbed.
+- **NaN.** `max()` of a DOUBLE column with NaN can come from the statistics in the Parquet files, which leave
+  NaN out.
+- **Queries of the catalog.** The queries i01 to i06 of logistics ask the catalog for its tables and columns.
+  DataFusion would only list what ldbench registered, so they count as not supported.
+- **Memory.** 80% of `memory` is a pool that the running queries share; sorts and aggregations that need more spill to
+  disk. Hash joins do not spill. A query that finds no memory in the pool fails, next to other sessions as `rejected`.
+  Some joins do not count what they need in the pool. When the process needs more than `memory`, it ends, and the
+  query fails. At scale factor 1 that happens to j30 of logistics (29 joins) with 7 GB; with
+  `config: {datafusion.optimizer.prefer_hash_join: false}` it needs about a second.
+- **Cancel.** DataFusion stops a query at the next batch. Some joins do not get there. When the process still works one
+  second after a cancel, or another session runs a query, ldbench ends the process and starts a new one. The queries of
+  other sessions then fail as `engine_restarted`. So a query that reaches its time limit in a load test usually
+  disturbs its level.
+- **Threads.** A query uses `cpus` partitions. The process has two threads per CPU, bound to `cpus` CPUs, because a join
+  that keeps its thread would block the queries of all other sessions.
+- **Caches.** DataFusion keeps no file data in memory, only the footers of the files, so it reads from the storage in
+  every execution. To compare, turn off the caches of the others as shown above.
+- **Statistics.** Bytes read are the parts of the files that the scans ask for. Trino reads small files as a whole, so
+  with a partitioned layout it can have several times as many. Spilled bytes are what the operators report. Planning
+  time ends when the physical plan is there. There is no CPU time as Trino defines it; `process_cpu_ms` in
+  `result.json` is that of the process.

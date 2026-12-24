@@ -1,0 +1,2 @@
+-- DataFusion and i01 (canonical: queries/any/i01.sql)
+-- not supported: ldbench registers the tables of the run before it starts, so DataFusion would list those and never ask the catalog

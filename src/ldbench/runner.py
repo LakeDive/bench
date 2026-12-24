@@ -459,7 +459,25 @@ def prepare(cfg: RunConfig) -> tuple[benchmarks.Benchmark, dict[str, ResolvedTar
                                f"{bench.name} --sf {cfg.scale_factor} --layout {ds.layout}` first")
         dataset.check_shared(ds, manifests[lay], bench)
     stack.ensure_up()
+    for engine in {t.engine for t in cfg.targets}:
+        if hook := getattr(get_engine(engine), "prepare_tables", None):
+            hook([m["schema"] for m in manifests.values()])
     return bench, resolved, manifests
+
+
+def tables_changed(configurations: dict[str, dict], manifests: dict[str, dict]) -> dict[str, str]:
+    """After the last measurement: {id of a configuration: why it may have read other tables than prepare() saw}."""
+    out = {}
+    for engine in {c["engine"] for c in configurations.values() if "engine" in c}:
+        if hook := getattr(get_engine(engine), "tables_changed", None):
+            try:
+                why = hook([m["schema"] for m in manifests.values()])
+            except Exception as e:  # noqa: BLE001 - the results are kept, with what is not known about them
+                why = mask_text(mask_secrets(f"cannot check that the tables are still the same: {e}"))[:1000]
+            if why:
+                log.error("%s: %s", engine, why)
+                out.update({i: why for i, c in configurations.items() if c.get("engine") == engine})
+    return out
 
 
 def external_schema(cluster: dict, bench: str, sf: str, layout: str) -> str:
@@ -618,6 +636,10 @@ def run_benchmark(cfg: RunConfig, output_dir: Path, began: float | None = None) 
             if conf.telemetry:
                 telemetry.setdefault(config_id, []).append({"round": rnd, "info": conf.telemetry_info,
                                                             "samples": conf.telemetry})
+    for config_id, why in tables_changed(configurations, manifests).items():
+        for (cid, _), rec in records.items():
+            if cid == config_id:
+                rec.status, rec.error = "error", rec.error or why
 
     results = {
         "schema_version": RESULTS_SCHEMA_VERSION,

@@ -94,6 +94,8 @@ src/ldbench/
   engines/_process.py    engines that are a Python library: packages from PyPI, the process and its limits, sessions,
                          restarts; _worker.py is the side in that process and imports only the standard library
   engines/duckdb/        installs, settings list (__init__.py); DuckDB's part in the process (worker.py)
+  engines/datafusion/    installs, SQL dialect, the files of the tables, settings list (__init__.py); DataFusion's part
+                         in the process (worker.py); its operators as a query profile (queryprofile.py)
   benchmarks/<name>/     benchmark.yaml, queries/{any,sfN}/, answers/, overrides/<engine>/, variants/,
                          descriptions.yaml, schema.yaml, opa/ (policy)
   profiles/              clusters/*.yaml, presets.yaml, variants/*.yaml, access/*.yaml, load/*.yaml, storage/*.yaml
@@ -214,15 +216,16 @@ configurations are listed in the summary.
 `engines/base.py` is what the core calls: `resolve(spec)`, `start(...)` returning a running engine, and its
 `session(schema, props, user)`, which executes SQL and reports stats. Everything else is a capability with a hook
 (`CAPABILITIES`): the core checks the capability, never the engine's name, and records what is missing as
-`not_supported`. Trino and DuckDB are built in, requests only run Trino (`request.ENGINES`); other packages add
+`not_supported`. Trino, DuckDB and DataFusion are built in, requests only run Trino (`request.ENGINES`); other packages add
 engines through the entry-point group `ldbench.engines` (example: `tests/plugins/acme-engine`). Unknown metrics
 stay out of the results, never 0.
 A query profile ([docs/query-profile.md](docs/query-profile.md)) is published: names of tables and columns are fine; SQL,
 constants, values of the data, users, hosts and storage locations are not, also not in its error texts.
 Datasets are always written by Trino. Replay, JMH and `check-sql` are Trino-only and refuse other engines
-(`engines.trino_only`). Load tests need the capability `concurrent_sessions` (`engines.need`): Trino and DuckDB have
-it. An engine that is a Python library builds on `engines/_process.py`. Changing the interface: update
-`conformance.py` and the fake engine with it.
+(`engines.trino_only`). Load tests need the capability `concurrent_sessions` (`engines.need`): all three
+have it. An engine that is a Python library builds on `engines/_process.py`. One that has to know the tables before it
+starts has the hooks `prepare_tables` and `tables_changed`. Changing the interface: update `conformance.py` and the
+fake engine with it.
 An engine with the capability `command` gives the scripts `LDBENCH_ENGINE` and `command_cluster.sizes()`. A loop over
 configurations calls `command_cluster.tear_down_unused()` before each one (`TimeUse.next()` does), so that no paid
 servers wait for something else. The request-counting pass does not: it refuses command clusters.
@@ -299,6 +302,22 @@ small wall-time differences; a change counts only when its 95% interval excludes
   counted are read as Arrow batches. 1.5 loses rows when `fetchmany` and Arrow read the same result. 2.0 has no
   statistics after `execute(...).to_arrow_reader()`, and `sql(...)` plans the query twice (`Session._count` in
   `engines/duckdb/worker.py`). Change `LAYOUT` when the content of a build changes, or old builds are used again.
+- **DataFusion reads files, not Iceberg.** `prepare_tables` compares the files of the snapshot with those in
+  the data directory, and the field IDs, names, types and order of the columns in every footer with the schema
+  of the table. It refuses what differs, and delete files. The history of the schema is no check: old schemas
+  can be removed from the metadata. Files without the ending `.parquet` would be left out without an error.
+  Every table is a listing table of that directory; `listing_table_ignore_subdirectory` has to be off, or the
+  files of partitions are left out without an error.
+- **DataFusion and SQL.** It cuts a DECIMAL off when it becomes an integer, ignores NULL in `greatest` and
+  `least`, and gives another number when an integer overflows, all without an error. `parse_float_as_decimal`
+  makes `0.06` a DECIMAL as in Trino; without it, answers of TPC-H are wrong. But it does so with `1e0` too,
+  which is a DOUBLE in Trino, so the dialect writes `CAST('1e0' AS DOUBLE)`. A DOUBLE that is compared with a
+  DECIMAL becomes a DECIMAL (`benchmarks._refuse_by_type`). `test_answers_are_those_of_trino` has answers
+  recorded from Trino: add a line for every function or type that a new query needs.
+- **DataFusion's threads and memory.** Some joins do not give their thread back while they have work: a cancel does not
+  stop them, only the end of the process does (`Worker.wait_until_idle`), and with one thread per CPU they block the
+  other sessions (`THREADS_PER_CPU`). They also ignore the memory pool, so the limit of the process is what protects
+  the machine.
 - **Image pulls** can hang on slow networks; `LDBENCH_TRINO_BASE_IMAGE` makes source and JMH builds use an image
   that is already local (only its JDK is used).
 

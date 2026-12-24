@@ -16,11 +16,11 @@ from typing import Any
 
 from .. import attributes, clusterprofile, command_cluster, sqlgroups, stats, telemetry, timeuse
 from ..util import read_json, result_file
-from . import config_diff, fmt_bytes, fmt_ms, restart_notes
+from . import config_diff, engine_notes, fmt_bytes, fmt_ms
 
 MAX_GROUPS = 15
 # others by their name; web/bench/src/loadCompare.ts has the same
-ENGINE_LABELS = {"trino": "Trino", "duckdb": "DuckDB"}
+ENGINE_LABELS = {"trino": "Trino", "duckdb": "DuckDB", "datafusion": "DataFusion"}
 
 
 def is_load(result: dict) -> bool:
@@ -940,7 +940,7 @@ def markdown(results: list[dict]) -> str:
     for r in results:
         if used := timeuse.text(r):
             lines += [f"{_md(r['name'])}: {used}" if len(results) > 1 else used, ""]
-    for cid, text in restart_notes([{**e["config"], "id": e["label"]} for e in es]):
+    for cid, text in engine_notes([{**e["config"], "id": e["label"]} for e in es]):
         lines += [f"> **{_md(cid)}**: {_md(text)}", ""]
     lines += left_out_notes(results)
     for e in es:

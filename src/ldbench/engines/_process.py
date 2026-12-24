@@ -31,7 +31,8 @@ import requests
 from packaging.tags import sys_tags
 from packaging.utils import parse_wheel_filename
 
-from ..util import home, log
+from .. import stack
+from ..util import home, log, read_json, write_json
 from .base import ResolvedTarget, StatementResult
 
 PYPI = "https://pypi.org"
@@ -40,6 +41,9 @@ SPILL_SHARE = 10           # default limit of the spill files: this many times t
 DISK_SHARE = 0.9           # ... or this share of the free disk, whichever is less
 CANCEL_GRACE_S = 20        # a cancelled statement that still runs after this ends with its process
 WORKER = Path(__file__).with_name("_worker.py")
+SIZE = re.compile(r"\d+(\.\d+)?\s?([KMGT]i?B|B)", re.IGNORECASE)
+
+_install_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------- packages
@@ -85,6 +89,77 @@ def install_wheels(site: Path, packages: dict[str, str]) -> dict[str, str]:
     return hashes
 
 
+def install_build(target: Path, fill: Callable[[Path], dict]) -> dict:
+    """The build in the directory `target`: its build.json, which says what was installed from where, with hashes. When
+    there is none, `fill` installs it into another directory and returns what build.json says."""
+    with _install_lock:
+        if not (target / "build.json").exists():
+            log.info("installing %s %s", target.parent.name, target.name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = Path(tempfile.mkdtemp(prefix="install-", dir=target.parent))
+            try:
+                write_json(tmp / "build.json", fill(tmp))
+                try:
+                    tmp.rename(target)
+                except OSError:   # another ldbench installed it meanwhile
+                    if not (target / "build.json").exists():
+                        raise
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        return read_json(target / "build.json")
+
+
+# ---------------------------------------------------------------- what a run config and the stack may ask for
+def checked_settings(engine: str, known: dict[str, Any], config: dict[str, Any]) -> dict[str, str]:
+    """`config` as texts. `known`: the settings a run config may change, with the values they take: bool, int, or a
+    regular expression (SIZE, or names)."""
+    out = {}
+    for name, value in config.items():
+        kind = known.get(name)
+        if kind is None:
+            raise ValueError(f"the {engine} setting {name!r} cannot be changed by a run config; available: "
+                             f"{', '.join(sorted(known))}")
+        if kind is bool:
+            ok = isinstance(value, bool)
+        elif kind is int:
+            ok = isinstance(value, int) and not isinstance(value, bool)
+        else:
+            ok = isinstance(value, str) and kind.fullmatch(value) is not None
+        if not ok:
+            what = {bool: "true or false", int: "a number", SIZE: "a size such as 2GB"}.get(kind, "names, a,b")
+            raise ValueError(f"the {engine} setting {name} takes {what}, not {value!r}")
+        out[name] = str(value).lower() if kind is bool else str(value)
+    return out
+
+
+def check_start(engine: str, overrides: dict, cluster: dict | None, catalogs: tuple[str, ...],
+                access_control: dict | None) -> None:
+    """Refuses what no engine in a process of the harness's machine has."""
+    cluster = cluster or {}
+    if cluster.get("type", "docker") not in ("docker", "process") or int(cluster.get("workers") or 0):
+        raise ValueError(f"{engine} runs on this machine as a single node: no workers, no command or external cluster")
+    if access_control or set(catalogs) != {"iceberg"}:
+        raise ValueError(f"{engine} has no access control and only the iceberg catalog")
+    wrong = sorted(k for k, v in overrides.items() if v and k != "config")
+    if wrong:
+        raise ValueError(f"{engine} has no {', '.join(wrong)} settings; its settings go under `config`")
+    if not hasattr(os, "sched_setaffinity"):
+        raise ValueError(f"{engine} needs Linux here, for the limits of its process")
+
+
+def storage(engine: str) -> dict[str, Any]:
+    """The catalog and the storage as this machine reaches them, with the engines' keys. The stack is read now: a
+    Kubernetes cluster section chooses it during the run."""
+    s = stack.STACK
+    access, secret = ((s.access_key, s.secret_key) if s.engine_access_key is None else
+                      (s.engine_access_key, s.engine_secret_key))
+    if not access:
+        raise ValueError(f"{engine} cannot use the AWS credential chain here: give engines a key pair of their own "
+                         "(LDBENCH_S3_ENGINE_ACCESS_KEY, LDBENCH_S3_ENGINE_SECRET_KEY)")
+    return {"uri": s.catalog_uri_host, "s3_endpoint": s.s3_endpoint_host, "access_key": access, "secret_key": secret,
+            "region": s.region, "path_style": s.path_style}
+
+
 # ---------------------------------------------------------------- limits
 def memory_bytes(size: Any) -> int:
     m = re.fullmatch(r"(\d+(?:\.\d+)?)([bkmgt]?)b?", str(size).strip().lower())
@@ -102,9 +177,12 @@ def cpu_ids(count: Any, engine: str) -> list[int]:
     return available[-int(n):]
 
 
+def machine_memory() -> int:
+    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+
+
 def spill_limit(memory: int | None) -> int:
-    machine = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    return min(SPILL_SHARE * (memory or machine), int(shutil.disk_usage(home()).free * DISK_SHARE))
+    return min(SPILL_SHARE * (memory or machine_memory()), int(shutil.disk_usage(home()).free * DISK_SHARE))
 
 
 def _memory_in_use(pid: int) -> int:
@@ -194,6 +272,9 @@ class Process:
             if not line.endswith(b"\n"):
                 break
             answer = json.loads(line)
+            if why := answer.get("end"):   # the worker cannot go on, and all who wait hear it below
+                self.kill(why, self._waiting[answer["id"]][1])
+                continue
             with self._lock:
                 future, _ = self._waiting.pop(answer.pop("id"))
             future.set_result(answer)
@@ -348,6 +429,10 @@ class ProcessSession:
     def explain(self, sql: str) -> str:
         return self._ask("explain", sql=sql)["text"]
 
+    def profile(self, sql: str) -> dict:
+        """What the worker's `profile` returns, for the engine's own query_profile()."""
+        return self._ask("profile", sql=sql)
+
     def cancel(self) -> None:
         with self._lock:
             if self._busy:
@@ -365,6 +450,8 @@ class ProcessSession:
 
 class RunningProcess:
     """A started engine: one process for all sessions, and another one when it ended."""
+
+    session_class = ProcessSession
 
     def __init__(self, target: ResolvedTarget, name: str, worker: Path, site: Path, workdir: Path, request: dict,
                  resources: dict, memory: int | None):
@@ -497,7 +584,7 @@ class RunningProcess:
             raise RuntimeError(f"{self.name} was stopped")
         if session_properties or user:
             raise ValueError(f"{self.name} has no session properties and no users; its settings go under `config`")
-        return ProcessSession(self, next(self._keys), schema)
+        return self.session_class(self, next(self._keys), schema)
 
     def stop(self) -> None:
         self.stopped = True   # before looking for the process: _start() looks after it made one

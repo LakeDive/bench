@@ -11,7 +11,7 @@ const acme = {
 };
 
 test('an engine is named, a run without one is Trino', () => {
-  assert.deepEqual([undefined, 'trino', 'duckdb', 'acme'].map(engineLabel), ['Trino', 'Trino', 'DuckDB', 'acme']);
+  assert.deepEqual([undefined, 'trino', 'duckdb', 'datafusion', 'acme'].map(engineLabel), ['Trino', 'Trino', 'DuckDB', 'DataFusion', 'acme']);
   assert.deepEqual([trino, acme].map(isTrino), [true, false]);
 });
 

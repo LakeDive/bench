@@ -60,7 +60,7 @@ def test_a_plugin_cannot_replace_a_built_in_engine(acme):
 
 
 def test_without_the_package_the_engine_does_not_exist():
-    assert engines.available() == ["duckdb", "trino"]
+    assert engines.available() == ["datafusion", "duckdb", "trino"]
     with pytest.raises(ValueError, match="unknown engine 'acme'"):
         engines.get("acme")
 
@@ -163,6 +163,7 @@ def test_what_a_dialect_cannot_express_is_refused_and_not_dropped():
     ("SELECT date_diff('day', a, b) FROM t", "complete units"),
     ("SELECT regexp_extract(a, 'x(.)', 1) FROM t", "without a match is NULL"),
     ("SELECT split_part(a, ',', 2) FROM t", "split_part"),
+    ("SELECT greatest(a, b) FROM t", "greatest and least"), ("SELECT least(a, b) FROM t", "greatest and least"),
     ("SELECT substr(a, 0, 2) FROM t", "substr that may start at 0"),
     ("SELECT substr(a, b) FROM t", "substr that may start at 0"),
     ("SELECT substr(a, -2) FROM t", "substr that may start at 0"),
@@ -171,14 +172,35 @@ def test_what_a_dialect_cannot_express_is_refused_and_not_dropped():
     ("SELECT TRY_CAST(s_tax_precentage * 2e0 AS BIGINT) FROM store", "makes a DOUBLE an integer"),
     ("SELECT a / b FROM t", "may divide integers"),                # the types are not known
     ("SELECT s_store_sk / no_such_column FROM store", "may divide integers"),
+    ("SELECT CAST(a AS varchar(5)) FROM t", "shortens"), ("SELECT CAST(a AS char) FROM t", "shortens"),
+    ("SELECT CAST(1e0 AS varchar)", "another text"), ("SELECT CAST(a AS varchar) FROM t", "another text"),
+    ("SELECT CAST(d_date + INTERVAL '1' DAY AS varchar) FROM date_dim", "text of a TIMESTAMP"),
+    ("SELECT CAST(date_add('day', 1, d_date) AS varchar) FROM date_dim", "text of a TIMESTAMP"),
+    ("SELECT array_position(a, 1) FROM t", "array_position"),
+    ("SELECT sum(CAST(a AS real)) FROM t", "of a REAL"),
+    ("SELECT corr(a, b) FROM t", "corr"), ("SELECT repeat(a, 2) FROM t", "an array in Trino"),
+    ("SELECT a FROM t ORDER BY a FETCH FIRST 2 ROWS WITH TIES", "lose the ties"),
 ])
 def test_what_would_silently_change_a_query_is_refused(sql, message):
     with pytest.raises(benchmarks.TranslationError, match=message):
         benchmarks.translate(sql, "duckdb", "tpcds")
 
 
+def test_what_only_some_engines_do_is_refused_only_for_these():
+    for sql in ("SELECT greatest(a, b) FROM t", "SELECT least(a, b) FROM t"):
+        for dialect in ("duckdb", "postgres", "spark"):
+            with pytest.raises(benchmarks.TranslationError, match="greatest and least"):
+                benchmarks.translate(sql, dialect)
+        assert "(a, b)" in benchmarks.translate(sql, "snowflake")
+    assert "VARCHAR(5)" in benchmarks.translate("SELECT CAST(a AS varchar(5)) FROM t", "postgres")
+    for dialect in ("postgres", "mysql", "redshift"):   # they have no function for day_of_week
+        assert "EXTRACT(DOW FROM d)" in benchmarks.translate("SELECT EXTRACT(DOW FROM d) FROM t", dialect)
+
+
 @pytest.mark.parametrize("sql", [
     "SELECT substr(s_store_name, 1, 2) FROM store", "SELECT d_date - INTERVAL '1' DAY FROM date_dim",
+    "SELECT CAST(d_date AS varchar) FROM date_dim WHERE d_date < DATE '2000-01-01' + INTERVAL '1' DAY",
+    "SELECT CAST(CAST(d_date + INTERVAL '1' DAY AS date) AS varchar) FROM date_dim",
     "SELECT CAST(s_store_sk AS BIGINT), CAST(s_store_id AS INTEGER) FROM store",
     "SELECT CAST(s_tax_precentage AS DOUBLE), CAST(s_tax_precentage AS INTEGER), s_store_sk - 1 FROM store"])
 def test_what_means_the_same_is_translated(sql):
@@ -497,6 +519,45 @@ def test_a_plugin_runs_next_to_trino(two_engines):
     agreement = theirs["result"]["agreement"]
     assert (agreement["status"], agreement["with"]) == ("match", "base/default")
     assert not any(r["results_differ"] for r in analysis["queries"]) and "Result sets differ" not in summary
+
+
+def test_an_engine_can_look_at_the_tables_before_the_start_and_after_the_run(two_engines, acme, tmp_path, monkeypatch):
+    seen, changed = [], None
+    monkeypatch.setattr(type(acme), "prepare_tables", lambda self, schemas: seen.append(("before", schemas)),
+                        raising=False)
+    monkeypatch.setattr(type(acme), "tables_changed", lambda self, schemas: seen.append(("after", schemas)) or changed,
+                        raising=False)
+    real = type(acme).start
+
+    def start(self, *args, **kwargs):
+        running = real(self, *args, **kwargs)
+        running.effective_config["notes"] = ["skips <b>nothing</b>"]
+        return running
+
+    monkeypatch.setattr(type(acme), "start", start)
+    res, _, summary, _ = two_engines()
+    assert [(when, len(schemas)) for when, schemas in seen] == [("before", 1), ("after", 1)] and seen[0][1] == seen[1][1]
+    assert {q["status"] for q in res["queries"]} == {"ok"}
+    assert "> **acme/default**: the engine skips <b>nothing</b>" in summary
+    html = next((tmp_path / "out").glob("*/report.html")).read_text()
+    assert "<b>acme/default</b>: the engine skips &lt;b&gt;nothing&lt;/b&gt;" in html
+
+    changed = "t changed during the run"
+    res, analysis, summary, _ = two_engines()
+    assert {(q["config_id"], q["status"], q["error"]) for q in res["queries"]} == {
+        ("base/default", "ok", None), ("acme/default", "error", changed)}
+    assert analysis["totals"]["acme/default"]["error"] == 2 and changed in summary
+
+    def fail(self, schemas):
+        raise ConnectionError(f"no catalog, key {stack.STACK.secret_key}")
+
+    monkeypatch.setattr(type(acme), "tables_changed", fail)
+    res, *_ = two_engines()   # nobody knows: the results are kept, and do not count
+    assert {q["error"] for q in res["queries"]} == {
+        None, "cannot check that the tables are still the same: no catalog, key ***"}
+    monkeypatch.setattr(type(acme), "prepare_tables", lambda self, schemas: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        two_engines()
 
 
 def test_the_profile_pass_keeps_one_document_per_query(two_engines, acme, tmp_path, monkeypatch):

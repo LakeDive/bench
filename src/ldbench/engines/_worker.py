@@ -10,8 +10,10 @@ The engine's file has a class `Worker`:
   .secret               a text that no error may show, or None
   .start(m) -> dict     load the library and prepare it, with the limits of the request; the answer has `settings`
   .open(m) -> session   with execute(m) -> dict, explain(m) -> dict, close() -> {"clean": nothing is left of it},
-                        and interrupt(), which another thread calls until the statement ended
-An exception may have an `error_kind` (base.ERROR_KINDS).
+                        and interrupt(), which another thread calls until the statement ended; optionally
+                        profile(m) -> dict
+An exception may have an `error_kind` (base.ERROR_KINDS), or `end_process`, a text: the process then ends for this
+reason.
 """
 
 from __future__ import annotations
@@ -123,8 +125,8 @@ class Requests:
                 self.sessions.add(-1)
         if self.session is None:
             raise RuntimeError("the session is not open")
-        if m["op"] == "explain":
-            return self.session.explain(m)
+        if m["op"] in ("explain", "profile"):
+            return getattr(self.session, m["op"])(m)
         out = self.session.execute(m)
         kinds = out.pop("kinds")
         if out["rows"]:
@@ -135,6 +137,8 @@ class Requests:
         try:
             out = {"id": m["id"], "ok": True, **self.run(m)}
         except BaseException as e:  # noqa: BLE001 - the error is the answer, also a panic of a library in Rust
+            if why := getattr(e, "end_process", None):
+                return {"id": m["id"], "end": why}
             text = f"{type(e).__name__}: {e}"
             if self.worker.secret:
                 text = text.replace(self.worker.secret, "***")
@@ -186,7 +190,7 @@ def main(site: str, engine: str) -> None:
         if m["op"] == "cancel":
             if key in requests:
                 requests[key].cancel(m["id"])
-        elif m["op"] not in ("start", "open", "execute", "explain", "close"):
+        elif m["op"] not in ("start", "open", "execute", "explain", "profile", "close"):
             send(failed(m, f"unknown operation {m['op']!r}"))
         elif key not in requests and m["op"] not in ("start", "open"):
             send(failed(m, "the session is not open"))
