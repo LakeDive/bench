@@ -384,8 +384,9 @@ def test_an_engine_without_concurrent_sessions_is_not_checked_for_them(acme, mon
     ("broken-queue", "concurrent sessions", "a session did not answer"),
     ("broken-count", "concurrent sessions", "row_count is 0"),
     ("broken-close", "closing sessions", "not the same after its sessions were closed"),
-    ("broken-restart", "cancel one of several sessions", "failed without the error_kind engine_restarted"),
-    ("broken-record", "cancel one of several sessions", "effective_config['restarts'] has no entry for it"),
+    # an earlier check with several sessions may find these two first
+    ("broken-restart", "", "failed without the error_kind engine_restarted"),
+    ("broken-record", "", "effective_config['restarts'] has no entry for it"),
 ])
 def test_the_check_finds_a_broken_promise(acme, monkeypatch, spec, failing, message):
     out, errors = _check(monkeypatch, "acme", "-t", spec)

@@ -48,10 +48,23 @@ _install_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------- packages
-def _pypi(path: str) -> dict:
-    r = requests.get(f"{PYPI}/pypi/{path}/json", timeout=60)
+def fetch(url: str, timeout: float) -> requests.Response:
+    """GET, up to three times when the connection breaks. An answer that is an error is not asked for again."""
+    for wait in (2, 10, None):
+        try:
+            r = requests.get(url, timeout=timeout)
+            break
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as e:
+            if wait is None:
+                raise
+            log.warning("%s: %s; trying again in %d s", url, type(e).__name__, wait)
+            time.sleep(wait)
     r.raise_for_status()
-    return r.json()
+    return r
+
+
+def _pypi(path: str) -> dict:
+    return fetch(f"{PYPI}/pypi/{path}/json", timeout=60).json()
 
 
 def latest_release(package: str) -> str:
@@ -83,8 +96,7 @@ def install_wheels(site: Path, packages: dict[str, str],
     with tempfile.TemporaryDirectory(dir=site.parent) as d:
         for package, version in packages.items():
             wheel = _wheel(package, version)
-            r = requests.get(wheel["url"], timeout=300)
-            r.raise_for_status()
+            r = fetch(wheel["url"], timeout=300)
             sha256 = hashlib.sha256(r.content).hexdigest()
             if sha256 != wheel["digests"]["sha256"]:
                 raise ValueError(f"{wheel['filename']} is not the file that PyPI announces")

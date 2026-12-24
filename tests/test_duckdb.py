@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import duckdb as package
 import pytest
+import requests
 
 from ldbench import benchmarks, engines, runconfig, runner, stack
 from ldbench.engines import _process, _worker
@@ -127,6 +128,35 @@ def test_a_wheel_comes_from_pypi_and_its_hash_is_recorded(pypi, tmp_path):
     assert {"--no-config", "--no-index", "--no-deps"} <= set(pypi.cmd) and pypi.cmd[-1].endswith(pypi.name)
 
 
+@pytest.mark.parametrize("breaks, tries", [(2, 3), (3, 3)])
+def test_a_download_that_breaks_is_tried_again(monkeypatch, breaks, tries):
+    seen, waits = [], []
+
+    def get(url, timeout):
+        seen.append(url)
+        if len(seen) <= breaks:
+            raise requests.exceptions.ChunkedEncodingError("IncompleteRead")
+        return Response(b"all of it")
+
+    monkeypatch.setattr(_process.requests, "get", get)
+    monkeypatch.setattr(_process.time, "sleep", waits.append)
+    if breaks < 3:
+        assert _process.fetch("https://example.org/x", timeout=1).content == b"all of it"
+    else:
+        with pytest.raises(requests.exceptions.ChunkedEncodingError):
+            _process.fetch("https://example.org/x", timeout=1)
+    assert len(seen) == tries and waits == [2, 10]
+
+
+def test_an_answer_that_is_an_error_is_not_asked_for_again(monkeypatch):
+    r, seen = requests.Response(), []
+    r.status_code = 404
+    monkeypatch.setattr(_process.requests, "get", lambda url, timeout: seen.append(url) or r)
+    with pytest.raises(requests.HTTPError):
+        _process.fetch("https://example.org/x", timeout=1)
+    assert len(seen) == 1
+
+
 def test_a_wheel_with_another_hash_is_not_installed(pypi, tmp_path):
     pypi.content = b"something else"
     with pytest.raises(ValueError, match="is not the file that PyPI announces"):
@@ -163,7 +193,7 @@ def install(monkeypatch, tmp_path):
 
     monkeypatch.setenv("LDBENCH_HOME", str(tmp_path))
     monkeypatch.setattr(_process, "install_wheels", wheels)
-    monkeypatch.setattr(engine.requests, "get",
+    monkeypatch.setattr(_process.requests, "get",
                         lambda url, **kw: log["urls"].append(url) or Response(gzip.compress(b"extension")))
     monkeypatch.setattr(engine, "_ask_once", lambda build, extensions: {
         "version": log["version"], "commit": "abc", "platform": "linux_amd64",

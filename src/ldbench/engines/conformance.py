@@ -365,6 +365,7 @@ def _cancel_one(running, sessions, sql: Callable[[str], str]) -> None:
             if isinstance(wrong, Exception):
                 raise wrong
             _expect(not wrong, f"when another session was cancelled, a query {wrong}")
+        other.thread.join(CANCEL_AFTER_S)   # when it was ended too, its thread may need a moment to say so
         if other.running():
             other.cancel()
         else:

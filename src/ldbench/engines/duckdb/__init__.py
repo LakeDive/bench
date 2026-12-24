@@ -18,8 +18,6 @@ import threading
 from pathlib import Path
 from typing import Any
 
-import requests
-
 from ... import stack
 from ...util import home, log
 from .. import _process
@@ -78,9 +76,7 @@ def _install(version: str, recorded: dict[str, str] | None = None) -> dict:
         extensions = {}
         for name in EXTENSIONS:
             url = f"{EXTENSION_REPOSITORY}/v{version}/{probe['platform']}/{name}.duckdb_extension.gz"
-            r = requests.get(url, timeout=300)
-            r.raise_for_status()
-            data = gzip.decompress(r.content)
+            data = gzip.decompress(_process.fetch(url, timeout=300).content)
             extensions[name] = {"url": url, "sha256": hashlib.sha256(data).hexdigest()}
             _process.check_hash(name, extensions[name]["sha256"], recorded)
             (tmp / f"{name}.duckdb_extension").write_bytes(data)
