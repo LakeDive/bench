@@ -1,0 +1,306 @@
+"""Apache DataFusion, the Python package, in a process of its own (engines/_process.py, worker.py).
+
+It has no Iceberg reader of its own, so it reads the Parquet files of a table's current snapshot as what they
+are. prepare_tables() makes sure that this is the same table: the files below its `data/` directory are
+exactly those of the snapshot, and nothing of it needs Iceberg to be read right (deleted rows, a changed
+schema).
+
+Compared with other engines: planning reads no Iceberg metadata, and files are only skipped by the statistics
+in their Parquet footers. What it uses beyond its memory pool counts for `resources.memory`, whose limit ends
+the process."""
+
+from __future__ import annotations
+
+import base64
+import re
+import sys
+import tempfile
+import threading
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from sqlglot import exp
+from sqlglot.dialects.postgres import Postgres
+
+from ... import stack
+from ...util import home, log
+from .. import _process
+from .._process import Process, ProcessSession, RunningProcess
+from ..base import ResolvedTarget
+from . import queryprofile
+
+MIN_VERSION = (56, 0, 0)
+# With hashes in build.json. The build has no other package: they are all that DataFusion imports.
+PACKAGES = {"pyarrow": "27.0.0", "cloudpickle": "3.1.3",
+            **({"typing-extensions": "4.16.0"} if sys.version_info < (3, 13) else {})}
+LAYOUT = 1                 # of a build's directory; one more when an older build must not be used any longer
+MEMORY_SHARE = 0.8         # of the memory for the pool; the rest is for what DataFusion does not count
+TABLE_THREADS = 16
+NOTE = ("reads the Parquet files of the Iceberg snapshot directly; "
+        "does not use Iceberg metadata to skip files")
+# Without them DataFusion misses the files in the directories of partitions and reads 0.05 as a DOUBLE.
+DEFAULTS = {"datafusion.execution.listing_table_ignore_subdirectory": "false",
+            "datafusion.sql_parser.parse_float_as_decimal": "true"}
+# The settings a run config may change, with the values they take.
+SETTINGS: dict[str, Any] = {
+    "datafusion.execution.batch_size": int,
+    "datafusion.execution.collect_statistics": bool,
+    "datafusion.execution.parquet.bloom_filter_on_read": bool,
+    "datafusion.execution.parquet.enable_page_index": bool,
+    "datafusion.execution.parquet.metadata_size_hint": int,
+    "datafusion.execution.parquet.pruning": bool,
+    "datafusion.execution.parquet.pushdown_filters": bool,
+    "datafusion.execution.parquet.reorder_filters": bool,
+    "datafusion.execution.parquet.schema_force_view_types": bool,
+    "datafusion.execution.target_partitions": int,
+    "datafusion.optimizer.enable_dynamic_filter_pushdown": bool,
+    "datafusion.optimizer.hash_join_single_partition_threshold": int,
+    "datafusion.optimizer.hash_join_single_partition_threshold_rows": int,
+    "datafusion.optimizer.prefer_hash_join": bool,
+    "datafusion.optimizer.repartition_joins": bool,
+}
+WORKER = Path(__file__).with_name("worker.py")
+
+
+class DataFusion(Postgres):
+    """SQLGlot has no dialect of DataFusion; its SQL is close to that of PostgreSQL."""
+
+    ROUNDS_TO_INTEGER = False   # benchmarks._refuse_by_type: CAST(2.5 AS INTEGER) cuts off
+
+    class Generator(Postgres.Generator):
+        RESERVED_KEYWORDS = frozenset({"top"})   # SELECT top.x is read as SELECT TOP n
+
+        def cte_sql(self, expression: exp.CTE) -> str:
+            """DataFusion wants different names for the columns of a SELECT, also when the CTE names them. So
+            `t(a, b) AS (SELECT x, x ...)` gets these names in its SELECTs too. Not where a clause could mean
+            the new name instead of a column of the table."""
+            names = expression.args["alias"].columns
+            for select in _branches(expression.this):
+                columns = select.expressions
+                clauses = any(select.args.get(k) for k in ("group", "having", "order", "distinct", "qualify"))
+                if len(names) == len(columns) and not clauses and not any(c.is_star for c in columns):
+                    named = [exp.alias_(c.unalias(), name.copy()) for c, name in zip(columns, names)]
+                    select.set("expressions", named)
+            return super().cte_sql(expression)
+
+
+def _branches(query: exp.Expression) -> list[exp.Select]:
+    """The SELECTs whose rows a query returns: more than one with UNION and the like."""
+    if isinstance(query, exp.SetOperation):
+        return [*_branches(query.left), *_branches(query.right)]
+    return [query] if isinstance(query, exp.Select) else []
+
+
+# ---------------------------------------------------------------- targets
+def _checked_version(spec: str) -> str:
+    if not re.fullmatch(r"\d+\.\d+\.\d+", spec) or tuple(map(int, spec.split("."))) < MIN_VERSION:
+        raise ValueError(f"DataFusion targets are a release of the Python package from "
+                         f"{'.'.join(map(str, MIN_VERSION))} on, or `latest`, not {spec!r}")
+    return spec
+
+
+def _build_dir(version: str) -> Path:
+    return home() / "datafusion" / f"{version}-{sys.implementation.cache_tag}-{LAYOUT}"
+
+
+def _install(version: str) -> dict:
+    def fill(tmp: Path) -> dict:
+        wheels = _process.install_wheels(tmp / "site", {"datafusion": version, **PACKAGES})
+        with tempfile.TemporaryDirectory(dir=tmp) as d:
+            p = Process("DataFusion", WORKER, tmp / "site", Path(d))
+            try:
+                found = p.ask("start", temp_directory=d)["version"]
+            finally:
+                p.stop()
+        if found != version:
+            raise RuntimeError(f"the package datafusion {version} contains DataFusion {found}")
+        return {"kind": "pypi", "package": f"datafusion=={version}", "python": sys.implementation.cache_tag,
+                "wheels": wheels}
+
+    return _process.install_build(_build_dir(version), fill)
+
+
+# ---------------------------------------------------------------- tables
+def _pyiceberg():
+    try:
+        from pyiceberg.catalog import rest
+    except ImportError as e:
+        raise ValueError("DataFusion needs PyIceberg to find the files of a table: "
+                         "pip install 'lakedive-bench[datafusion]'") from e
+    return rest
+
+
+def _catalog():
+    s = stack.STACK
+    keys = {"s3.access-key-id": s.access_key, "s3.secret-access-key": s.secret_key,
+            "s3.session-token": s.session_token, "s3.endpoint": s.s3_endpoint_host}
+    return _pyiceberg().RestCatalog("ldbench", uri=s.catalog_uri_host, **{
+        "s3.region": s.region, "s3.force-virtual-addressing": str(not s.path_style).lower(),
+        **{k: v for k, v in keys.items() if v}})
+
+
+def _load(schema: str) -> dict[str, Any]:
+    """Table name -> PyIceberg's table."""
+    catalog = _catalog()
+    with ThreadPoolExecutor(TABLE_THREADS) as pool:
+        return {t.name()[-1]: t for t in pool.map(catalog.load_table, catalog.list_tables(schema))}
+
+
+def _resolve(table) -> dict:
+    """What worker.register() gets: the directory with the files, or the schema of an empty table."""
+    snapshot = table.current_snapshot()
+    if not snapshot or snapshot.summary and snapshot.summary["total-data-files"] == "0":
+        from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+        schema = schema_to_pyarrow(table.schema(), include_field_ids=False)
+        return {"schema": base64.b64encode(schema.serialize()).decode()}
+    directory = table.location().rstrip("/") + "/data/"
+    why = _unreadable(table, directory)
+    if why:
+        name = ".".join(table.name())
+        raise ValueError(f"DataFusion cannot read the table {name} as plain Parquet files: {why}")
+    return {"files": directory}
+
+
+def _unreadable(table, directory: str) -> str | None:
+    if len(table.metadata.schemas) > 1:
+        return "its schema was changed, so its files may have other columns than the table"
+    partitioned = {f.source_id for spec in table.specs().values() for f in spec.fields}
+    files = {}
+    for task in table.scan().plan_files():
+        file = task.file
+        files[file.file_path] = file.file_size_in_bytes
+        if task.delete_files:
+            return "it has delete files"
+        if file.file_format.name != "PARQUET":
+            return f"it has {file.file_format.name} files"
+        if not file.file_path.startswith(directory):
+            return "it has files outside of its data directory"
+        if partitioned - set(file.value_counts or {}):
+            return "a column it is partitioned by is not in its files, or their metadata does not say so"
+    if files != _listing(directory):
+        return "its data directory has other files than its current snapshot"
+    return None
+
+
+def _listing(directory: str) -> dict[str, int]:
+    from pyarrow import fs
+
+    selector = fs.FileSelector(directory.partition("://")[2], recursive=True)
+    found = stack.s3_filesystem().get_file_info(selector)
+    return {f"s3://{f.path}": f.size for f in found if f.type == fs.FileType.File}
+
+
+# ---------------------------------------------------------------- the engine
+class Session(ProcessSession):
+    def explain(self, sql: str) -> str:
+        return _without_files(super().explain(sql))
+
+    def query_profile(self, sql: str) -> dict:
+        tables = self.running.request["tables"].get(self.schema) or {}
+        names = {t["files"].partition("://")[2].partition("/")[2]: name
+                 for name, t in tables.items() if "files" in t}
+        return queryprofile.query_profile(self.profile(sql), names, self.running.target.version)
+
+
+class RunningDataFusion(RunningProcess):
+    session_class = Session
+
+
+def _without_files(plan: str) -> str:
+    """The plan without the addresses and sizes of the files, only with the number of groups that are read at
+    once."""
+    files = r"file_groups=\{(\d+) groups?: \[.*?\]\}(?=, |$)"
+    return re.sub(files, r"file_groups=\1", plan, flags=re.MULTILINE)
+
+
+def plan_joins(text: str) -> dict[str, int]:
+    """Join operators by kind and distribution: `InnerHashJoin[Partitioned]`."""
+    joins = Counter()
+    for name, args in re.findall(r"^\s*(\w+Join)Exec(?:: (.*))?$", text, re.MULTILINE):
+        kind, mode = (re.search(rf"\b{key}=(\w+)", args) for key in ("join_type", "mode"))
+        joins[(kind[1] if kind else "") + name + (f"[{mode[1]}]" if mode else "")] += 1
+    return dict(joins)
+
+
+class DataFusionEngine:
+    name = "datafusion"
+    sql_dialect = "datafusion"
+    capabilities = frozenset({"explain", "query_profile", "concurrent_sessions"})
+    single_node = True
+
+    def __init__(self) -> None:
+        self._latest: str | None = None
+        self._lock = threading.Lock()
+        self._tables: dict[str, dict[str, dict]] = {}       # schema -> table -> _resolve()
+        self._metadata: dict[str, dict[str, str]] = {}      # schema -> table -> address of its metadata
+        self._resolution_ms = 0.0
+
+    def check_stack(self) -> None:
+        self._storage()
+        _pyiceberg()
+
+    @staticmethod
+    def _storage() -> dict[str, Any]:
+        s = _process.storage("DataFusion")
+        if s["s3_endpoint"] and not s["path_style"]:
+            raise ValueError("DataFusion only reaches an S3 endpoint with addresses in path style "
+                             "(LDBENCH_S3_PATH_STYLE=true)")
+        return {**s, "bucket": stack.STACK.warehouse_bucket}
+
+    def resolve(self, spec: str) -> ResolvedTarget:
+        version = str(spec).strip()
+        if version == "latest":
+            with self._lock:
+                version = self._latest = self._latest or _process.latest_release("datafusion")
+        return ResolvedTarget(self.name, spec, None, version, None, _install(_checked_version(version)))
+
+    def prepare_tables(self, schemas: list[str]) -> None:
+        started = time.perf_counter()
+        for schema in schemas:
+            tables = _load(schema)
+            with ThreadPoolExecutor(TABLE_THREADS) as pool:
+                self._tables[schema] = dict(zip(tables, pool.map(_resolve, tables.values())))
+            self._metadata[schema] = {name: t.metadata_location for name, t in tables.items()}
+        self._resolution_ms = (time.perf_counter() - started) * 1000
+
+    def tables_changed(self, schemas: list[str]) -> str | None:
+        for schema in schemas:
+            now = {name: t.metadata_location for name, t in _load(schema).items()}
+            before = self._metadata[schema]
+            if changed := sorted(t for t in now.keys() | before.keys() if now.get(t) != before.get(t)):
+                return (f"{schema}.{changed[0]} changed during the run, "
+                        "and DataFusion may have read files of both states")
+        return None
+
+    def start(self, target: ResolvedTarget, overrides: dict[str, Any], resources: dict[str, Any], *,
+              cluster: dict[str, Any] | None = None, catalogs: tuple[str, ...] = ("iceberg",),
+              label: str = "run", access_control: dict[str, Any] | None = None) -> RunningDataFusion:
+        _process.check_start("DataFusion", overrides, cluster, catalogs, access_control)
+        settings = _process.checked_settings("DataFusion", SETTINGS, overrides.get("config") or {})
+        memory, cpus = resources.get("memory"), resources.get("cpus")
+        limit = _process.memory_bytes(memory) if memory else None
+        cpu_ids = _process.cpu_ids(cpus, "DataFusion") if cpus else None
+        if cpu_ids:
+            settings = {"datafusion.execution.target_partitions": str(len(cpu_ids)), **settings}
+        workdir = home() / "engines" / re.sub(r"[^A-Za-z0-9._-]", "_", label)
+        workdir.mkdir(parents=True, exist_ok=True)
+        (workdir / "datafusion.log").unlink(missing_ok=True)
+        request = {
+            "cpus": cpu_ids, "settings": {**DEFAULTS, **settings}, "report": [*DEFAULTS, *SETTINGS],
+            "pool": int((limit or _process.machine_memory()) * MEMORY_SHARE),
+            "spill_limit": _process.spill_limit(limit), "storage": self._storage(), "tables": self._tables}
+        log.info("starting DataFusion %s", target.version)
+        site = _build_dir(target.version) / "site"
+        running = RunningDataFusion(target, "DataFusion", WORKER, site, workdir, request,
+                                    {"memory": memory, "cpus": cpus}, limit)
+        running.effective_config.update(notes=[NOTE], table_resolution_ms=round(self._resolution_ms, 1))
+        return running
+
+    plan_joins = staticmethod(plan_joins)
+
+
+ENGINE = DataFusionEngine()

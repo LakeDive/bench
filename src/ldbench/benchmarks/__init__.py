@@ -97,8 +97,10 @@ def column_types(benchmark: str) -> dict[str, dict[str, str]]:
 
 
 def _refuse_other_functions(tree: exp.Expression) -> None:
-    """Functions that SQLGlot passes on by name although other engines (checked: DuckDB) answer something else."""
-    for f in tree.find_all(exp.RegexpReplace, exp.RegexpExtract, exp.SplitPart, exp.DateDiff, exp.Substring):
+    """Functions that SQLGlot passes on by name although other engines (checked: DuckDB, DataFusion) answer
+    something else."""
+    for f in tree.find_all(exp.RegexpReplace, exp.RegexpExtract, exp.SplitPart, exp.DateDiff, exp.Substring,
+                           exp.Greatest, exp.Least):
         new, start = f.args.get("replacement"), f.args.get("start")
         if isinstance(f, exp.RegexpReplace):
             if new is None or isinstance(new, exp.Literal) and not re.search(r"[$\\]", new.name):
@@ -110,6 +112,8 @@ def _refuse_other_functions(tree: exp.Expression) -> None:
             why = "split_part after the last part is NULL in Trino, elsewhere an empty text"
         elif isinstance(f, exp.DateDiff):
             why = "date_diff counts complete units in Trino, elsewhere the boundaries between two dates"
+        elif isinstance(f, (exp.Greatest, exp.Least)):
+            why = "greatest and least with a NULL are NULL in Trino, elsewhere they ignore it"
         elif isinstance(start, exp.Literal) and re.fullmatch(r"0*[1-9]\d*", start.name):
             continue
         else:
@@ -125,25 +129,30 @@ def _refuse_by_type(tree: exp.Expression, dialect: str, benchmark: str | None) -
       person can say what the engine should run.
     - A cast of a DOUBLE to an integer rounds half up in Trino, in DuckDB half to even. A DECIMAL is rounded alike,
       so its casts are translated. What is left is TPC-DS q54, cast(revenue / 50 as int): DuckDB divides DECIMALs as
-      DOUBLE, so a revenue of 125.00 gives 2 instead of 3. Only quotients of exactly n.5 differ.
+      DOUBLE, so a revenue of 125.00 gives 2 instead of 3. Only quotients of exactly n.5 differ. An engine that cuts a
+      DECIMAL off says so in its dialect: ROUNDS_TO_INTEGER = False.
     - A difference of two dates is an interval in Trino, elsewhere a number of days."""
     if not any(isinstance(n, (exp.Div, exp.Sub)) or _to_integer(n) for n in tree.walk()):
         return
     schema = column_types(benchmark) if benchmark else {}
     typed = annotate_types(qualify(tree.copy(), schema=schema, dialect=CANONICAL_DIALECT,
                                    validate_qualify_columns=False), schema=schema, dialect=CANONICAL_DIALECT)
+    target = sqlglot.Dialect.get_or_raise(dialect)
     fractions = exp.DataType.NUMERIC_TYPES - exp.DataType.INTEGER_TYPES
     for n in typed.walk():
         sides = [side.type.this if side.type else None for side in (n.this, n.args.get("expression"))
                  if isinstance(side, exp.Expression)]
         text = f"`{n.sql(CANONICAL_DIALECT)[:100]}`"
-        if isinstance(n, exp.Div) and not sqlglot.Dialect.get_or_raise(dialect).TYPED_DIVISION \
+        if isinstance(n, exp.Div) and not target.TYPED_DIVISION \
                 and not any(t in fractions for t in sides):
             known = all(t in exp.DataType.INTEGER_TYPES for t in sides)
             raise TranslationError(f"{text} {'divides' if known else 'may divide'} integers, which truncates in Trino")
         # any DOUBLE in it, because SQLGlot takes DECIMAL * DOUBLE for a DECIMAL
         if _to_integer(n) and any(x.type and x.type.this in exp.DataType.FLOAT_TYPES for x in n.this.walk()):
             raise TranslationError(f"{text} makes a DOUBLE an integer, which rounds half up in Trino")
+        if _to_integer(n) and not getattr(target, "ROUNDS_TO_INTEGER", True) and not isinstance(n.this, exp.Null) \
+                and (n.this.type is None or n.this.type.this in {exp.DataType.Type.UNKNOWN, *fractions}):
+            raise TranslationError(f"{text} may make a DECIMAL an integer, which rounds half up in Trino")
         if isinstance(n, exp.Sub) and all(t in exp.DataType.TEMPORAL_TYPES for t in sides):
             raise TranslationError(f"{text} is an interval in Trino, elsewhere a number of days")
 
@@ -158,8 +167,8 @@ def translate(sql: str, dialect: str, benchmark: str | None = None) -> str:
 
     Refuses (TranslationError, "write an override") what is known to change a query: statements and functions
     SQLGlot does not know, what it cannot express in the dialect, and what _refuse_other_functions and _refuse_by_type
-    list. Other differences between engines are not seen here, e.g. the scale of a DECIMAL division or the syntax of
-    regular expressions; comparing the results is what finds them."""
+    list. Other differences between engines are not seen here, e.g. the scale of a DECIMAL division, the syntax of
+    regular expressions, or integers that overflow (an error in Trino, another number in DataFusion); comparing the results is what finds them."""
     out = []
     for stmt in _split_statements(sql):
         try:

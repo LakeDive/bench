@@ -15,7 +15,8 @@ from importlib.metadata import EntryPoint, entry_points
 from .base import Engine
 
 GROUP = "ldbench.engines"
-_ENGINES = {"trino": "ldbench.engines.trino", "duckdb": "ldbench.engines.duckdb"}
+_ENGINES = {"trino": "ldbench.engines.trino", "duckdb": "ldbench.engines.duckdb",
+            "datafusion": "ldbench.engines.datafusion"}
 _NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")   # used in paths (overrides/<engine>/) and reports
 
 
