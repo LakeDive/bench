@@ -1,0 +1,8 @@
+{
+  "name": "lakedive-private-site-deploy",
+  "private": true,
+  "description": "The pinned wrangler of ldbench publish-private-site",
+  "dependencies": {
+    "wrangler": "4.177.0"
+  }
+}

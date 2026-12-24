@@ -1,9 +1,11 @@
-import { Forge, SiteIndex } from './types';
+import type { Forge, SiteIndex } from './types';
 
-/** The repository this site belongs to: LakeDive/bench on bench.lakedive.org, the install's own one elsewhere.
+/** The repository this site belongs to: LakeDive/bench on bench.lakedive.org, the install's own one elsewhere. null for
+ * a private site without one: it shows results, links to no repository and offers no requests.
  * Links to the project itself (docs, source) do not come from here. */
-export function siteForge(index: SiteIndex | null | undefined): Forge {
+export function siteForge(index: SiteIndex | null | undefined): Forge | null {
   const f = index?.forge;
+  if (f === null) return null;
   if (f?.repo_url) return f;
   return { provider: f?.provider || 'github', repo_url: `https://github.com/${index?.repo || 'LakeDive/bench'}` };
 }

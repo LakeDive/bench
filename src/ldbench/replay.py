@@ -43,7 +43,7 @@ from typing import Any
 import sqlglot
 from sqlglot import exp
 
-from . import benchmarks, live, load, login, progress, runconfig, sqlgroups, stats
+from . import benchmarks, live, load, login, progress, runconfig, sqlgroups, stats, timeuse
 from .engines.trino import Identity
 from .masking import mask_tree
 from .stack import mask_secrets
@@ -731,6 +731,7 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
     if (spec.source_cluster or {}).get("type", "external") != "external":
         raise ReplayError("replay.source.cluster must be an external cluster")
     cfg = runconfig.from_dict(d)
+    times = timeuse.TimeUse()
     started = time.time()
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started)) + "-" + stable_hash([cfg.raw, started], 6)
     tag = f"{REPLAY_TAG}={run_id}"
@@ -751,9 +752,11 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
             config_id = f"{t.name}/{v.name}"
             config_index = config_index % n_configs + 1
             target = get_engine(t.engine).resolve(t.source)
+            clock = times.next(config_id, rnd, t.cluster or cfg.cluster, cfg.resources)
             with runner.open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources,
                                            cfg.timeout, None, None, telemetry=tele, label=f"replay-{config_id}",
                                            cluster_profile={"annotations": cfg.raw.get("annotations")}) as conf:
+                clock.switch("other")
                 configurations[config_id] = conf.record
                 if window is None:
                     src = source_running or conf.running
@@ -795,11 +798,17 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
                         live_stats.level(name, len(lj), index=i + 1, levels=n_levels, speed=speed, multiplier=mult,
                                          round=rnd + 1, window_from=spec.start.isoformat(),
                                          window_to=spec.end.isoformat(), expected_s=window_s)
-                        level = driver.run_open(lj, name, speed, spec.drain_timeout)
+                        with clock.part("other"):
+                            called = time.time()
+                            level = driver.run_open(lj, name, speed, spec.drain_timeout)
+                            clock.switch("measured", level["start"] - called)   # it starts a moment later
+                            clock.switch("drain", window_s)
                         level.update({"multiplier": mult, "round": rnd, "window_s": window_s,
                                       "window_from": spec.start.isoformat(), "window_to": spec.end.isoformat()})
                         out["levels"].append(level)
                 out["events"] += driver.events
+                clock.switch("stop")
+            times.done()
             out["telemetry"] = out.get("telemetry", []) + conf.telemetry
             out["telemetry_info"] = conf.telemetry_info
             out["note"] = note
@@ -838,7 +847,7 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
         results["sql_templates"] = window.templates
     if window and spec.store_sql == "text":
         results["sql_text"] = window.texts
-    return runner.write_result(output, results)[0]
+    return runner.write_result(output, results, times)[0]
 
 
 def plan(cfg_dict: dict) -> dict:

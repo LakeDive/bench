@@ -264,6 +264,7 @@ interface RawResult {
   name: string;
   started_at?: string;
   duration_seconds?: number | null;
+  time_use?: Record<string, unknown>;
   settings?: { repetitions?: number; warmup?: number; rounds?: number } | null;
   benchmark?: { name: string; title: string; scale_factor: string | number; layout: string };
   machine?: { display: string; fingerprint: string; profile?: string | null };
@@ -442,6 +443,20 @@ function validationStatusOf(q: RawQueryEntry | undefined): string | null {
 function isQueryProblem(q: RawQueryEntry | undefined): boolean {
   if (!q) return true;
   return q.status !== "ok" || validationStatusOf(q) === "mismatch";
+}
+
+/** null: a side has no plan, so it is not known whether the plan changed. */
+function planChanged(a: RawQueryEntry | undefined, b: RawQueryEntry | undefined): boolean | null {
+  return a?.plan_hash && b?.plan_hash ? a.plan_hash !== b.plan_hash : null;
+}
+
+/** The number of changed plans; null when no pair has plans. With plans but nothing that ran on both sides (a
+ * configuration that did not start) it is 0. The same rule as planChanges in web/bench/src/planChanges.ts. */
+function planChanges(pairs: Array<[RawQueryEntry | undefined, RawQueryEntry | undefined]>): number | null {
+  const known = pairs.map(([a, b]) => planChanged(a, b)).filter((c) => c !== null);
+  const missing = pairs.some(([a, b]) => a?.status === "ok" && b?.status === "ok")
+    || !pairs.flat().some((e) => e?.plan_hash);
+  return known.length || !pairs.length || !missing ? known.filter(Boolean).length : null;
 }
 
 function geomean(ratios: number[]): number | null {
@@ -934,7 +949,7 @@ const TOOLS = [
   {
     name: "list_published_runs",
     description:
-      "List and filter published LakeDive benchmark runs from bench.lakedive.org by benchmark, profile, layout, kind, author/requester, PR #, free-text search, or verified status.",
+      "List and filter published LakeDive benchmark runs from bench.lakedive.org by benchmark, profile, layout, kind, author/requester, PR #, free-text search, or verified status. plan_changes is null when no plans were captured.",
     inputSchema: {
       type: "object",
       properties: {
@@ -974,7 +989,7 @@ const TOOLS = [
   {
     name: "get_run_summary",
     description:
-      "Get detailed results for a published run: configuration totals (wall, CPU, input bytes, peak memory), geomean deltas, plan changes, config_diff (differing Trino settings), dataset layout, commit manifest, and optionally per-query results and actual executed SQL. For load tests and replays (kind load / replay): per configuration and level the throughput, latency percentiles, queued time, failures, harness lag, cluster peaks and a verdict; how every resource group behaved (limits, running / queued, time at its limit, queued and wall percentiles, rejections); a replay's comparison with the original executions; the replay window (from / to), speed and multiplier of every level; the run's notes and key=value attributes (e.g. cache=on); totals of input, cache and storage bytes with the cache hit ratio; data read per table, catalog and schema (queries, bytes, rows, read time, cache hit ratio: the hot tables); where the time went (queued, resource wait, analysis, planning, execution, reading); for a replay, the window as it originally ran from the audit table and comparison_with_original against it (the default view of a replay); the costliest SQL groups; the cluster profile; time series, a query drill-down and what each user, source, resource group and SQL group went through (latency, queued and running time p50 / p90 / p95, CPU, memory; sections experience) on request (sections); and download URLs of load.json and the events / telemetry / resource_groups / sql_groups CSV files. To see what changed between replays or load tests, use compare_load_runs.",
+      "Get detailed results for a published run: configuration totals (wall, CPU, input bytes, peak memory), geomean deltas, plan changes (null: plans not captured), config_diff (differing Trino settings), dataset layout, commit manifest, and optionally per-query results and actual executed SQL. For load tests and replays (kind load / replay): per configuration and level the throughput, latency percentiles, queued time, failures, harness lag, cluster peaks and a verdict; how every resource group behaved (limits, running / queued, time at its limit, queued and wall percentiles, rejections); a replay's comparison with the original executions; the replay window (from / to), speed and multiplier of every level; the run's notes and key=value attributes (e.g. cache=on); totals of input, cache and storage bytes with the cache hit ratio; data read per table, catalog and schema (queries, bytes, rows, read time, cache hit ratio: the hot tables); where the time went (queued, resource wait, analysis, planning, execution, reading); for a replay, the window as it originally ran from the audit table and comparison_with_original against it (the default view of a replay); the costliest SQL groups; the cluster profile; time series, a query drill-down and what each user, source, resource group and SQL group went through (latency, queued and running time p50 / p90 / p95, CPU, memory; sections experience) on request (sections); and download URLs of load.json and the events / telemetry / resource_groups / sql_groups CSV files. To see what changed between replays or load tests, use compare_load_runs.",
     inputSchema: {
       type: "object",
       required: ["run_id"],
@@ -998,7 +1013,7 @@ const TOOLS = [
   {
     name: "compare_configs",
     description:
-      "Compare any two configurations (from the same run or two different runs, published or unlisted) on wall, CPU, input bytes, peak memory, or any Trino metric (e.g. planning_ms, scan_data_files, opa_requests). Returns geomean, totals/peaks, per-SQL-tag impact breakdown, top improvements, top regressions, plan diffs, and a shareable compare URL (published runs only). For load tests and replays (ideally of the same workload_id) it returns the same as compare_load_runs for the two runs; config_a / config_b are not needed then.",
+      "Compare any two configurations (from the same run or two different runs, published or unlisted) on wall, CPU, input bytes, peak memory, or any Trino metric (e.g. planning_ms, scan_data_files, opa_requests). Returns geomean, totals/peaks, per-SQL-tag impact breakdown, top improvements, top regressions, plan changes (null: plans not captured), and a shareable compare URL (published runs only). For load tests and replays (ideally of the same workload_id) it returns the same as compare_load_runs for the two runs; config_a / config_b are not needed then.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1092,7 +1107,7 @@ const TOOLS = [
   {
     name: "explore_query_changes",
     description:
-      "Search across all published per-query comparisons to find the largest speedups, regressions, or plan changes (filterable by benchmark, query ID, SQL tag, direction, significance, and plan changes).",
+      "Search across all published per-query comparisons to find the largest speedups, regressions, or plan changes (filterable by benchmark, query ID, SQL tag, direction, significance, and plan changes). plan_changed is null when a plan was not captured.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1697,6 +1712,7 @@ async function loadRunsView(
     const { ref, data } = loaded[0];
     return ok({
       kind: data.kind, workload_id: data.workload_id, names: data.names, benchmark: data.benchmark, load: data.load,
+      ...(data.time_use ? { time_use: data.time_use } : {}),
       replay: data.replay, machine: data.machine, profile_diff: data.profile_diff, attributes_diff: data.attributes_diff,
       ...(want.has("sql_groups") ? { sql_templates: data.sql_templates } : {}),
       entries: data.entries.map(shape),
@@ -2071,7 +2087,6 @@ async function handleToolCall(
       let totalCpu = 0;
       let totalInput = 0;
       let peakMem = 0;
-      let planChanges = 0;
       let problems = c.start_error ? qids.length : 0;
       for (const qid of qids) {
         const e = m.get(qid);
@@ -2088,7 +2103,6 @@ async function handleToolCall(
           const bw = metricMedian(be, "wall");
           const tw = metricMedian(e, "wall");
           if (bw && tw && bw > 0) ratios.push(tw / bw);
-          if (be.plan_hash && e?.plan_hash && be.plan_hash !== e.plan_hash) planChanges++;
         }
       }
       const gm = c.id === baseId ? 1 : geomean(ratios);
@@ -2107,7 +2121,10 @@ async function handleToolCall(
         wall_change_vs_baseline: c.id === baseId ? "baseline" : pctChange(gm),
         faster_5pct: ratios.filter((r) => r <= 0.95).length,
         slower_5pct: ratios.filter((r) => r >= 1.05).length,
-        plan_changes: planChanges,
+        plan_changes: planChanges(qids.map((q) => {
+          const [be, e] = [baseMap.get(q), m.get(q)];
+          return [be, c.id !== baseId && !isQueryProblem(be) && !isQueryProblem(e) ? e : undefined];
+        })),
         problems,
       };
     });
@@ -2133,9 +2150,9 @@ async function handleToolCall(
         const bw = metricMedian(be, "wall");
         const tw = metricMedian(te, "wall");
         const ratio = !isQueryProblem(be) && !isQueryProblem(te) && bw && tw && bw > 0 ? tw / bw : null;
-        const planChanged = Boolean(be?.plan_hash && te?.plan_hash && be.plan_hash !== te.plan_hash);
+        const changed = planChanged(be, te);
         const problem = isQueryProblem(be) || isQueryProblem(te);
-        if (args.only_changed === true && !problem && !planChanged && (ratio == null || Math.abs(ratio - 1) < 0.05)) {
+        if (args.only_changed === true && !problem && !changed && (ratio == null || Math.abs(ratio - 1) < 0.05)) {
           continue;
         }
         queryRows.push({
@@ -2147,7 +2164,7 @@ async function handleToolCall(
           target_cpu_ms: metricMedian(te, "cpu"),
           baseline_input_bytes: metricMedian(be, "input"),
           target_input_bytes: metricMedian(te, "input"),
-          plan_changed: planChanged,
+          plan_changed: changed,
           status_base: be?.status || "missing",
           status_target: te?.status || "missing",
           error: te?.error || be?.error || null,
@@ -2161,6 +2178,7 @@ async function handleToolCall(
       name: data.name,
       started_at: data.started_at,
       duration_seconds: data.duration_seconds,
+      ...(data.time_use ? { time_use: data.time_use } : {}),
       settings: data.settings,
       benchmark: data.benchmark,
       machine: data.machine,
@@ -2243,6 +2261,7 @@ async function handleToolCall(
     const qids = [...new Set([...mapA.keys(), ...mapB.keys()])].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
     const ratios: number[] = [];
+    const pairs: Array<[RawQueryEntry | undefined, RawQueryEntry | undefined]> = [];
     const valsA: number[] = [];
     const valsB: number[] = [];
     const tagBuckets = new Map<string, number[]>();
@@ -2253,7 +2272,7 @@ async function handleToolCall(
       ratio: number | null;
       change: string | null;
       abs_delta: number | null;
-      plan_changed: boolean;
+      plan_changed: boolean | null;
       problem: boolean;
       about: string | null;
     }> = [];
@@ -2267,7 +2286,8 @@ async function handleToolCall(
       const va = metricMedian(ea, metric);
       const vb = metricMedian(eb, metric);
       const ratio = !problem && va != null && vb != null && va > 0 && vb > 0 ? vb / va : null;
-      const planChanged = Boolean(ea?.plan_hash && eb?.plan_hash && ea.plan_hash !== eb.plan_hash);
+      const changed = planChanged(ea, eb);
+      pairs.push([ea, eb]);
       if (ratio != null) {
         ratios.push(ratio);
         valsA.push(va!);
@@ -2277,7 +2297,7 @@ async function handleToolCall(
           tagBuckets.get(t)!.push(ratio);
         }
       }
-      if (onlyChanged && !problem && !planChanged && (ratio == null || Math.abs(ratio - 1) < 0.05)) continue;
+      if (onlyChanged && !problem && !changed && (ratio == null || Math.abs(ratio - 1) < 0.05)) continue;
       rows.push({
         query: qid,
         a: va,
@@ -2285,7 +2305,7 @@ async function handleToolCall(
         ratio: ratio ? Number(ratio.toFixed(4)) : null,
         change: pctChange(ratio),
         abs_delta: va != null && vb != null ? Number((vb - va).toFixed(2)) : null,
-        plan_changed: planChanged,
+        plan_changed: changed,
         problem,
         about: queryMeta[qid]?.about || null,
       });
@@ -2314,7 +2334,7 @@ async function handleToolCall(
       geomean_change: pctChange(gm),
       faster_5pct: ratios.filter((r) => r <= 0.95).length,
       slower_5pct: ratios.filter((r) => r >= 1.05).length,
-      plan_changes: rows.filter((r) => r.plan_changed).length,
+      plan_changes: planChanges(pairs),
       problems: rows.filter((r) => r.problem).length,
       tag_impacts: tagImpacts,
       top_improvements: sortedByChange.filter((r) => (r.ratio || 1) < 0.95).slice(0, 10),

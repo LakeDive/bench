@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { isLoadKind, RawResult, RunSummary, SiteMeta } from '../types';
 import { LoadComparePage } from './LoadComparePage';
+import { planChanged, planChanges } from '../planChanges';
 import { useJson } from '../utils';
 import {
   aggregateMetric,
@@ -241,7 +242,7 @@ function BenchmarkCompare() {
         eb,
         val,
         cur: { a: curA, b: curB, r: bad ? null : curCi?.ratio ?? changeRatio(curA, curB), ci: curCi },
-        plan_changed: Boolean(ea?.plan_hash && eb?.plan_hash && ea.plan_hash !== eb.plan_hash),
+        plan_changed: planChanged(ea, eb),
         problem: bad,
       };
     });
@@ -263,7 +264,7 @@ function BenchmarkCompare() {
       byMetric: out,
       faster: rs.filter((r) => r != null && r <= 0.95).length,
       slower: rs.filter((r) => r != null && r >= 1.05).length,
-      plans: rows.filter((r) => r.plan_changed).length,
+      plans: planChanges(rows.map((r) => [r.ea, r.eb])),
       problems: rows.filter((r) => r.problem).length,
     };
   }, [rows]);
@@ -355,7 +356,7 @@ function BenchmarkCompare() {
         return `| ${METRICS[m].label} | ${METRICS[m].fmt(s.a)} | ${METRICS[m].fmt(s.b)} | ${fmtChange(s.gm)} |`;
       }),
       '',
-      `Better (≥5%): **${stats.faster}** · Worse (≥5%): **${stats.slower}** · Plan changes: **${stats.plans}** · Problems: **${stats.problems}**`,
+      `Better (≥5%): **${stats.faster}** · Worse (≥5%): **${stats.slower}** · Plan changes: **${stats.plans ?? 'plans not captured'}** · Problems: **${stats.problems}**`,
       '',
       `Compare link: ${window.location.href}`,
     ];
@@ -382,7 +383,7 @@ function BenchmarkCompare() {
       r.val.cpu.r != null ? Number(r.val.cpu.r.toFixed(4)) : null,
       r.val.input.r != null ? Number(r.val.input.r.toFixed(4)) : null,
       r.val.mem.r != null ? Number(r.val.mem.r.toFixed(4)) : null,
-      r.plan_changed ? 'yes' : 'no',
+      r.plan_changed === null ? 'plans not captured' : r.plan_changed ? 'yes' : 'no',
     ]);
     downloadCsv(`compare-${cfgA}-vs-${cfgB}-${metric}.csv`, headers, csvRows);
   };
@@ -680,9 +681,13 @@ function BenchmarkCompare() {
                 <span className="text-bad">
                   <span className="tabular-nums font-medium">{stats.slower}</span> worse
                 </span>
-                <span className="text-warn">
-                  <span className="tabular-nums font-medium">{stats.plans}</span> plan changes
-                </span>
+                {stats.plans === null ? (
+                  <span className="text-muted">plans not captured</span>
+                ) : (
+                  <span className="text-warn">
+                    <span className="tabular-nums font-medium">{stats.plans}</span> plan changes
+                  </span>
+                )}
                 {stats.problems > 0 && (
                   <span className="text-bad">
                     <span className="tabular-nums font-medium">{stats.problems}</span> with problems
