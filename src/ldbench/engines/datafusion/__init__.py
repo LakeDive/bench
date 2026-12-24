@@ -39,6 +39,8 @@ PACKAGES = {"pyarrow": "27.0.0", "cloudpickle": "3.1.3",
 LAYOUT = 1                 # of a build's directory; one more when an older build must not be used any longer
 MEMORY_SHARE = 0.8         # of the memory for the pool; the rest is for what DataFusion does not count
 TABLE_THREADS = 16
+SUFFIX = ".parquet"
+RETRIES_S = (1, 3)   # pauses before the check after a run is tried again
 NOTE = ("reads the Parquet files of the Iceberg snapshot directly; "
         "does not use Iceberg metadata to skip files")
 # Without them DataFusion misses the files in the directories of partitions and reads 0.05 as a DOUBLE.
@@ -72,11 +74,55 @@ class DataFusion(Postgres):
 
     class Generator(Postgres.Generator):
         RESERVED_KEYWORDS = frozenset({"top"})   # SELECT top.x is read as SELECT TOP n
+        TRANSFORMS = Postgres.Generator.TRANSFORMS | {
+            exp.DayOfWeekIso: lambda self, e: f"EXTRACT(ISODOW FROM {self.sql(e, 'this')})",
+            exp.RegexpLike: lambda self, e: self.matches(e),
+            exp.TimeToStr: lambda self, e: self.time_to_text(e),
+            exp.UnixToTime: lambda self, e: self.refuse("from_unixtime, which has a time zone in Trino"),
+        }
+
+        def refuse(self, why: str) -> str:
+            self.unsupported(why)
+            return ""
+
+        def literal_sql(self, expression: exp.Literal) -> str:
+            """1e0 is a DOUBLE in Trino. DataFusion would read a DECIMAL, as it should for 1.0."""
+            if not expression.is_string and "e" in expression.name.lower():
+                return f"CAST('{expression.name}' AS DOUBLE)"
+            return super().literal_sql(expression)
+
+        def like_sql(self, expression: exp.Like) -> str:
+            r"""Without ESCAPE a \ is like any other character in Trino. In DataFusion it escapes the next."""
+            pattern = expression.expression
+            if not isinstance(expression.parent, exp.Escape):
+                if not isinstance(pattern, exp.Literal):
+                    return self.refuse("LIKE with a pattern that is no constant and may have a backslash")
+                expression = expression.copy()
+                expression.set("expression", exp.Literal.string(pattern.name.replace("\\", "\\\\")))
+            return super().like_sql(expression)
+
+        def matches(self, expression: exp.RegexpLike) -> str:
+            if "\\\\" in expression.expression.name:   # DataFusion makes a LIKE of it, but does not escape it
+                return self.refuse("a regular expression that looks for a backslash")
+            return self.binary(expression, "~")
+
+        def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
+            if expression.is_type(exp.DataType.Type.TIMESTAMPTZ):
+                return self.refuse("a time zone: DataFusion makes it a TIMESTAMP in UTC")
+            return super().cast_sql(expression, safe_prefix)
+
+        def time_to_text(self, expression: exp.TimeToStr) -> str:
+            """to_char() takes the codes of strftime, as SQLGlot has them. Only those that were compared with
+            Trino; no letters outside of a code."""
+            text = expression.args["format"]
+            if not isinstance(text, exp.Literal) or not re.fullmatch(r"(%[YmdHMS]|[^%A-Za-z])*", text.name):
+                return self.refuse("a date format with more than year, month, day, hour, minute and second")
+            return self.func("TO_CHAR", expression.this, text)
 
         def cte_sql(self, expression: exp.CTE) -> str:
             """DataFusion wants different names for the columns of a SELECT, also when the CTE names them. So
             `t(a, b) AS (SELECT x, x ...)` gets these names in its SELECTs too. Not where a clause could mean
-            the new name instead of a column of the table."""
+            the new name instead of a column of the table; that includes a UNION that is sorted."""
             names = expression.args["alias"].columns
             for select in _branches(expression.this):
                 columns = select.expressions
@@ -88,7 +134,9 @@ class DataFusion(Postgres):
 
 
 def _branches(query: exp.Expression) -> list[exp.Select]:
-    """The SELECTs whose rows a query returns: more than one with UNION and the like."""
+    """The SELECTs whose rows a query returns: several with UNION and the like, none when that is sorted."""
+    if isinstance(query, exp.SetOperation) and query.args.get("order"):
+        return []
     if isinstance(query, exp.SetOperation):
         return [*_branches(query.left), *_branches(query.right)]
     return [query] if isinstance(query, exp.Select) else []
@@ -129,7 +177,7 @@ def _pyiceberg():
         from pyiceberg.catalog import rest
     except ImportError as e:
         raise ValueError("DataFusion needs PyIceberg to find the files of a table: "
-                         "pip install 'lakedive-bench[datafusion]'") from e
+                         "uv sync --extra datafusion") from e
     return rest
 
 
@@ -149,7 +197,11 @@ def _load(schema: str) -> dict[str, Any]:
         return {t.name()[-1]: t for t in pool.map(catalog.load_table, catalog.list_tables(schema))}
 
 
-def _resolve(table) -> dict:
+def _data_directory(table) -> str:
+    return table.location().rstrip("/") + "/data/"
+
+
+def _resolve(table, listed: dict[str, tuple[int, int]]) -> dict:
     """What worker.register() gets: the directory with the files, or the schema of an empty table."""
     snapshot = table.current_snapshot()
     if not snapshot or snapshot.summary and snapshot.summary["total-data-files"] == "0":
@@ -157,18 +209,17 @@ def _resolve(table) -> dict:
 
         schema = schema_to_pyarrow(table.schema(), include_field_ids=False)
         return {"schema": base64.b64encode(schema.serialize()).decode()}
-    directory = table.location().rstrip("/") + "/data/"
-    why = _unreadable(table, directory)
-    if why:
-        name = ".".join(table.name())
-        raise ValueError(f"DataFusion cannot read the table {name} as plain Parquet files: {why}")
-    return {"files": directory}
+    if why := _unreadable(table, {path: size for path, (size, _) in listed.items()}):
+        raise _refused(table, why)
+    return {"files": _data_directory(table)}
 
 
-def _unreadable(table, directory: str) -> str | None:
-    if len(table.metadata.schemas) > 1:
-        return "its schema was changed, so its files may have other columns than the table"
-    partitioned = {f.source_id for spec in table.specs().values() for f in spec.fields}
+def _refused(table, why: str) -> ValueError:
+    name = ".".join(table.name())
+    return ValueError(f"DataFusion cannot read the table {name} as plain Parquet files: {why}")
+
+
+def _unreadable(table, listed: dict[str, int]) -> str | None:
     files = {}
     for task in table.scan().plan_files():
         file = task.file
@@ -177,21 +228,51 @@ def _unreadable(table, directory: str) -> str | None:
             return "it has delete files"
         if file.file_format.name != "PARQUET":
             return f"it has {file.file_format.name} files"
-        if not file.file_path.startswith(directory):
+        if not file.file_path.startswith(_data_directory(table)):
             return "it has files outside of its data directory"
-        if partitioned - set(file.value_counts or {}):
-            return "a column it is partitioned by is not in its files, or their metadata does not say so"
-    if files != _listing(directory):
+        if not file.file_path.endswith(SUFFIX):   # DataFusion leaves them out without an error
+            return f"it has a file whose name does not end in {SUFFIX}"
+    if files != listed:
         return "its data directory has other files than its current snapshot"
     return None
 
 
-def _listing(directory: str) -> dict[str, int]:
+def _listing(directory: str) -> dict[str, tuple[int, int]]:
+    """The files in the directory: path -> size and time of the last change."""
     from pyarrow import fs
 
-    selector = fs.FileSelector(directory.partition("://")[2], recursive=True)
+    selector = fs.FileSelector(directory.partition("://")[2], recursive=True, allow_not_found=True)
     found = stack.s3_filesystem().get_file_info(selector)
-    return {f"s3://{f.path}": f.size for f in found if f.type == fs.FileType.File}
+    return {f"s3://{f.path}": (f.size, f.mtime_ns) for f in found if f.type == fs.FileType.File}
+
+
+def _check_columns(table, path: str) -> None:
+    """DataFusion finds columns by their names in the file, Iceberg by the IDs there. They mean the same when
+    the file has exactly the columns of the table: IDs, names, types and order. The history of the schema
+    cannot tell, because old schemas can be removed from the metadata."""
+    import pyarrow.parquet as pq
+    from pyiceberg.io.pyarrow import pyarrow_to_schema
+
+    columns = pq.read_schema(path.partition("://")[2], filesystem=stack.s3_filesystem())
+    try:
+        found = _columns(pyarrow_to_schema(columns).as_struct())
+    except ValueError:
+        raise _refused(table, "the columns in its files have no field IDs") from None
+    if found != _columns(table.schema().as_struct()):
+        raise _refused(table, "its files have other columns than the table: another name, type or order")
+
+
+def _columns(of) -> Any:
+    """A type of Iceberg without what is no matter here: whether a column may be NULL, and its comment."""
+    from pyiceberg.types import ListType, MapType, StructType
+
+    if isinstance(of, StructType):
+        return [(f.field_id, f.name, _columns(f.field_type)) for f in of.fields]
+    if isinstance(of, ListType):
+        return of.element_id, _columns(of.element_type)
+    if isinstance(of, MapType):
+        return of.key_id, _columns(of.key_type), of.value_id, _columns(of.value_type)
+    return str(of)
 
 
 # ---------------------------------------------------------------- the engine
@@ -237,7 +318,7 @@ class DataFusionEngine:
         self._latest: str | None = None
         self._lock = threading.Lock()
         self._tables: dict[str, dict[str, dict]] = {}       # schema -> table -> _resolve()
-        self._metadata: dict[str, dict[str, str]] = {}      # schema -> table -> address of its metadata
+        self._states: dict[str, dict[str, tuple]] = {}      # schema -> table -> _state()
         self._resolution_ms = 0.0
 
     def check_stack(self) -> None:
@@ -265,14 +346,35 @@ class DataFusionEngine:
         for schema in schemas:
             tables = _load(schema)
             with ThreadPoolExecutor(TABLE_THREADS) as pool:
-                self._tables[schema] = dict(zip(tables, pool.map(_resolve, tables.values())))
-            self._metadata[schema] = {name: t.metadata_location for name, t in tables.items()}
+                state = self._states[schema] = self._state(tables, pool)
+                resolved = pool.map(_resolve, tables.values(), (listed for _, listed in state.values()))
+                self._tables[schema] = dict(zip(tables, resolved))
+                files = [(tables[name], path) for name, (_, listed) in state.items() for path in listed
+                         if "files" in self._tables[schema][name]]
+                list(pool.map(lambda file: _check_columns(*file), files))
         self._resolution_ms = (time.perf_counter() - started) * 1000
 
+    @staticmethod
+    def _state(tables: dict[str, Any], pool: ThreadPoolExecutor) -> dict[str, tuple[str, dict]]:
+        """Table -> the address of its metadata, and the files in its data directory."""
+        found = pool.map(lambda t: _listing(_data_directory(t)), tables.values())
+        return {name: (t.metadata_location, files) for (name, t), files in zip(tables.items(), found)}
+
     def tables_changed(self, schemas: list[str]) -> str | None:
+        for pause in (*RETRIES_S, None):
+            try:
+                return self._changed(schemas)
+            except Exception as e:   # one lost request is no reason to lose the results of a run
+                if pause is None:
+                    raise
+                log.warning("cannot check the tables, trying again in %s s: %s", pause, type(e).__name__)
+                time.sleep(pause)
+
+    def _changed(self, schemas: list[str]) -> str | None:
         for schema in schemas:
-            now = {name: t.metadata_location for name, t in _load(schema).items()}
-            before = self._metadata[schema]
+            with ThreadPoolExecutor(TABLE_THREADS) as pool:
+                now = self._state(_load(schema), pool)
+            before = self._states[schema]
             if changed := sorted(t for t in now.keys() | before.keys() if now.get(t) != before.get(t)):
                 return (f"{schema}.{changed[0]} changed during the run, "
                         "and DataFusion may have read files of both states")

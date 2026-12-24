@@ -1072,7 +1072,7 @@ targets:
 ```
 
 Apache DataFusion comes as its Python package, from release 56.0.0 on, on this machine only. ldbench needs PyIceberg
-to find the files of a table: `pip install 'lakedive-bench[datafusion]'`. It installs each version once below
+to find the files of a table: `uv sync --extra datafusion`. It installs each version once below
 `$LDBENCH_HOME/datafusion`, together with PyArrow, and records versions and hashes in the results. `config` takes the
 settings listed in `engines/datafusion/__init__.py` (`SETTINGS`), with their full names
 (`datafusion.execution.batch_size`). [What to know](#trino-and-duckdb-in-one-run) about one node, wall time, limits,
@@ -1083,9 +1083,14 @@ restarts and load tests with DuckDB is true for DataFusion too. The differences:
   time is `table_resolution_ms` in the result and not part of any query. DataFusion lists the directory of a table and
   skips files and row groups by the statistics in the Parquet files. So with a partitioned layout it opens the footer
   of every file, where an engine that reads Iceberg skips whole partitions first.
-- **Tables it cannot read are refused before the run**: with delete files, with a changed schema, with files outside of
-  the data directory, or with other files in it than the current snapshot has. When a table changes during the run, the
-  results of DataFusion count as failed, and levels of a load test as disturbed.
+- **Tables it cannot read are refused before the run**: with delete files, with files outside of the data
+  directory or without the ending `.parquet`, or with other files in that directory than the current snapshot
+  has. ldbench also reads the footer of every file: its columns must be those of the table, with the same
+  field IDs, names, types and order. So a table whose schema was changed after files were written is refused.
+  When a table or a file in its directory changes during the run, the results of DataFusion count as failed,
+  and levels of a load test as disturbed.
+- **NaN.** `max()` of a DOUBLE column with NaN can come from the statistics in the Parquet files, which leave
+  NaN out.
 - **Queries of the catalog.** The queries i01 to i06 of logistics ask the catalog for its tables and columns.
   DataFusion would only list what ldbench registered, so they count as not supported.
 - **Memory.** 80% of `memory` is a pool that the running queries share; sorts and aggregations that need more spill to

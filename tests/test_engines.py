@@ -172,10 +172,23 @@ def test_what_a_dialect_cannot_express_is_refused_and_not_dropped():
     ("SELECT TRY_CAST(s_tax_precentage * 2e0 AS BIGINT) FROM store", "makes a DOUBLE an integer"),
     ("SELECT a / b FROM t", "may divide integers"),                # the types are not known
     ("SELECT s_store_sk / no_such_column FROM store", "may divide integers"),
+    ("SELECT CAST(a AS varchar(5)) FROM t", "shortens"), ("SELECT CAST(a AS char) FROM t", "shortens"),
+    ("SELECT CAST(1e0 AS varchar)", "another text"), ("SELECT CAST(a AS varchar) FROM t", "another text"),
+    ("SELECT corr(a, b) FROM t", "corr"), ("SELECT repeat(a, 2) FROM t", "an array in Trino"),
+    ("SELECT a FROM t ORDER BY a FETCH FIRST 2 ROWS WITH TIES", "lose the ties"),
 ])
 def test_what_would_silently_change_a_query_is_refused(sql, message):
     with pytest.raises(benchmarks.TranslationError, match=message):
         benchmarks.translate(sql, "duckdb", "tpcds")
+
+
+def test_what_only_some_engines_do_is_refused_only_for_these():
+    for sql in ("SELECT greatest(a, b) FROM t", "SELECT least(a, b) FROM t"):
+        for dialect in ("duckdb", "postgres", "spark"):
+            with pytest.raises(benchmarks.TranslationError, match="greatest and least"):
+                benchmarks.translate(sql, dialect)
+        assert "(a, b)" in benchmarks.translate(sql, "snowflake")
+    assert "VARCHAR(5)" in benchmarks.translate("SELECT CAST(a AS varchar(5)) FROM t", "postgres")
 
 
 @pytest.mark.parametrize("sql", [

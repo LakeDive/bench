@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from pyarrow import fs
-from test_duckdb import external_stack, together
+from test_duckdb import external_stack, other_answers, together
 
 from ldbench import benchmarks, engines, queryprofile, runconfig, runner, stack
 from ldbench.engines import _process, _worker
@@ -149,6 +149,8 @@ def test_the_settings_reach_datafusion_and_all_of_them_exist(start):
     )
     assert settings["datafusion.optimizer.prefer_hash_join"] == "false" and None not in settings.values()
     assert settings["fair_spill_pool"] == str(int(2**30 * 0.8)) and settings["TOKIO_WORKER_THREADS"] == "2"
+    limit = _process.spill_limit(2**30)
+    assert settings["max_temp_directory_size"] == f"{limit // 1024}K"
     shown = r.session("s", {}).execute(
         "SELECT value FROM information_schema.df_settings WHERE name LIKE '%temp_dir%size'"
     )
@@ -190,7 +192,7 @@ def test_on_an_external_stack_it_gets_the_keys_of_the_engines_and_no_wrong_addre
 
 def test_without_pyiceberg_the_message_says_what_to_install(monkeypatch):
     monkeypatch.setitem(sys.modules, "pyiceberg.catalog", None)
-    with pytest.raises(ValueError, match=r"lakedive-bench\[datafusion\]"):
+    with pytest.raises(ValueError, match="uv sync --extra datafusion"):
         runconfig.from_dict({"targets": [{"source": "56.0.0", "engine": "datafusion"}]})
 
 
@@ -234,6 +236,23 @@ def test_the_columns_of_a_cte_get_their_names_in_its_selects():
 )
 def test_but_not_where_a_clause_could_mean_the_new_name(sql):
     assert " AS b" not in translated(f"WITH t(a, b) AS ({sql}) SELECT 1 FROM t").partition(") SELECT")[0]
+
+
+def test_not_in_a_sorted_union_either(start):
+    sql = "SELECT x, y FROM (VALUES (1, 9), (2, 8)) u(x, y) UNION ALL SELECT 5, 1 ORDER BY y LIMIT 1"
+    sql = translated(f"WITH t(y, x) AS ({sql}) SELECT y, x FROM t").rstrip(";")
+    assert start().session(None, {}).execute(sql).rows == [(5, 1)]
+
+
+def test_answers_are_those_of_trino(start):
+    assert other_answers(start().session(None, {}), "datafusion") == []
+
+
+def test_a_constant_with_an_exponent_is_a_double(start):
+    sql = translated("SELECT 1e0, 1E6 * 2, 1.0, 2e0 / 3").rstrip(";")
+    row = start().session(None, {}).execute(sql).rows[0]
+    assert row == (1.0, 2e6, Decimal("1.0"), 2 / 3)
+    assert [type(v) for v in row] == [float, float, Decimal, float]
 
 
 def test_a_table_called_top_is_no_keyword(start):
@@ -585,111 +604,206 @@ def test_the_storage_secret_is_nowhere_to_be_seen(start, monkeypatch):
 
 
 # ---------------------------------------------------------------- tables
+COLUMNS = {"id": (1, pa.int64()), "name": (2, pa.string()), "tags": (3, pa.list_(pa.int32()))}
+
+
+def parquet(columns=None) -> bytes:
+    """A file with these columns: name -> field ID and type. The one of a list's elements is 9."""
+
+    def field(name, i, kind):
+        if pa.types.is_list(kind):
+            kind = pa.list_(field("element", i and 9, kind.value_type))
+        return pa.field(name, kind, metadata={"PARQUET:field_id": str(i)} if i else None)
+
+    schema = pa.schema([field(name, *c) for name, c in (columns or COLUMNS).items()])
+    out = pa.BufferOutputStream()
+    pq.write_table(schema.empty_table(), out)
+    return out.getvalue().to_pybytes()
+
+
+SIZE = len(parquet())
+
+
 def table(
-    files=("a", "b"),
+    files=("a.parquet", "part=1/b.parquet"),
     deletes=(),
-    schemas=1,
     total="2",
-    partitioned_by=(),
-    counts=(1, 2),
     file_format="PARQUET",
     location="s3://lake/s/t-1",
     directory="s3://lake/s/t-1/data/",
+    metadata="v1",
+    name="t",
 ):
-    """What engine._resolve reads of a PyIceberg table."""
+    """What the engine reads of a PyIceberg table."""
     from pyiceberg.schema import Schema
-    from pyiceberg.types import LongType, NestedField, StringType
+    from pyiceberg.types import IntegerType, ListType, LongType, NestedField, StringType
 
     tasks = [
         SimpleNamespace(
             delete_files=deletes,
             file=SimpleNamespace(
-                file_path=f"{directory}{f}.parquet",
-                file_size_in_bytes=10,
-                value_counts=dict.fromkeys(counts, 5),
+                file_path=f"{directory}{f}",
+                file_size_in_bytes=SIZE,
                 file_format=SimpleNamespace(name=file_format),
             ),
         )
         for f in files
     ]
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "name", StringType(), doc="a comment"),
+        NestedField(3, "tags", ListType(9, IntegerType())),
+    )
     return SimpleNamespace(
-        name=lambda: ("s", "t"),
+        name=lambda: ("s", name),
         location=lambda: location,
-        metadata_location="v1",
+        metadata_location=metadata,
         scan=lambda: SimpleNamespace(plan_files=lambda: tasks),
-        metadata=SimpleNamespace(schemas=list(range(schemas))),
-        specs=lambda: {0: SimpleNamespace(fields=[SimpleNamespace(source_id=i) for i in partitioned_by])},
-        schema=lambda: Schema(NestedField(1, "id", LongType()), NestedField(2, "name", StringType())),
+        schema=lambda: schema,
         current_snapshot=lambda: total and SimpleNamespace(summary={"total-data-files": total}),
     )
 
 
 @pytest.fixture
-def storage(monkeypatch):
-    """The files in the storage: names without the bucket, 10 bytes each unless it says something else."""
-    files = {"lake/s/t-1/data/a.parquet": 10, "lake/s/t-1/data/b.parquet": 10}
-
-    def listing(selector):
-        assert selector.recursive and selector.base_dir == "lake/s/t-1/data/"
-        return [SimpleNamespace(path=p, size=n, type=fs.FileType.File) for p, n in files.items()] + [
-            SimpleNamespace(path="lake/s/t-1/data/part=1", size=None, type=fs.FileType.Directory)
-        ]
-
-    monkeypatch.setattr(stack, "s3_filesystem", lambda: SimpleNamespace(get_file_info=listing))
-    return files
+def data(monkeypatch, tmp_path):
+    """The data directory of the table in a storage that is a directory here, with the files of table()."""
+    storage = tmp_path / "storage"
+    directory = storage / "lake" / "s" / "t-1" / "data"
+    (directory / "part=1").mkdir(parents=True)
+    for name in ("a.parquet", "part=1/b.parquet"):
+        (directory / name).write_bytes(parquet())
+    files = fs.SubTreeFileSystem(str(storage), fs.LocalFileSystem())
+    monkeypatch.setattr(stack, "s3_filesystem", lambda: files)
+    return directory
 
 
-def test_a_table_is_the_directory_with_exactly_its_files(storage):
-    assert engine._resolve(table()) == {"files": "s3://lake/s/t-1/data/"}
-    assert engine._resolve(table(partitioned_by=[2], location="s3://lake/s/t-1/")) == {
-        "files": "s3://lake/s/t-1/data/"
-    }
+@pytest.fixture
+def prepare(monkeypatch):
+    """prepare(table, ...) is what prepare_tables() finds for the schema `s`, by the names of the tables."""
+
+    def prepare(*tables):
+        monkeypatch.setattr(engine, "_load", lambda schema: {t.name()[1]: t for t in tables})
+        e = engine.DataFusionEngine()
+        e.prepare_tables(["s"])
+        return e._tables["s"]
+
+    return prepare
+
+
+@pytest.mark.parametrize("location", ["s3://lake/s/t-1", "s3://lake/s/t-1/"])
+def test_a_table_is_the_directory_with_exactly_its_files(data, prepare, location):
+    assert prepare(table(location=location)) == {"t": {"files": "s3://lake/s/t-1/data/"}}
 
 
 @pytest.mark.parametrize("total", ["0", None])
-def test_an_empty_table_is_its_schema_and_nothing_is_planned(storage, total):
+def test_an_empty_table_is_its_schema_and_nothing_is_planned(data, prepare, total):
     t = table(total=total)
     t.scan = lambda: pytest.fail("planned")
-    schema = pa.ipc.read_schema(pa.py_buffer(base64.b64decode(engine._resolve(t)["schema"])))
-    assert schema.names == ["id", "name"] and schema.types[0] == pa.int64()
+    schema = pa.ipc.read_schema(pa.py_buffer(base64.b64decode(prepare(t)["t"]["schema"])))
+    assert schema.names == ["id", "name", "tags"] and schema.types[0] == pa.int64()
+    assert "schema" in prepare(table(total=total, location="s3://lake/s/no-files-yet"))["t"]
 
 
 @pytest.mark.parametrize(
     "changes, message",
     [
         ({"deletes": ["x"]}, "delete files"),
-        ({"schemas": 2}, "its schema was changed"),
-        ({"partitioned_by": [3]}, "partitioned by"),
         ({"file_format": "ORC"}, "ORC files"),
         ({"directory": "s3://lake/elsewhere/"}, "outside of its data directory"),
-        ({"files": ["a"]}, "other files than its current snapshot"),
-        ({"files": ["a", "b", "c"]}, "other files"),
+        ({"files": ["a.parquet"]}, "other files than its current snapshot"),
+        ({"files": ["a.parquet", "part=1/b.parquet", "c.parquet"]}, "other files"),
     ],
 )
-def test_a_table_that_is_more_than_its_files_is_refused(storage, changes, message):
+def test_a_table_that_is_more_than_its_files_is_refused(data, prepare, changes, message):
     with pytest.raises(ValueError, match=f"cannot read the table s.t as plain Parquet files: .*{message}"):
-        engine._resolve(table(**changes))
+        prepare(table(**changes))
 
 
-def test_a_file_that_was_replaced_is_refused(storage):
-    storage["lake/s/t-1/data/a.parquet"] = 11
+@pytest.mark.parametrize("name", ["b.PARQUET", "b.parq", "b", "b.parquet.zst"])
+def test_a_file_that_datafusion_would_leave_out_is_refused(data, prepare, name):
+    (data / "part=1" / "b.parquet").rename(data / name)
+    with pytest.raises(ValueError, match="a file whose name does not end in .parquet"):
+        prepare(table(files=["a.parquet", name]))
+
+
+ID, NAME, TAGS = COLUMNS["id"], COLUMNS["name"], COLUMNS["tags"]
+
+
+@pytest.mark.parametrize(
+    "columns, message",
+    [
+        ({"id": ID, "old": NAME, "tags": TAGS}, "other columns"),
+        ({"id": ID, "name": (7, pa.string()), "tags": TAGS}, "other columns"),
+        ({"id": (1, pa.int32()), "name": NAME, "tags": TAGS}, "other columns"),
+        ({"id": ID, "name": NAME, "tags": (3, pa.list_(pa.int64()))}, "other columns"),
+        ({"name": NAME, "id": ID, "tags": TAGS}, "other columns"),
+        ({"id": ID, "name": NAME}, "other columns"),
+        ({**COLUMNS, "more": (4, pa.string())}, "other columns"),
+        ({name: (None, kind) for name, (_, kind) in COLUMNS.items()}, "no field IDs"),
+    ],
+    ids=["name", "id", "type", "element", "order", "missing", "more", "no ids"],
+)
+def test_a_file_with_other_columns_than_the_table_is_refused(data, prepare, monkeypatch, columns, message):
+    """However the metadata of the table looks: it may not know the old schema any more."""
+    (data / "part=1" / "b.parquet").write_bytes(parquet(columns))
+    t = table()
+    listing = engine._listing
+    monkeypatch.setattr(
+        engine, "_listing", lambda d: {f: (SIZE, changed) for f, (_, changed) in listing(d).items()}
+    )
+    with pytest.raises(ValueError, match=f"cannot read the table s.t as plain Parquet files: .*{message}"):
+        prepare(t)
+
+
+def test_a_file_that_was_replaced_is_refused(data, prepare):
+    (data / "a.parquet").write_bytes(b"x")
     with pytest.raises(ValueError, match="other files than its current snapshot"):
-        engine._resolve(table())
+        prepare(table())
 
 
-def test_the_tables_are_resolved_before_the_start_and_checked_after_the_run(start, storage, monkeypatch):
-    now = {"t": table(), "empty": table(total="0")}
-    monkeypatch.setattr(engine, "_load", lambda schema: now)
-    e = start.engine
-    e.prepare_tables(["s"])
+@pytest.fixture
+def prepared(start, data, monkeypatch):
+    """The engine after prepare_tables(), and the tables that the catalog has: tests change them."""
+    now = {"t": table(), "empty": table(total="0", name="empty", location="s3://lake/s/empty")}
+    monkeypatch.setattr(engine, "_load", lambda schema: dict(now))
+    monkeypatch.setattr(engine, "RETRIES_S", (0, 0))
+    start.engine.prepare_tables(["s"])
+    return start.engine, now
+
+
+def test_the_tables_are_resolved_before_the_start_and_checked_after_the_run(start, prepared):
+    e, now = prepared
     assert e._tables["s"]["t"] == {"files": "s3://lake/s/t-1/data/"} and "schema" in e._tables["s"]["empty"]
     config = start().effective_config
     assert config["table_resolution_ms"] > 0 and config["client"] == "in-process" and config["restarts"] == []
     assert config["notes"] == [engine.NOTE] and "does not use Iceberg metadata to skip files" in engine.NOTE
     assert e.tables_changed(["s"]) is None
-    changed = table()
-    changed.metadata_location = "v2"
-    now = {**now, "t": changed}
+    now["t"] = table(metadata="v2")
     assert e.tables_changed(["s"]).startswith("s.t changed during the run")
-    del now["t"], now["empty"]
+    now.clear()
     assert e.tables_changed(["s"]).startswith("s.empty changed")
+
+
+@pytest.mark.parametrize("name", ["stray.parquet", "a.parquet", "../../empty/data/first.parquet"])
+def test_a_file_that_came_during_the_run_is_noticed_too(data, prepared, name):
+    e, _ = prepared
+    time.sleep(0.02)  # so that the file that is replaced has another time
+    (data / name).parent.mkdir(parents=True, exist_ok=True)
+    (data / name).write_bytes(parquet())
+    assert "changed during the run" in e.tables_changed(["s"])
+
+
+def test_a_request_that_fails_after_the_run_is_tried_again(prepared, monkeypatch):
+    e, now = prepared
+    left = [OSError("reset"), OSError("reset")]
+
+    def load(schema):
+        if left:
+            raise left.pop()
+        return now
+
+    monkeypatch.setattr(engine, "_load", load)
+    assert e.tables_changed(["s"]) is None and not left
+    left += [OSError("reset")] * 3
+    with pytest.raises(OSError, match="reset"):
+        e.tables_changed(["s"])
