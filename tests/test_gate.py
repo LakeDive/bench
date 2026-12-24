@@ -733,6 +733,114 @@ def test_confirm_without_containers_takes_reviewed_variants(rerun, monkeypatch):
         gate.confirm_config(first, gate.evaluate(first))
 
 
+RELEASES = {"duckdb": ("1.5.4", "2.0.1"), "datafusion": ("56.0.0", "57.0.0")}
+
+
+@pytest.fixture
+def local(rerun, monkeypatch):
+    """`rerun` of two releases of an engine in a process: local(edit, engine) with what resolve() was asked for."""
+    installed = {}      # what is there now, per release
+
+    class Local:
+        def __init__(self, name):
+            self.name = name
+
+        def resolve(self, spec, recorded):
+            go.asked.append((self.name, spec, recorded))
+            return ResolvedTarget(self.name, spec, None, spec, None, installed[spec])
+
+    def go(edit=lambda first: None, engine="duckdb", second=None):
+        first, go.asked = copy.deepcopy(rerun.first), []
+        for t, c, release in zip(first["run_config"]["targets"], first["configurations"], RELEASES[engine]):
+            t.update(source=release, engine=engine)
+            c.update(image=None, engine=engine, source={
+                "kind": "pypi", "commit": release, "wheels": {f"{engine}-{release}.whl": "a" * 64},
+                **({"extensions": {"iceberg": {"url": "x", "sha256": "b" * 64}}} if engine == "duckdb" else {})})
+            installed[release] = copy.deepcopy(c["source"])
+        again = copy.deepcopy(first) if second is None else second
+        edit(first)
+        return rerun(again, first)
+
+    monkeypatch.setattr(runner, "get_engine", Local)
+    go.installed, go.asked, go.calls = installed, [], rerun.calls
+    return go
+
+
+@pytest.mark.parametrize("engine", list(RELEASES))
+def test_confirm_repeats_exact_releases_of_the_engines_in_a_process(local, engine):
+    g = local(engine=engine)
+    assert g["exit_code"] == 1 and [t.engine for t in local.calls[0].targets] == [engine] * 2, g["confirm"]
+    extension = {"iceberg": "b" * 64} if engine == "duckdb" else {}
+    assert local.asked == [(engine, r, {f"{engine}-{r}.whl": "a" * 64, **extension}) for r in RELEASES[engine]]
+
+
+def test_confirm_with_the_engine_of_the_whole_run(local):
+    def edit(first):
+        first["run_config"]["engine"] = "duckdb"
+        for t in first["run_config"]["targets"]:
+            del t["engine"]
+
+    assert local(edit)["exit_code"] == 1 and len(local.asked) == 2
+
+
+def not_run(local, edit, engine="duckdb"):
+    """The re-run is refused before anything is installed."""
+    g = local(edit, engine, RuntimeError("must not run"))
+    assert (g["exit_code"], local.calls, local.asked) == (2, [], []), g["confirm"]
+    return g["confirm"]["error"]
+
+
+@pytest.mark.parametrize("source", ["latest", "2.0", "2.0.1rc1", "../2.0.1", "2.0.1\n", "https://example.com/duckdb.whl",
+                                    "external", "github:acme/duckdb@main", ""])
+def test_confirm_installs_only_exact_releases(local, source):
+    for engine in RELEASES:
+        error = not_run(local, lambda first: first["run_config"]["targets"][1].update(source=source), engine)
+        assert f"is not an exact release of {engine}" in error
+
+
+@pytest.mark.parametrize("settings", [
+    {"config": {"allow_unsigned_extensions": True}}, {"config": {"datafusion.runtime.temp_directory": "/tmp"}},
+    {"config": {"threads": "1; x"}}, {"config": "x"}, {"catalog": {"iceberg": {"a": "b"}}}, {"jvm": ["-Xmx1g"]},
+    {"session": {"a": "b"}}, {"init": "x"}])
+@pytest.mark.parametrize("where", ["target", "variant"])
+@pytest.mark.parametrize("engine", list(RELEASES))
+def test_confirm_lets_the_engine_check_its_settings(local, settings, where, engine):
+    def edit(first):
+        if where == "target":
+            first["run_config"]["targets"][0].update(settings)
+        else:
+            first["run_config"]["variants"] = [{"name": "default", **settings}]
+
+    assert where in not_run(local, edit, engine)
+
+
+def test_confirm_needs_the_hashes_of_what_was_measured(local):
+    for engine in RELEASES:
+        error = not_run(local, lambda first: [first["configurations"][1]["source"].pop(k, 0)
+                                              for k in ("wheels", "extensions")], engine)
+        assert f"does not say which files of {engine} {RELEASES[engine][1]} were measured" in error
+
+
+def test_confirm_refuses_a_plugin_and_a_cluster_for_the_engines_in_a_process(local):
+    assert "not 'acme'" in not_run(local, lambda first: first["run_config"]["targets"][1].update(engine="acme"))
+    assert "cannot be used" in not_run(local, lambda first: first["run_config"].update(cluster={"workers": 2, "x": 1}))
+    assert "only clusters that ldbench starts" in not_run(
+        local, lambda first: first["run_config"].update(cluster={"type": "external"}))
+
+
+def test_confirm_notices_other_files_in_the_re_run(local):
+    def edit(first):   # of the second release; the installation compares them too
+        first["configurations"][1]["source"]["wheels"] = {"duckdb-2.0.1.whl": "c" * 64}
+
+    g = local(edit)
+    assert g["exit_code"] == 2 and local.calls == [] and "another build" in g["confirm"]["error"]
+    first = local()
+    assert first["exit_code"] == 1
+    second = copy.deepcopy(result(query("base/default"), query("change/default", wall=SLOW)))
+    g = local(second=second)      # without the files in it
+    assert g["exit_code"] == 2 and "the re-run measured another build of base, change" in g["confirm"]["error"]
+
+
 @pytest.mark.parametrize("change", [
     {"resources": {"memory": "1g\n-XX:OnOutOfMemoryError=x"}}, {"resources": {"memory": "1g", "pids": 1}},
     {"resources": {"cpus": "--privileged"}}, {"cluster": {"type": "docker", "deploy": "x"}},

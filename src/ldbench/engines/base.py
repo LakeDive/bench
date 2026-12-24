@@ -184,6 +184,13 @@ class Engine(Protocol):
     #   tables_changed(schemas) -> str | None            called once when everything was measured: why the engine may
     #                                                    have read other tables than prepare_tables() saw. The results
     #                                                    then count as failed
+    #   release, check_config(overrides), resolve(spec, recorded)
+    #                                                    only of built-in engines in a process of this
+    #                                                    machine, for `ldbench gate --confirm`, which does
+    #                                                    not trust the result it repeats: the pattern of an
+    #                                                    exact release; ValueError for settings a run config
+    #                                                    must not have; the build with exactly the `recorded`
+    #                                                    hashes, compared before any of it runs
     #   overrides_dir: Path                              the plugin's own query overrides,
     #                                                    <benchmark>/[sf<N>/]<query>.sql with a `-- reason:` line
     #   monitoring_catalogs: tuple[str, ...]             catalogs start() has to add for sampler() / cpu_profile()

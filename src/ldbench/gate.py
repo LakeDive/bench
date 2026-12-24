@@ -20,6 +20,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import benchmarks, profiles, runconfig, stack, stats, validate
+from .engines import get as get_engine
+from .engines._process import build_hashes
 from .masking import MASK, mask_text
 from .report import _measured, fmt_bytes, fmt_ms
 from .report.loadreport import is_load
@@ -510,7 +512,7 @@ _OVERRIDES = {"catalog", "config", "session", "jvm", "resource_groups"}
 _REPEATED = {
     # only a label, but part of the machine fingerprint: never looked up, and no path
     "profile": lambda v: v is None or (isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", v)),
-    "engine": lambda v: v == "trino",       # whose builds _check_builds can compare
+    "engine": lambda v: _rerun_engine(v),
     "benchmark": lambda v: v in benchmarks.available(),
     "scale_factor": lambda v: re.fullmatch(r"\d{1,6}(\.\d{1,6})?", str(v)),
     "layout": lambda v: v is None or isinstance(v, str), "layouts": lambda v: _all_text(v),
@@ -545,24 +547,46 @@ def _local_cluster(v) -> bool:
     return isinstance(v, dict) and set(v) <= {"type", "workers"} and _count(v.get("workers", 0), 0)
 
 
-def _check_source(name: str, source: str) -> None:
+# whose builds _check_builds can compare. Never a plugin: the result would choose the code that runs
+_RERUN_ENGINES = ("trino", "duckdb", "datafusion")
+
+
+def _rerun_engine(v) -> bool:
+    if v not in _RERUN_ENGINES:
+        raise GateError(f"only the engines {', '.join(_RERUN_ENGINES)} can be re-run, not {str(v)[:40]!r}")
+    return True
+
+
+def _check_source(name: str, source: str, engine: str) -> None:
     """The target forms that shared runs accept. No part may start with "-": git and docker would read an option."""
     from .request import _TARGET_RX
 
+    if engine != "trino":
+        if not get_engine(engine).release.fullmatch(source):
+            raise GateError(f"target {name}: {source[:80]!r} is not an exact release of {engine}")
+        return
     if len(source) > 200 or not _TARGET_RX.fullmatch(source) or source == "external" or \
             re.search(r"(?:^|[:/@#])-", source):
         raise GateError(f"target {name}: {source[:80]!r} is not a release, an image, a GitHub ref or a pull request")
 
 
-def _check_settings(d: dict, what: str, keys: set[str], process: bool) -> None:
-    """One target or variant. In the process runtime Trino runs on this machine without a container, where JVM options
-    run commands and config and catalog properties name files and plugins: only the reviewed variants may set them."""
+def _check_settings(d: dict, what: str, keys: set[str], process: bool, engines: set[str]) -> None:
+    """One target or variant of `engines`. In the process runtime Trino runs on this machine without a container,
+    where JVM options run commands and config and catalog properties name files and plugins: only the reviewed
+    variants may set them. The other engines check their settings themselves."""
     unknown = sorted(k for k in set(d) - keys if not str(k).startswith("x-"))
     if unknown:
         raise GateError(f"{what} has settings a re-run does not know: {', '.join(unknown)}")
     if clean(d.get("name", "")) != str(d.get("name", "")):
         raise GateError(f"{what}: the name has control characters or a workflow command")
     mine = {k: d[k] for k in _OVERRIDES if d.get(k)}
+    for engine in sorted(engines - {"trino"}):
+        try:
+            get_engine(engine).check_config(mine)
+        except (AttributeError, ValueError) as e:
+            raise GateError(f"{what}: {e}") from e
+    if "trino" not in engines:
+        return
     reviewed = [{k: v[k] for k in _OVERRIDES if v.get(k)} for f in profiles.variants().values() for v in f["variants"]]
     if mine in reviewed:
         return
@@ -594,20 +618,22 @@ def _checked_config(recorded) -> dict:
     raw["targets"] = [t if isinstance(t, dict) else {"source": str(t)} for t in raw["targets"]]
     process = runtime() == "process" or "process" in [(c.get("cluster") or {}).get("type") for c in (raw, *raw["targets"])
                                                       if isinstance(c.get("cluster") or {}, dict)]
+    engines = set()
     for t in raw["targets"]:
-        name = str(t.get("name") or t.get("source"))[:80]
-        _check_source(name, str(t.get("source")))
-        _check_settings(t, f"target {name}", runconfig.TARGET_KEYS, process)
-        if not _REPEATED["engine"](t.get("engine", "trino")) or not _local_cluster(t.get("cluster")):
-            raise GateError(f"target {name}: the recorded engine or cluster cannot be used")
+        name, engine = str(t.get("name") or t.get("source"))[:80], t.get("engine", raw.get("engine", "trino"))
+        if not _rerun_engine(engine) or not _local_cluster(t.get("cluster")):
+            raise GateError(f"target {name}: the recorded cluster cannot be used")
+        engines.add(engine)
+        _check_source(name, str(t.get("source")), engine)
+        _check_settings(t, f"target {name}", runconfig.TARGET_KEYS, process, {engine})
     for v in raw.get("variants") or []:
-        _check_settings(v, f"variant {str(v.get('name'))[:80]}", runconfig.VARIANT_KEYS, process)
+        _check_settings(v, f"variant {str(v.get('name'))[:80]}", runconfig.VARIANT_KEYS, process, engines)
     return raw
 
 
 def _build(configuration: dict) -> tuple:
     source = configuration.get("source") or {}
-    return configuration.get("image"), source.get("commit"), source.get("digest")
+    return configuration.get("image"), source.get("commit"), source.get("digest"), build_hashes(source)
 
 
 def _check_builds(result: dict, cfg: runconfig.RunConfig) -> None:
@@ -619,13 +645,19 @@ def _check_builds(result: dict, cfg: runconfig.RunConfig) -> None:
     for t in cfg.targets:
         if t.name not in then:
             raise GateError(f"{t.name} did not start in the first run")
+        if t.engine != "trino":
+            if not _build(then[t.name])[-1]:
+                raise GateError(f"the result does not say which files of {t.engine} {t.source} were measured (no "
+                                f"hashes for {t.name}), so a re-run may measure another build")
+            continue
         release = re.search(r"(?:^github:|//github\.com/)trinodb/trino(?:@|/tree/|/commit/)\d+$", t.source)   # resolves to the published image
         if t.source.startswith(("github:", "https:", "pr")) and not release and \
                 trino_target.source_of(t.source)["commit"] != _build(then[t.name])[1]:
             raise GateError(f"{t.name} ({t.source}) is now another build than the one that was measured")
     for t in cfg.targets:
-        now = runner.get_engine(t.engine).resolve(t.source)
-        if (now.image, now.source.get("commit"), now.source.get("digest")) != _build(then[t.name]):
+        engine, measured = runner.get_engine(t.engine), _build(then[t.name])
+        now = engine.resolve(t.source) if t.engine == "trino" else engine.resolve(t.source, measured[-1])
+        if _build({"image": now.image, "source": now.source}) != measured:
             raise GateError(f"{t.name} ({t.source}) is now another build than the one that was measured")
 
 

@@ -226,6 +226,10 @@ The run config in the file is not trusted: targets must have the forms that requ
 `github:owner/repo@ref`, a pull request; no `git:` or `tarball:`), a branch is looked up before anything is built, and
 settings that `--confirm` does not know refuse the re-run. In the process runtime, where Trino runs without a
 container, so do `jvm`, `config` and `catalog` settings, unless they are one of the variants in `profiles/variants/`.
+DuckDB and DataFusion are re-run only at an exact release (not `latest`), with the settings they accept, and only with
+the files that were measured: `result.json` has the hash of every package and extension, and ldbench compares them
+before any of these files runs, also after a new download. A result without these hashes is "can't tell". Engines from
+plugins are not re-run, because a file must not choose which code runs here.
 The re-run still starts the images and builds named in the file, as `ldbench compare` would, so use it where you ran
 the benchmark, not on a file from someone else.
 
