@@ -731,11 +731,19 @@ def test_a_closed_session_runs_nothing(start):
                                  "/* a */ -- b\n set search_path = 'memory.main'", "SELECT 1; SET threads = 1", "USE memory",
                                  "DETACH memory", "SELECT * FROM enable_logging('QueryLog')", "CALL enable_logging()",
                                  'SELECT * FROM "disable_logging" ()', "CALL enable_profiling()",
+                                 "SELECT * FROM enable_logging/* a */ -- b\n ('QueryLog')",
                                  "EXPLAIN ANALYZE SELECT * FROM truncate_duckdb_logs()"])
 def test_sql_reaches_no_local_file_no_extension_and_no_setting(sql, start):
     with pytest.raises(RuntimeError, match="disabled (by|through) configuration|not allowed: (all|it changes what all) sessions "
                                            "share"):
         start().session(None, {}).execute(sql)
+
+
+def test_many_comments_do_not_slow_the_check_of_a_statement():
+    started = time.monotonic()
+    assert not worker.OWN_VIEW.match("/* a */ " * 5000 + "CREATE TABLE t (x int)")
+    assert worker.OWN_VIEW.match("/* a * b **/ -- c\n" * 5000 + "CREATE VIEW v AS SELECT 1")
+    assert time.monotonic() - started < 5
 
 
 @pytest.mark.parametrize("sql", ["EXPLAIN ANALYZE CREATE TABLE memory.main.t AS SELECT 1",

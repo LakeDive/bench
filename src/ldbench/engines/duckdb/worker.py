@@ -27,12 +27,12 @@ WHOLE_PROCESS = ("peak_buffer_memory_bytes",)   # and process_cpu_ms: they count
 # They change what all sessions share, or could: the settings are locked, but not those of the profile.
 REFUSED = {"SET", "VARIABLE_SET", "PRAGMA", "ATTACH", "DETACH", "LOAD"}
 # A view that goes to the schema of the session, because its name has no other one.
-GAP = r"(\s|--[^\n]*\n|/\*.*?\*/)*"
+GAP = r"(?:\s|--[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/)*"   # only one way to match a text: this never gets slow
 OWN_VIEW = re.compile(rf'{GAP}CREATE\s+(OR\s+REPLACE\s+)?(TEMP(ORARY)?\s+)?VIEW\s+(\w+|"[^"]+")\s*(\(|AS\b)',
                       re.IGNORECASE | re.DOTALL)
 EXPLAINED = re.compile(rf"{GAP}EXPLAIN\b{GAP}(ANALY[SZ]E\b|\(\s*(ANALY[SZ]E|FORMAT)\b[^)]*\))?", re.IGNORECASE | re.DOTALL)
 # Functions that change what all sessions share, and that a SELECT can call.
-REFUSED_FUNCTIONS = re.compile(r'\b(((enable|disable)_\w+|truncate_duckdb_logs)"?\s*\()', re.IGNORECASE)
+REFUSED_FUNCTIONS = re.compile(rf'\b((?:enable|disable)_\w+|truncate_duckdb_logs)"?{GAP}\(', re.IGNORECASE)
 FIRST_ROWS = 2000
 BATCH_ROWS = 10_000
 
@@ -137,7 +137,7 @@ class Session:
 
     def _check(self, sql: str) -> None:
         if found := REFUSED_FUNCTIONS.search(sql):
-            raise RuntimeError(f"the function {found[2]} is not allowed: it changes what all sessions share")
+            raise RuntimeError(f"the function {found[1]} is not allowed: it changes what all sessions share")
         for statement in self.con.extract_statements(sql):
             kind = statement.type.name
             if kind in REFUSED:

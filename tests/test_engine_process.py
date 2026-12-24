@@ -167,6 +167,24 @@ def test_a_cancel_before_the_start_is_sent_starts_nothing(start, monkeypatch):
     assert made[0].proc.poll() is not None and s.execute("0").rows == [(1,)] and len(made) == 2
 
 
+def test_stop_does_not_wait_for_a_start_that_was_interrupted(start, monkeypatch):
+    r = start()
+    s = r.session(None, {})
+    s.execute("0")
+    ended(r)
+
+    def interrupted(self, name, value):
+        object.__setattr__(self, name, value)
+        if name == "_starter" and value:   # right after the session said that it starts the process
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(_process.RunningProcess, "__setattr__", interrupted, raising=False)
+        s.execute("0")
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(r.stop).result(5)
+
+
 def test_stop_ends_a_start(start, silent):
     r = start()
     s = r.session(None, {})
