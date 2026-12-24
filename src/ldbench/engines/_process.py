@@ -172,6 +172,7 @@ class Process:
         self._lock = threading.Lock()        # of the four above
         self._send_lock = threading.Lock()
         self._why: str | None = None
+        self._fault: int | None = None
         self._stopped = False
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
@@ -205,11 +206,12 @@ class Process:
         with self._lock:
             self.ended = True
             waiting, self._waiting = self._waiting, {}
-        for request, (future, _) in waiting.items():
+        for request, (future, session) in waiting.items():
             e = ProcessEnded(text)
-            # which of several statements ended it cannot be told apart
-            e.error_kind = ("cancelled" if request in self._cancelled else
-                            "engine_restarted" if len(waiting) > 1 else None)
+            if request in self._cancelled:
+                e.error_kind = "cancelled"
+            elif len(waiting) > 1 or self._fault not in (None, session):   # which of several ended it is not known
+                e.error_kind = "engine_restarted"
             future.set_exception(e)
 
     def _write(self, message: dict) -> None:
@@ -236,7 +238,8 @@ class Process:
     def ask(self, op: str, session: int | None = None, **message) -> dict:
         return result(self.send(op, session, **message))
 
-    def cancel(self, session: int) -> None:
+    def cancel(self, session: int | None) -> None:
+        """Stops the statement of the session. None: the start, which ends only with the process."""
         with self._lock:
             requests = [r for r, (_, s) in self._waiting.items() if s == session and r not in self._cancelled]
             self._cancelled.update(requests)
@@ -245,16 +248,20 @@ class Process:
             with self._lock:
                 still_runs = not self._waiting.keys().isdisjoint(requests)
             if still_runs:
-                self.kill(f"a statement still ran {CANCEL_GRACE_S} s after it was cancelled")
+                self.kill(f"{'the start' if session is None else 'a statement'} still ran {CANCEL_GRACE_S} s after it "
+                          "was cancelled", session)
 
         for r in requests:
-            self._write({"op": "cancel", "id": r, "session": session})
+            if session is not None:
+                self._write({"op": "cancel", "id": r, "session": session})
             timer = threading.Timer(CANCEL_GRACE_S, give_up)
             timer.daemon = True
             timer.start()
 
-    def kill(self, why: str) -> None:
-        self._why = self._why or why
+    def kill(self, why: str, session: int | None = None) -> None:
+        """`session`: the one that is the reason, if that is known. Statements of others fail as `engine_restarted`."""
+        if self._why is None:
+            self._fault, self._why = session, why
         self.proc.kill()
 
     def stop(self) -> None:
@@ -272,9 +279,15 @@ def result(answer: Future, timeout: float | None = None) -> dict:
     out = answer.result(timeout)
     if not out.pop("ok"):
         e = RuntimeError(out["error"])
-        e.error_kind = "cancelled" if out.get("cancelled") else None
+        e.error_kind = out.get("error_kind")
         raise e
     return out
+
+
+def _cancelled() -> RuntimeError:
+    e = RuntimeError("the statement was cancelled")
+    e.error_kind = "cancelled"
+    return e
 
 
 _DECODE = {"decimal": decimal.Decimal, "date": dt.date.fromisoformat, "datetime": dt.datetime.fromisoformat,
@@ -295,23 +308,32 @@ def _decode(cell: Any) -> Any:
 class ProcessSession:
     def __init__(self, running: RunningProcess, key: int, schema: str | None):
         self.running, self.key, self.schema = running, key, schema
-        self.process: Process | None = None   # the one in which this session is open
+        self.process: Process | None = None    # the one in which this session is open
+        self.known_to: Process | None = None   # the one that was asked to open it, and has to close it
         self.closed = False
-        self._lock = threading.Lock()         # of the two below
-        self._busy = self._cancelled = False
+        self._lock = threading.Lock()          # of `closed`, `cancelled` and `_busy`
+        self.cancelled = False         # the statement that runs
+        self._busy = False
+
+    def check(self) -> None:
+        if self.cancelled:
+            raise _cancelled()
+        if self.closed:
+            raise RuntimeError(f"the {self.running.name} session is closed")
+
+    def send(self, process: Process, op: str, key: int | None, **message) -> Future:
+        """Nothing is sent after a cancel or a close, and they see what was sent before."""
+        with self._lock:
+            self.check()
+            if op == "open":
+                self.known_to = process
+            return process.send(op, key, **message)
 
     def _ask(self, op: str, **message) -> dict:
         with self._lock:
-            self._busy, self._cancelled = True, False
+            self._busy, self.cancelled = True, False
         try:
-            process = self.running.ready(self)
-            with self._lock:
-                if self._cancelled:   # while the process started
-                    e = RuntimeError("the statement was cancelled")
-                    e.error_kind = "cancelled"
-                    raise e
-                answer = process.send(op, self.key, **message)
-            return result(answer)
+            return result(self.send(self.running.ready(self), op, self.key, **message))
         finally:
             with self._lock:
                 self._busy = False
@@ -329,16 +351,16 @@ class ProcessSession:
     def cancel(self) -> None:
         with self._lock:
             if self._busy:
-                self._cancelled = True
-                if process := self.running.process:
-                    process.cancel(self.key)
+                self.cancelled = True
+                self.running.cancel(self)
 
     def close(self) -> None:
-        if not self.closed:
+        with self._lock:
+            if self.closed:
+                return
             self.closed = True
-            if process := self.running.process:
-                process.cancel(self.key)
-            self.running.close(self)
+        self.cancel()
+        self.running.close(self)
 
 
 class RunningProcess:
@@ -353,27 +375,42 @@ class RunningProcess:
         self.spill: Path | None = None
         self.stopped = False
         self._keys = itertools.count(1)
-        self._lock = threading.RLock()             # whoever starts, ends or enters a process
+        self._changed = threading.Condition()      # of all below; never held while a process starts or ends
+        self._starting = False                     # somebody ends the process and starts the next one
+        self._starter: ProcessSession | None = None
         self._started: Process | None = None       # the process once it is ready
         self._open: set[ProcessSession] = set()    # the sessions that the process has heard of
         self._schemas: set[str | None] = set()     # of all its sessions so far
         self._left_behind = False                  # one of them could not clean up
         self._restarts: list[str] = []
         info = self._start()
-        self.effective_config: dict[str, Any] = {
-            "settings": info["settings"], "extensions": info["extensions"], "client": "in-process",
-            "resources": resources, "cluster": {"type": "process", "workers": 0, "nodes": 1},
-            "restarts": self._restarts,   # why the process was started again; the caches are cold after that
-        }
+        try:
+            self.effective_config: dict[str, Any] = {
+                **self.describe(info), "client": "in-process", "resources": resources,
+                "cluster": {"type": "process", "workers": 0, "nodes": 1},
+                "restarts": self._restarts,   # why the process was started again; the caches are cold after that
+            }
+        except BaseException:
+            self.stop()
+            raise
 
-    def _start(self) -> dict:
+    def describe(self, info: dict) -> dict[str, Any]:
+        """What the engine adds to effective_config, from the answer of the worker's start()."""
+        return {"settings": info["settings"]}
+
+    def _start(self, session: ProcessSession | None = None) -> dict:
+        """`session`: the one whose cancel ends the start."""
         self.spill, lock = _new_spill_directory(home() / self.name.lower())
         try:
             self.process = Process(self.name, self.worker, self.site, self.workdir, self.memory, lock, self._ended)
         finally:
             os.close(lock)   # the process has its own copy
         try:
-            info = self.process.ask("start", **self.request, temp_directory=str(self.spill))
+            if self.stopped:
+                raise RuntimeError(f"{self.name} was stopped")
+            message = {**self.request, "temp_directory": str(self.spill)}
+            info = result(session.send(self.process, "start", None, **message) if session else
+                          self.process.send("start", **message))
         except BaseException:
             self._end()
             raise
@@ -388,45 +425,69 @@ class RunningProcess:
     def _end(self) -> None:
         if self.process:
             self.process.stop()
-        self.process, self._left_behind = None, False
-        self._open.clear()
-        self._schemas.clear()
+        with self._changed:
+            self.process, self._left_behind = None, False
+            self._open.clear()
+            self._schemas.clear()
         if self.spill:
             shutil.rmtree(self.spill, ignore_errors=True)
 
+    def _usable(self, session: ProcessSession) -> bool:
+        return self.process is not None and not self.process.ended and (
+            bool(self._open) or not (self._left_behind or self._schemas - {session.schema}))
+
     def ready(self, session: ProcessSession) -> Process:
-        """The process, started when there is none, with the session open in it."""
-        with self._lock:
-            if self.stopped or session.closed:
-                raise RuntimeError(f"the {self.name} session is closed")
-            if self.process and (self.process.ended or (
-                    not self._open and (self._left_behind or self._schemas - {session.schema}))):
+        """The process, started when there is none, with the session open in it. One session starts it, the others
+        wait. Each stops waiting when it is cancelled or closed."""
+        while True:
+            with self._changed:
+                self._changed.wait_for(lambda: not self._starting or session.closed or session.cancelled)
+                session.check()
+                if self.stopped:
+                    raise RuntimeError(f"the {self.name} session is closed")
+                if self._usable(session):
+                    process = self.process
+                    self._open.add(session)
+                    self._schemas.add(session.schema)
+                    break
+                self._starting, self._starter = True, session
+            try:
                 self._end()
-            if self.process is None:
-                self._start()
-            if session.process is not self.process:
-                self._open.add(session)   # also when it fails: close() ends what the process has of it
-                self._schemas.add(session.schema)
-                self.process.ask("open", session.key, schema=session.schema)
-                session.process = self.process
-            return self.process
+                self._start(session)
+            finally:
+                with self._changed:
+                    self._starting, self._starter = False, None
+                    self._changed.notify_all()
+        if session.process is not process:
+            result(session.send(process, "open", session.key, schema=session.schema))
+            session.process = process
+        return process
+
+    def cancel(self, session: ProcessSession) -> None:
+        with self._changed:
+            self._changed.notify_all()
+            process, key = self.process, None if self._starter is session else session.key
+        if process:
+            process.cancel(key)
 
     def close(self, session: ProcessSession) -> None:
         """The process stays, with what it warmed up, unless the session left something behind."""
-        with self._lock:
+        with self._changed:
             if session not in self._open:
                 return
             process = self.process
-        try:
-            answer = process.send("close", session.key)
+        clean = True
+        if session.known_to is process:
             try:
-                clean = result(answer, CANCEL_GRACE_S)["clean"]
-            except TimeoutError:
-                process.kill(f"a session did not close within {CANCEL_GRACE_S} s")
-                clean = result(answer)["clean"]
-        except RuntimeError:   # the process ended, or something is left
-            clean = False
-        with self._lock:
+                answer = process.send("close", session.key)
+                try:
+                    clean = result(answer, CANCEL_GRACE_S)["clean"]
+                except TimeoutError:
+                    process.kill(f"a session did not close within {CANCEL_GRACE_S} s", session.key)
+                    clean = result(answer)["clean"]
+            except RuntimeError:   # the process ended, or something is left
+                clean = False
+        with self._changed:
             if process is self.process:
                 self._open.discard(session)
                 self._left_behind |= not clean
@@ -439,8 +500,11 @@ class RunningProcess:
         return ProcessSession(self, next(self._keys), schema)
 
     def stop(self) -> None:
-        self.stopped = True
-        if process := self.process:   # also one that does not answer to whoever has the lock
-            process.stop()
-        with self._lock:
-            self._end()
+        self.stopped = True   # before looking for the process: _start() looks after it made one
+        while True:
+            if process := self.process:
+                process.stop()
+            with self._changed:
+                if self._changed.wait_for(lambda: not self._starting, 0.1):
+                    break
+        self._end()

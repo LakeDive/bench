@@ -127,6 +127,9 @@ class RunningDuckDB(RunningProcess):
     def __init__(self, target: ResolvedTarget, workdir: Path, request: dict, resources: dict, memory: int | None):
         super().__init__(target, "DuckDB", WORKER, _build_dir(target.version) / "site", workdir, request, resources, memory)
 
+    def describe(self, info: dict) -> dict[str, Any]:
+        return {**super().describe(info), "extensions": info["extensions"]}
+
 
 # ---------------------------------------------------------------- the engine
 def _checked_settings(config: dict[str, Any]) -> dict[str, str]:

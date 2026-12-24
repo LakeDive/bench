@@ -271,8 +271,9 @@ def test_no_query_has_a_statement_that_a_session_refuses():
                     q = bench.query(qid, sf, "duckdb")
                 except benchmarks.TranslationError:
                     continue
+                assert not any(worker.REFUSED_FUNCTIONS.search(text) for text in q.statements), (name, qid)
                 kinds |= {s.type.name for text in q.statements for s in package.extract_statements(text)}
-    assert "SELECT" in kinds and not kinds & worker.REFUSED
+    assert "SELECT" in kinds and not kinds & {*worker.REFUSED, "EXPLAIN"}
 
 
 def test_queries_it_would_answer_wrongly_are_refused():
@@ -453,21 +454,23 @@ def test_a_cancel_before_the_statement_runs_stops_it_and_not_the_next_one(start,
     s = start().session(None, {})
     s.execute("CREATE VIEW v AS SELECT 1")
     s.running.process.kill("a test")
-    real, asked = _process.Process.ask, []
+    real, asked = _process.ProcessSession.send, []
 
-    def ask(self, what, *args, **message):
-        out = real(self, what, *args, **message)
+    def send(self, process, what, *args, **message):
+        out = real(self, process, what, *args, **message)
         asked.append(what)
         if what == op and asked.count(op) == 1:
             s.cancel()
         return out
 
-    monkeypatch.setattr(_process.Process, "ask", ask)
+    monkeypatch.setattr(_process.ProcessSession, "send", send)
     time.sleep(0.2)   # the process ended while nothing ran
     with pytest.raises(RuntimeError, match="cancelled") as e:
         s.execute("SELECT 1")
     assert e.value.error_kind == "cancelled"
-    assert s.execute("SELECT 1").rows == [(1,)] and asked == ["start", "open"]
+    assert s.execute("SELECT 1").rows == [(1,)] and asked == {
+        "start": ["start", "open", "execute"], "open": ["start", "open", "open", "execute"]}[op]
+    assert len(s.running.effective_config["restarts"]) == 1
 
 
 # ---------------------------------------------------------------- several sessions
@@ -558,6 +561,23 @@ def test_the_memory_limit_under_load_ends_all_statements_and_starts_one_process(
     assert len(r.effective_config["restarts"]) == 1
 
 
+def test_a_query_without_memory_left_by_the_others_is_rejected(start):
+    r = start(memory="1g", config={"memory_limit": "100MB", "max_temp_directory_size": "0KB"})
+    s, other = r.session(None, {}), r.session(None, {})
+    large = "SELECT count(*) FROM (SELECT DISTINCT hash(i), i FROM range(30000000) t(i))"
+
+    def kind():
+        with pytest.raises(RuntimeError, match="OutOfMemory") as e:
+            s.execute(large)
+        return e.value.error_kind
+
+    assert kind() is None   # alone: it needs more than there is
+    other.execute("SELECT 1")
+    assert kind() == "rejected"
+    other.close()
+    assert kind() is None and s.execute("SELECT 1").rows == [(1,)] and not r.effective_config["restarts"]
+
+
 def test_the_process_stays_when_all_sessions_are_closed(start):
     r = start()
     pids = set()
@@ -607,15 +627,14 @@ def test_what_a_session_may_leave_behind_ends_with_the_process(start, sql):
 
 def test_a_session_with_another_schema_gets_a_new_process(start):
     r = start()
-    r.process.ask("open", 100, schema=None)
-    real, opened = _process.Process.ask, []
+    real, opened = _process.Process.send, []
 
-    def ask(self, op, session=None, **message):   # there is no catalog with these schemas here
+    def send(self, op, session=None, **message):   # there is no catalog with these schemas here
         opened.append(message.pop("schema", None))
         return real(self, op, session, **message)
 
     with pytest.MonkeyPatch.context() as m:
-        m.setattr(_process.Process, "ask", ask)
+        m.setattr(_process.Process, "send", send)
         pids = []
         for schema in ("a", "a", "b"):
             s = r.session(schema, {})
@@ -710,10 +729,27 @@ def test_a_closed_session_runs_nothing(start):
                                  "RESET http_proxy", "PRAGMA threads = 8", "SET lock_configuration = false",
                                  "LOAD '/tmp/ldbench-x.duckdb_extension'", "SET enable_profiling = 'json'",
                                  "/* a */ -- b\n set search_path = 'memory.main'", "SELECT 1; SET threads = 1", "USE memory",
-                                 "DETACH memory"])
+                                 "DETACH memory", "SELECT * FROM enable_logging('QueryLog')", "CALL enable_logging()",
+                                 'SELECT * FROM "disable_logging" ()', "CALL enable_profiling()",
+                                 "EXPLAIN ANALYZE SELECT * FROM truncate_duckdb_logs()"])
 def test_sql_reaches_no_local_file_no_extension_and_no_setting(sql, start):
-    with pytest.raises(RuntimeError, match="disabled (by|through) configuration|are not allowed: all sessions share"):
+    with pytest.raises(RuntimeError, match="disabled (by|through) configuration|not allowed: (all|it changes what all) sessions "
+                                           "share"):
         start().session(None, {}).execute(sql)
+
+
+@pytest.mark.parametrize("sql", ["EXPLAIN ANALYZE CREATE TABLE memory.main.t AS SELECT 1",
+                                 "explain /* a */ analyse -- b\n create table memory.main.t as select 1",
+                                 "EXPLAIN (ANALYZE, FORMAT json) CREATE TABLE memory.main.t AS SELECT 1"])
+def test_explain_analyze_runs_only_a_select(sql, start):
+    s = start().session(None, {})
+    with pytest.raises(RuntimeError, match="only allowed for a SELECT"):
+        s.execute(sql)
+    for ok in ("EXPLAIN (SELECT 1)", "EXPLAIN ANALYZE SELECT 1", "/* a */ explain (analyze, format json) with a as (select 1) from a"):
+        assert s.execute(ok).row_count == 1
+    assert s.explain("CREATE VIEW v AS SELECT 1")
+    with pytest.raises(RuntimeError, match="does not exist"):
+        s.execute("SELECT * FROM memory.main.t")
 
 
 def test_the_catalog_is_read_only_and_certificates_are_checked():
