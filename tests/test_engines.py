@@ -1097,6 +1097,49 @@ def test_results_of_separate_runs_are_compared_from_the_kept_rows(tmp_path, othe
     assert not row["cells"]["r1:t/default"]["plan_changed"]   # plans of two engines are not one changed plan
 
 
+def _planned(hashes: dict[str, list[str | None]], failed: str = "", **run_config) -> dict:
+    """A result with the plan hashes of every configuration, one per query."""
+    ok = {"status": "ok", "summary": {"wall_ms": {"median": 100}, "physical_input_bytes": {"median": 100}},
+          "executions": [{"ok": True, "wall_ms": 100, "warmup": False}], "validation": {"status": "ok"}}
+    failure = {"status": "failed", "executions": [], "summary": {}}
+    queries = [{**(failure if cid == failed else ok), "config_id": cid, "query": f"q0{i}",
+                "plan": {"text": h, "hash": h} if h else None}
+               for cid, hs in hashes.items() for i, h in enumerate(hs)]
+    configs = [{"id": cid, "target": cid, "variant": "default", "target_spec": "x"} for cid in hashes]
+    return {**_record("r", "trino", 1), "started_at": "2026-12-01T00:00:00Z", "run_config": run_config,
+            "queries": queries, "configurations": configs}
+
+
+@pytest.mark.parametrize(("hashes", "failed", "per_query", "count"), [
+    ({"a": ["1", "2"], "b": ["1", "3"]}, "", [False, True], 1),
+    ({"a": ["1", None], "b": ["2", "3"]}, "", [True, None], 1),        # an old result: some plans are missing
+    ({"a": [None, None], "b": [None, None]}, "", [None, None], None),
+    ({"a": ["1", "2"], "b": [None, None]}, "", [None, None], None),
+    ({"a": ["1", "2"], "b": [None, None]}, "b", [None, None], 0)])     # b did not run: nothing to compare
+def test_plan_changes_are_unknown_without_plans(hashes, failed, per_query, count):
+    r = _planned(hashes, failed)
+    a = report.analyze(r)
+    assert [row["cells"]["b"].get("plan_changed") for row in a["queries"]] == per_query
+    assert a["totals"]["b"]["plan_changes"] == count
+    summary = site._summary(r, a)
+    assert summary["plan_changes"] == count
+    if not failed:
+        assert [row["plan_changed"] for row in site._query_rows(r, a)] == per_query
+
+
+def test_the_summary_says_that_plans_were_left_out():
+    without, old = (_planned({"a": [None], "b": [None]}, **c) for c in ({"capture_plans": False}, {}))
+    line = "Query plans were not captured in this run"
+    for r, said in ((without, 1), (old, 0)):
+        r["queries"][1]["summary"] = {"physical_input_bytes": {"median": 300}}
+        text = report.markdown(r, report.analyze(r))
+        assert text.count(line) == said and "| not captured |" in text
+    planned = _planned({"a": ["1"], "b": ["2"]})
+    planned["queries"][1]["summary"] = {"physical_input_bytes": {"median": 300}}
+    text = report.markdown(planned, report.analyze(planned))
+    assert "| yes |" in text and "captured" not in text
+
+
 # ---------------------------------------------------------------- external stacks, Kubernetes and command clusters
 SHARED = {"shared": True, "access_key": "AKIALONGLIVED", "secret_key": "harness-secret", "session_token": "harness-token",
           "engine_access_key": "AKIAENGINEKEY", "engine_secret_key": "engine-secret",

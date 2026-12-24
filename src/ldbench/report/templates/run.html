@@ -92,7 +92,8 @@ document.getElementById('meta').innerHTML = `${esc(m.benchmark)} · SF${esc(m.sc
   + `${esc(m.started_at)} · ${(m.duration_seconds / 60).toFixed(1)} min · <span class="pill">${esc(m.kind)}</span>`
   + (m.profile ? ` <span class="pill info">${esc(m.profile)}</span>` : '');
 document.getElementById('machine').innerHTML = `Machine: ${esc(m.machine)} · class <code>${esc(m.fingerprint)}</code> · run <code>${esc(m.run_id)}</code>`
-  + (m.time_use ? `<br>${esc(m.time_use)}` : '');
+  + (m.time_use ? `<br>${esc(m.time_use)}` : '')
+  + (m.no_plans ? `<br>${esc(m.no_plans)}` : '');
 if (m.description) document.getElementById('description').textContent = m.description;
 if (m.request && m.request.issue && m.request.repo) document.getElementById('description').innerHTML += ` · requested in <a href="https://github.com/${esc(m.request.repo)}/issues/${m.request.issue}">#${m.request.issue}</a>`;
 if (!m.comparable) document.getElementById('warnings').innerHTML = '<div class="banner">These results come from different machines or datasets. Timings are shown but are not comparable.</div>';

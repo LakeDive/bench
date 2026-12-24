@@ -59,5 +59,13 @@ const BL = (() => {
     Chart.defaults.color = '#495065';
     Chart.defaults.plugins.legend.labels.boxWidth = 12;
   }
-  return {COLORS, esc, fmt, pct, delta, sortable, chart};
+  // Changed plans: null when not known, as in web/bench/src/planChanges.ts
+  const planChanged = (a, b) => a?.plan_hash && b?.plan_hash ? a.plan_hash !== b.plan_hash : null;
+  function planChanges(pairs) {
+    const known = pairs.map(([a, b]) => planChanged(a, b)).filter(c => c !== null);
+    const missing = pairs.some(([a, b]) => a?.status === 'ok' && b?.status === 'ok')
+      || !pairs.flat().some(e => e?.plan_hash);
+    return known.length || !pairs.length || !missing ? known.filter(Boolean).length : null;
+  }
+  return {COLORS, esc, fmt, pct, delta, sortable, chart, planChanged, planChanges};
 })();

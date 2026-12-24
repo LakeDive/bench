@@ -531,6 +531,7 @@ def analysis(results: list[dict]) -> dict:
             "workload_id": r0.get("workload_id"), "runs": [r["run_id"] for r in results],
             "names": [r.get("name") for r in results], "benchmark": r0.get("benchmark"), "load": r0.get("load"),
             "replay": r0.get("replay"), "machine": r0.get("machine"), "entries": out_entries,
+            **({"time_use": r0["time_use"]} if len(results) == 1 and r0.get("time_use") else {}),
             "profile_diff": profile_diff(es), "sql_templates": templates,
             "attributes_diff": attributes.diff({e["label"]: e.get("attributes") or {} for e in es}),
             "compare": compare_entries(out_entries) if len(out_entries) > 1 else None,

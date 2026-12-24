@@ -87,7 +87,8 @@ def cold_and_warm(result: dict, configs: list[dict]) -> dict:
     return {"queries": queries, "totals": totals, "common_queries": len(common)}
 
 
-def _cold_markdown(cw: dict) -> list[str]:
+def _cold_markdown(cw: dict, plans: bool) -> list[str]:
+    """`plans`: the run read query plans, so the first execution was not the first use of the metadata."""
     if not cw["totals"]:
         return []
     ids = list(cw["totals"])
@@ -97,13 +98,23 @@ def _cold_markdown(cw: dict) -> list[str]:
 
     return ["<details><summary>First execution vs warm (wall time)</summary>", "",
             ("The first execution of each query on a freshly started engine (median over rounds) / the measured "
-             "executions after it. Its plan was read just before in the first round, and earlier queries may have "
+             "executions after it. "
+             + ("Its plan was read just before in the first round, and earlier" if plans else "Earlier")
+             + " queries may have "
              "filled caches for the same tables, so this is not a cold start of the engine."), "",
             "| query | " + " | ".join(ids) + " |", "|---|" + "---|" * len(ids),
             f"| **total ({cw['common_queries']} common queries)** | "
             + " | ".join(times(cw["totals"][i]) for i in ids) + " |",
             *(f"| {q} | " + " | ".join(times(cells.get(i)) for i in ids) + " |" for q, cells in cw["queries"].items()),
             "", "</details>", ""]
+
+
+def _plan_changes(cells: list[dict], any_plan: bool) -> int | None:
+    """How many plans of a configuration changed; None when no query has a plan on both sides. With plans but
+    nothing to compare them with, e.g. when a configuration did not start, it is 0."""
+    compared = [c["plan_changed"] for c in cells if "plan_changed" in c]
+    known = [changed for changed in compared if changed is not None]
+    return sum(known) if known or (any_plan and not compared) else None
 
 
 def _median(q: dict | None, metric: str) -> float | None:
@@ -186,8 +197,8 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
                 bi, hi = _median(bq, "physical_input_bytes"), cell["input_bytes"]
                 cell["input_ratio"] = (hi / bi) if bi and hi is not None else None
                 bp = query_plan_hash(bq)
-                cell["plan_changed"] = bool(bp and cell["plan_hash"] and bp != cell["plan_hash"]
-                                            and engines[c["id"]] == engines[base])   # plans of one engine only
+                hp = cell["plan_hash"]   # None: not known; plans of two engines are not one changed plan
+                cell["plan_changed"] = (bp != hp and engines[c["id"]] == engines[base]) if bp and hp else None
                 r = cell["ratio"]
                 if r and r["significant"] and abs(r["ratio"] - 1) >= SIGNIFICANT_CHANGE:
                     changes.append({"query": qid, "config": c["id"], "ratio": r["ratio"], "low": r["low"],
@@ -213,6 +224,7 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
                      "ok_everywhere": ok_everywhere})
 
     totals = {}
+    any_plan = any(v and v["plan_hash"] for r in rows for v in r["cells"].values())
     for c in configs:
         cid = c["id"]
         medians = [r["cells"][cid]["median_ms"] for r in rows if r["query"] in all_ok]
@@ -232,6 +244,7 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
             "wrong_result": statuses.count("wrong_result"),
             "validated": validations.count("match"),
             "no_reference": validations.count("no-reference"),
+            "plan_changes": _plan_changes([r["cells"][cid] or {} for r in rows], any_plan),
         }
     changes.sort(key=lambda x: x["ratio"])
     cpu_changes.sort(key=lambda x: x["ratio"])
@@ -328,8 +341,20 @@ def _machines(result: dict) -> str:
     return "; ".join(dict.fromkeys(str(m.get("display")) for m in machines))
 
 
+def _no_plans(result: dict) -> str | None:
+    if (result.get("run_config") or {}).get("capture_plans") is not False:
+        return None
+    return "Query plans were not captured in this run, so it is not known whether they changed."
+
+
 def markdown(result: dict, a: dict) -> str:
     b = result["benchmark"]
+
+    def plan_changed(ch: dict) -> str:
+        if ch["plan_changed"] is None and a["totals"][ch["config"]]["plan_changes"] is None:
+            return "not captured"
+        return "yes" if ch["plan_changed"] else ""
+
     lines = [f"## ldbench: {result['name']}", "",
              (f"{b['title']} SF{b['scale_factor']}, layout `{b['layout']}`, "
              f"{result['settings']['repetitions']} measured runs per query "
@@ -346,6 +371,8 @@ def markdown(result: dict, a: dict) -> str:
     lines += command_cluster.notes(result)
     if used := timeuse.text(result):
         lines += [used, ""]
+    if note := _no_plans(result):
+        lines += [note, ""]
     lines += [("| configuration | target | total (common queries) | vs baseline (geomean) | CPU "
                "| CPU vs baseline (geomean) | ok | errors | wrong results | validated |"),
               "|---|---|---|---|---|---|---|---|---|---|"]
@@ -386,7 +413,7 @@ def markdown(result: dict, a: dict) -> str:
                   "| query | configuration | change [95% CI] | plan changed |", "|---|---|---|---|"]
         shown = sorted(a["changes"], key=lambda c: -abs(c["ratio"] - 1))[:MAX_LISTED]
         for ch in sorted(shown, key=lambda c: c["ratio"]):
-            lines.append(f"| {ch['query']} | {ch['config']} | {fmt_ratio(ch)} | {'yes' if ch['plan_changed'] else ''} |")
+            lines.append(f"| {ch['query']} | {ch['config']} | {fmt_ratio(ch)} | {plan_changed(ch)} |")
         if len(a["changes"]) > MAX_LISTED:
             better = sum(1 for c in a["changes"] if c["ratio"] < 1)
             lines.append(f"\n{len(a['changes'])} significant changes in total ({better} faster, "
@@ -399,7 +426,7 @@ def markdown(result: dict, a: dict) -> str:
                   "| query | configuration | CPU change [95% CI] | plan changed |", "|---|---|---|---|"]
         shown = sorted(a["cpu_changes"], key=lambda c: -abs(c["ratio"] - 1))[:MAX_LISTED]
         for ch in sorted(shown, key=lambda c: c["ratio"]):
-            lines.append(f"| {ch['query']} | {ch['config']} | {fmt_ratio(ch)} | {'yes' if ch['plan_changed'] else ''} |")
+            lines.append(f"| {ch['query']} | {ch['config']} | {fmt_ratio(ch)} | {plan_changed(ch)} |")
         if len(a["cpu_changes"]) > MAX_LISTED:
             lines.append(f"\n{len(a['cpu_changes'])} significant CPU time changes in total; the {MAX_LISTED} largest "
                          "are listed.")
@@ -411,7 +438,7 @@ def markdown(result: dict, a: dict) -> str:
         shown = sorted(a["input_changes"], key=lambda c: -abs(c["ratio"] - 1))[:MAX_LISTED]
         for ch in sorted(shown, key=lambda c: c["ratio"]):
             lines.append(f"| {ch['query']} | {ch['config']} | {fmt_bytes(ch['base_bytes'])} | {fmt_bytes(ch['bytes'])} | "
-                         f"{(ch['ratio'] - 1) * 100:+.1f}% | {'yes' if ch['plan_changed'] else ''} |")
+                         f"{(ch['ratio'] - 1) * 100:+.1f}% | {plan_changed(ch)} |")
         lines.append("")
     problems = [(r["query"], cid, c) for r in a["queries"] for cid, c in r["cells"].items()
                 if c and c["status"] != "ok"]
@@ -432,7 +459,8 @@ def markdown(result: dict, a: dict) -> str:
             if any(v is not None for v in vals):
                 lines.append(f"| {r['query']} | " + " | ".join("–" if v is None else f"{v:,.0f}" for v in vals) + " |")
         lines += ["", "</details>", ""]
-    lines += _cold_markdown(cold_and_warm(result, a["configs"]))
+    lines += _cold_markdown(cold_and_warm(result, a["configs"]),
+                            any(q.get("plan") for q in result["queries"]))
     lines += storageproxy.markdown(result)
     differ = [r["query"] for r in a["queries"] if r["results_differ"]]
     if differ:
@@ -556,7 +584,7 @@ def payload(result: dict, a: dict) -> dict:
                 **({"translated": f"from the {q['translated']['from']} SQL by {q['translated']['by']}"}
                    if q.get("translated") else {}),
                 "plan_hash": query_plan_hash(q),
-                "plan_changed": cell.get("plan_changed", False),
+                "plan_changed": cell.get("plan_changed"),
                 "rows": (q.get("result") or {}).get("rows"),
                 "values": values,
             }
@@ -591,6 +619,7 @@ def payload(result: dict, a: dict) -> dict:
                  "machine": _machines(result), "fingerprint": result["machine"].get("fingerprint"),
                  "settings": result.get("settings"), "comparable": result.get("comparable", True),
                  "simulated": storageproxy.simulated_notices(result), "time_use": timeuse.text(result),
+                 "no_plans": _no_plans(result),
                  "description": (result.get("run_config") or {}).get("description"),
                  "request": (result.get("run_config") or {}).get("request"),
                  "kind": (result.get("run_config") or {}).get("kind", "manual"),

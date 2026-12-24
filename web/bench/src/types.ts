@@ -47,7 +47,7 @@ export interface RunSummary {
   mem_ratio?: number | null;
   improvements: number;
   regressions: number;
-  plan_changes: number;
+  plan_changes: number | null;
   failed: number;
   verified: boolean;
   pr?: PrInfo | null;
@@ -138,7 +138,8 @@ export interface QueryRow {
   significant: boolean;
   cpu_ratio?: number | null;
   input_ratio?: number | null;
-  plan_changed: boolean;
+  /** null: a side has no plan. */
+  plan_changed: boolean | null;
   validation?: string | { status?: string; [k: string]: unknown } | null;
 }
 
