@@ -51,8 +51,13 @@ def load_results(paths: list[Path]) -> dict:
                if not (r.get("storage_requests") or {}).get("configurations")}
     for key in ("storage_requests_pending", "time_use"):   # of the first run only
         merged.pop(key, None)
+    merged["runs_without_plans"] = [r["run_id"] for r in results if not _captured_plans(r)]
     merged["storage_requests"] = {"configurations": counted, "not_counted": stopped}
     return merged
+
+
+def _captured_plans(result: dict) -> bool:
+    return (result.get("run_config") or {}).get("capture_plans") is not False
 
 
 def _measured(q: dict, metric: str) -> list[float]:
@@ -342,16 +347,18 @@ def _machines(result: dict) -> str:
 
 
 def _no_plans(result: dict) -> str | None:
-    if (result.get("run_config") or {}).get("capture_plans") is not False:
-        return None
-    return "Query plans were not captured in this run, so it is not known whether they changed."
+    without = result.get("runs_without_plans")
+    if without or (without is None and not _captured_plans(result)):
+        runs = f"in {', '.join(without)}" if without else "in this run"
+        return f"Query plans were not captured {runs}, so it is not known whether they changed."
+    return None
 
 
 def markdown(result: dict, a: dict) -> str:
     b = result["benchmark"]
 
     def plan_changed(ch: dict) -> str:
-        if ch["plan_changed"] is None and a["totals"][ch["config"]]["plan_changes"] is None:
+        if ch["plan_changed"] is None:
             return "not captured"
         return "yes" if ch["plan_changed"] else ""
 
@@ -460,7 +467,7 @@ def markdown(result: dict, a: dict) -> str:
                 lines.append(f"| {r['query']} | " + " | ".join("–" if v is None else f"{v:,.0f}" for v in vals) + " |")
         lines += ["", "</details>", ""]
     lines += _cold_markdown(cold_and_warm(result, a["configs"]),
-                            any(q.get("plan") for q in result["queries"]))
+                            _no_plans(result) is None and any(q.get("plan") for q in result["queries"]))
     lines += storageproxy.markdown(result)
     differ = [r["query"] for r in a["queries"] if r["results_differ"]]
     if differ:

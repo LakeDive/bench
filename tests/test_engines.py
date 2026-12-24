@@ -1146,6 +1146,23 @@ def test_the_summary_says_that_plans_were_left_out():
     planned["queries"][1]["summary"] = {"physical_input_bytes": {"median": 300}}
     text = report.markdown(planned, report.analyze(planned))
     assert "| yes |" in text and "captured" not in text
+    some = _planned({"a": ["1", None], "b": ["1", "2"]})   # reading one plan failed: that is not "unchanged"
+    for q in some["queries"][2:]:
+        q["summary"] = {"physical_input_bytes": {"median": 300}}
+    rows = [line for line in report.markdown(some, report.analyze(some)).splitlines() if line.startswith("| q0")]
+    assert {line.split(" |")[0]: "not captured" in line for line in rows if "300" in line} == {"| q01": True, "| q00": False}
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_a_report_of_two_runs_names_the_one_without_plans(tmp_path, first):
+    runs = [_planned({"a": ["1"]}), _planned({"a": [None]}, capture_plans=False)]
+    paths = []
+    for name, r in zip(("20261201-1", "20261202-2"), runs, strict=True):
+        paths.append(tmp_path / f"{name}.json")
+        paths[-1].write_text(json.dumps({**r, "run_id": name}))
+    merged = report.load_results(paths[::-1] if first else paths)
+    text = report.markdown(merged, report.analyze(merged))
+    assert "Query plans were not captured in 20261202-2, so" in text and "Its plan was read just before" not in text
 
 
 # ---------------------------------------------------------------- external stacks, Kubernetes and command clusters

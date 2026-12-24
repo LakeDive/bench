@@ -383,7 +383,7 @@ function BenchmarkCompare() {
       r.val.cpu.r != null ? Number(r.val.cpu.r.toFixed(4)) : null,
       r.val.input.r != null ? Number(r.val.input.r.toFixed(4)) : null,
       r.val.mem.r != null ? Number(r.val.mem.r.toFixed(4)) : null,
-      stats.plans === null ? 'plans not captured' : r.plan_changed ? 'yes' : 'no',
+      r.plan_changed === null ? 'plans not captured' : r.plan_changed ? 'yes' : 'no',
     ]);
     downloadCsv(`compare-${cfgA}-vs-${cfgB}-${metric}.csv`, headers, csvRows);
   };

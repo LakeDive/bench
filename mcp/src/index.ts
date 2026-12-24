@@ -949,7 +949,7 @@ const TOOLS = [
   {
     name: "list_published_runs",
     description:
-      "List and filter published LakeDive benchmark runs from bench.lakedive.org by benchmark, profile, layout, kind, author/requester, PR #, free-text search, or verified status.",
+      "List and filter published LakeDive benchmark runs from bench.lakedive.org by benchmark, profile, layout, kind, author/requester, PR #, free-text search, or verified status. plan_changes is null when no plans were captured.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1107,7 +1107,7 @@ const TOOLS = [
   {
     name: "explore_query_changes",
     description:
-      "Search across all published per-query comparisons to find the largest speedups, regressions, or plan changes (filterable by benchmark, query ID, SQL tag, direction, significance, and plan changes).",
+      "Search across all published per-query comparisons to find the largest speedups, regressions, or plan changes (filterable by benchmark, query ID, SQL tag, direction, significance, and plan changes). plan_changed is null when a plan was not captured.",
     inputSchema: {
       type: "object",
       properties: {

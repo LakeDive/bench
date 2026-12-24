@@ -68,7 +68,7 @@ const loadRun = async id => cache[id] || (cache[id] = await fetch(`runs/${encode
 
 const runA = document.getElementById('runA'), runB = document.getElementById('runB');
 const cfgA = document.getElementById('cfgA'), cfgB = document.getElementById('cfgB');
-let metric = 'wall_ms', lastRows = [], noPlans = false;
+let metric = 'wall_ms', lastRows = [];
 
 function populateRuns() {
   if (!RUNS.length) {
@@ -125,17 +125,17 @@ async function render() {
     const ac = med(qa, 'total_cpu_ms'), bc = med(qb, 'total_cpu_ms');
     const ai = med(qa, 'physical_input_bytes'), bi = med(qb, 'physical_input_bytes');
     const am = med(qa, 'peak_memory_bytes'), bm = med(qb, 'peak_memory_bytes');
+    const planDiff = qa?.plan_hash && qb?.plan_hash && qa.plan_hash !== qb.plan_hash;
     return {
       query: q, a_wall: aw, b_wall: bw, wall_ratio: ratio(aw, bw),
       a_cpu: ac, b_cpu: bc, cpu_ratio: ratio(ac, bc),
       a_in: ai, b_in: bi, in_ratio: ratio(ai, bi),
       a_mem: am, b_mem: bm, mem_ratio: ratio(am, bm),
-      plan_changed: BL.planChanged(qa, qb),
+      plan_changed: !!planDiff,
       status: (qa?.status === 'ok' && qb?.status === 'ok') ? 'ok' : `${qa?.status || '–'} / ${qb?.status || '–'}`,
     };
   });
 
-  noPlans = BL.planChanges(qs.map(q => [mA[q], mB[q]])) === null;
   const okBoth = lastRows.filter(r => r.a_wall && r.b_wall);
   const sum = (k) => okBoth.reduce((acc, r) => acc + (r[k] || 0), 0);
   const geomean = okBoth.length ? Math.exp(okBoth.reduce((s, r) => s + Math.log(r.b_wall / r.a_wall), 0) / okBoth.length) : null;
@@ -192,8 +192,7 @@ const drawTable = BL.sortable(document.getElementById('cmpTable'), () => {
   <td class="num">${fmt(r.b_cpu, 'time')}</td>
   <td class="num">${delta(r.cpu_ratio, true)}</td>
   <td class="num">${delta(r.in_ratio, true)}</td>
-  <td>${r.plan_changed ? '<span class="pill warn">changed</span>'
-    : `<span class="tiny muted">${noPlans ? 'not captured' : 'same'}</span>`}</td>
+  <td>${r.plan_changed ? '<span class="pill warn">changed</span>' : '<span class="tiny muted">same</span>'}</td>
   <td>${r.status === 'ok' ? '<span class="pill ok">ok</span>' : `<span class="pill err">${esc(r.status)}</span>`}</td>
 </tr>`, {key: 'query', asc: true});
 
