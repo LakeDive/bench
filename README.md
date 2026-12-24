@@ -23,7 +23,7 @@ request a benchmark of its change, read the verified results and plan diffs, and
 |---|---|
 | benchmark a Trino change on bench.lakedive.org | [request a benchmark](docs/getting-started.md), then [every option](docs/how-to.md) |
 | connect an AI agent | [AI agents](docs/ai-agents.md), all tools in [mcp/README.md](mcp/README.md) |
-| run LakeDive next to my own Trino, also without internet | [install](docs/install.md): Helm, Docker Compose, GitLab only, or a private GitHub repository with the site behind your Cloudflare login |
+| run LakeDive next to my own Trino, also without internet | [install](docs/install.md): Helm, Docker Compose, GitLab only, a private GitHub repository with the site behind your Cloudflare login, or that site published from your computer |
 | upgrade my install | [upgrading](docs/upgrade.md) |
 | add a cluster, Trino user, variant or preset | [adding a profile](docs/profiles.md) |
 | know what the benchmarks, data and queries are | [benchmarks](docs/benchmarks.md) |
@@ -162,7 +162,8 @@ bench.lakedive.org) and **on-prem installs** next to a company's own Trino clust
 - **Or GitHub and Cloudflare.** `lakedive-bench init-onprem --provider github` writes the workflows for a private
   repository: they run what a person with write access requests on the site, push it to that repository's `results`
   branch and deploy the site to your own Cloudflare account, with a read-only MCP server. A Worker checks the Cloudflare Access login before every file and refuses everything when the
-  login is not set up.
+  login is not set up. Without GitHub Actions, `ldbench publish-private-site` publishes
+  [the same site from your computer](docs/install.md#without-github-actions).
 
 Setup: [install](docs/install.md) · [upgrading](docs/upgrade.md) · [adding a profile](docs/profiles.md).
 
@@ -337,6 +338,9 @@ page and in Compare, on the hosted site and on an on-prem deployment. Details:
 - **Every commit is built once**: GitHub runs push each source-built image to
   `ghcr.io/<owner>/ldbench-trino:git-<commit>` and later runs pull it instead of building
   (`LDBENCH_IMAGE_CACHE` locally; a failed pull just builds, a failed push never fails a run).
+- **Little time without a query**: `time_use` in the results says where the time of a run went
+  ([how-to](docs/how-to.md#where-the-time-of-a-run-goes)), servers that a script started are removed as soon
+  as the next configuration does not use them, and `--no-plans` leaves query plans out of a run.
 - **Profile mode** (optional): after the measurements, one profiled pass per configuration with
   operator summaries, GC / allocation / S3 counters and async-profiler CPU and allocation flame
   graphs, summarized in `profile.md` ([how-to](docs/how-to.md#profiling-a-change-profile-mode)), and a
@@ -379,7 +383,7 @@ ldbench targets resolve SPEC... | targets releases --every 10
 ldbench run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
 ldbench compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m REGEX]
                   [--variants FILE] [--access-control opa|opa-batched] [--workers N | --cluster FILE]
-                  [--storage-requests] [--storage-delay s3-standard] [--engine NAME]
+                  [--storage-requests] [--storage-delay s3-standard] [--engine NAME] [--no-plans]
 ldbench sweep --every 10 [--from 405] [--to latest]
 ldbench jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
 ldbench load TARGET... [-b tpcds] [--users 1,4,16] [--duration 3m] [--mix 'tag:x=80,tag:y=20'] [--variants FILE]
@@ -392,6 +396,7 @@ ldbench request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by t
 ldbench profiles list|check
 ldbench publish RUN_DIR --results-repo PATH
 ldbench init-onprem --provider github ... | private-request | publish-github | private-site   # private GitHub install
+ldbench publish-private-site RUN_DIR... --results-repo URL|FOLDER [--dry-run]   # the same site, from your computer
 ldbench site build --results PATH --out _site
 ```
 
@@ -417,6 +422,7 @@ src/ldbench/
   hiergen.py loggen.py    generated data of the hierarchy and logistics benchmarks (numpy, seeded)
   tags.py jmh.py          query tags (from the SQL), JMH comparisons
   runner.py validate.py   execution, metrics, plans, answer validation
+  timeuse.py              where the time of a run went
   queryprofile.py         where the time of a query went, one format for every engine (docs/query-profile.md)
   request.py              request parsing and validation (issues, forms)
   stats.py report/ site.py  statistics, reports, results site

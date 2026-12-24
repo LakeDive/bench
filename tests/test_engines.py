@@ -31,6 +31,7 @@ from ldbench import (
     site,
     stack,
     storageproxy,
+    timeuse,
     validate,
 )
 from ldbench import request as rq
@@ -336,6 +337,32 @@ def test_the_check_wants_a_timeout_when_the_engine_has_a_time_limit_itself(acme,
     out, errors = _check(monkeypatch, "acme")
     assert len(errors) == (0 if kind else 1), out.output
     assert kind or errors[0].endswith("a query over the time limit failed without the error_kind timeout: deadline")
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_the_check_wants_the_engines_name_for_the_scripts(acme, monkeypatch, tmp_path, named):
+    real = type(acme).start
+
+    def start(self, target, overrides, resources, *, cluster, label, **kw):
+        env = {"LDBENCH_LABEL": label, **command_cluster.sizes(cluster, resources)}
+        command_cluster.start(cluster, {**env, "LDBENCH_ENGINE": self.name} if named else env, label)
+        return real(self, target, overrides, resources, label=label, **kw)
+
+    monkeypatch.setattr(type(acme), "capabilities", acme.capabilities | {"command"})
+    monkeypatch.setattr(type(acme), "start", start)
+    monkeypatch.setattr(command_cluster, "_deployments", [])
+    (tmp_path / "c.yaml").write_text("cluster: {type: command, deploy: 'true', teardown: 'true'}\n")
+    out, errors = _check(monkeypatch, "acme", "--cluster", str(tmp_path / "c.yaml"))
+    assert len(errors) == (0 if named else 1), out.output
+    assert named or 'Add "LDBENCH_ENGINE": self.name' in errors[0] and "engines/base.py" in errors[0]
+
+
+def test_an_engine_may_start_its_servers_without_the_helper(acme, monkeypatch, tmp_path):
+    monkeypatch.setattr(type(acme), "capabilities", acme.capabilities | {"command"})
+    monkeypatch.setattr(command_cluster, "_deployments", [])
+    (tmp_path / "c.yaml").write_text("cluster: {type: command, deploy: 'true', teardown: 'true'}\n")
+    out, errors = _check(monkeypatch, "acme", "--cluster", str(tmp_path / "c.yaml"))
+    assert not errors and "the scripts get" not in out.output, out.output
 
 
 def test_an_engine_without_concurrent_sessions_is_not_checked_for_them(acme, monkeypatch):
@@ -854,9 +881,10 @@ def test_a_repeated_statement_does_not_log_the_storage_key(monkeypatch, caplog):
         def execute(self, sql):
             if errors:
                 raise errors.pop()
-            return "rows"
+            return StatementResult([(1,)], ["x"], None, 1.0, {})
+    clock = timeuse.Clock()
     with caplog.at_level("INFO"):
-        assert runner._execute_statement(Session(), "SELECT 1") == "rows"
+        assert runner._execute_statement(Session(), "SELECT 1", clock, "measured").rows == [(1,)]
     assert "transient error (NO_NODES" in caplog.text and "ab/" not in caplog.text
 
 
@@ -1136,6 +1164,66 @@ def test_results_of_separate_runs_are_compared_from_the_kept_rows(tmp_path, othe
     assert (row["results_differ"], "not_compared" in row) == (differ, unknown)
     assert ("not compared:** q01" in (tmp_path / "s.md").read_text()) == unknown
     assert not row["cells"]["r1:t/default"]["plan_changed"]   # plans of two engines are not one changed plan
+
+
+def _planned(hashes: dict[str, list[str | None]], failed: str = "", **run_config) -> dict:
+    """A result with the plan hashes of every configuration, one per query."""
+    ok = {"status": "ok", "summary": {"wall_ms": {"median": 100}, "physical_input_bytes": {"median": 100}},
+          "executions": [{"ok": True, "wall_ms": 100, "warmup": False}], "validation": {"status": "ok"}}
+    failure = {"status": "failed", "executions": [], "summary": {}}
+    queries = [{**(failure if cid == failed else ok), "config_id": cid, "query": f"q0{i}",
+                "plan": {"text": h, "hash": h} if h else None}
+               for cid, hs in hashes.items() for i, h in enumerate(hs)]
+    configs = [{"id": cid, "target": cid, "variant": "default", "target_spec": "x"} for cid in hashes]
+    return {**_record("r", "trino", 1), "started_at": "2026-12-01T00:00:00Z", "run_config": run_config,
+            "queries": queries, "configurations": configs}
+
+
+@pytest.mark.parametrize(("hashes", "failed", "per_query", "count"), [
+    ({"a": ["1", "2"], "b": ["1", "3"]}, "", [False, True], 1),
+    ({"a": ["1", None], "b": ["2", "3"]}, "", [True, None], 1),        # an old result: some plans are missing
+    ({"a": [None, None], "b": [None, None]}, "", [None, None], None),
+    ({"a": ["1", "2"], "b": [None, None]}, "", [None, None], None),
+    ({"a": ["1", "2"], "b": [None, None]}, "b", [None, None], 0)])     # b did not run: nothing to compare
+def test_plan_changes_are_unknown_without_plans(hashes, failed, per_query, count):
+    r = _planned(hashes, failed)
+    a = report.analyze(r)
+    assert [row["cells"]["b"].get("plan_changed") for row in a["queries"]] == per_query
+    assert a["totals"]["b"]["plan_changes"] == count
+    summary = site._summary(r, a)
+    assert summary["plan_changes"] == count
+    if not failed:
+        assert [row["plan_changed"] for row in site._query_rows(r, a)] == per_query
+
+
+def test_the_summary_says_that_plans_were_left_out():
+    without, old = (_planned({"a": [None], "b": [None]}, **c) for c in ({"capture_plans": False}, {}))
+    line = "Query plans were not captured in this run"
+    for r, said in ((without, 1), (old, 0)):
+        r["queries"][1]["summary"] = {"physical_input_bytes": {"median": 300}}
+        text = report.markdown(r, report.analyze(r))
+        assert text.count(line) == said and "| not captured |" in text
+    planned = _planned({"a": ["1"], "b": ["2"]})
+    planned["queries"][1]["summary"] = {"physical_input_bytes": {"median": 300}}
+    text = report.markdown(planned, report.analyze(planned))
+    assert "| yes |" in text and "captured" not in text
+    some = _planned({"a": ["1", None], "b": ["1", "2"]})   # reading one plan failed: that is not "unchanged"
+    for q in some["queries"][2:]:
+        q["summary"] = {"physical_input_bytes": {"median": 300}}
+    rows = [line for line in report.markdown(some, report.analyze(some)).splitlines() if line.startswith("| q0")]
+    assert {line.split(" |")[0]: "not captured" in line for line in rows if "300" in line} == {"| q01": True, "| q00": False}
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_a_report_of_two_runs_names_the_one_without_plans(tmp_path, first):
+    runs = [_planned({"a": ["1"]}), _planned({"a": [None]}, capture_plans=False)]
+    paths = []
+    for name, r in zip(("20261201-1", "20261202-2"), runs, strict=True):
+        paths.append(tmp_path / f"{name}.json")
+        paths[-1].write_text(json.dumps({**r, "run_id": name}))
+    merged = report.load_results(paths[::-1] if first else paths)
+    text = report.markdown(merged, report.analyze(merged))
+    assert "Query plans were not captured in 20261202-2, so" in text and "Its plan was read just before" not in text
 
 
 # ---------------------------------------------------------------- external stacks, Kubernetes and command clusters

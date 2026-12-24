@@ -16,7 +16,7 @@ from typing import Any
 
 import sqlglot
 
-from .. import queryprofile, stack, validate
+from .. import command_cluster, queryprofile, stack, validate
 from ..benchmarks import CANONICAL_DIALECT, translate
 from ..runner import _TimeLimit
 from .base import CAPABILITIES, PULLED_SPEC, Engine
@@ -70,6 +70,13 @@ def check(engine: Engine, spec: str, cluster: dict | None = None, resources: dic
         return False
     external = (cluster or {}).get("type") == "external"
     try:
+        env = command_cluster.script_env() if (cluster or {}).get("type") == "command" else None
+        if env is not None:   # else the engine starts its servers without command_cluster.start()
+            run("the scripts get the engine's name", lambda: _expect(
+                env.get("LDBENCH_ENGINE") == engine.name,
+                f"LDBENCH_ENGINE is {env.get('LDBENCH_ENGINE')!r}, so a `restart` script for several engines "
+                'cannot tell which one to start. Add "LDBENCH_ENGINE": self.name to the env that start() '
+                "passes to command_cluster.start() (see start() in engines/base.py)"))
         run("effective config", lambda: _effective_config(running))
         limit = engine.timeout_settings("10m") if hasattr(engine, "timeout_settings") else None
         session = run("open a session", lambda: running.session(None, limit or {}))

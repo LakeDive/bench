@@ -49,6 +49,7 @@ src/ldbench/
   runconfig.py           run config model: targets, variants, overrides, access control, query selection
   runner.py              open_configuration() (one fresh cluster per configuration, sessions per user, telemetry,
                          cluster profile; shared by every run kind), measure_query(), plan capture, result.json
+  timeuse.py             `time_use` in result.json: clocks that give every moment of a run to one part
   profiling.py           optional profile pass (async-profiler, JMX, query profiles)
   telemetry.py           background sampler (jmx catalog, system.runtime.queries) -> telemetry[] in result.json
   clusterprofile.py      what a cluster shows about itself (+ what the user provides), diffs between runs
@@ -73,6 +74,8 @@ src/ldbench/
   private_site.py        private GitHub install: its workflows and form (templates/github-*.yml), who may start a
                          run, publish to its own results branch, the site as a Cloudflare Worker behind Access (templates/private-site/worker.mjs),
                          with the read-only `/mcp` (`siteMcp` in mcp/src/index.ts); --aws: templates/github-aws*.yml
+  private_publish.py     the same site from a computer (`ldbench publish-private-site`): private results, build, compare
+                         with what is deployed, deploy with the locked wrangler (templates/private-site/wrangler), check
   sqlcheck.py            EXPLAIN (TYPE VALIDATE) of every query on empty tables
   stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack (its
                          credentials, what results may show of it)
@@ -223,6 +226,9 @@ Datasets are always written by Trino. Replay, JMH and `check-sql` are Trino-only
 have it. An engine that is a Python library builds on `engines/_process.py`. One that has to know the tables before it
 starts has the hooks `prepare_tables` and `tables_changed`. Changing the interface: update `conformance.py` and the
 fake engine with it.
+An engine with the capability `command` gives the scripts `LDBENCH_ENGINE` and `command_cluster.sizes()`. A loop over
+configurations calls `command_cluster.tear_down_unused()` before each one (`TimeUse.next()` does), so that no paid
+servers wait for something else. The request-counting pass does not: it refuses command clusters.
 
 ## Using the benchmark system
 
@@ -238,6 +244,7 @@ fake engine with it.
 | recursive / many-join planning | `-b hierarchy` |
 | a function or operator | `ldbench jmh BASE HEAD -m <module> -b <JMH regex>`; anyone: JMH issue form or MCP `open_jmh_issue` |
 | where time goes | `profile_mode: true` (flame graphs, operator summaries); issue form **Profile mode**; MCP `open_benchmark_issue(profile_mode=true)` then `get_run_profiling(share_token=...)`, `get_query_profile(share_token=..., query=...)` |
+| how much of a run is not queries | `time_use` in result.json (docs/how-to.md "Where the time of a run goes"); `ldbench compare --no-plans` |
 | many releases | `ldbench sweep --every 10` |
 | S3 requests per query | `ldbench compare ... --storage-requests`: `storage_requests` in result.json, table in summary.md |
 | effect of slow object storage | `ldbench compare ... --storage-delay s3-standard`; the result is marked as simulated |

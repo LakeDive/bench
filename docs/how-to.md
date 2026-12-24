@@ -123,6 +123,60 @@ Maintainers can also start runs directly: **Actions → benchmark → Run workfl
 On shared GitHub runners, trust CPU time, input bytes and plan changes more than small wall-time
 differences.
 
+### Where the time of a run goes
+
+The log and `summary.md` say in how much of the time queries ran, the run page shows it per configuration, and
+`time_use` in `result.json` has the numbers, all in seconds:
+
+```json
+"time_use": {
+  "seconds": 125.0,
+  "parts": {"prepare": 4.0, "configurations": 110.5, "teardown": 9.0, "other": 1.5},
+  "configurations": [
+    {"id": "trino/default", "round": 0, "seconds": 110.5,
+     "parts": {"start": 14.0, "plans": 6.0, "warmup": 30.0, "measured": 55.0, "statistics": 4.0, "stop": 1.0, "other": 0.5}}
+  ],
+  "deployments": [{"configurations": ["trino/default"], "seconds": 119.5}],
+  "up_seconds": 119.5,
+  "busy_share": 0.7113
+}
+```
+
+| part of the run | |
+|---|---|
+| `prepare` | before the first configuration: image pulls, builds, datasets |
+| `configurations` | the sum of the configurations below |
+| `extra_passes` | profile mode and counting storage requests, after the measurement |
+| `teardown` | removing servers that your scripts started, outside a configuration |
+
+| part of a configuration in one round | |
+|---|---|
+| `start` | deploy or restart, until the engine is ready |
+| `plans` | one `EXPLAIN` per query |
+| `warmup`, `measured` | running queries, also failed ones. In a load test the whole phase, however many users it has |
+| `ramp`, `drain` | load tests and replays: before the measured time, and after it until the last query has ended |
+| `statistics` | what the engine's client did after the last row: fetch the statistics, hand over the rows |
+| `results` | checking the answers and comparing them between engines |
+| `stop` | stopping the engine, and the teardown when the servers do not stay |
+
+- The parts add up to `seconds`. `other` is the rest, and a part that did not happen is missing. In load
+  tests, statistics are fetched while other users run queries, so they are inside the phases.
+- `deployments` (only with [servers that your scripts start](#servers-that-your-own-scripts-start)): from the
+  start of the deploy to the end of the teardown, about what you pay for. A teardown that failed counts until
+  its last try.
+- `up_seconds` is the time in which a configuration was running, from its start to its stop, or a deployment
+  existed. Time in which both were true counts once, and extra passes do not count.
+- `busy_share` is the time of `warmup`, `ramp`, `measured` and `drain` divided by `up_seconds`.
+- `duration_seconds` begins later than `seconds`: without the pulls and datasets that `ldbench` prepares
+  first.
+- Results of older versions have no `time_use`.
+
+Plans are captured in every run, because a changed plan is often the reason for a changed time. `ldbench
+compare --no-plans` leaves them out of one run. That saves one `EXPLAIN` per query and configuration (with
+Trino 484 and TPC-DS at scale factor 1, 21 of 369 seconds), but the report then cannot show which plans
+changed. The `EXPLAIN` also loads metadata before the first execution, so compare runs with and without plans
+only with a warmup.
+
 ## A regression gate
 
 `ldbench gate` turns a finished benchmark run into an exit code, for CI:
@@ -608,6 +662,19 @@ It is published where the deployment publishes its runs: an on-prem deployment's
   regressions, filter by plan changes, and see the distribution of changes.
 - `data/runs.json` and `data/queries.json` on the site hold the same data for your own analysis.
 
+### Your own private site
+
+`ldbench publish-private-site` puts runs you measured yourself on a site of your own, behind your Cloudflare login:
+
+```bash
+uv run ldbench publish-private-site results/<run_id> --results-repo https://github.com/acme/bench-results --dry-run
+```
+
+It adds the run to a private repository or a folder, builds and deploys the site, and checks that nobody gets in without a
+login. `--dry-run` only builds. It needs Node.js, a domain on Cloudflare and an Access application; a real deploy has
+not been tested yet. Setup, settings and exit codes: [install: Without GitHub
+Actions](install.md#without-github-actions).
+
 ## Cluster profiles
 
 Requests choose a reviewed cluster profile; nobody sets worker counts, memory or Trino
@@ -871,7 +938,8 @@ cluster:
 | `LDBENCH_DEPLOYMENT_ID` | a random id of this one deployment, always made by ldbench. Tag everything with it, and remove and check only what carries it |
 | `LDBENCH_EXPIRES_AT` | UTC time (`2026-01-31T18:00:00Z`) after which the servers may be removed by anybody. Set it yourself when the whole run must be over by then: no deployment of the run gets a later time |
 | `LDBENCH_CONFIG_DIR` | folder with the rendered `config.properties`, `worker-config.properties`, `jvm.config` and `catalog/` |
-| `LDBENCH_IMAGE`, `LDBENCH_VERSION`, `LDBENCH_LABEL` | the Trino image, its version, the configuration |
+| `LDBENCH_ENGINE` | the engine's name, `trino` or that of a plugin |
+| `LDBENCH_IMAGE`, `LDBENCH_VERSION`, `LDBENCH_LABEL` | the engine's image, its version, the configuration |
 | `LDBENCH_WORKERS`, `LDBENCH_MEMORY`, `LDBENCH_CPUS` | size of the cluster and of each server |
 
 - **Two ids.** Two runs can have the same `LDBENCH_RUN_ID` by mistake, for example from one `tmux` session. A teardown
@@ -898,6 +966,42 @@ cluster:
   workers: a script that leaves an old worker running would mix two configurations. Results are then not from a fresh
   cluster each, and the summary says so. The dataset loader uses the same servers when they have at least 10 GB
   (`resources.memory`) and the profile has no `loader` section, else servers of its own.
+- **No servers that wait.** When the next configuration does not use the servers that stayed, because it runs
+  elsewhere (another cluster, or a process on this machine like DuckDB) or needs another size, they are torn
+  down before it starts. When that teardown fails, nothing is deployed any more: configurations that need
+  servers are recorded as not started, the others still run.
+- **Several rounds.** A run that alternates between servers and something else deploys again in each round,
+  and the log says so. The same happens in one round when the targets that share servers are not next to each
+  other. `rounds: 1` with those targets in a row, or a run of their own, deploys once. The trade-off: rounds
+  take turns so that a change over time (a busy cloud, a warmer cache) hits all configurations alike, and
+  without them it can look like a difference between two configurations.
+- **Several engines on the same servers.** `restart` also works from one engine to another, if both have the
+  same `cluster` section and resources. This is for engines that can run on a command cluster, Trino and
+  plugins with the capability `command`; DuckDB runs on the machine of ldbench. One `restart.sh` for both,
+  where `list-servers.sh` prints the coordinator first:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+stop_engine() { ssh "$1" docker rm -f engine; }
+start_engine() {   # server, its main configuration file
+  ssh "$1" "rm -rf engine-config && mkdir engine-config"    # nothing of the engine before stays
+  case "$LDBENCH_ENGINE" in
+    trino) scp -r "$LDBENCH_CONFIG_DIR/jvm.config" "$LDBENCH_CONFIG_DIR/catalog" "$1:engine-config/"
+           scp "$LDBENCH_CONFIG_DIR/$2" "$1:engine-config/config.properties"
+           ssh "$1" ./start-trino.sh "$LDBENCH_IMAGE" ;;
+    acme)  scp -r "$LDBENCH_CONFIG_DIR/." "$1:engine-config/"
+           ssh "$1" ./start-acme.sh "$LDBENCH_IMAGE" ;;
+    *) echo "unknown engine $LDBENCH_ENGINE" >&2; exit 1 ;;
+  esac
+}
+servers=$(./list-servers.sh "$LDBENCH_DEPLOYMENT_ID")
+for s in $servers; do stop_engine "$s"; done    # the old engine is gone everywhere before the new one starts
+config=config.properties                        # of the coordinator
+for s in $servers; do start_engine "$s" "$config"; config=worker-config.properties; done
+```
+
+`deploy.sh` needs the same `case`: any of the engines can be the first one on new servers.
 
 [`deploy/aws-ec2-k3s/`](../deploy/aws-ec2-k3s/README.md) is an example for AWS. It has not been run on AWS yet.
 

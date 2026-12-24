@@ -273,6 +273,76 @@ def test_expired_deployment_is_not_reused(place):
         assert cc.start(c, _env(), "b") is not d
 
 
+@pytest.mark.parametrize("cluster,memory,gone", [
+    (_cluster(), "4g", False), (_cluster(), "8g", True), (_cluster(startup_timeout=5), "4g", True),
+    ({"type": "docker"}, "4g", True), (None, "4g", True)])
+def test_servers_that_the_next_configuration_does_not_use(place, caplog, cluster, memory, gone):
+    c = _cluster()
+    env = {**_env(), **cc.sizes(c, {"memory": "4g"})}
+    with cc.guard([c]), caplog.at_level("INFO"):
+        cc.start(c, env, "a").release()
+        [(_, began, _)] = cc.spans()
+        cc.tear_down_unused(cluster, {"memory": memory})
+        assert (not _alive(place)) == gone == ("does not use the servers" in caplog.text)
+        [(labels, start, end)] = cc.spans()
+        assert labels == ["a"] and start == began < end
+        assert (cc.spans()[0][2] == end) == gone   # the end of the teardown, or now
+        cc.tear_down_unused(c, {"memory": "4g"})
+        cc.start(c, env, "b").release()
+        assert _calls(place)[-1] == ("deploy" if gone else "restart")
+        assert ("deploying the same servers again" in caplog.text) == gone
+    assert not _alive(place)
+
+
+def test_servers_are_shared_however_an_engine_writes_their_size(place):
+    c = _cluster()
+    env = {**_env(), "LDBENCH_WORKERS": "none", "LDBENCH_MEMORY": "4096m"}
+    with cc.guard([c]):
+        for label in "abc":
+            cc.tear_down_unused(c, {"memory": "4g"})
+            cc.start(c, env, label).release()
+        assert _calls(place) == ["deploy", "restart", "restart"]
+        cc.tear_down_unused(c, {"memory": "8g"})
+        assert not _alive(place)
+
+
+@pytest.mark.parametrize("measuring", [True, False])
+def test_the_advice_about_a_second_deploy_fits_the_pass(place, caplog, measuring):
+    c = _cluster()
+    with cc.guard([c]):
+        for cluster in (c, {"type": "docker"}, c):
+            cc.tear_down_unused(cluster, {"memory": "4g"}, measuring)
+            if cluster is c:
+                cc.start(c, _env(), "a").release()
+    assert "deploying the same servers again: another configuration ran in between" in caplog.text
+    assert ("next to each other" in caplog.text) == ("rounds: 1" in caplog.text) == measuring
+
+
+@pytest.mark.parametrize("workers,ok", [(None, True), (0, True), ("2", True), ("two", False), ([1], False)])
+def test_workers_is_a_number_or_empty(place, workers, ok):
+    c = _cluster(workers=workers)
+    if ok:
+        cc.check(c)
+        assert cc.sizes(c, {})["LDBENCH_WORKERS"] == str(int(workers or 0))
+    else:
+        with pytest.raises(ValueError, match="cluster.workers must be a whole number"):
+            cc.check(c)
+
+
+def test_nothing_is_deployed_after_a_failed_early_teardown(place):
+    c = _cluster(teardown="test -e over || exit 3; " + SCRIPTS["teardown"], teardown_attempts=1)
+    with cc.guard([c]):
+        cc.start(c, _env(), "a").release()
+        for _ in range(2):   # before each of the next configurations; not a new round of attempts every time
+            cc.tear_down_unused({"type": "docker"}, {})
+        assert len(cc._deployments[0].attempts) == 1 and _alive(place)
+        with pytest.raises(RuntimeError, match="not deploying another cluster"):
+            cc.start(c, _env(), "b")
+        (place / "over").touch()
+        [r] = cc.finish()
+    assert r["teardown"]["status"] == "ok" and _calls(place).count("deploy") == 1 and not _alive(place)
+
+
 # ---------------------------------------------------------------- signals
 DRIVER = """
 import logging, os, sys, threading, time
@@ -392,6 +462,16 @@ def test_a_signal_during_the_last_teardown(place):
     p.send_signal(signal.SIGTERM)
     p.communicate(timeout=20)
     assert p.returncode == 143
+    assert _calls(place) == ["deploy", "begin", "teardown", "verify"] and not _alive(place)
+
+
+def test_a_signal_during_an_early_teardown(place):
+    p = _run(place, "work().release(); cc.tear_down_unused(None, {}); open('next', 'w').close()",
+             change=f"teardown='echo begin >> calls; sleep 1; ' + {SCRIPTS['teardown']!r}")
+    _wait(lambda: "begin" in _calls(place))
+    p.send_signal(signal.SIGINT)
+    p.communicate(timeout=20)
+    assert p.returncode == -signal.SIGINT and not (place / "next").exists()
     assert _calls(place) == ["deploy", "begin", "teardown", "verify"] and not _alive(place)
 
 
@@ -669,6 +749,23 @@ def test_engine_notices_a_restart_that_did_nothing(place, engine):
             with pytest.raises(RuntimeError, match="did not restart Trino"):
                 engine["start"](c, "c")
             assert not _alive(place)
+
+
+def test_two_engines_share_the_servers(place, engine, monkeypatch):
+    class Fork(type(trino.ENGINE)):
+        name = "fork"
+
+    note = '; echo "$LDBENCH_ENGINE $LDBENCH_WORKERS $LDBENCH_MEMORY" >> engines'
+    c = _cluster(deploy=SCRIPTS["deploy"] + note, restart=SCRIPTS["restart"] + note)
+    with cc.guard([c]):
+        engine["start"](c).stop()
+        cc.tear_down_unused({**c, "workers": 2}, {"memory": "4g"})
+        monkeypatch.setattr(trino, "ENGINE", Fork())
+        engine["start"](c, "b").stop()
+        [d] = cc.finish()
+    assert _calls(place) == ["deploy", "restart", "teardown", "verify"] and d["configurations"] == ["a", "b"]
+    assert _lines(place / "engines") == ["trino 2 4g", "fork 2 4g"]
+    assert "with the engine restarted in between" in cc.notes({"deployments": [d]})[0]
 
 
 # ---------------------------------------------------------------- where scripts come from
