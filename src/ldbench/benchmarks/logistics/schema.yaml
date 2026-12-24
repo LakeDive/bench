@@ -190,6 +190,9 @@ tables:
   - [cargo_class, varchar]
   - [clearance_level, integer]
   - [carrier_group, varchar]
+  access_grants:
+  - [grantee, varchar]
+  - [granted_container_id, varchar]
   wide_events:
   - [container_id, varchar]
   - [status, varchar]

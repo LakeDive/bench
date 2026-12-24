@@ -1,7 +1,7 @@
 # Query descriptions (from the comment at the top of each query file).
 i01: 'Metadata discovery: the schemas of the catalog (every check of a schema goes to the access control).'
-i02: 'Metadata discovery: every table of the schema (32 tables and 1,000 empty ones).'
-i03: 'Metadata discovery: the columns of every table of the schema (about 22,000 columns in 1,032 tables).'
+i02: 'Metadata discovery: every table of the schema (33 tables and 1,000 empty ones).'
+i03: 'Metadata discovery: the columns of every table of the schema (about 22,000 columns in 1,033 tables).'
 i04: 'Metadata discovery over the whole catalog: columns per schema of every schema (all datasets of the catalog;
   the result depends on which datasets are built, so compare it within a run only).'
 i05: 'Metadata discovery with SHOW: the tables of the schema.'
@@ -41,3 +41,11 @@ j05_mask: J05 as user bench_mask (row filters / column masks of that user in opa
 j05_mask_exists: J05 as user bench_mask_exists (row filters / column masks of that user in opa/trino.rego).
 m05_mask: M05 as user bench_mask (row filters / column masks of that user in opa/trino.rego).
 m05_mask_exists: M05 as user bench_mask_exists (row filters / column masks of that user in opa/trino.rego).
+j01_grants: J01 as user bench_grants (row filters / column masks of that user in opa/trino.rego).
+j05_grants: J05 as user bench_grants (row filters / column masks of that user in opa/trino.rego).
+j15_grants: J15 as user bench_grants (row filters / column masks of that user in opa/trino.rego).
+j30_grants: J30 as user bench_grants (row filters / column masks of that user in opa/trino.rego).
+j05_grants_narrow: J05 as user bench_grants_narrow (row filters / column masks of that user in opa/trino.rego).
+j05_grants_wide: J05 as user bench_grants_wide (row filters / column masks of that user in opa/trino.rego).
+j05_mask_grants: J05 as user bench_mask_grants (row filters / column masks of that user in opa/trino.rego).
+m05_mask_grants: M05 as user bench_mask_grants (row filters / column masks of that user in opa/trino.rego).

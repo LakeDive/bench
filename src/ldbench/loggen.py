@@ -7,6 +7,9 @@
 * `access_manifest`: the security attributes per container (region, cargo class, clearance level, carrier group)
   that the operational tables do not have. Its key is `manifest_container_id`, a name no operational table uses, so
   in a row filter sub-query an unqualified `container_id` can only mean the filtered table's column.
+* `access_grants`: the same attributes resolved to users, as (user, container) rows: which containers the users
+  bench_grants, bench_grants_narrow and bench_grants_wide may see. Each sees exactly the rows of the bench_exists user
+  with the same selectivity, so the two ways to write a row filter can be compared.
 * `wide_events`: one table with 1,000 columns, for the cost of column-level access checks and masks.
 
 The many empty tables of the benchmark are not generated here: dataset.build creates them with CREATE TABLE
@@ -90,6 +93,7 @@ TABLES: dict[str, list[tuple[str, str]]] = {
        for name, _, _, cols in OPERATIONAL},
     "access_manifest": [("manifest_container_id", "varchar"), ("region", "varchar"), ("cargo_class", "varchar"),
                         ("clearance_level", "integer"), ("carrier_group", "varchar")],
+    "access_grants": [("grantee", "varchar"), ("granted_container_id", "varchar")],
     "wide_events": [("container_id", "varchar"), ("status", "varchar")] + _wide_columns(),
 }
 
@@ -160,11 +164,23 @@ def generate(out: Path, sf: str, spec: dict) -> None:
 
     idx = np.sort(rng.choice(containers, int(containers * 0.97), replace=False))  # 3% have no attributes
     n = len(idx)
+    ids = _container_ids(idx)
+    region, cargo = _choice(rng, REGIONS, n), _choice(rng, CARGO, n)
+    level = rng.integers(1, 6, n).astype(np.int32)
+    # the conditions of opa/trino.rego and rules.yaml, one user per selectivity
+    grants = {"bench_grants": (region == "EMEA") & (level <= 3),
+              "bench_grants_narrow": (region == "EMEA") & (cargo == "HAZMAT") & (level == 1),
+              "bench_grants_wide": level <= 4,
+              "bench_mask_grants": (region == "EMEA") & (level <= 3)}
+    _write(out, "access_grants", {
+        "grantee": pa.array(np.repeat(list(grants), [int(g.sum()) for g in grants.values()])),
+        "granted_container_id": pa.array(np.concatenate([ids[g] for g in grants.values()])),
+    })
     _write(out, "access_manifest", {
-        "manifest_container_id": pa.array(_container_ids(idx)),
-        "region": pa.array(_choice(rng, REGIONS, n)),
-        "cargo_class": pa.array(_choice(rng, CARGO, n)),
-        "clearance_level": pa.array(rng.integers(1, 6, n).astype(np.int32)),
+        "manifest_container_id": pa.array(ids),
+        "region": pa.array(region),
+        "cargo_class": pa.array(cargo),
+        "clearance_level": pa.array(level),
         "carrier_group": pa.array(np.char.add("G", rng.integers(1, 11, n).astype(str))),
     })
 

@@ -186,6 +186,18 @@ class Engine(Protocol):
         section ({type, workers, ...}). `label`: names the configuration, e.g. for a work directory. Raise
         ValueError for a setting, cluster or number of workers the engine does not have, instead of ignoring it.
 
+        `access_control` (None: off): the access control profile. With the profile `rules` its key `rules` holds the
+        benchmark's rules.yaml (None: nobody is restricted), which the engine enforces with its own access control:
+          tables        the tables the rules apply to, in the schema of the run
+          row_filters   name -> {column, op, value} (a column of the table), or {lookup, keys, where, user_column}: a
+                        row of the table `lookup` has the same `keys` (column of the filtered table: column of
+                        `lookup`), meets every condition in `where` and has the current user in `user_column`
+                        (both optional)
+          column_masks  name -> {column: {kind: "null" | hash | keep_suffix, keep}}
+          users         user -> {row_filter, column_masks}: names of the two above. All other users see everything
+        Raise ValueError for a rule the engine cannot express, never run without it. If only some rules can be
+        expressed, sessions of the other users must fail. The user comes with RunningEngine.session().
+
         With "command": call command_cluster.start(cluster, env, label) and, from stop(), release() of the
         deployment it returns. `env` is what the profile's scripts get: LDBENCH_ENGINE (the engine's name, so
         that one `restart` script can start several engines on the same servers), LDBENCH_IMAGE,

@@ -1,13 +1,15 @@
 # OPA policy of the logistics benchmark. Every decision is a constant or a lookup by user name, so OPA answers
-# immediately and a run measures what Trino does with the answers.
+# immediately and a run measures what Trino does with the answers. Keep it in step with ../rules.yaml.
 #
 #   allow, batch             everything is allowed (metadata discovery and table access only cost the requests)
 #   rowFilters               by user, on the 30 operational tables (schemas logistics_*):
 #     bench_simple           status = 'ACTIVE' (a column of the table)
 #     bench_exists[_narrow|_wide], bench_in[_narrow|_wide], bench_mask_exists
 #                            EXISTS / IN sub-query on access_manifest with three selectivities
+#     bench_grants[_narrow|_wide], bench_mask_grants
+#                            EXISTS sub-query on access_grants for the rows of this user
 #   columnMask, batchColumnMasks
-#     bench_mask, bench_mask_exists: amount -> NULL, invoice_id -> SHA-256, customer_ref -> last 4 characters
+#     bench_mask, bench_mask_exists, bench_mask_grants: amount -> NULL, invoice_id -> SHA-256, customer_ref -> last 4 characters
 package trino
 
 import rego.v1
@@ -26,7 +28,7 @@ batch contains i if {
 
 user := input.context.identity.user
 
-non_operational := {"access_manifest", "wide_events"}
+non_operational := {"access_manifest", "access_grants", "wide_events"}
 
 operational(t) if {
 	startswith(t.schemaName, "logistics_")
@@ -51,6 +53,16 @@ in_filter(t, sel) := sprintf(
 	[t.catalogName, t.schemaName, condition(sel)],
 )
 
+# only for the users below, so the name in the text is always one of these constants
+grants_filter(t, grantee) := sprintf(
+	"EXISTS (SELECT 1 FROM %s.%s.access_grants g WHERE g.grantee = '%s' AND g.granted_container_id = container_id)",
+	[t.catalogName, t.schemaName, grantee],
+)
+
+grant_users := {"bench_grants", "bench_grants_narrow", "bench_grants_wide", "bench_mask_grants"}
+
+filter_for(u, t) := grants_filter(t, u) if u in grant_users
+
 filter_for("bench_simple", _) := "status = 'ACTIVE'"
 
 filter_for("bench_exists", t) := exists_filter(t, "mid")
@@ -73,7 +85,7 @@ rowFilters contains {"expression": expr} if {
 	expr := filter_for(user, t)
 }
 
-masking_users := {"bench_mask", "bench_mask_exists"}
+masking_users := {"bench_mask", "bench_mask_exists", "bench_mask_grants"}
 
 mask_for("amount") := "CAST(NULL AS DOUBLE)"
 

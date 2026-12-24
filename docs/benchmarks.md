@@ -18,17 +18,17 @@ queries with the tags from every benchmark.
 
 | tag | meaning | clickbench | hierarchy | logistics | tpcds | tpch |
 |---|---|---|---|---|---|---|
-| `aggregation` | aggregate functions (sum, count, avg, ...) | 38 | 20 | 30 | 96 | 22 |
-| `group-by` | GROUP BY | 29 | 20 | 28 | 82 | 16 |
+| `aggregation` | aggregate functions (sum, count, avg, ...) | 38 | 20 | 38 | 96 | 22 |
+| `group-by` | GROUP BY | 29 | 20 | 36 | 82 | 16 |
 | `grouping-sets` | ROLLUP, CUBE or GROUPING SETS | 0 | 4 | 0 | 11 | 0 |
-| `distinct` | SELECT DISTINCT or an aggregate over DISTINCT values | 8 | 17 | 26 | 9 | 1 |
+| `distinct` | SELECT DISTINCT or an aggregate over DISTINCT values | 8 | 17 | 34 | 9 | 1 |
 | `window` | window functions (OVER) | 0 | 12 | 0 | 15 | 0 |
-| `filter` | WHERE / HAVING conditions beyond join conditions | 26 | 20 | 26 | 99 | 21 |
+| `filter` | WHERE / HAVING conditions beyond join conditions | 26 | 20 | 34 | 99 | 21 |
 | `point-lookup` | a few rows from a large table by key | 3 | 0 | 1 | 0 | 0 |
 | `top-n` | ORDER BY with LIMIT | 31 | 18 | 1 | 80 | 5 |
-| `join` | at least one join | 0 | 20 | 21 | 97 | 18 |
-| `many-joins` | at least 8 joins | 0 | 20 | 8 | 18 | 0 |
-| `outer-join` | LEFT, RIGHT or FULL OUTER JOIN | 0 | 14 | 21 | 11 | 1 |
+| `join` | at least one join | 0 | 20 | 28 | 97 | 18 |
+| `many-joins` | at least 8 joins | 0 | 20 | 10 | 18 | 0 |
+| `outer-join` | LEFT, RIGHT or FULL OUTER JOIN | 0 | 14 | 28 | 11 | 1 |
 | `semi-join` | EXISTS or IN sub-query | 0 | 2 | 0 | 15 | 4 |
 | `anti-join` | NOT EXISTS or NOT IN sub-query | 0 | 1 | 0 | 3 | 3 |
 | `subquery` | scalar or correlated sub-query | 0 | 0 | 0 | 14 | 6 |
@@ -39,7 +39,7 @@ queries with the tags from every benchmark.
 | `string-match` | LIKE or regular expressions | 5 | 0 | 0 | 1 | 6 |
 | `unnest` | UNNEST (lateral explode) | 0 | 2 | 0 | 0 | 0 |
 | `metadata` | information_schema, SHOW or system tables | 0 | 0 | 6 | 0 | 0 |
-| `authorization` | row filters or column masks of an access control policy | 0 | 0 | 20 | 0 | 0 |
+| `authorization` | row filters or column masks of an access control policy | 0 | 0 | 28 | 0 | 0 |
 | `wide-table` | a table with very many columns | 0 | 0 | 5 | 0 | 0 |
 | `many-tables` | very many tables in one query or listing | 0 | 0 | 6 | 0 | 0 |
 
@@ -357,14 +357,16 @@ definition). No answer sets exist; results are compared between configurations.
 A ldbench benchmark for Trino with Open Policy Agent access control: what row filters, column
 masks and metadata access checks cost Trino itself. The data (`src/ldbench/loggen.py`, numpy, seeded) is a
 maritime logistics domain: 30 operational tables keyed by `container_id`, the security attribute table
-`access_manifest`, a 1,000-column table `wide_events` and 1,000 empty tables (`meta_0001` ...). The policy
+`access_manifest`, `access_grants` with the containers each policy user may see, a 1,000-column table `wide_events`
+and 1,000 empty tables (`meta_0001` ...). The policy
 (`benchmarks/logistics/opa/trino.rego`) allows everything and picks row filters and column masks by user, so OPA
 answers immediately. Queries run as the harness user (no filters: they run with and without access control) or
 as policy users (`j05_exists` is query `j05` as user `bench_exists`; these need access control). Run it with an
 access control profile (`opa`, `opa-batched`) or the `access-control` variants, which run the same target
-without access control, with OPA and with batched OPA in one run.
+without access control, with OPA and with batched OPA in one run. To compare engines, use the profile `rules` and the
+subset `portable`: every engine enforces the same rules (`benchmarks/logistics/rules.yaml`) in its own way.
 
-- Tables: `shipments`, `bookings`, `billing`, `payments`, `customs`, `inspections`, `incidents`, `insurance_claims`, `warehouse_logs`, `yard_positions`, `crane_moves`, `port_calls`, `vessel_assignments`, `rail_transfers`, `truck_dispatches`, `seal_checks`, `documents`, `hazmat_declarations`, `damage_reports`, `demurrage`, `detention`, `empty_returns`, `maintenance`, `delivery_orders`, `carrier_handoffs`, `fuel_surcharges`, `customer_feedback`, `tracking_events`, `temperature_readings`, `gate_moves`, `access_manifest`, `wide_events`
+- Tables: `shipments`, `bookings`, `billing`, `payments`, `customs`, `inspections`, `incidents`, `insurance_claims`, `warehouse_logs`, `yard_positions`, `crane_moves`, `port_calls`, `vessel_assignments`, `rail_transfers`, `truck_dispatches`, `seal_checks`, `documents`, `hazmat_declarations`, `damage_reports`, `demurrage`, `detention`, `empty_returns`, `maintenance`, `delivery_orders`, `carrier_handoffs`, `fuel_surcharges`, `customer_feedback`, `tracking_events`, `temperature_readings`, `gate_moves`, `access_manifest`, `access_grants`, `wide_events`
 - Scale factors: 1, 10
 - Definition: [`src/ldbench/benchmarks/logistics/benchmark.yaml`](../src/ldbench/benchmarks/logistics/benchmark.yaml)
 
@@ -372,19 +374,20 @@ without access control, with OPA and with batched OPA in one run.
 
 | layout | published setup | what it is |
 |---|---|---|
-| `unpartitioned` (default) | no | Unpartitioned tables loaded with CREATE TABLE AS SELECT; access_manifest is analyzed after loading so the cost-based optimizer knows how selective the row filter sub-queries are. _ldbench benchmark; ANALYZE of the attribute table follows the access control benchmark specification._ |
+| `unpartitioned` (default) | no | Unpartitioned tables loaded with CREATE TABLE AS SELECT; access_manifest and access_grants are analyzed after loading so the cost-based optimizer knows how selective the row filter sub-queries are. _ldbench benchmark; ANALYZE of the attribute table follows the access control benchmark specification._ |
 
 ### Query subsets
 
 - `quick`: Metadata discovery over the whole schema (I03), the 1,000-column table (W01), the 5-table join without and with every kind of row filter and the mask (J05, J05_simple, J05_exists, J05_in, J05_mask).
+- `portable`: For comparing engines (access control `rules`): metadata discovery, wide and many tables, the joins without rules, and with the rules that do not depend on one engine's way to write a filter: a column of the table, the per-user table access_grants, and column masks.
 
 ### Queries
 
 | query | what it does | tags | Trino override |
 |---|---|---|---|
 | `i01` | Metadata discovery: the schemas of the catalog (every check of a schema goes to the access control). | aggregation metadata many-tables |  |
-| `i02` | Metadata discovery: every table of the schema (32 tables and 1,000 empty ones). | metadata many-tables |  |
-| `i03` | Metadata discovery: the columns of every table of the schema (about 22,000 columns in 1,032 tables). | aggregation group-by metadata wide-table many-tables |  |
+| `i02` | Metadata discovery: every table of the schema (33 tables and 1,000 empty ones). | metadata many-tables |  |
+| `i03` | Metadata discovery: the columns of every table of the schema (about 22,000 columns in 1,033 tables). | aggregation group-by metadata wide-table many-tables |  |
 | `i04` | Metadata discovery over the whole catalog: columns per schema of every schema (all datasets of the catalog; the result depends on which datasets are built, so compare it within a run only). | aggregation group-by distinct metadata wide-table many-tables |  |
 | `i05` | Metadata discovery with SHOW: the tables of the schema. | metadata many-tables |  |
 | `i06` | Metadata discovery with SHOW: the 1,000 columns of the wide table. | metadata wide-table |  |
@@ -416,6 +419,14 @@ without access control, with OPA and with batched OPA in one run.
 | `j05_mask_exists` | J05 as user bench_mask_exists (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
 | `m05_mask` | M05 as user bench_mask (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
 | `m05_mask_exists` | M05 as user bench_mask_exists (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j01_grants` | J01 as user bench_grants (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter authorization |  |
+| `j05_grants` | J05 as user bench_grants (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j15_grants` | J15 as user bench_grants (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join many-joins outer-join authorization |  |
+| `j30_grants` | J30 as user bench_grants (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join many-joins outer-join authorization |  |
+| `j05_grants_narrow` | J05 as user bench_grants_narrow (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j05_grants_wide` | J05 as user bench_grants_wide (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `j05_mask_grants` | J05 as user bench_mask_grants (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
+| `m05_mask_grants` | M05 as user bench_mask_grants (row filters / column masks of that user in opa/trino.rego). | aggregation group-by distinct filter join outer-join authorization |  |
 
 ## Sources
 

@@ -48,12 +48,14 @@ definition). No answer sets exist; results are compared between configurations."
     "logistics": """A ldbench benchmark for Trino with Open Policy Agent access control: what row filters, column
 masks and metadata access checks cost Trino itself. The data (`src/ldbench/loggen.py`, numpy, seeded) is a
 maritime logistics domain: 30 operational tables keyed by `container_id`, the security attribute table
-`access_manifest`, a 1,000-column table `wide_events` and 1,000 empty tables (`meta_0001` ...). The policy
+`access_manifest`, `access_grants` with the containers each policy user may see, a 1,000-column table `wide_events`
+and 1,000 empty tables (`meta_0001` ...). The policy
 (`benchmarks/logistics/opa/trino.rego`) allows everything and picks row filters and column masks by user, so OPA
 answers immediately. Queries run as the harness user (no filters: they run with and without access control) or
 as policy users (`j05_exists` is query `j05` as user `bench_exists`; these need access control). Run it with an
 access control profile (`opa`, `opa-batched`) or the `access-control` variants, which run the same target
-without access control, with OPA and with batched OPA in one run.""",
+without access control, with OPA and with batched OPA in one run. To compare engines, use the profile `rules` and the
+subset `portable`: every engine enforces the same rules (`benchmarks/logistics/rules.yaml`) in its own way.""",
 }
 
 

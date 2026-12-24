@@ -22,7 +22,7 @@ from .util import log
 @contextmanager
 def _running(engine, target, bench: benchmarks.Benchmark, mode: str | None = None):
     running = engine.start(target, bench.engine_overrides(engine.name), {"memory": "2g", "cpus": 1},
-                           label="sqlcheck", access_control=runconfig.access_settings(bench, mode))
+                           label="sqlcheck", access_control=runconfig.access_settings(bench, mode, engine.name))
     try:
         yield running
     finally:

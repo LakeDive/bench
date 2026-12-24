@@ -9,7 +9,7 @@ tables: [shipments, bookings, billing, payments, customs, inspections, incidents
          yard_positions, crane_moves, port_calls, vessel_assignments, rail_transfers, truck_dispatches, seal_checks,
          documents, hazmat_declarations, damage_reports, demurrage, detention, empty_returns, maintenance,
          delivery_orders, carrier_handoffs, fuel_surcharges, customer_feedback, tracking_events,
-         temperature_readings, gate_moves, access_manifest, wide_events]
+         temperature_readings, gate_moves, access_manifest, access_grants, wide_events]
 # Queries run as the harness user unless listed in user_queries; the harness user has no row filters or masks,
 # so these queries run with and without access control and show what the access checks alone cost.
 queries: [i01, i02, i03, i04, i05, i06, w01, w02, w03, j01, j05, j15, j30, m05]
@@ -25,16 +25,28 @@ user_queries:
   - queries: [j05, m05]
     users: [bench_mask, bench_mask_exists]
     requires: opa
+  # The filter as a table of (user, container) rows. Engines whose row filters always look up the current user can
+  # express this one, but not the EXISTS / IN filters above, which are the same for everybody they apply to.
+  - queries: [j01, j05, j15, j30]
+    users: [bench_grants]
+    requires: opa
+  - queries: [j05]
+    users: [bench_grants_narrow, bench_grants_wide]
+    requires: opa
+  - queries: [j05, m05]
+    users: [bench_mask_grants]
+    requires: opa
 access_control:
   opa:
     policy: opa/trino.rego
+    rules: rules.yaml     # the same rules for other engines (access control `rules`)
 scale_factors: [1, 10]
 # No answer sets: results are compared between configurations. The harness user sees the same rows with and
 # without access control, so those results must agree across both modes.
 generator:
   tool: ldbench
   module: loggen
-  version: "1"
+  version: "2"
   seed: 20260201
   # 1,000 empty tables of 20 columns (meta_0001 ...): metadata queries and access checks over many tables
   empty_tables: {count: 1000, columns: 20, prefix: meta_}
@@ -45,6 +57,14 @@ subsets:
       Metadata discovery over the whole schema (I03), the 1,000-column table (W01), the 5-table join without and
       with every kind of row filter and the mask (J05, J05_simple, J05_exists, J05_in, J05_mask).
     queries: [i03, w01, j05, j05_simple, j05_exists, j05_in, j05_mask]
+  portable:
+    description: >
+      For comparing engines (access control `rules`): metadata discovery, wide and many tables, the joins without
+      rules, and with the rules that do not depend on one engine's way to write a filter: a column of the table, the
+      per-user table access_grants, and column masks.
+    queries: [i01, i02, i03, i05, i06, w01, w02, w03, j01, j05, j15, j30, m05, j01_simple, j05_simple, j15_simple,
+              j30_simple, j01_grants, j05_grants, j15_grants, j30_grants, j05_grants_narrow, j05_grants_wide,
+              j05_mask, m05_mask, j05_mask_grants, m05_mask_grants]
 
 # Tags the SQL does not show (tags.py derives the others)
 tags:
@@ -62,11 +82,12 @@ default_layout: unpartitioned
 layouts:
   unpartitioned:
     description: >
-      Unpartitioned tables loaded with CREATE TABLE AS SELECT; access_manifest is analyzed after loading so the
-      cost-based optimizer knows how selective the row filter sub-queries are.
+      Unpartitioned tables loaded with CREATE TABLE AS SELECT; access_manifest and access_grants are analyzed
+      after loading so the cost-based optimizer knows how selective the row filter sub-queries are.
     validated: false
     basis: ldbench benchmark; ANALYZE of the attribute table follows the access control benchmark specification.
     sources: []
     analyze: false
     tables:
       access_manifest: {analyze: true}
+      access_grants: {analyze: true}
