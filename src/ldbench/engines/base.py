@@ -53,7 +53,9 @@ class ResolvedTarget:
     image: str | None              # runnable docker image; None for an engine that is not started from one
     version: str                   # engine version string, e.g. "484" or "485-SNAPSHOT"
     version_number: int | None     # Trino's release number, for its config profiles and history; others: None
-    source: dict[str, Any] = field(default_factory=dict)   # kind, repo, ref, commit, image digest...
+    # kind, repo, ref, commit, image digest... The kinds "release" and "pypi" are official releases: with a version that is
+    # only numbers (2.0.1) they are in the release history on the site.
+    source: dict[str, Any] = field(default_factory=dict)
 
 
 def build_hashes(source: dict[str, Any]) -> dict[str, str]:

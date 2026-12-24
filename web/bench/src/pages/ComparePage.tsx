@@ -41,6 +41,7 @@ import {
   toneClass,
 } from '../metrics';
 import { copyText, downloadCsv, usePageTitle } from '../export';
+import { historyHref } from '../releases';
 import { ChangeChart } from '../components/ChangeChart';
 import { ScatterCompareChart } from '../components/ScatterCompareChart';
 import { QueryDetail } from '../components/QueryDetail';
@@ -314,6 +315,7 @@ function BenchmarkCompare() {
     return xs;
   }, [rows, qFilter, selectedTag, queryMeta, onlyChanged, sort]);
 
+  const engineA = readyA?.configurations.find((c) => c.id === cfgA)?.engine;
   const chartPoints = useMemo(() => {
     const pts = rows.map((r) => ({ query: r.query, ratio: r.cur.r, ci: r.cur.ci, a: r.cur.a, b: r.cur.b }));
     if (chartSorted) pts.sort((p, q) => (p.ratio ?? 1) - (q.ratio ?? 1));
@@ -826,7 +828,7 @@ function BenchmarkCompare() {
                                   <span className="font-mono font-medium text-fg">{r.query}</span>
                                   {readyA.benchmark?.name && (
                                     <Link
-                                      to={`/queries/${encodeURIComponent(readyA.benchmark.name)}/${encodeURIComponent(r.query)}`}
+                                      to={historyHref(readyA.benchmark.name, r.query, engineA)}
                                       onClick={(e) => e.stopPropagation()}
                                       title="Release history for this query"
                                       aria-label={`Release history for ${r.query}`}
@@ -866,6 +868,7 @@ function BenchmarkCompare() {
                                   <QueryDetail
                                     query={r.query}
                                     benchmarkId={readyA.benchmark?.name}
+                                    engine={engineA}
                                     about={queryMeta?.[r.query]?.about}
                                     tags={queryMeta?.[r.query]?.tags}
                                     tagDescriptions={meta?.tags}

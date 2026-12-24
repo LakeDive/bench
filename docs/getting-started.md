@@ -58,7 +58,7 @@ Results are written to `results/<run_id>/` (`result.json`, `summary.md`, `report
 
 ## The site
 
-- **Releases** (`/`): trends across Trino releases for every benchmark.
+- **Releases** (`/`): trends across the releases of an engine for every benchmark.
 - **Community** (`/community`): pull requests and branches, ranked.
 - **Compare** (`/compare`): any two published runs side by side.
 - **JSON** (`/data/index.json`): the same data for scripts and notebooks.

@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { ArrowRight, History, Tag } from 'lucide-react';
 import { RawQueryEntry } from '../types';
 import { fmtTime } from '../utils';
+import { historyHref } from '../releases';
 import {
   changeRatio,
   fmtChange,
@@ -109,6 +110,7 @@ export function QueryDetail({
   sides,
   query,
   benchmarkId,
+  engine,
   about,
   tags,
   tagDescriptions,
@@ -117,6 +119,8 @@ export function QueryDetail({
   sides: Array<{ label: string; entry?: RawQueryEntry; sql?: string | null }>;
   query?: string;
   benchmarkId?: string;
+  /** whose release history the link opens */
+  engine?: string;
   about?: string;
   tags?: string[];
   tagDescriptions?: Record<string, string>;
@@ -155,7 +159,7 @@ export function QueryDetail({
             </div>
             {benchmarkId && query && (
               <Link
-                to={`/queries/${encodeURIComponent(benchmarkId)}/${encodeURIComponent(query)}`}
+                to={historyHref(benchmarkId, query, engine)}
                 className={buttonClass('ghost', 'sm', 'text-accent-text hover:text-accent-text shrink-0 -my-1')}
               >
                 <History className="w-3.5 h-3.5" aria-hidden />

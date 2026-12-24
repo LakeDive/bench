@@ -220,6 +220,8 @@ configurations are listed in the summary.
 `not_supported`. Trino, DuckDB and DataFusion are built in, requests only run Trino (`request.ENGINES`); other packages add
 engines through the entry-point group `ldbench.engines` (example: `tests/plugins/acme-engine`). Unknown metrics
 stay out of the results, never 0.
+The release history on the site (`site._release`) has a series per engine, machine class, benchmark, scale factor and
+layout. Trino's versions are numbers there, those of other engines texts such as `2.0.1`. Data without `engine` is Trino's.
 A query profile ([docs/query-profile.md](docs/query-profile.md)) is published: names of tables and columns are fine; SQL,
 constants, values of the data, users, hosts and storage locations are not, also not in its error texts.
 Load tests need the capability `concurrent_sessions`, `check-sql` needs `explain` (`engines.need`): all three
@@ -243,7 +245,7 @@ What only works with Trino, and why:
 | the settings in a benchmark's `overrides:` | they are Trino's settings; other engines get none, and the result says so |
 | `discover`, `ldbench external` | both speak Trino's protocol: `discover` asks a coordinator for its version, nodes and hardware, `external` also loads the data with Trino's SQL (`external.py`) |
 | `images list`, `images mirror` | they list container images; DuckDB and DataFusion come as packages from PyPI |
-| `sweep`, `targets releases`, the release history on the site | they go by Trino's release numbers |
+| `sweep`, `targets releases` | they go by Trino's release numbers |
 
 These are capabilities (`CAPABILITIES`): the core asks for them, and another engine can have them. Why only Trino does
 today:

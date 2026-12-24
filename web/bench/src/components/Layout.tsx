@@ -11,7 +11,7 @@ import { useJson } from '../utils';
 import { ThemeToggle } from '../ui/theme';
 
 const NAV = [
-  { to: '/', label: 'Releases', icon: BarChart3, end: true, hint: 'Trends across Trino releases' },
+  { to: '/', label: 'Releases', icon: BarChart3, end: true, hint: 'Trends from release to release' },
   { to: '/benchmarks', label: 'Benchmarks', icon: Database, hint: 'Suites, tables and queries' },
   { to: '/community', label: 'Community', icon: GitPullRequest, hint: 'Pull request and branch runs' },
   { to: '/compare', label: 'Compare', icon: Columns2, hint: 'Two runs side by side' },

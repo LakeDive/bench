@@ -2,7 +2,8 @@ import type { LoadEntry, LoadLevel, MetricChange, SqlGroupRow } from './types';
 
 /** How an engine is written; others by their name. The same as ENGINE_LABELS in src/ldbench/report/loadreport.py. */
 const ENGINE_LABELS: Record<string, string> = { trino: 'Trino', duckdb: 'DuckDB', datafusion: 'DataFusion' };
-const engineOf = (e: { engine?: string }) => e.engine || 'trino'; // runs from before other engines existed do not say it
+export const engineOf = (e: { engine?: string }) => e.engine || 'trino'; // runs from before other engines existed do not say it
+export const hasLabel = (engine: string) => Object.hasOwn(ENGINE_LABELS, engine);
 export const engineLabel = (engine?: string) => ENGINE_LABELS[engine || 'trino'] ?? engine!;
 export const isTrino = (e: { engine?: string }) => engineOf(e) === 'trino';
 

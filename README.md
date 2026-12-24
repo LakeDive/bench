@@ -456,6 +456,8 @@ docs/                     the docs (also rendered at bench.lakedive.org/docs), b
    needs a loader for it in `dataset.py`.
 4. Run `ldbench engines list` and `ldbench engines check <name>` (starts the engine, checks types, errors, cancel,
    several sessions at once and stop), then a run config with `engine: <name>` on one of its `targets`.
+   The site's release history takes targets whose `source` has the `kind` `release` or `pypi` and whose version is only
+   numbers, such as `2.0.1`.
 5. Add overrides only for queries that cannot be translated or need another form, each with a `-- reason:` line: in
    the directory the plugin names in `overrides_dir`, or `benchmarks/<b>/overrides/<name>/` for a built-in engine.
    If the engine cannot answer a query correctly in any form, write a file with only comments and the line

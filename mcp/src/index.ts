@@ -918,7 +918,7 @@ const TOOLS = [
   {
     name: "get_query_details",
     description:
-      "Inspect a single benchmark query in depth: plain-English explanation of what it examines, SQL tags with meanings, canonical Trino SQL, performance history across official Trino releases (with plan-change markers), and published runs for this benchmark.",
+      "Inspect a single benchmark query in depth: plain-English explanation of what it examines, SQL tags with meanings, canonical Trino SQL, performance history across official releases (with plan-change markers; every series is of one `engine`, Trino when it does not say), and published runs for this benchmark.",
     inputSchema: {
       type: "object",
       required: ["benchmark", "query"],

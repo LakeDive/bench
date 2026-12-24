@@ -94,7 +94,8 @@ export interface CommunityRun extends RunSummary {
 }
 
 export interface ReleasePoint {
-  version: number;
+  /** Trino's number, or the text of a version such as 2.0.1 */
+  version: number | string;
   run_id: string;
   config_id?: string | null;
   started_at: string;
@@ -113,6 +114,8 @@ export interface ReleaseSeries {
   benchmark_id: string;
   scale_factor: string | number;
   layout: string;
+  /** absent in data from before other engines had a history: Trino */
+  engine?: string;
   points: ReleasePoint[];
   common_queries: number;
   same_run: boolean;
@@ -140,6 +143,8 @@ export interface QueryRow {
   input_ratio?: number | null;
   /** null: a side has no plan. */
   plan_changed: boolean | null;
+  /** of the target; absent: Trino */
+  engine?: string;
   validation?: string | { status?: string; [k: string]: unknown } | null;
 }
 
@@ -185,7 +190,7 @@ export interface SiteMeta {
 }
 
 export interface QueryHistoryPoint {
-  version: number;
+  version: number | string;
   run_id: string;
   config_id?: string | null;
   started_at: string;
@@ -202,6 +207,7 @@ export interface QueryHistorySeries {
   profile?: string | null;
   sf: string | number;
   layout: string;
+  engine?: string;
   points: QueryHistoryPoint[];
 }
 
@@ -319,6 +325,7 @@ export interface RawResult {
   datasets?: Record<string, DatasetInfo> | null;
   configurations: Array<{
     id: string;
+    engine?: string;
     version?: string | null;
     target_spec?: string | null;
     layout?: string | null;

@@ -15,6 +15,9 @@ import { Activity, ArrowRight, CheckCircle2, Clock, Columns2, Cpu, GitPullReques
 import { CommunityRun, ReleasePoint, ReleaseSeries, SiteIndex } from '../types';
 import { fmtBytes, fmtDelta, fmtTime, makeAxisBytesFormatter, makeAxisTimeFormatter, useJson } from '../utils';
 import { usePageTitle } from '../export';
+import { useEngineChoice } from '../components/EngineChoice';
+import { isTrino } from '../loadCompare';
+import { reported, versionRange } from '../releases';
 import { useChartTheme } from '../ui/chartTheme';
 import { Badge, Checkbox, chipClass, Select, SegmentedControl, SortHeader, buttonClass, tableHeadClass } from '../ui/controls';
 import { Delta, DeltaBar, deltaRange } from '../ui/Delta';
@@ -89,7 +92,8 @@ export function ReleasesPage() {
   const navigate = useNavigate();
   const chart = useChartTheme();
   const { data: index } = useJson<SiteIndex | null>('/data/index.json', null);
-  const { data: series, loading, error } = useJson<ReleaseSeries[]>('/data/releases.json', []);
+  const { data: allSeries, loading, error } = useJson<ReleaseSeries[]>('/data/releases.json', []);
+  const { series, engine: engineId, label: engine, choice: engineChoice } = useEngineChoice(allSeries);
   const { data: community, loading: communityLoading } = useJson<CommunityRun[]>('/data/community.json', []);
   const [params, setParams] = useSearchParams();
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: 'suite', desc: false });
@@ -99,7 +103,8 @@ export function ReleasesPage() {
   const selectedLayout = params.get('layout') || 'all';
   const normalized = params.get('norm') === '1';
   const metricParam = params.get('m') as MetricKey | null;
-  const metric: MetricKey = METRICS.some((m) => m.key === metricParam) ? metricParam! : 'total_ms';
+  const metrics = reported(METRICS, series);
+  const metric: MetricKey = metrics.some((m) => m.key === metricParam) ? metricParam! : 'total_ms';
 
   const set = (patch: Record<string, string | null>) => {
     const next = new URLSearchParams(params);
@@ -138,8 +143,8 @@ export function ReleasesPage() {
       benchmark: string;
       sf: string | number;
       layout: string;
-      fromV: number;
-      toV: number;
+      fromV: number | string;
+      toV: number | string;
       ratio: number;
       fromRun: string;
       toRun: string;
@@ -207,13 +212,11 @@ export function ReleasesPage() {
   const toggleSort = (key: SortKey) =>
     setSort((cur) => (cur.key === key ? { key, desc: !cur.desc } : { key, desc: false }));
 
-  const versionsRange = useMemo(() => {
-    const vs = series.flatMap((s) => s.points.map((p) => p.version));
-    return vs.length ? [Math.min(...vs), Math.max(...vs)] : null;
-  }, [series]);
+  const versions = useMemo(() => [...new Set(series.flatMap((s) => s.points.map((p) => p.version)))], [series]);
+  const versionsRange = useMemo(() => versionRange(versions), [versions]);
 
   const stats: Array<{ label: string; value: number | string | undefined; hint?: string; icon: typeof Layers }> = [
-    { label: 'Versions tracked', value: index?.stats.releases, hint: versionsRange ? `Trino ${versionsRange[0]} to ${versionsRange[1]}` : undefined, icon: Layers },
+    { label: 'Versions tracked', value: loading || error ? index?.stats.releases : versions.length, hint: versionsRange ? `${engine} ${versionsRange[0]} to ${versionsRange[1]}` : undefined, icon: Layers },
     { label: 'Verified runs', value: index?.stats.verified, hint: index ? `of ${index.stats.runs} published` : undefined, icon: CheckCircle2 },
     {
       label: 'Community runs',
@@ -235,17 +238,19 @@ export function ReleasesPage() {
               <Badge tone="accent">Official engine version benchmarks</Badge>
               {versionsRange && (
                 <span className="text-xs text-muted tabular-nums">
-                  Trino {versionsRange[0]}–{versionsRange[1]}
+                  {engine} {versionsRange[0]}–{versionsRange[1]}
                 </span>
               )}
             </div>
             <h1 className="text-[24px] sm:text-[32px] leading-[1.12] font-semibold tracking-[-0.025em] text-fg">
-              Trino performance &amp; resource trends
+              {engineId || !loading ? engine : <span className="invisible">{engine}</span>} performance &amp; resource trends
             </h1>
             <p className="text-sm text-muted mt-2 leading-relaxed">
-              Reproducible benchmarks on shared Apache Iceberg tables — tracking wall time, CPU seconds, peak memory,
-              storage I/O, query plans, and official answer validation. Working on Trino? Benchmark your own branch or
-              pull request against its base on the shared runners.
+              Reproducible benchmarks on shared Apache Iceberg tables — tracking{' '}
+              {isTrino({ engine: engineId })
+                ? 'wall time, CPU seconds, peak memory, storage I/O, query plans, and official answer validation'
+                : (series.length ? metrics : METRICS.slice(0, 1)).map((m) => m.label.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())).join(', ')}
+              . Working on Trino? Benchmark your own branch or pull request against its base on the shared runners.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -305,6 +310,7 @@ export function ReleasesPage() {
               ))}
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {engineChoice}
               {scaleFactors.length > 1 && (
                 <Select value={selectedSf} onChange={(e) => setSelectedSf(e.target.value)} aria-label="Scale factor">
                   <option value="all">All scale factors</option>
@@ -336,7 +342,7 @@ export function ReleasesPage() {
               ariaLabel="Metric"
               value={metric}
               onChange={setMetric}
-              options={METRICS.map(({ key, label, icon: Icon }) => ({ value: key, label, icon: <Icon className="w-3.5 h-3.5" /> }))}
+              options={metrics.map(({ key, label, icon: Icon }) => ({ value: key, label, icon: <Icon className="w-3.5 h-3.5" /> }))}
             />
             {!loading && !error && (
               <span className="text-xs text-faint tabular-nums px-1">
@@ -363,8 +369,14 @@ export function ReleasesPage() {
             <ErrorState detail={error} />
           ) : rows.length === 0 ? (
             <EmptyState title="No published release sweeps yet">
-              Run the <code className="text-accent-text">sweep</code> workflow with{' '}
-              <code className="text-accent-text">publish: true</code> to populate official version trends here.
+              {isTrino({ engine: engineId }) ? (
+                <>
+                  Run the <code className="text-accent-text">sweep</code> workflow with{' '}
+                  <code className="text-accent-text">publish: true</code> to populate official version trends here.
+                </>
+              ) : (
+                <>Publish runs of official {engine} releases to see their trends here.</>
+              )}
             </EmptyState>
           ) : (
             <>
@@ -411,7 +423,7 @@ export function ReleasesPage() {
                         </td>
                         <td className="px-3 py-3 text-right text-fg font-medium tabular-nums whitespace-nowrap">
                           {fmtVal(r.lastVal)}
-                          <div className="text-[11px] text-faint font-normal">Trino {r.last.version}</div>
+                          <div className="text-[11px] text-faint font-normal">{engine} {r.last.version}</div>
                         </td>
                         <td className="px-3 py-3 text-right">
                           <Delta ratio={r.change} variant="chip" size="sm" />
@@ -424,11 +436,11 @@ export function ReleasesPage() {
                             r.best.version === r.last.version ? (
                               <div className="inline-flex flex-col items-end">
                                 <Badge tone="good" icon={<CheckCircle2 className="w-3 h-3" />}>Latest is best</Badge>
-                                <span className="text-[11px] text-faint mt-0.5">Trino {r.best.version}</span>
+                                <span className="text-[11px] text-faint mt-0.5">{engine} {r.best.version}</span>
                               </div>
                             ) : (
                               <div className="inline-flex flex-col items-end">
-                                <span className="text-fg font-medium">Trino {r.best.version}</span>
+                                <span className="text-fg font-medium">{engine} {r.best.version}</span>
                                 <span className="text-[11px] text-faint">
                                   {fmtVal(r.best[metric])}
                                   {r.lastVal && r.best[metric] ? (
@@ -446,7 +458,7 @@ export function ReleasesPage() {
                             <Link
                               to={compareHref(r.step.from, r.step.to)}
                               className="inline-flex flex-col items-end rounded hover:opacity-80"
-                              title={`Compare Trino ${r.step.from.version} and ${r.step.to.version}`}
+                              title={`Compare ${engine} ${r.step.from.version} and ${r.step.to.version}`}
                             >
                               <Delta ratio={r.step.ratio} size="sm" arrow={false} />
                               <span className="text-[11px] text-faint tabular-nums inline-flex items-center gap-1">
@@ -472,7 +484,7 @@ export function ReleasesPage() {
                           {r.s.benchmark} <span className="text-muted">SF{r.s.scale_factor}</span>
                         </div>
                         <div className="text-[11px] text-faint mt-0.5 tabular-nums">
-                          {fmtVal(r.lastVal)} · Trino {r.first.version} to {r.last.version}
+                          {fmtVal(r.lastVal)} · {engine} {r.first.version} to {r.last.version}
                         </div>
                       </div>
                       <Sparkline values={r.values} color={color} endColor={toneColor(r.change)} width={64} height={24} label={`${activeMetric.label} trend`} />
@@ -509,7 +521,7 @@ export function ReleasesPage() {
                     <Delta ratio={j.ratio} variant="chip" size="sm" className="shrink-0" />
                   </div>
                   <div className="text-[11px] text-faint tabular-nums inline-flex items-center gap-1 pt-1.5 border-t border-line/70">
-                    <span>Trino {j.fromV}</span> <Arrow /> <span>{j.toV}</span>
+                    <span>{engine} {j.fromV}</span> <Arrow /> <span>{j.toV}</span>
                     <span className="ml-auto text-muted group-hover:text-accent-text transition-colors">Compare →</span>
                   </div>
                 </Link>
@@ -637,7 +649,7 @@ export function ReleasesPage() {
                                 ]
                               : [fmtVal(Number(value)), activeMetric.label];
                           }}
-                          labelFormatter={(v) => `Trino ${v} · click to open run`}
+                          labelFormatter={(v) => `${engine} ${v} · click to open run`}
                         />
                         <Area
                           type="monotone"
