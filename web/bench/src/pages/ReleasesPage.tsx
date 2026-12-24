@@ -248,7 +248,7 @@ export function ReleasesPage() {
               Reproducible benchmarks on shared Apache Iceberg tables — tracking{' '}
               {isTrino({ engine: engineId })
                 ? 'wall time, CPU seconds, peak memory, storage I/O, query plans, and official answer validation'
-                : metrics.map((m) => m.label.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())).join(', ')}
+                : (series.length ? metrics : METRICS.slice(0, 1)).map((m) => m.label.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())).join(', ')}
               . Working on Trino? Benchmark your own branch or pull request against its base on the shared runners.
             </p>
           </div>
