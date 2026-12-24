@@ -75,7 +75,7 @@ def build_hashes(source: dict) -> dict[str, str]:
 
 
 def check_hash(name: str, sha256: str, recorded: dict[str, str] | None) -> None:
-    """Before a file is used. `recorded`: build_hashes() of the measured build, None when any build will do."""
+    """Before a file is used. `recorded`: build_hashes() of the measured build, None for any build."""
     if recorded is not None and recorded.get(name) != sha256:
         raise ValueError(f"{name} is not the file that was measured" if name in recorded else
                          f"the result does not have the hash of {name}")
@@ -107,8 +107,8 @@ def install_wheels(site: Path, packages: dict[str, str],
 
 def install_build(target: Path, fill: Callable[[Path], dict], recorded: dict[str, str] | None = None) -> dict:
     """The build in the directory `target`: its build.json, which says what was installed from where, with hashes. When
-    there is none, `fill` installs it into another directory and returns what build.json says. A build that has
-    not exactly the `recorded` hashes is refused."""
+    there is none, `fill` installs it into another directory and returns what build.json says. A build without
+    exactly the `recorded` hashes is refused."""
     with _install_lock:
         if not (target / "build.json").exists():
             log.info("installing %s %s", target.parent.name, target.name)
@@ -125,7 +125,8 @@ def install_build(target: Path, fill: Callable[[Path], dict], recorded: dict[str
                 shutil.rmtree(tmp, ignore_errors=True)
         build = read_json(target / "build.json")
     if recorded is not None and build_hashes(build) != recorded:
-        raise ValueError(f"the installed {target.parent.name} {target.name} is not the build that was measured")
+        raise ValueError(f"the installed {target.parent.name} {target.name} is not the build that was "
+                         "measured")
     return build
 
 

@@ -571,9 +571,9 @@ def _check_source(name: str, source: str, engine: str) -> None:
 
 
 def _check_settings(d: dict, what: str, keys: set[str], process: bool, engines: set[str]) -> None:
-    """One target or variant of `engines`. In the process runtime Trino runs on this machine without a container,
-    where JVM options run commands and config and catalog properties name files and plugins: only the reviewed
-    variants may set them. The other engines check their settings themselves."""
+    """One target or variant of `engines`. In the process runtime Trino runs on this machine without a
+    container, where JVM options run commands and config and catalog properties name files and plugins: only
+    the reviewed variants may set them. The other engines check their settings themselves."""
     unknown = sorted(k for k in set(d) - keys if not str(k).startswith("x-"))
     if unknown:
         raise GateError(f"{what} has settings a re-run does not know: {', '.join(unknown)}")
@@ -647,8 +647,8 @@ def _check_builds(result: dict, cfg: runconfig.RunConfig) -> None:
             raise GateError(f"{t.name} did not start in the first run")
         if t.engine != "trino":
             if not _build(then[t.name])[-1]:
-                raise GateError(f"the result does not say which files of {t.engine} {t.source} were measured (no "
-                                f"hashes for {t.name}), so a re-run may measure another build")
+                raise GateError(f"the result does not say which files of {t.engine} {t.source} were measured "
+                                f"(no hashes for {t.name}), so a re-run may measure another build")
             continue
         release = re.search(r"(?:^github:|//github\.com/)trinodb/trino(?:@|/tree/|/commit/)\d+$", t.source)   # resolves to the published image
         if t.source.startswith(("github:", "https:", "pr")) and not release and \

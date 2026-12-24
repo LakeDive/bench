@@ -136,7 +136,8 @@ def test_a_wheel_with_another_hash_is_not_installed(pypi, tmp_path):
 
 def test_a_wheel_that_was_not_measured_is_not_installed(pypi, tmp_path):
     for recorded, message in (({pypi.name: "0" * 64}, "is not the file that was measured"),
-                              ({"other.whl": "0" * 64}, "does not have the hash of thing"), ({}, "does not have")):
+                              ({"other.whl": "0" * 64}, "does not have the hash of thing"),
+                              ({}, "does not have the hash of thing")):
         with pytest.raises(ValueError, match=message):
             _process.install_wheels(tmp_path / "site", {"thing": "1.2"}, recorded)
         assert not pypi.cmd
@@ -188,7 +189,8 @@ def test_an_extension_that_was_not_measured_is_not_loaded(install, monkeypatch, 
     assert engine.ENGINE.resolve("2.0.1", recorded).source == build
     loaded = []
     ask = engine._ask_once
-    monkeypatch.setattr(engine, "_ask_once", lambda build, extensions: loaded.extend(extensions) or ask(build, extensions))
+    monkeypatch.setattr(engine, "_ask_once",
+                        lambda build, extensions: loaded.extend(extensions) or ask(build, extensions))
     changed = {**recorded, "httpfs": "0" * 64}
     with pytest.raises(ValueError, match="the installed duckdb 2.0.1.* is not the build that was measured"):
         engine._install("2.0.1", changed)

@@ -471,11 +471,13 @@ def test_a_plugin_runs_next_to_trino(two_engines):
     assert not any(r["results_differ"] for r in analysis["queries"]) and "Result sets differ" not in summary
 
 
-def test_check_sql_lets_trino_create_the_tables_and_the_engine_plan_the_queries(two_engines, acme, monkeypatch, tmp_path):
+def test_check_sql_lets_trino_create_the_tables_and_the_engine_plan(two_engines, acme, monkeypatch, tmp_path):
     prepared, started = [], []
-    monkeypatch.setattr(type(acme), "prepare_tables", lambda self, schemas: prepared.append(schemas), raising=False)
+    monkeypatch.setattr(type(acme), "prepare_tables", lambda self, schemas: prepared.append(schemas),
+                        raising=False)
     real = type(acme).start
-    monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: started.append((a, real(self, *a, **kw))) or started[-1][1])
+    monkeypatch.setattr(type(acme), "start", lambda self, *a, **kw: started.append((a, real(self, *a, **kw)))
+                        or started[-1][1])
     monkeypatch.setattr(benchmarks, "translate", _refuse("l_shipdate > date", benchmarks.translate))   # q03
     overrides = tmp_path / "tpch"
     overrides.mkdir()
@@ -483,8 +485,10 @@ def test_check_sql_lets_trino_create_the_tables_and_the_engine_plan_the_queries(
     monkeypatch.setattr(type(acme), "overrides_dir", tmp_path)
     created: dict = {}
     monkeypatch.setattr(TrinoEngine, "start", lambda self, target, *a, **kw: _Trino(target, created))
-    got = {r["query"]: r for r in sqlcheck.check("tpch", "latest", "acme", queries=["q01", "q03", "q06", "q15"])}
-    assert {q: r["status"] for q, r in got.items()} == {"q01": "ok", "q03": "error", "q06": "not supported", "q15": "ok"}
+    got = {r["query"]: r for r in sqlcheck.check("tpch", "latest", "acme",
+                                                 queries=["q01", "q03", "q06", "q15"])}
+    assert {q: r["status"] for q, r in got.items()} == {
+        "q01": "ok", "q03": "error", "q06": "not supported", "q15": "ok"}
     assert "write an override" in got["q03"]["error"] and "no sums" in got["q06"]["error"]
     # Trino has all the tables before the engine looks at them, and plans nothing
     assert created["sql"][0] == "CREATE SCHEMA IF NOT EXISTS iceberg.tpch_empty"
@@ -506,17 +510,18 @@ def test_check_sql_with_trino_plans_in_the_cluster_that_creates_the_tables(two_e
 
 
 def test_check_sql_refuses_access_control_an_engine_does_not_have(two_engines, acme):
-    out = CliRunner().invoke(main, ["check-sql", "--engine", "acme", "-t", "latest", "--access-control", "opa"])
+    out = CliRunner().invoke(main, ["check-sql", "--engine", "acme", "-t", "latest",
+                                    "--access-control", "opa"])
     assert out.exit_code == 1 and "access control opa is supported for engines" in out.output
 
 
-# every command that runs an engine or reads a result; the others only know requests, images, the stack or Trino
-EVERY_COMMAND = {"engines", "targets", "queries", "check-sql", "run", "compare", "load", "gate", "report", "runs",
-                 "publish", "data", "site"}
+# every command that runs an engine or reads a result; the others know requests, images, the stack or Trino
+EVERY_COMMAND = {"engines", "targets", "queries", "check-sql", "run", "compare", "load", "gate", "report",
+                 "runs", "publish", "data", "site"}
 WITHOUT_ENGINES = {"chart", "colab", "compose", "dataset", "gitlab-issue", "images", "init-onprem", "layouts",
-                   "private-cloud", "private-request", "private-site", "profiles", "progress", "publish-github",
-                   "request", "serve", "setup", "stack", "tags",
-                   "discover", "external", "jmh", "jmh-request", "replay", "sweep"}      # of Trino: see AGENTS.md
+                   "private-cloud", "private-request", "private-site", "profiles", "progress",
+                   "publish-github", "request", "serve", "setup", "stack", "tags",
+                   "discover", "external", "jmh", "jmh-request", "replay", "sweep"}   # Trino: see AGENTS.md
 
 
 @pytest.mark.parametrize("with_trino", [False, True])
@@ -567,12 +572,12 @@ def test_a_plugin_goes_through_every_command_and_report(two_engines, acme, monke
 
     # a load test and its reports
     if not with_trino:
-        ldbench("load", "latest", "--engine", "acme", "-q", "q01,q06", "--users", "1,2", "--duration", "300ms",
-                "--ramp", "0s", "-o", "load")
+        ldbench("load", "latest", "--engine", "acme", "-q", "q01,q06", "--users", "1,2",
+                "--duration", "300ms", "--ramp", "0s", "-o", "load")
     else:   # different engines need a run config
         (tmp_path / "load.yaml").write_text(json.dumps({
-            **{k: v for k, v in config.items() if k not in ("profile_mode", "warmup", "repetitions")}, "kind": "load",
-            "load": {"users": "1,2", "duration": "300ms", "ramp": "0s"}}))
+            **{k: v for k, v in config.items() if k not in ("profile_mode", "warmup", "repetitions")},
+            "kind": "load", "load": {"users": "1,2", "duration": "300ms", "ramp": "0s"}}))
         ldbench("run", "load.yaml", "-o", "load")
     load_run = the_run("load")
     ldbench("report", load_run, load_run, "--html", "loads.html")
@@ -594,7 +599,8 @@ def test_a_plugin_goes_through_every_command_and_report(two_engines, acme, monke
 def test_an_engine_without_explain_has_no_plans(two_engines, acme, monkeypatch):
     monkeypatch.setattr(type(acme), "capabilities", frozenset({"query_profile"}))
     res, *_ = two_engines(targets=[{"name": "acme", "engine": "acme", "source": "latest"}])
-    assert {q["plan"] for q in res["queries"]} == {None} and res["configurations"][0]["not_supported"] == ["explain"]
+    assert {q["plan"] for q in res["queries"]} == {None}
+    assert res["configurations"][0]["not_supported"] == ["explain"]
     out = CliRunner().invoke(main, ["check-sql", "--engine", "acme", "-t", "latest"])
     assert out.exit_code == 1 and "that have the capability explain, not with latest (acme)" in out.output
 
@@ -668,7 +674,7 @@ def test_the_profile_pass_keeps_one_document_per_query(two_engines, acme, tmp_pa
 
 @pytest.mark.parametrize(("capabilities", "text"), [
     ({"query_profile"}, "acme has no CPU profile"), (set(), "acme has no CPU profile and no query profiles")])
-def test_the_profile_of_engines_without_a_cpu_profile_says_so(two_engines, acme, tmp_path, monkeypatch, capabilities, text):
+def test_the_profile_without_a_cpu_profile(two_engines, acme, tmp_path, monkeypatch, capabilities, text):
     monkeypatch.setattr(type(acme), "capabilities", frozenset(capabilities))
     res, *_ = two_engines(profile_mode=True, targets=[{"name": "acme", "engine": "acme", "source": "latest"}])
     assert res["profile"]["acme/default"]["not_supported"] == text
