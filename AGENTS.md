@@ -295,13 +295,18 @@ small wall-time differences; a change counts only when its 95% interval excludes
   counted are read as Arrow batches. 1.5 loses rows when `fetchmany` and Arrow read the same result. 2.0 has no
   statistics after `execute(...).to_arrow_reader()`, and `sql(...)` plans the query twice (`Session._count` in
   `engines/duckdb/worker.py`). Change `LAYOUT` when the content of a build changes, or old builds are used again.
-- **DataFusion reads files, not Iceberg.** `prepare_tables` compares the files of the snapshot with those in the data
-  directory and refuses what plain Parquet files cannot say: delete files, a changed schema, partition columns that are
-  not in the files. Every table is a listing table of that directory; `listing_table_ignore_subdirectory` has to be
-  off, or the files of partitions are left out without an error.
-- **DataFusion and SQL.** It cuts a DECIMAL off when it becomes an integer, ignores NULL in `greatest` and `least`,
-  and gives another number when an integer overflows, all without an error. `parse_float_as_decimal` makes `0.06` a
-  DECIMAL as in Trino; without it, answers of TPC-H are wrong.
+- **DataFusion reads files, not Iceberg.** `prepare_tables` compares the files of the snapshot with those in
+  the data directory, and the field IDs, names, types and order of the columns in every footer with the schema
+  of the table. It refuses what differs, and delete files. The history of the schema is no check: old schemas
+  can be removed from the metadata. Files without the ending `.parquet` would be left out without an error.
+  Every table is a listing table of that directory; `listing_table_ignore_subdirectory` has to be off, or the
+  files of partitions are left out without an error.
+- **DataFusion and SQL.** It cuts a DECIMAL off when it becomes an integer, ignores NULL in `greatest` and
+  `least`, and gives another number when an integer overflows, all without an error. `parse_float_as_decimal`
+  makes `0.06` a DECIMAL as in Trino; without it, answers of TPC-H are wrong. But it does so with `1e0` too,
+  which is a DOUBLE in Trino, so the dialect writes `CAST('1e0' AS DOUBLE)`. A DOUBLE that is compared with a
+  DECIMAL becomes a DECIMAL (`benchmarks._refuse_by_type`). `test_answers_are_those_of_trino` has answers
+  recorded from Trino: add a line for every function or type that a new query needs.
 - **DataFusion's threads and memory.** Some joins do not give their thread back while they have work: a cancel does not
   stop them, only the end of the process does (`Worker.wait_until_idle`), and with one thread per CPU they block the
   other sessions (`THREADS_PER_CPU`). They also ignore the memory pool, so the limit of the process is what protects

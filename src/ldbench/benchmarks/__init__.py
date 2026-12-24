@@ -96,11 +96,30 @@ def column_types(benchmark: str) -> dict[str, dict[str, str]]:
     return {t: dict(cols) for t, cols in tables.items()}
 
 
-def _refuse_other_functions(tree: exp.Expression) -> None:
-    """Functions that SQLGlot passes on by name although other engines (checked: DuckDB, DataFusion) answer
-    something else."""
-    for f in tree.find_all(exp.RegexpReplace, exp.RegexpExtract, exp.SplitPart, exp.DateDiff, exp.Substring,
-                           exp.Greatest, exp.Least):
+# Engines whose answers were compared with Trino's, expression by expression. What only some engines do is
+# refused for these; other dialects may be right.
+CHECKED = {"duckdb", "datafusion"}
+# Their documentation says that greatest() and least() ignore a NULL. In Trino the result is NULL.
+IGNORE_NULL = CHECKED | {"postgres", "redshift", "spark", "databricks"}
+
+
+def _dialect_name(dialect: str) -> str:
+    return type(sqlglot.Dialect.get_or_raise(dialect)).__name__.lower()
+
+
+def _refuse_other_functions(tree: exp.Expression, dialect: str) -> None:
+    """Functions that SQLGlot passes on by name although other engines answer something else."""
+    name = _dialect_name(dialect)
+    if name in IGNORE_NULL and tree.find(exp.Greatest, exp.Least):
+        raise TranslationError("greatest and least with a NULL are NULL in Trino, elsewhere they ignore it")
+    if name in CHECKED:
+        if tree.find(exp.Repeat):
+            raise TranslationError("repeat makes an array in Trino, elsewhere a text")
+        if any(o.args.get("with_ties") for o in tree.find_all(exp.LimitOptions)):
+            raise TranslationError("FETCH FIRST ... WITH TIES would lose the ties")
+    if name == "duckdb" and tree.find(exp.Corr):
+        raise TranslationError("corr of a column that is always the same is NULL in Trino, elsewhere NaN")
+    for f in tree.find_all(exp.RegexpReplace, exp.RegexpExtract, exp.SplitPart, exp.DateDiff, exp.Substring):
         new, start = f.args.get("replacement"), f.args.get("start")
         if isinstance(f, exp.RegexpReplace):
             if new is None or isinstance(new, exp.Literal) and not re.search(r"[$\\]", new.name):
@@ -112,8 +131,6 @@ def _refuse_other_functions(tree: exp.Expression) -> None:
             why = "split_part after the last part is NULL in Trino, elsewhere an empty text"
         elif isinstance(f, exp.DateDiff):
             why = "date_diff counts complete units in Trino, elsewhere the boundaries between two dates"
-        elif isinstance(f, (exp.Greatest, exp.Least)):
-            why = "greatest and least with a NULL are NULL in Trino, elsewhere they ignore it"
         elif isinstance(start, exp.Literal) and re.fullmatch(r"0*[1-9]\d*", start.name):
             continue
         else:
@@ -131,13 +148,25 @@ def _refuse_by_type(tree: exp.Expression, dialect: str, benchmark: str | None) -
       so its casts are translated. What is left is TPC-DS q54, cast(revenue / 50 as int): DuckDB divides DECIMALs as
       DOUBLE, so a revenue of 125.00 gives 2 instead of 3. Only quotients of exactly n.5 differ. An engine that cuts a
       DECIMAL off says so in its dialect: ROUNDS_TO_INTEGER = False.
-    - A difference of two dates is an interval in Trino, elsewhere a number of days."""
-    if not any(isinstance(n, (exp.Div, exp.Sub)) or _to_integer(n) for n in tree.walk()):
+    - A difference of two dates is an interval in Trino, elsewhere a number of days.
+    - A text of a DOUBLE or a TIMESTAMP looks different in every engine (Trino: 7.0E0), and VARCHAR(n) and
+      CHAR(n) only shorten and fill up in some (not in the CHECKED ones).
+    - INTERVAL '1' DAY is not INTERVAL '24' HOUR in DataFusion. Where a DECIMAL meets a DOUBLE, in a
+      comparison or the branches of a CASE, it makes the DOUBLE a DECIMAL with 15 digits after the point;
+      Trino the other way. A constant is made a DOUBLE here."""
+    target, name = sqlglot.Dialect.get_or_raise(dialect), _dialect_name(dialect)
+    if name != "datafusion" and not any(isinstance(n, (exp.Div, exp.Sub, exp.Cast)) for n in tree.walk()):
         return
     schema = column_types(benchmark) if benchmark else {}
-    typed = annotate_types(qualify(tree.copy(), schema=schema, dialect=CANONICAL_DIALECT,
-                                   validate_qualify_columns=False), schema=schema, dialect=CANONICAL_DIALECT)
-    target = sqlglot.Dialect.get_or_raise(dialect)
+    constants = list(tree.find_all(exp.Literal))
+    for i, n in enumerate(constants):
+        n.meta["constant"] = i   # to find it in the copy
+    typed = qualify(tree.copy(), schema=schema, dialect=CANONICAL_DIALECT, validate_qualify_columns=False)
+    # SQLGlot takes 0.3 and the avg() of a DECIMAL for a DOUBLE; in Trino they are none
+    exact = {exp.Literal: {"annotator": _type_of_literal}, exp.Avg: {"annotator": _type_of_avg}}
+    metadata = {**sqlglot.Dialect.get_or_raise(CANONICAL_DIALECT).EXPRESSION_METADATA, **exact}
+    typed = annotate_types(typed, schema=schema, dialect=CANONICAL_DIALECT,
+                           expression_metadata=metadata if name in CHECKED else None)
     fractions = exp.DataType.NUMERIC_TYPES - exp.DataType.INTEGER_TYPES
     for n in typed.walk():
         sides = [side.type.this if side.type else None for side in (n.this, n.args.get("expression"))
@@ -155,6 +184,73 @@ def _refuse_by_type(tree: exp.Expression, dialect: str, benchmark: str | None) -
             raise TranslationError(f"{text} may make a DECIMAL an integer, which rounds half up in Trino")
         if isinstance(n, exp.Sub) and all(t in exp.DataType.TEMPORAL_TYPES for t in sides):
             raise TranslationError(f"{text} is an interval in Trino, elsewhere a number of days")
+        if name in CHECKED and isinstance(n, exp.Cast) and n.to.this in exp.DataType.TEXT_TYPES:
+            if n.to.expressions or n.to.this == exp.DataType.Type.CHAR:
+                raise TranslationError(f"{text} shortens the text or fills it up in Trino, elsewhere not")
+            looks_different = {exp.DataType.Type.UNKNOWN, *exp.DataType.FLOAT_TYPES, *TIMESTAMPS}
+            if not n.this.type or n.this.type.this in looks_different:
+                raise TranslationError(f"{text} may be another text in Trino than elsewhere, e.g. 7.0E0")
+        if name == "datafusion" and isinstance(n, COMPARISONS) \
+                and all(t == exp.DataType.Type.INTERVAL for t in sides):
+            raise TranslationError(f"{text} compares intervals; a day is not 24 hours in DataFusion")
+        for group in _with_one_type(n) if name == "datafusion" else []:
+            decimals = [x for x in group if not _has_double(x) and x.type and x.type.this in fractions]
+            if len(decimals) == len(group) or not any(map(_has_double, group)):
+                continue
+            for x in decimals:
+                if "constant" not in x.meta:
+                    raise TranslationError(
+                        f"{text} makes a DOUBLE a DECIMAL in DataFusion, in Trino the other way")
+                constants[x.meta["constant"]].replace(exp.cast(exp.Literal.string(x.name), "DOUBLE"))
+
+
+COMPARISONS = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)
+TIMESTAMPS = exp.DataType.TEMPORAL_TYPES - {exp.DataType.Type.DATE, exp.DataType.Type.DATE32}
+
+
+def _type_of_literal(annotator, e: exp.Literal) -> exp.Expression:
+    e.type = ("VARCHAR" if e.is_string else "DOUBLE" if "e" in e.name.lower() else
+              "DECIMAL" if "." in e.name else "INT")
+    return e
+
+
+def _type_of_avg(annotator, e: exp.Avg) -> exp.Expression:
+    e.type = "DECIMAL" if e.this.is_type(exp.DataType.Type.DECIMAL) and not _has_double(e.this) else "DOUBLE"
+    return e
+
+
+def _has_double(e: exp.Expression) -> bool:
+    return any(x.type and x.type.this in exp.DataType.FLOAT_TYPES for x in e.walk())
+
+
+def _with_one_type(n: exp.Expression) -> list[list[exp.Expression]]:
+    """The groups of values in `n` that an engine gives one type."""
+    if isinstance(n, exp.SetOperation):
+        return [list(pair) for pair in zip(n.left.selects, n.right.selects)]
+    if isinstance(n, exp.Values):
+        return [list(column) for column in zip(*(row.expressions or [row] for row in n.expressions))]
+    if isinstance(n, exp.Case):
+        return [[*(i.args["true"] for i in n.args["ifs"]), *filter(None, [n.args.get("default")])],
+                *([[n.this, *(i.this for i in n.args["ifs"])]] if n.this else [])]
+    if isinstance(n, exp.If):
+        return [[x for x in (n.args.get("true"), n.args.get("false")) if x]]
+    if isinstance(n, exp.In):
+        query = n.args.get("query")
+        return [[n.this, *n.expressions, *(query.this.selects[:1] if query else [])]]
+    if isinstance(n, exp.Between):
+        return [[n.this, n.args["low"], n.args["high"]]]
+    if isinstance(n, exp.Coalesce):
+        return [[n.this, *n.expressions]]
+    if isinstance(n, (*COMPARISONS, exp.NullSafeEQ, exp.NullSafeNEQ, exp.Nullif)):
+        return [[n.this, n.expression]]
+    return []
+
+
+def _day_of_week(n: exp.Expression) -> exp.Expression:
+    """EXTRACT(DOW ...) as day_of_week(...): Sunday is 7 in Trino, but 0 in what others call DOW."""
+    if isinstance(n, exp.Extract) and n.name.upper() in ("DOW", "DAY_OF_WEEK"):
+        return exp.DayOfWeekIso(this=n.expression)
+    return n
 
 
 def _to_integer(n: exp.Expression) -> bool:
@@ -167,8 +263,9 @@ def translate(sql: str, dialect: str, benchmark: str | None = None) -> str:
 
     Refuses (TranslationError, "write an override") what is known to change a query: statements and functions
     SQLGlot does not know, what it cannot express in the dialect, and what _refuse_other_functions and _refuse_by_type
-    list. Other differences between engines are not seen here, e.g. the scale of a DECIMAL division, the syntax of
-    regular expressions, or integers that overflow (an error in Trino, another number in DataFusion); comparing the results is what finds them."""
+    list. Other differences between engines are not seen here: the scale of a DECIMAL division or avg(), NaN,
+    the syntax of regular expressions, and what is an error in Trino but not elsewhere (an integer that
+    overflows in DataFusion, a DECIMAL divided by 0 in DuckDB). Comparing the results is what finds them."""
     out = []
     for stmt in _split_statements(sql):
         try:
@@ -177,7 +274,8 @@ def translate(sql: str, dialect: str, benchmark: str | None = None) -> str:
                 raise TranslationError(f"SQLGlot does not parse `{stmt.split()[0]}` statements")
             if unknown := sorted({f.name.lower() for f in tree.find_all(exp.Anonymous)}):
                 raise TranslationError(f"SQLGlot does not know the function {', '.join(unknown)}")
-            _refuse_other_functions(tree)
+            tree = tree.transform(_day_of_week)
+            _refuse_other_functions(tree, dialect)
             _refuse_by_type(tree, dialect, benchmark)
             out.append(tree.sql(dialect=dialect, pretty=True, unsupported_level=sqlglot.ErrorLevel.RAISE))
         except (sqlglot.errors.SqlglotError, ValueError) as e:

@@ -72,11 +72,55 @@ class DataFusion(Postgres):
 
     class Generator(Postgres.Generator):
         RESERVED_KEYWORDS = frozenset({"top"})   # SELECT top.x is read as SELECT TOP n
+        TRANSFORMS = Postgres.Generator.TRANSFORMS | {
+            exp.DayOfWeekIso: lambda self, e: f"EXTRACT(ISODOW FROM {self.sql(e, 'this')})",
+            exp.RegexpLike: lambda self, e: self.matches(e),
+            exp.TimeToStr: lambda self, e: self.time_to_text(e),
+            exp.UnixToTime: lambda self, e: self.refuse("from_unixtime, which has a time zone in Trino"),
+        }
+
+        def refuse(self, why: str) -> str:
+            self.unsupported(why)
+            return ""
+
+        def literal_sql(self, expression: exp.Literal) -> str:
+            """1e0 is a DOUBLE in Trino. DataFusion would read a DECIMAL, as it should for 1.0."""
+            if not expression.is_string and "e" in expression.name.lower():
+                return f"CAST('{expression.name}' AS DOUBLE)"
+            return super().literal_sql(expression)
+
+        def like_sql(self, expression: exp.Like) -> str:
+            r"""Without ESCAPE a \ is like any other character in Trino. In DataFusion it escapes the next."""
+            pattern = expression.expression
+            if not isinstance(expression.parent, exp.Escape):
+                if not isinstance(pattern, exp.Literal):
+                    return self.refuse("LIKE with a pattern that is no constant and may have a backslash")
+                expression = expression.copy()
+                expression.set("expression", exp.Literal.string(pattern.name.replace("\\", "\\\\")))
+            return super().like_sql(expression)
+
+        def matches(self, expression: exp.RegexpLike) -> str:
+            if "\\\\" in expression.expression.name:   # DataFusion makes a LIKE of it, but does not escape it
+                return self.refuse("a regular expression that looks for a backslash")
+            return self.binary(expression, "~")
+
+        def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
+            if expression.is_type(exp.DataType.Type.TIMESTAMPTZ):
+                return self.refuse("a time zone: DataFusion makes it a TIMESTAMP in UTC")
+            return super().cast_sql(expression, safe_prefix)
+
+        def time_to_text(self, expression: exp.TimeToStr) -> str:
+            """to_char() takes the codes of strftime, as SQLGlot has them. Only those that were compared with
+            Trino; no letters outside of a code."""
+            text = expression.args["format"]
+            if not isinstance(text, exp.Literal) or not re.fullmatch(r"(%[YmdHMS]|[^%A-Za-z])*", text.name):
+                return self.refuse("a date format with more than year, month, day, hour, minute and second")
+            return self.func("TO_CHAR", expression.this, text)
 
         def cte_sql(self, expression: exp.CTE) -> str:
             """DataFusion wants different names for the columns of a SELECT, also when the CTE names them. So
             `t(a, b) AS (SELECT x, x ...)` gets these names in its SELECTs too. Not where a clause could mean
-            the new name instead of a column of the table."""
+            the new name instead of a column of the table; that includes a UNION that is sorted."""
             names = expression.args["alias"].columns
             for select in _branches(expression.this):
                 columns = select.expressions
@@ -88,7 +132,9 @@ class DataFusion(Postgres):
 
 
 def _branches(query: exp.Expression) -> list[exp.Select]:
-    """The SELECTs whose rows a query returns: more than one with UNION and the like."""
+    """The SELECTs whose rows a query returns: several with UNION and the like, none when that is sorted."""
+    if isinstance(query, exp.SetOperation) and query.args.get("order"):
+        return []
     if isinstance(query, exp.SetOperation):
         return [*_branches(query.left), *_branches(query.right)]
     return [query] if isinstance(query, exp.Select) else []

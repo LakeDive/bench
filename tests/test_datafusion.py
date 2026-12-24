@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from pyarrow import fs
-from test_duckdb import external_stack, together
+from test_duckdb import external_stack, other_answers, together
 
 from ldbench import benchmarks, engines, queryprofile, runconfig, runner, stack
 from ldbench.engines import _process, _worker
@@ -222,6 +222,23 @@ def test_the_columns_of_a_cte_get_their_names_in_its_selects():
 )
 def test_but_not_where_a_clause_could_mean_the_new_name(sql):
     assert " AS b" not in translated(f"WITH t(a, b) AS ({sql}) SELECT 1 FROM t").partition(") SELECT")[0]
+
+
+def test_not_in_a_sorted_union_either(start):
+    sql = "SELECT x, y FROM (VALUES (1, 9), (2, 8)) u(x, y) UNION ALL SELECT 5, 1 ORDER BY y LIMIT 1"
+    sql = translated(f"WITH t(y, x) AS ({sql}) SELECT y, x FROM t").rstrip(";")
+    assert start().session(None, {}).execute(sql).rows == [(5, 1)]
+
+
+def test_answers_are_those_of_trino(start):
+    assert other_answers(start().session(None, {}), "datafusion") == []
+
+
+def test_a_constant_with_an_exponent_is_a_double(start):
+    sql = translated("SELECT 1e0, 1E6 * 2, 1.0, 2e0 / 3").rstrip(";")
+    row = start().session(None, {}).execute(sql).rows[0]
+    assert row == (1.0, 2e6, Decimal("1.0"), 2 / 3)
+    assert [type(v) for v in row] == [float, float, Decimal, float]
 
 
 def test_a_table_called_top_is_no_keyword(start):

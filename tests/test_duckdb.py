@@ -908,3 +908,44 @@ def test_errors_never_show_the_storage_secret():
     assert not answer["ok"] and "top-secret" not in answer["error"] and "credentials" in answer["error"]
     w.open = lambda m: w.db.execute("SELECT 'top-secret'")
     assert "***" in requests.answer({"op": "open", "id": 2})["error"]
+
+
+# ---------------------------------------------------------------- the same answers as Trino
+def same(theirs, ours) -> bool:
+    """`theirs` as recorded: a DOUBLE is a number of JSON, a DECIMAL, a date and other types are text."""
+    if theirs is None or isinstance(theirs, bool):
+        return ours is theirs
+    if isinstance(theirs, float):   # and not a DECIMAL, which would have other digits
+        return isinstance(ours, float) and ours == pytest.approx(theirs, rel=1e-14)
+    if isinstance(theirs, str) and isinstance(ours, Decimal | float):
+        return Decimal(theirs) == Decimal(ours)
+    if isinstance(ours, dt.datetime):   # DuckDB and DataFusion make some dates a midnight
+        return str(ours) == theirs or str(ours) == f"{theirs} 00:00:00"
+    return type(ours) is type(theirs) and ours == theirs or str(ours) == theirs
+
+
+def other_answers(session, dialect: str) -> list[str]:
+    """What the engine does not answer like Trino 484. Queries that the translation or the engine refuses are
+    allowed when they are recorded so: an error is no wrong answer."""
+    recorded = json.loads(Path(__file__).with_name("data").joinpath("trino_answers.json").read_text())
+    found = []
+    for q in recorded["queries"]:
+        sql = q["sql"]
+        for name, values in recorded["tables"].items():
+            sql = sql.replace("{" + name + "}", values)
+        try:
+            rows = session.execute(benchmarks.translate(sql, dialect).strip().rstrip(";")).rows
+        except Exception as e:  # noqa: BLE001 - whatever says that there is no answer
+            if dialect not in q["refused"]:
+                found.append(f"{q['sql']}: {e}")
+            continue
+        if dialect in q["refused"]:
+            found.append(f"{q['sql']}: is not refused")
+        elif len(rows) != len(q["answer"]) or not all(
+                len(a) == len(b) and all(map(same, a, b)) for a, b in zip(q["answer"], rows, strict=True)):
+            found.append(f"{q['sql']}: {rows}, in Trino {q['answer']}")
+    return found
+
+
+def test_answers_are_those_of_trino(start):
+    assert other_answers(start().session(None, {}), "duckdb") == []
