@@ -287,10 +287,46 @@ def test_servers_that_the_next_configuration_does_not_use(place, caplog, cluster
         [(labels, start, end)] = cc.spans()
         assert labels == ["a"] and start == began < end
         assert (cc.spans()[0][2] == end) == gone   # the end of the teardown, or now
+        cc.tear_down_unused(c, {"memory": "4g"})
         cc.start(c, env, "b").release()
         assert _calls(place)[-1] == ("deploy" if gone else "restart")
         assert ("deploying the same servers again" in caplog.text) == gone
     assert not _alive(place)
+
+
+def test_servers_are_shared_however_an_engine_writes_their_size(place):
+    c = _cluster()
+    env = {**_env(), "LDBENCH_WORKERS": "none", "LDBENCH_MEMORY": "4096m"}
+    with cc.guard([c]):
+        for label in "abc":
+            cc.tear_down_unused(c, {"memory": "4g"})
+            cc.start(c, env, label).release()
+        assert _calls(place) == ["deploy", "restart", "restart"]
+        cc.tear_down_unused(c, {"memory": "8g"})
+        assert not _alive(place)
+
+
+@pytest.mark.parametrize("measuring", [True, False])
+def test_the_advice_about_a_second_deploy_fits_the_pass(place, caplog, measuring):
+    c = _cluster()
+    with cc.guard([c]):
+        for cluster in (c, {"type": "docker"}, c):
+            cc.tear_down_unused(cluster, {"memory": "4g"}, measuring)
+            if cluster is c:
+                cc.start(c, _env(), "a").release()
+    assert "deploying the same servers again: another configuration ran in between" in caplog.text
+    assert ("next to each other" in caplog.text) == ("rounds: 1" in caplog.text) == measuring
+
+
+@pytest.mark.parametrize("workers,ok", [(None, True), (0, True), ("2", True), ("two", False), ([1], False)])
+def test_workers_is_a_number_or_empty(place, workers, ok):
+    c = _cluster(workers=workers)
+    if ok:
+        cc.check(c)
+        assert cc.sizes(c, {})["LDBENCH_WORKERS"] == str(int(workers or 0))
+    else:
+        with pytest.raises(ValueError, match="cluster.workers must be a whole number"):
+            cc.check(c)
 
 
 def test_nothing_is_deployed_after_a_failed_early_teardown(place):

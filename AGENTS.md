@@ -218,9 +218,10 @@ constants, values of the data, users, hosts and storage locations are not, also 
 Datasets are always written by Trino. Replay, JMH and `check-sql` are Trino-only and refuse other engines
 (`engines.trino_only`). Load tests need the capability `concurrent_sessions` (`engines.need`): Trino has it, DuckDB
 does not. An engine with the capability `command` gives the scripts `LDBENCH_ENGINE` and
-`command_cluster.sizes()`. Every loop over configurations calls `command_cluster.tear_down_unused()` before
-each one (`TimeUse.next()` does), so that no paid servers wait for something else. Changing the interface:
-update `conformance.py` and the fake engine with it.
+`command_cluster.sizes()`. A loop over configurations calls `command_cluster.tear_down_unused()` before
+each one (`TimeUse.next()` does), so that no paid servers wait for something else. The request-counting pass
+does not: it refuses command clusters. Changing the interface: update `conformance.py` and the fake engine with
+it.
 
 ## Using the benchmark system
 

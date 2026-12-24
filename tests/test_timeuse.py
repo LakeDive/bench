@@ -1,6 +1,7 @@
 """`time_use` of result.json: the clocks, whole runs with stand-ins for the engines, and who reads it."""
 
 import json
+import subprocess
 import time
 
 import pytest
@@ -12,6 +13,7 @@ from ldbench import cli, command_cluster, load, report, runner, site, timeuse
 from ldbench.engines import trino
 from ldbench.engines.base import ResolvedTarget, StatementResult
 from ldbench.report import loadreport
+from ldbench.util import StopWaiting
 
 two_engines, run_load = test_engines.two_engines, test_load.run
 
@@ -93,6 +95,7 @@ def test_a_run(clock):
     assert [(c["id"], c["round"], c["parts"]) for c in use["configurations"]] == [
         ("a/x", rnd, {"start": 2, "measured": 6}) for rnd in range(2)]
     assert (use["up_seconds"], use["busy_share"]) == (16, 0.75) and "deployments" not in use
+    assert "extra passes 50.0 s" in timeuse.text({"time_use": use})
 
 
 def test_servers_count_from_the_deploy_to_the_end_of_the_teardown(clock, monkeypatch):
@@ -239,3 +242,20 @@ def test_only_a_local_trino_is_asked_often(monkeypatch, tmp_path, cluster, inter
         trino.ENGINE.start(ResolvedTarget("trino", "484", "trinodb/trino:484", "484", 484, {}), {}, {},
                            label="a", cluster=cluster)
     assert seen == {"timeout": 300, "interval": interval}
+
+
+def test_a_container_that_exited_ends_the_wait(monkeypatch, tmp_path):
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path))
+    monkeypatch.delenv("LDBENCH_RUNTIME", raising=False)
+    monkeypatch.setattr(trino.TrinoEngine, "_render", lambda *a, **k: ({}, {}, [], "-Xmx1G"))
+    asked = []
+
+    def run(cmd, **kw):
+        asked.append(cmd[1])
+        out = {"inspect": "false\n", "logs": "bad config"}.get(cmd[1], "")
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr(trino, "run", run)
+    with pytest.raises(StopWaiting, match="(?s)exited:.*bad config"):
+        trino.ENGINE.start(ResolvedTarget("trino", "484", "trinodb/trino:484", "484", 484, {}), {}, {},
+                           label="a", cluster={"type": "docker"})
+    assert asked.count("inspect") == 1

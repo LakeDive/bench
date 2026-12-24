@@ -193,10 +193,21 @@ def test_servers_do_not_wait_in_the_profile_pass(place):
     code, out = _run(place, profile_mode=True, **_two(place))
     assert code == 0, out
     assert _calls(place) == ["deploy", "teardown", "verify"] * 2 and not _alive(place)
+    assert "deploying the same servers again" in out and "rounds: 1" not in out   # no choice in this pass
     use = _result(place)["time_use"]
     assert use["parts"]["extra_passes"] >= 0.2 and out.count("does not use the servers") == 2
     # the first deployment ended before the pass; of the second only what is outside the pass would count
     assert use["up_seconds"] <= use["seconds"] - use["parts"]["extra_passes"] + 0.01
+
+
+def test_servers_are_deployed_twice_when_the_targets_are_not_in_a_row(place):
+    two = _two(place)
+    a, b = two["targets"]
+    code, out = _run(place, **{**two, "targets": [a, b, {**a, "name": "a2"}]})
+    assert code == 0 and _calls(place).count("deploy") == 2, out
+    assert "the targets that share them next to each other" in out
+    code, out = _run(place, **{**two, "targets": [a, {**a, "name": "a2"}, b]})
+    assert code == 0 and _calls(place).count("deploy") == 3 and "deploying the same" not in out, out
 
 
 def test_a_failed_early_teardown_only_stops_what_needs_servers(place):

@@ -189,7 +189,7 @@ def cloud_run(req, env: Mapping[str, str]) -> dict[str, object]:
     except (KeyError, ValueError):
         raise InstallError("LDBENCH_CLOUD_MAX_WORKERS and LDBENCH_CLOUD_MAX_HOURS must be set") from None
     lifetime = seconds(cluster.get("max_lifetime"), 6 * 3600)
-    workers = [int((c or {}).get("workers", 0)) for c in (cluster, cluster.get("loader"))]
+    workers = [int((c or {}).get("workers") or 0) for c in (cluster, cluster.get("loader"))]
     if max(workers) > max_workers:
         raise InstallError(f"profile {req.profile} has {max(workers)} workers; the limit is {max_workers}")
     if not lifetime <= max_hours * 3600:

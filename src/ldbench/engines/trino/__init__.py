@@ -704,7 +704,7 @@ class TrinoEngine:
         if ctype == "process" and runtime() != "process":
             raise ValueError("cluster type process needs the process runtime (LDBENCH_RUNTIME=process): the "
                              "stack must listen on the host too")
-        workers = int(cluster.get("workers", 0))
+        workers = int(cluster.get("workers") or 0)
         if ctype == "process" and workers:
             raise ValueError("the process runtime runs a single node (workers: 0)")
         workdir = home() / "engines" / re.sub(r"[^A-Za-z0-9._-]", "_", label)
@@ -857,8 +857,8 @@ class TrinoEngine:
             for c in containers:
                 if run(["docker", "inspect", "-f", "{{.State.Running}}", c], capture=True,
                        check=False).stdout.strip() == "false":
-                    raise RuntimeError(f"{c} exited:\n" + (run(["docker", "logs", "--tail", "80", c],
-                                                                 capture=True, check=False).stdout or ""))
+                    raise StopWaiting(f"{c} exited:\n" + (run(["docker", "logs", "--tail", "80", c],
+                                                                capture=True, check=False).stdout or ""))
             if k and k.ending:
                 raise StopWaiting("the run is ending")
             info = _cluster_info(base_url)

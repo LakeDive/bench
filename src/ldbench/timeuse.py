@@ -116,8 +116,8 @@ def text(result: dict) -> str | None:
     spent: dict[str, float] = {}
     for parts in [use["parts"], *(c["parts"] for c in use["configurations"])]:
         for k, v in parts.items():
-            if k not in ("configurations", "extra_passes", *QUERIES):
+            if k not in ("configurations", *QUERIES):
                 spent[k] = spent.get(k, 0.0) + v
-    rest = ", ".join(f"{k} {spent[k]:.1f} s" for k in PARTS if spent.get(k, 0) >= 0.05)
+    rest = ", ".join(f"{k.replace('_', ' ')} {spent[k]:.1f} s" for k in PARTS if spent.get(k, 0) >= 0.05)
     return (f"Queries ran in {use['busy_share']:.0%} of the {use['up_seconds']:.1f} s in which an engine or "
             f"its servers were up." + (f" The rest of the run: {rest}." if rest else ""))

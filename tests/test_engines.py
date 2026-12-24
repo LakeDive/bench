@@ -332,7 +332,15 @@ def test_the_check_wants_the_engines_name_for_the_scripts(acme, monkeypatch, tmp
     (tmp_path / "c.yaml").write_text("cluster: {type: command, deploy: 'true', teardown: 'true'}\n")
     out, errors = _check(monkeypatch, "acme", "--cluster", str(tmp_path / "c.yaml"))
     assert len(errors) == (0 if named else 1), out.output
-    assert named or errors[0].endswith("start() passed no LDBENCH_ENGINE")
+    assert named or 'Add "LDBENCH_ENGINE": self.name' in errors[0] and "engines/base.py" in errors[0]
+
+
+def test_an_engine_may_start_its_servers_without_the_helper(acme, monkeypatch, tmp_path):
+    monkeypatch.setattr(type(acme), "capabilities", acme.capabilities | {"command"})
+    monkeypatch.setattr(command_cluster, "_deployments", [])
+    (tmp_path / "c.yaml").write_text("cluster: {type: command, deploy: 'true', teardown: 'true'}\n")
+    out, errors = _check(monkeypatch, "acme", "--cluster", str(tmp_path / "c.yaml"))
+    assert not errors and "the scripts get" not in out.output, out.output
 
 
 def test_an_engine_without_concurrent_sessions_is_not_checked_for_them(acme, monkeypatch):

@@ -61,6 +61,8 @@ _deployments: list[Deployment] = []
 _guarded = False                    # a guard() is active: it closes what is kept for reuse
 _stopping: int | None = None        # the signal that ends this run: no more deploys
 _run_id: str | None = None
+_next: tuple[dict | None, str | None] = (None, None)   # cluster and key of what tear_down_unused() was told
+_measuring = True                   # it is one of the measured ones, not of an extra pass
 
 
 def check(cluster: dict) -> None:
@@ -77,7 +79,10 @@ def check(cluster: dict) -> None:
     for key in ("teardown_timeout", "max_lifetime"):
         if seconds(cluster.get(key), 1) <= 0:
             raise ValueError(f"cluster.{key} must be positive")
-    sizes(cluster, {})   # `workers` is a number
+    try:
+        sizes(cluster, {})
+    except (TypeError, ValueError):
+        raise ValueError("cluster.workers must be a whole number") from None
     run_id()
     run_end()
 
@@ -355,21 +360,22 @@ def _stop_group(pid: int, ended) -> None:
 # --------------------------------------------------------------------------- one run
 def sizes(cluster: dict, resources: dict) -> dict[str, str]:
     """The size of the cluster and of each server, as the scripts get it."""
-    return {"LDBENCH_WORKERS": str(int(cluster.get("workers", 0))),
+    return {"LDBENCH_WORKERS": str(int(cluster.get("workers") or 0)),
             "LDBENCH_MEMORY": str(resources.get("memory", "")),
             "LDBENCH_CPUS": str(resources.get("cpus", ""))}
 
 
-def _key(cluster: dict, env: dict[str, str]) -> str:
+def _key(cluster: dict, size: dict[str, str]) -> str:
     """Configurations with the same one can share a deployment, also those of different engines."""
-    return stable_hash([cluster, env["LDBENCH_WORKERS"], env["LDBENCH_MEMORY"], env["LDBENCH_CPUS"]])
+    return stable_hash([cluster, size["LDBENCH_WORKERS"], size["LDBENCH_MEMORY"], size["LDBENCH_CPUS"]])
 
 
 def start(cluster: dict, env: dict[str, str], label: str) -> Deployment:
     """A deployment for one configuration: the kept one after a restart, else a new one. There is one at a
     time. `env`: what the scripts get; the engine adds `sizes()` and its name as LDBENCH_ENGINE."""
     check(cluster)
-    key = _key(cluster, env)
+    # the key of what the run asked for: an engine may write the same size in another way in `env`
+    key = _next[1] if _next[0] == cluster else _key(cluster, env)
     live = [d for d in _deployments if d.status is None]
     for d in live:
         if d.key != key or time.time() > d.expires or not cluster.get("restart"):
@@ -382,8 +388,10 @@ def start(cluster: dict, env: dict[str, str], label: str) -> Deployment:
         if run_end() <= time.time():
             raise RuntimeError("not deploying a cluster: the run was to be over by LDBENCH_EXPIRES_AT")
         if any(x.unused and x.key == key for x in _deployments):
-            log.warning("deploying the same servers again: another configuration ran in between. "
-                        "`rounds: 1`, or a run for each, avoids that, but then the configurations do not alternate")
+            log.warning("deploying the same servers again: another configuration ran in between%s",
+                        ". They are deployed once with `rounds: 1` and the targets that share them next to "
+                        "each other, or in a run of their own; but then the configurations do not alternate"
+                        if _measuring else "")
         d = Deployment(cluster, key)
         _deployments.append(d)
     try:
@@ -394,10 +402,13 @@ def start(cluster: dict, env: dict[str, str], label: str) -> Deployment:
     return d
 
 
-def tear_down_unused(cluster: dict | None, resources: dict) -> None:
+def tear_down_unused(cluster: dict | None, resources: dict, measuring: bool = True) -> None:
     """Before a configuration on `cluster`: tear down kept servers that it does not use. They would cost money
-    while something else is measured. After a failure, start() deploys nothing and finish() tries again."""
+    while something else is measured. After a failure, start() deploys nothing and finish() tries again.
+    `measuring`: not in an extra pass, whose order nobody can choose."""
+    global _next, _measuring
     key = _key(cluster, sizes(cluster, resources)) if (cluster or {}).get("type") == "command" else None
+    _next, _measuring = (cluster, key), measuring
     for d in _deployments:
         if d.status is None and d.key != key:
             log.info("the next configuration does not use the servers of run %s (deployment %s)", d.run_id,
@@ -406,9 +417,9 @@ def tear_down_unused(cluster: dict | None, resources: dict) -> None:
             d.close()
 
 
-def script_env() -> dict[str, str]:
-    """What the scripts of the newest deployment got."""
-    return _deployments[-1].env if _deployments else {}
+def script_env() -> dict[str, str] | None:
+    """What the scripts of the newest deployment got; None when there was none."""
+    return _deployments[-1].env if _deployments else None
 
 
 def spans() -> list[tuple[list[str], float, float]]:
@@ -499,9 +510,9 @@ def notes(result: dict) -> list[str]:
 def guard(sections: list[dict]):
     """While a run may deploy command clusters: SIGNALS start the teardown at once and end the run; more
     signals do not cut it short. Leaving the block waits until every teardown is done."""
-    global _guarded, _stopping, _run_id
+    global _guarded, _stopping, _run_id, _next
     _deployments.clear()   # one process can do several runs (the GitLab bot): of an earlier one
-    _run_id = None
+    _run_id, _next = None, (None, None)
     if not any((cl or {}).get("type") == "command" for cl in sections):
         yield
         return

@@ -956,29 +956,37 @@ cluster:
   down before it starts. When that teardown fails, nothing is deployed any more: configurations that need
   servers are recorded as not started, the others still run.
 - **Several rounds.** A run that alternates between servers and something else deploys again in each round,
-  and the log says so. `rounds: 1`, or a run for each, deploys once. The trade-off: rounds take turns so that
-  a change over time (a busy cloud, a warmer cache) hits all configurations alike, and without them it can
-  look like a difference between two configurations.
+  and the log says so. The same happens in one round when the targets that share servers are not next to each
+  other. `rounds: 1` with those targets in a row, or a run of their own, deploys once. The trade-off: rounds
+  take turns so that a change over time (a busy cloud, a warmer cache) hits all configurations alike, and
+  without them it can look like a difference between two configurations.
 - **Several engines on the same servers.** `restart` also works from one engine to another, if both have the
   same `cluster` section and resources. This is for engines that can run on a command cluster, Trino and
-  plugins with the capability `command`; DuckDB runs on the machine of ldbench. One `restart.sh` for both:
+  plugins with the capability `command`; DuckDB runs on the machine of ldbench. One `restart.sh` for both,
+  where `list-servers.sh` prints the coordinator first:
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 stop_engine() { ssh "$1" docker rm -f engine; }
-start_engine() {
-  scp -r "$LDBENCH_CONFIG_DIR/." "$1:engine-config/"
+start_engine() {   # server, its main configuration file
+  ssh "$1" "rm -rf engine-config && mkdir engine-config"    # nothing of the engine before stays
   case "$LDBENCH_ENGINE" in
-    trino) ssh "$1" ./start-trino.sh "$LDBENCH_IMAGE" ;;
-    acme)  ssh "$1" ./start-acme.sh "$LDBENCH_IMAGE" ;;
+    trino) scp -r "$LDBENCH_CONFIG_DIR/jvm.config" "$LDBENCH_CONFIG_DIR/catalog" "$1:engine-config/"
+           scp "$LDBENCH_CONFIG_DIR/$2" "$1:engine-config/config.properties"
+           ssh "$1" ./start-trino.sh "$LDBENCH_IMAGE" ;;
+    acme)  scp -r "$LDBENCH_CONFIG_DIR/." "$1:engine-config/"
+           ssh "$1" ./start-acme.sh "$LDBENCH_IMAGE" ;;
     *) echo "unknown engine $LDBENCH_ENGINE" >&2; exit 1 ;;
   esac
 }
 servers=$(./list-servers.sh "$LDBENCH_DEPLOYMENT_ID")
 for s in $servers; do stop_engine "$s"; done    # the old engine is gone everywhere before the new one starts
-for s in $servers; do start_engine "$s"; done
+config=config.properties                        # of the coordinator
+for s in $servers; do start_engine "$s" "$config"; config=worker-config.properties; done
 ```
+
+`deploy.sh` needs the same `case`: any of the engines can be the first one on new servers.
 
 [`deploy/aws-ec2-k3s/`](../deploy/aws-ec2-k3s/README.md) is an example for AWS. It has not been run on AWS yet.
 

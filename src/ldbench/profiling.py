@@ -113,7 +113,7 @@ def run_profile_pass(cfg: RunConfig, bench: benchmarks.Benchmark, resolved: dict
             continue
         dest = run_dir / "profiles" / _dirname(config_id)
         log.info("profile pass: %s", config_id)
-        command_cluster.tear_down_unused(t.cluster or cfg.cluster, cfg.resources)
+        command_cluster.tear_down_unused(t.cluster or cfg.cluster, cfg.resources, measuring=False)
         try:
             out[config_id] = _profile_configuration(cfg, bench, t, v, manifests[lay], resolved[t.name],
                                                     f"profile-{config_id}", dest)
