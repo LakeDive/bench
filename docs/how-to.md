@@ -255,6 +255,7 @@ flame graphs (`cpu.html`, `alloc.html`, one per node); and a `profile` section i
 `result.json`. Download them from the workflow's `results` artifact. For a published or unlisted
 run, the MCP tool `get_run_profiling` (`run_id` or `share_token`) returns the top operators, JMX
 deltas and flame graph links. A profiling failure is listed in `profile.md` and never fails the run.
+An engine without a CPU profile (DuckDB, DataFusion) has none of this, and `profile.md` says so.
 
 At the end every query runs once more, after its usual warmups, and leaves a
 [query profile](query-profile.md): phases, stages, operators, workers, cache and storage in one format for every

@@ -21,6 +21,7 @@ from typing import Any
 
 from . import benchmarks, queryprofile
 from .engines import get as get_engine
+from .report.loadreport import engine_label
 from .runconfig import RunConfig, access_family
 from .stack import mask_secrets
 from .util import log
@@ -28,6 +29,15 @@ from .util import log
 TOP_FRAMES = 30
 _JAVA_FRAME = re.compile(r"_\[[ji01]\]$")   # async-profiler annotations (-a): compiled, inlined, interpreted, C1
 _ANNOTATION = re.compile(r"_\[[a-z0-9]+\]$")
+
+
+def _not_supported(engine: str) -> str | None:
+    """What a configuration of the engine cannot have in this pass, None when it has a CPU profile."""
+    capabilities = get_engine(engine).capabilities
+    if "cpu_profile" in capabilities:
+        return None
+    return f"{engine_label(engine)} has no CPU profile" + (
+        "" if "query_profile" in capabilities else " and no query profiles")
 
 
 def _dirname(config_id: str) -> str:
@@ -56,7 +66,7 @@ def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label:
                 log.error("CPU profile of %s failed:\n%s", label, mask_secrets(traceback.format_exc()))
                 out = {"errors": [f"the CPU profile failed: {type(e).__name__}"]}
         else:
-            out = {"errors": [], "not_supported": f"engine {t.engine} has no profiler"}
+            out = {"errors": [], "not_supported": _not_supported(t.engine)}
         if conf.supports("query_profile"):
             out["query_profiles"] = _query_profiles(conf, queries, cfg.warmup, dest / "queries")
         return out
@@ -109,7 +119,7 @@ def run_profile_pass(cfg: RunConfig, bench: benchmarks.Benchmark, resolved: dict
     for (t, v), lay in ((tv, lay) for tv in cfg.configurations() for lay in cfg.layouts):
         config_id = f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "")
         if not {"cpu_profile", "query_profile"} & get_engine(t.engine).capabilities:
-            out[config_id] = {"errors": [], "not_supported": f"engine {t.engine} has no profiler"}
+            out[config_id] = {"errors": [], "not_supported": _not_supported(t.engine)}
             continue
         dest = run_dir / "profiles" / _dirname(config_id)
         log.info("profile pass: %s", config_id)
@@ -201,16 +211,20 @@ def _s3_calls(counters: dict) -> str:
 def write_markdown(results: dict, run_dir: Path) -> Path:
     profile = results.get("profile") or {}
     configs = list(profile)
+    cpu_profiles = any(not p.get("not_supported") for p in profile.values())
     lines = [f"# Profile: {results.get('name')}", "",
              ("One extra pass per configuration after the timed runs (warmup pass, CPU-profiled pass, "
              "allocation-profiled pass). Numbers are single executions of the CPU-profiled pass, not "
              "measurements. CPU and allocations are summed over all nodes; GC, allocation and S3 "
-             "deltas come from JMX and include the small jmx queries between queries."), ""]
+             "deltas come from JMX and include the small jmx queries between queries.") if cpu_profiles else
+             ("One extra pass per configuration after the timed runs. No engine of this run has a CPU profile. "
+              "Query profiles are in the directory `queries` of each configuration that has them."), ""]
     lines += ["| configuration | CPU event | CPU pass | files | problems |", "|---|---|---:|---|---|"]
     for c in configs:
         p = profile[c]
         problems = [*filter(None, [p.get("not_supported")]), *map(_short, p.get("errors", []))]
-        lines.append(f"| {_md(c)} | {p.get('cpu_event', 'n/a')} | {p.get('cpu_pass_seconds', '?')} s | "
+        lines.append(f"| {_md(c)} | {p.get('cpu_event', 'n/a')} | "
+                     f"{'n/a' if p.get('not_supported') else str(p.get('cpu_pass_seconds', '?')) + ' s'} | "
                      f"`{p.get('dir', '')}` | {_md('; '.join(problems))} |")
     lines.append("")
 
@@ -247,7 +261,7 @@ def write_markdown(results: dict, run_dir: Path) -> Path:
         d = profile[c].get("dir")
         for mode in ("cpu", "alloc"):
             prof[(c, mode)] = java_self(run_dir / d / f"{mode}.collapsed", mode) if d else java_self(Path("-"))
-    for mode, title, n in (("cpu", "CPU", TOP_FRAMES), ("alloc", "allocation", 15)):
+    for mode, title, n in (("cpu", "CPU", TOP_FRAMES), ("alloc", "allocation", 15)) if cpu_profiles else ():
         lines += [f"## Hottest Java frames: {title} (self, whole profiled pass)", "",
                   "Each sample is charged to its innermost Java frame. "
                   + ("Values are CPU seconds of all threads, including JIT compiler and GC threads (which "

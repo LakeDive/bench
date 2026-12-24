@@ -458,7 +458,8 @@ def test_a_plugin_runs_next_to_trino(two_engines):
     assert acme["session"] == {} and theirs["plan"]["text"] == "SCAN"
     assert acme["not_supported"] == ["cluster_profile", "telemetry"]
     assert acme["cluster_profile"]["discovered"] is None
-    assert "not_supported" in res["profile"]["acme/default"] and "queries" in res["profile"]["base/default"]
+    assert res["profile"]["acme/default"]["not_supported"] == "acme has no CPU profile"
+    assert "queries" in res["profile"]["base/default"]
     assert "total_cpu_ms" not in theirs["summary"]
     assert analysis["totals"]["acme/default"]["total_cpu_ms"] is None
     assert analysis["totals"]["base/default"]["total_cpu_ms"] == 10.0
@@ -582,6 +583,20 @@ def test_the_profile_pass_keeps_one_document_per_query(two_engines, acme, tmp_pa
     theirs = res["profile"]["base/default"]
     assert theirs["query_profiles"]["queries"]["q06"] == {"error": "RuntimeError"} and theirs["errors"] == []
     assert "s3://bucket" not in json.dumps(res) + summary and len(seen["profiled"]) == 2 and "queries" in theirs
+
+
+@pytest.mark.parametrize(("capabilities", "text"), [
+    ({"query_profile"}, "acme has no CPU profile"), (set(), "acme has no CPU profile and no query profiles")])
+def test_the_profile_of_engines_without_a_cpu_profile_says_so(two_engines, acme, tmp_path, monkeypatch, capabilities, text):
+    monkeypatch.setattr(type(acme), "capabilities", frozenset(capabilities))
+    res, *_ = two_engines(profile_mode=True, targets=[{"name": "acme", "engine": "acme", "source": "latest"}])
+    assert res["profile"]["acme/default"]["not_supported"] == text
+    page = next((tmp_path / "out").glob("*/profile.md")).read_text()
+    assert f"| n/a | n/a | `{res['profile']['acme/default'].get('dir', '')}` | {text} |" in page
+    assert not re.search("Java|JMX|JVM|Trino", page)
+    two_engines(profile_mode=True)   # next to Trino, which has one
+    page = max((tmp_path / "out").glob("*/profile.md"), key=lambda p: p.stat().st_mtime_ns).read_text()
+    assert "## Hottest Java frames: CPU" in page and text in page
 
 
 def test_the_measurements_are_written_before_anything_is_profiled(two_engines, tmp_path, monkeypatch):

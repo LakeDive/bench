@@ -4,7 +4,7 @@
  * Gives AI coding agents full end-to-end access to LakeDive Bench:
  *  - Understand every benchmark, Iceberg layout, SQL tag, and query (with canonical SQL & release history)
  *  - Search & filter published runs, community PRs, and query performance changes
- *  - Compare any two configurations, inspect lazy Trino EXPLAIN plan diffs & async-profiler summaries
+ *  - Compare any two configurations, inspect lazy EXPLAIN plan diffs & async-profiler summaries
  *  - View the authenticated user's OWN unpublished benchmark requests & results (strictly user-scoped)
  *  - Open validated benchmark request issues under the user's own GitHub / GitLab identity
  */
@@ -1044,7 +1044,7 @@ const TOOLS = [
   {
     name: "get_query_plan_diff",
     description:
-      "Fetch the actual Trino EXPLAIN query plan(s) for a specific query from one or two runs (published or unlisted) and return a line diff showing exactly how the plan changed (join order, broadcast vs partitioned, dynamic filters, pushdowns).",
+      "Fetch the actual EXPLAIN query plan(s) for a specific query from one or two runs (published or unlisted) and return a line diff showing exactly how the plan changed (join order, broadcast vs partitioned, dynamic filters, pushdowns).",
     inputSchema: {
       type: "object",
       required: ["config_a", "query"],
@@ -1063,7 +1063,7 @@ const TOOLS = [
   {
     name: "get_run_profiling",
     description:
-      "Fetch async-profiler CPU/allocation flame graph URLs, top Trino operators by CPU time, JMX GC/storage counter deltas, and which queries have a query profile (get_query_profile) for a profiled run (where has_profile is true), published (run_id) or unlisted (share_token). Request profiling with open_benchmark_issue(profile_mode=true).",
+      "Fetch async-profiler CPU/allocation flame graph URLs, top operators by CPU time, JMX GC/storage counter deltas, and which queries have a query profile (get_query_profile) for a profiled run (where has_profile is true), published (run_id) or unlisted (share_token). Request profiling with open_benchmark_issue(profile_mode=true).",
     inputSchema: {
       type: "object",
       properties: {
@@ -2372,6 +2372,7 @@ async function handleToolCall(
       dir?: string;
       files?: string[];
       errors?: string[];
+      not_supported?: string;
       query_profiles?: QueryProfiles;
       queries?: Record<string, { operators?: Array<{ operatorType?: string; operator?: string; cpu_ms?: number; blocked_ms?: number; input_bytes?: number }>; counters?: Record<string, number> }>;
     }>>(siteUrl, `${ref.path}/profile.json`);
@@ -2409,6 +2410,7 @@ async function handleToolCall(
           jmx_deltas: Object.fromEntries([...jmx.entries()].filter(([, v]) => v !== 0)),
           query_profiles: profiledQueries(p.query_profiles),
           errors: p.errors || [],
+          ...(p.not_supported ? { not_supported: p.not_supported } : {}),
         };
       });
     return ok({ run_id: runId, profiles: configs });

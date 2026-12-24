@@ -18,6 +18,7 @@ interface ProfileConfigData {
   dir?: string;
   files?: string[];
   errors?: string[];
+  not_supported?: string;
   query_profiles?: { queries?: Record<string, ProfileEntry> };
   queries?: Record<
     string,
@@ -194,6 +195,8 @@ function ProfilingContent({ basePath }: { basePath: string }) {
         </div>
       )}
 
+      {data?.not_supported && <p className="text-muted">{data.not_supported}.</p>}
+
       {data?.errors && data.errors.length > 0 && (
         <div role="alert" className="rounded-lg border border-bad/25 bg-bad/10 p-3 space-y-1.5">
           <div className="font-semibold text-bad">Profiling errors</div>
@@ -208,7 +211,7 @@ function ProfilingContent({ basePath }: { basePath: string }) {
       {/* Top operators */}
       {topOperators.length > 0 && (
         <div className="space-y-2">
-          <h4 className="text-[13px] font-semibold text-fg">Top Trino operators by CPU time</h4>
+          <h4 className="text-[13px] font-semibold text-fg">Top operators by CPU time</h4>
           <div className="overflow-x-auto rounded-lg border border-line">
             <table className="w-full text-left text-xs">
               <thead className={tableHeadClass}>
