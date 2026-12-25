@@ -416,3 +416,187 @@ def test_public_site_build_does_not_leak_installed_plugin_with_no_runs(acme_dash
     assert "acme-dash" not in meta["benchmarks"]
     assert set(benchmarks.builtin()) <= set(meta["benchmarks"])
     assert not (site_out / "data" / "benchmarks" / "acme-dash").exists()
+
+
+# ---------------------------------------------------------------- review regressions (P1-1..P2-2)
+
+
+def _fake_ep(name: str, path: Path):
+    class FakeEP:
+        def __init__(self):
+            self.name = name
+            self.value = f"fake:{name}"
+            self.group = benchmarks.GROUP
+            self.dist = None
+
+        def load(self):
+            return path
+
+    return FakeEP()
+
+
+def test_malformed_plugin_yaml_and_empty_descriptions_do_not_crash(tmp_path, monkeypatch):
+    bad_layouts = tmp_path / "bad-layouts"
+    bad_tags = tmp_path / "bad-tags"
+    empty_desc = tmp_path / "empty-desc"
+    for d in (bad_layouts, bad_tags, empty_desc):
+        d.mkdir()
+    (bad_layouts / "benchmark.yaml").write_text(
+        "name: bad-layouts\ntitle: Bad\ntables: [t]\nscale_factors: [1]\ndefault_layout: u\n"
+        "layouts: [unpartitioned]\nqueries: [q1]\n"
+    )
+    (bad_tags / "benchmark.yaml").write_text(
+        "name: bad-tags\ntitle: Bad\ndataset: ssb\nqueries: [q1]\ntags: [a, b]\n"
+    )
+    (empty_desc / "benchmark.yaml").write_text(
+        "name: empty-desc\ntitle: Empty Desc\ndataset: ssb\nqueries: [q1]\n"
+    )
+    (empty_desc / "queries" / "any").mkdir(parents=True)
+    (empty_desc / "queries" / "any" / "q1.sql").write_text("SELECT 1\n")
+    (empty_desc / "descriptions.yaml").write_text("# comment only\n")
+
+    eps = [_fake_ep("bad-layouts", bad_layouts), _fake_ep("bad-tags", bad_tags), _fake_ep("empty-desc", empty_desc)]
+    monkeypatch.setattr(benchmarks, "_plugins", lambda name=None: [e for e in eps if not name or e.name == name])
+    benchmarks.clear_cache()
+
+    with pytest.raises(ValueError, match="must be a mapping"):
+        benchmarks.load("bad-layouts")
+    with pytest.raises(ValueError, match="must map query ids"):
+        benchmarks.load("bad-tags")
+
+    avail = benchmarks.available()
+    assert "empty-desc" in avail
+    assert "bad-layouts" not in avail and "bad-tags" not in avail
+
+    by_name = {row["name"]: row for row in benchmarks.listing()}
+    assert by_name["bad-layouts"]["error"] and by_name["bad-tags"]["error"]
+    assert by_name["empty-desc"]["error"] is None
+
+    b = benchmarks.load("empty-desc")
+    assert b.descriptions() == {}
+    meta = benchmarks.result_metadata(b, "1", ["unpartitioned"], ["q1"])
+    assert meta["title"] == "Empty Desc" and "descriptions" not in meta
+
+
+def test_plugin_path_traversal_is_rejected(tmp_path, monkeypatch):
+    bad_q = tmp_path / "bad-q"
+    bad_ac = tmp_path / "bad-ac"
+    bad_stg = tmp_path / "bad-stg"
+    sym_q = tmp_path / "sym-q"
+    for d in (bad_q, bad_ac, bad_stg, sym_q):
+        d.mkdir()
+    (bad_q / "benchmark.yaml").write_text("name: bad-q\ntitle: Q\ndataset: ssb\nqueries: ['../../../secret']\n")
+    (bad_ac / "benchmark.yaml").write_text(
+        "name: bad-ac\ntitle: AC\ndataset: ssb\nqueries: [q1]\n"
+        "access_control:\n  opa:\n    policy: '../../secret.rego'\n"
+    )
+    (bad_stg / "benchmark.yaml").write_text(
+        "name: bad-stg\ntitle: S\ntables: [t]\nscale_factors: [1]\ndefault_layout: u\n"
+        "layouts: {u: {validated: true}}\nqueries: [q1]\nstaging: {ddl: '/etc/passwd', select: 's.sql'}\n"
+    )
+    outside = tmp_path / "outside.sql"
+    outside.write_text("SELECT 1\n")
+    (sym_q / "benchmark.yaml").write_text("name: sym-q\ntitle: Sym\ndataset: ssb\nqueries: [q1]\n")
+    (sym_q / "queries" / "any").mkdir(parents=True)
+    (sym_q / "queries" / "any" / "q1.sql").symlink_to(outside)
+
+    eps = [_fake_ep("bad-q", bad_q), _fake_ep("bad-ac", bad_ac), _fake_ep("bad-stg", bad_stg), _fake_ep("sym-q", sym_q)]
+    monkeypatch.setattr(benchmarks, "_plugins", lambda name=None: [e for e in eps if not name or e.name == name])
+    benchmarks.clear_cache()
+
+    with pytest.raises(ValueError, match="invalid query id"):
+        benchmarks.load("bad-q")
+    with pytest.raises(ValueError, match="escapes the benchmark directory"):
+        benchmarks.load("bad-ac")
+    with pytest.raises(ValueError, match="must be relative"):
+        benchmarks.load("bad-stg")
+    with pytest.raises(ValueError, match="escapes the benchmark directory"):
+        benchmarks.load("sym-q").query("q1", "1")
+
+
+def test_dataset_reuse_rejects_custom_layouts_generator_and_staging(tmp_path, monkeypatch):
+    custom_lay = tmp_path / "custom-lay"
+    custom_gen = tmp_path / "custom-gen"
+    custom_stg = tmp_path / "custom-stg"
+    pick_lay = tmp_path / "pick-lay"
+    subset_lay = tmp_path / "subset-lay"
+    for d in (custom_lay, custom_gen, custom_stg, pick_lay, subset_lay):
+        d.mkdir()
+    (custom_lay / "benchmark.yaml").write_text(
+        "name: custom-lay\ntitle: L\ndataset: ssb\nqueries: [q1]\n"
+        "layouts:\n  unpartitioned: {validated: false, basis: custom, tables: {}}\n"
+    )
+    (custom_gen / "benchmark.yaml").write_text(
+        "name: custom-gen\ntitle: G\ndataset: ssb\nqueries: [q1]\ngenerator: {tool: download}\n"
+    )
+    (custom_stg / "benchmark.yaml").write_text(
+        "name: custom-stg\ntitle: S\ndataset: ssb\nqueries: [q1]\nstaging: {ddl: a.sql, select: b.sql}\n"
+    )
+    (pick_lay / "benchmark.yaml").write_text(
+        "name: pick-lay\ntitle: Pick\ndataset: ssb\ndefault_layout: date-partitioned\nqueries: [q1]\n"
+    )
+    (subset_lay / "benchmark.yaml").write_text(
+        "name: subset-lay\ntitle: Subset\ndataset: ssb\nlayouts: [date-partitioned]\nqueries: [q1]\n"
+    )
+
+    eps = [
+        _fake_ep("custom-lay", custom_lay), _fake_ep("custom-gen", custom_gen),
+        _fake_ep("custom-stg", custom_stg), _fake_ep("pick-lay", pick_lay),
+        _fake_ep("subset-lay", subset_lay),
+    ]
+    monkeypatch.setattr(benchmarks, "_plugins", lambda name=None: [e for e in eps if not name or e.name == name])
+    benchmarks.clear_cache()
+
+    with pytest.raises(ValueError, match="cannot define custom 'layouts'"):
+        benchmarks.load("custom-lay")
+    with pytest.raises(ValueError, match="cannot define 'generator'"):
+        benchmarks.load("custom-gen")
+    with pytest.raises(ValueError, match="cannot define 'staging'"):
+        benchmarks.load("custom-stg")
+
+    b_pick = benchmarks.load("pick-lay")
+    assert b_pick.default_layout == "date-partitioned"
+    assert b_pick.layouts == benchmarks.load("ssb").layouts
+
+    b_sub = benchmarks.load("subset-lay")
+    assert list(b_sub.layouts) == ["date-partitioned"]
+    assert b_sub.default_layout == "date-partitioned"
+
+
+def test_override_validation_errors_do_not_leak_host_path(acme_dash, tmp_path, monkeypatch):
+    root = tmp_path / "acme-dash"
+    ov = root / "overrides" / "duckdb"
+    ov.mkdir(parents=True)
+    (root / "queries" / "any").mkdir(parents=True)
+    (root / "queries" / "any" / "d01.sql").write_text("SELECT 1\n")
+    (root / "benchmark.yaml").write_text((acme_dash.dir / "benchmark.yaml").read_text())
+    monkeypatch.setattr(benchmarks, "_plugin_dir", lambda name: (root, "test 0.1"))
+    benchmarks.clear_cache()
+
+    (ov / "d01.sql").write_text("SELECT 1\n")
+    with pytest.raises(ValueError, match=r"override acme-dash/overrides/duckdb/d01\.sql must state") as exc1:
+        benchmarks.load("acme-dash").query("d01", "1", "duckdb")
+    assert str(tmp_path) not in str(exc1.value)
+
+    (ov / "d01.sql").write_text("-- not supported: nope\nSELECT 1\n")
+    with pytest.raises(ValueError, match=r"override acme-dash/overrides/duckdb/d01\.sql says `not supported`") as exc2:
+        benchmarks.load("acme-dash").query("d01", "1", "duckdb")
+    assert str(tmp_path) not in str(exc2.value)
+
+
+@pytest.mark.parametrize("payload", [
+    {"run_id": "r1"},
+    {"run_id": "r1", "benchmark": {}},
+    {"run_id": "r1", "benchmark": {"name": ""}},
+    {"run_id": "r1", "benchmark": {"name": "tpch", "plugin": True}},
+])
+def test_public_publish_fails_closed_on_missing_or_plugin_marked_benchmark(tmp_path, payload):
+    run_dir = tmp_path / "run1"
+    run_dir.mkdir()
+    (run_dir / "result.json").write_text(json.dumps(payload))
+    repo = tmp_path / "public-repo"
+    repo.mkdir()
+    with pytest.raises(ValueError, match="not built in"):
+        publishing.publish_run(run_dir, repo, unlisted=False)
+    assert not (repo / "runs").exists()
+

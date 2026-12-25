@@ -45,8 +45,9 @@ def _check_public_benchmark(data: dict) -> None:
     """Refuse to publish a non-built-in (plugin) benchmark to a public results repository."""
     if (data.get("run_config") or {}).get("kind") == "replay":
         return
-    bname = (data.get("benchmark") or {}).get("name")
-    if bname and not benchmarks.is_builtin(bname):
+    bench = data.get("benchmark") if isinstance(data.get("benchmark"), dict) else {}
+    bname = bench.get("name")
+    if not isinstance(bname, str) or not bname or not benchmarks.is_builtin(bname) or bench.get("plugin"):
         raise ValueError(
             f"benchmark {bname!r} is not built in and cannot be published to a public results repository; "
             "use `ldbench publish-private-site` for private benchmarks"

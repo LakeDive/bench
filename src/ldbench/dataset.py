@@ -430,8 +430,8 @@ def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, 
     log.info("raw data uploaded to s3://%s", raw_prefix)
     staging_ddl = staging_select = None
     if bench.staging:
-        staging_ddl = (bench.dir / bench.staging["ddl"]).read_text()
-        staging_select = (bench.dir / bench.staging["select"]).read_text()
+        staging_ddl = bench.resolve_file(bench.staging["ddl"], "staging.ddl").read_text()
+        staging_select = bench.resolve_file(bench.staging["select"], "staging.select").read_text()
 
     target = target or engine.resolve(loader)
     # Partitioned and sorted writes keep many writers open; give the loader query enough memory.

@@ -820,7 +820,7 @@ def _build_meta(out: Path | None = None, runs: list[tuple[Path, dict]] | None = 
                 "subset_details": subset_details,
                 "queries": qmap,
             }
-        except (ValueError, OSError):
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
             if fallback := _recorded_benchmark_meta(name, runs or [], sql_dir):
                 benches[name] = fallback
             continue
