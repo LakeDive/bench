@@ -124,6 +124,36 @@ Maintainers can also start runs directly: **Actions → benchmark → Run workfl
 On shared GitHub runners, trust CPU time, input bytes and plan changes more than small wall-time
 differences.
 
+### External CPU time (`engine_cpu_ms`) vs engine-reported CPU (`total_cpu_ms`)
+
+Engines report their own CPU counters differently:
+
+- **`total_cpu_ms`** is the engine's own query statistic (Trino's `totalCpuTime`). It measures driver/operator time
+  inside the query engine and leaves out JVM compilation (JIT), garbage collection, background threads and sidecars.
+  DuckDB and DataFusion do not report a comparable `total_cpu_ms`.
+- **`engine_cpu_ms`** is measured from outside the engine using Linux cgroup v2 `cpu.stat` (`usage_usec`) across
+  every container, process, pod or server the engine uses (coordinator, workers, and sidecars such as OPA or a TLS
+  proxy in the same pod). It is kept beside `total_cpu_ms` and never mixed with it.
+
+How `engine_cpu_ms` is measured:
+
+- **Before and after only.** Counters are read immediately before and after each query (in `compare` / `run`) or each
+  user level (in `load`), with nothing read in between so measuring does not disturb the query. Load reports show both
+  the level total and the CPU per finished query.
+- **Idle CPU cost.** Background work of an idle engine (heartbeats, JIT/GC idle work) is measured once after startup
+  and shown beside `engine_cpu_ms` (`idle: X ms/s (not subtracted)`).
+- **Fail-closed.** Both reads check the process identity (`boot_id`, `pid`, `start_time`, `cgroup`), kernel limits
+  (`cpu.max`, `memory.max`), and `memory.events` (`oom_kill`). If any server is unreachable, an engine restarts, a
+  limit changes, an OOM kill occurs, or a file is missing/malformed, the measurement is recorded as invalid with a
+  reason — never `0`.
+- **Cluster types.** Supported on `docker` (container cgroups), `process` (dedicated `systemd-run --user --scope`
+  cgroups; if an engine shares a cgroup with `ldbench`, it is reported as `not measured`), `kubernetes` (via
+  `kubectl exec` into the engine pods), and `command` clusters (built into `_service.py` for remote DuckDB/DataFusion,
+  and via the standard-library read-only `_cpumeter.py` service rendered into `$LDBENCH_CONFIG_DIR/cpu-meter` for
+  Trino or other server engines whose deploy script writes `$LDBENCH_CONFIG_DIR/cpu-meters`). `external` clusters and
+  older results without `engine_cpu_ms` show `not measured`. The AWS example scripts were not tested on AWS.
+- Set `LDBENCH_CPU_METER=0` to disable external CPU measurement.
+
 ### Where the time of a run goes
 
 The log and `summary.md` say in how much of the time queries ran, the run page shows it per configuration, and
@@ -211,6 +241,7 @@ A query fails a check when its median grew by more than the limit **and** by at 
 |---|---|---|---|
 | wall time | `--max-slowdown 20%` | `--min-slowdown 100ms` | `wall_ms` |
 | CPU time | `--max-cpu-increase 20%` | `--min-cpu-increase 100ms` | `total_cpu_ms` |
+| engine CPU time | `--max-engine-cpu-increase 20%` | `--min-engine-cpu-increase 100ms` | `engine_cpu_ms` (external cgroup v2 CPU across all engine servers/sidecars) |
 | storage requests | `--max-requests-increase 10%` | `--min-requests-increase 10` | `storage_requests`: not reported yet, so not checked (profile mode and `--storage-requests` count requests, but only once per query, which cannot tell a change from chance) |
 | bytes read | `--max-bytes-increase 5%` | `--min-bytes-increase 1MB` | `physical_input_bytes`, from storage or a file system cache |
 

@@ -564,6 +564,8 @@ COMPARE_METRICS = [
     ("execution_p95_ms", "summary.phases.execution.p95", "ms", "lower"),
     ("resource_wait_p95_ms", "summary.phases.resource_wait.p95", "ms", "lower"),
     ("cpu_ms_total", "summary.cpu_ms_total", "ms", "lower"),
+    ("engine_cpu_ms_total", "summary.engine_cpu_ms_total", "ms", "lower"),
+    ("engine_cpu_ms_per_query", "summary.engine_cpu_ms_per_query", "ms", "lower"),
     ("input_bytes_total", "summary.input_bytes_total", "bytes", None),
     ("input_rows_total", "summary.input_rows_total", "rows", None),
     ("read_ms_total", "summary.read_ms_total", "ms", "lower"),
@@ -917,6 +919,15 @@ def left_out_notes(results: list[dict]) -> list[str]:
               for (cid, why), qs in rows.items()), ""]
 
 
+def _cpu_meter_line(cm: dict | None) -> str | None:
+    if not cm or not cm.get("measured"):
+        return None
+    targets = cm.get("targets") or []
+    counted = ", ".join(f"{x['name']} ({x['role']})" for x in targets)
+    idle = f", idle {cm['idle_cpu_ms_per_s']:.1f} ms/s (not subtracted)" if cm.get("idle_cpu_ms_per_s") is not None else ""
+    return f"Engine CPU counted: {counted or 'engine cgroup'}{idle}"
+
+
 def markdown(results: list[dict]) -> str:
     es = entries(results)
     r0 = results[0]
@@ -950,6 +961,7 @@ def markdown(results: list[dict]) -> str:
                  "network": "runs on a server of its own (with the network)"}.get(e["client"]),
                 f"labels: {', '.join(e['labels'])}" if e["labels"] else None,
                 f"notes: {e['notes']}" if e.get("notes") else None,
+                _cpu_meter_line((e.get("config") or {}).get("cpu_meter")),
                 ("**settings the benchmark needs that this cluster does not get** (an existing cluster keeps its "
                  f"own): `{json.dumps(missing)}`") if missing else None]
         lines.append(f"- **{_md(e['label'])}**: " + "; ".join(m for m in meta if m) if any(meta) else
@@ -957,17 +969,33 @@ def markdown(results: list[dict]) -> str:
     lines.append("")
     for row in level_rows(es):
         between = any(s and s.get("between_ms") is not None for s in row["cells"].values())   # not in older results
+        ecpu = any(s and (s.get("engine_cpu_ms_total") is not None or s.get("engine_cpu_invalid"))
+                   for s in row["cells"].values())   # not in older results
+        cols = 13 + int(between) + 2 * int(ecpu)
         lines += [f"### {row['title']} (`{row['level']}`)", "",
                   ("| run | executions | ok | QPS | " + ("between queries | " if between else "")
                    + "p50 | p95 [95% CI] | p99 | queued p95 | lag p95 | peak running "
-                  "/ queued | peak CPU | peak heap | GC | spill |"),
-                  "|---|" + "---:|" * (14 if between else 13)]
+                  "/ queued | peak CPU | peak heap | GC | spill |"
+                   + (" Engine CPU | Engine CPU / query |" if ecpu else "")),
+                  "|---|" + "---:|" * cols]
         for e in es:
             s = row["cells"].get(e["label"])
             if not s:
                 continue
             cl = s.get("cluster") or {}
             share = f" ({_pct(s['between_share'])})" if s.get("between_share") is not None else ""
+            ecpu_cols = ""
+            if ecpu:
+                if s.get("engine_cpu_ms_total") is not None:
+                    ecpu_tot = fmt_ms(s["engine_cpu_ms_total"])
+                    ecpu_pq = fmt_ms(s.get("engine_cpu_ms_per_query"))
+                elif s.get("engine_cpu_invalid"):
+                    ecpu_tot = f"invalid ({_md(s['engine_cpu_invalid'][:60])})"
+                    ecpu_pq = "–"
+                else:
+                    ecpu_tot = "not measured"
+                    ecpu_pq = "not measured"
+                ecpu_cols = f" {ecpu_tot} | {ecpu_pq} |"
             lines.append(
                 f"| {_md(e['label'])}{' (disturbed)' if s.get('disturbed') else ''} | {s['executions']} | "
                 f"{_pct(s.get('success_rate'))} | {s['qps']:.2f} | "
@@ -976,7 +1004,8 @@ def markdown(results: list[dict]) -> str:
                 f"{fmt_ms((s.get('wall_ms') or {}).get('p99'))} | {fmt_ms((s.get('queued_ms') or {}).get('p95'))} | "
                 f"{fmt_ms((s.get('lag_ms') or {}).get('p95'))} | "
                 f"{_n(cl.get('peak_running'))} / {_n(cl.get('peak_queued'))} | {_pct(cl.get('peak_cpu_load'))} | "
-                f"{_pct(cl.get('peak_heap_frac'))} | {fmt_ms(cl.get('gc_ms'))} | {fmt_bytes(cl.get('spilled_bytes'))} |")
+                f"{_pct(cl.get('peak_heap_frac'))} | {fmt_ms(cl.get('gc_ms'))} | {fmt_bytes(cl.get('spilled_bytes'))} |"
+                f"{ecpu_cols}")
         lines.append("")
         for e in es:
             s = row["cells"].get(e["label"])

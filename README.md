@@ -43,7 +43,8 @@ GitHub or GitLab sign-in, so requests are opened under the developer's own accou
 
 1. **Request a benchmark** of any Trino branch, fork or pull request against its base (`open_benchmark_issue`,
    `open_jmh_issue`). Requests on the shared runners start automatically.
-2. **Read verified results**: per-query wall time, CPU, memory and input bytes with confidence intervals, checked
+2. **Read verified results**: per-query wall time, engine-reported CPU (`total_cpu_ms`), external cgroup v2 CPU
+   (`engine_cpu_ms`), memory and input bytes with confidence intervals, checked
    against official answers for TPC-H and TPC-DS, otherwise between the builds (`get_run_summary`, `compare_configs`).
 3. **Find the cause**: query plan diffs, flame graphs and the largest regressions across all published runs
    (`get_query_plan_diff`, `get_run_profiling`, `get_query_profile`, `explore_query_changes`).

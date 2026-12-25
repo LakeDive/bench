@@ -1546,7 +1546,7 @@ def _gate_options(f):
     from . import gate
 
     for c in reversed(gate.CHECKS):
-        name = "slowdown" if c.key == "wall" else f"{c.key}-increase"
+        name = "slowdown" if c.key == "wall" else f"{c.key.replace('_', '-')}-increase"
         f = click.option(f"--min-{name}", f"min_{c.key}", default=None,
                          help=f"Smaller absolute changes in {c.label} never fail.  [default: {c.fmt(c.min_change)}]")(f)
         f = click.option(f"--max-{name}", f"max_{c.key}", default=None,

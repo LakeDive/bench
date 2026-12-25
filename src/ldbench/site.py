@@ -178,6 +178,7 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
                     per_q[q["query"]] = {
                         "wall": wall_med,
                         "cpu": (s.get("total_cpu_ms") or {}).get("median"),
+                        "engine_cpu": (s.get("engine_cpu_ms") or {}).get("median"),
                         "input": (s.get("physical_input_bytes") or {}).get("median"),
                         "mem": _peak_mem(s),
                     }
@@ -196,6 +197,7 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
         for v in sorted(points, key=_version_key):
             p = points[v]
             cpus = [p["q"][q]["cpu"] for q in common]
+            ecpus = [p["q"][q]["engine_cpu"] for q in common]
             inputs = [p["q"][q]["input"] for q in common]
             mems = [p["q"][q]["mem"] for q in common]
             rows.append({
@@ -205,6 +207,7 @@ def _series(runs: list[tuple[Path, dict]]) -> list[dict]:
                 "started_at": p["started_at"],
                 "total_ms": sum(p["q"][q]["wall"] for q in common),
                 "cpu_ms": sum(cpus) if all(x is not None for x in cpus) else None,
+                "engine_cpu_ms": sum(ecpus) if all(x is not None for x in ecpus) else None,
                 "input_bytes": sum(inputs) if all(x is not None for x in inputs) else None,
                 "peak_memory_bytes": max(mems) if all(x is not None for x in mems) else None,
             })
@@ -274,6 +277,7 @@ def _summary(r: dict, a: dict) -> dict:
             "variant": c.get("variant"),
             "total_ms": t.get("total_ms"),
             "cpu_ms": t.get("total_cpu_ms"),
+            "engine_cpu_ms": t.get("total_engine_cpu_ms"),
             "peak_memory_bytes": t.get("peak_memory_bytes") or peak_mem_by_cfg.get(c["id"]),
             "physical_input_bytes": t.get("physical_input_bytes") or t.get("total_input_bytes"),
             "geomean": t.get("geomean_ratio") if c["id"] != base else None,
@@ -868,6 +872,7 @@ def _write_query_histories(runs: list[tuple[Path, dict]], out: Path) -> None:
                     "started_at": r["started_at"],
                     "wall_ms": wall,
                     "cpu_ms": (s.get("total_cpu_ms") or {}).get("median"),
+                    "engine_cpu_ms": (s.get("engine_cpu_ms") or {}).get("median"),
                     "input_bytes": (s.get("physical_input_bytes") or {}).get("median"),
                     "peak_memory_bytes": _peak_mem(s),
                     "plan_hash": query_plan_hash(q),
