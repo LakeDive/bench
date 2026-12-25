@@ -225,6 +225,63 @@ def test_restart_replaces_trino_on_the_same_servers(aws):
     assert started[0] != started[1]   # pods are replaced also when only the configuration changed
 
 
+@pytest.fixture
+def service(aws):
+    """The settings of a DuckDB or DataFusion configuration, with the folder that ldbench renders for it."""
+    folder = aws.config / "service"
+    folder.mkdir()
+    for name in ("_service.py", "worker.py", "service.json"):
+        (folder / name).write_text(f"file={name}\n")
+    return {"LDBENCH_ENGINE": "duckdb", "LDBENCH_WORKERS": "0", "LDBENCH_IMAGE": "", "LDBENCH_PYTHON": "3.13"}
+
+
+def test_duckdb_and_datafusion_get_their_service(aws, service):
+    r = aws.run("deploy.sh", **service, LDBENCH_CPUS="8")
+    assert r.returncode == 0, r.stderr
+    script, files = _sent(aws)
+    assert set(files) == {"service/_service.py", "service/worker.py", "service/service.json", "service.yaml"}
+    assert (aws.config / "coordinator-url").read_text() == "http://10.0.0.1:8080\n" and len(aws.running()) == 1
+    d = yaml.safe_load(files["service.yaml"])
+    pod = d["spec"]["template"]["spec"]
+    [c] = pod["containers"]
+    assert re.fullmatch(r"docker\.io/library/python@sha256:[0-9a-f]{64}", c["image"])
+    # the private address, and nothing that opens it to others
+    assert c["command"] == ["python3", "-I", "-S", "/service/_service.py", "10.0.0.1", "8080", "/data"]
+    assert c["resources"]["limits"] == {"memory": "26Gi"} and pod["hostNetwork"] is True
+    assert pod["securityContext"]["runAsNonRoot"] and c["securityContext"]["readOnlyRootFilesystem"]
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    assert volumes["service"]["secret"]["secretName"] == "ldbench-service" and volumes["data"]["emptyDir"] == {}
+    assert "create secret generic ldbench-service --from-file=service" in script and "configmap" not in script
+    assert (aws.config / "deployment.yaml").read_text() == files["service.yaml"]   # published: without the token
+    assert "service.json" not in files["service.yaml"] and "trap 'rm -rf \"$dir\"' EXIT" in script
+    assert subprocess.run(["bash", "-n"], input=script, text=True, check=False).returncode == 0
+
+
+def test_the_engine_before_is_gone_before_the_next_one_starts(aws, service):
+    aws.run("deploy.sh", LDBENCH_WORKERS="0")
+    assert aws.run("restart.sh", **service).returncode == 0
+    script = _sent(aws)[0]
+    assert script.index("remove deployment/trino-coordinator daemonset/trino-worker deployment/ldbench-service "
+                        "secret/ldbench-service") < script.index("kubectl apply")
+    assert aws.run("restart.sh", LDBENCH_WORKERS="0", LDBENCH_ENGINE="trino").returncode == 0
+    script = _sent(aws)[0]
+    assert script.index("remove deployment/ldbench-service secret/ldbench-service") < script.index("kubectl apply")
+    assert "--cascade=foreground" in script and len(aws.running()) == 1
+
+
+@pytest.mark.parametrize("env, message", [
+    ({"LDBENCH_WORKERS": "1"}, "must be 0"), ({"LDBENCH_PYTHON": "3.9"}, "no image for"), ({"LDBENCH_PYTHON": ""}, "no image"),
+    ({"LDBENCH_ENGINE": "x; id"}, "do not know the engine")])
+def test_a_service_that_cannot_run_there_is_refused(aws, service, env, message):
+    r = aws.run("deploy.sh", **{**service, **env})
+    assert r.returncode != 0 and message in r.stderr and aws.state["sent"] == []
+
+
+def test_every_python_that_ldbench_runs_on_has_an_image():
+    text = (SCRIPTS / "common.sh").read_text()
+    assert re.findall(r"^  (3\.\d+)\) digest=[0-9a-f]{64} ;;$", text, re.MULTILINE) == ["3.11", "3.12", "3.13", "3.14"]
+
+
 @pytest.mark.parametrize("env,message", [
     ({"LDBENCH_RUN_ID": ""}, "LDBENCH_RUN_ID"), ({"LDBENCH_RUN_ID": "a,b*"}, "LDBENCH_RUN_ID"),
     ({"LDBENCH_EXPIRES_AT": "tomorrow"}, "LDBENCH_EXPIRES_AT"), ({"LDBENCH_EXPIRES_AT": _utc(60)}, "5 minutes")])

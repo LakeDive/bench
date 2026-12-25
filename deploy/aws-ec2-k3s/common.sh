@@ -131,25 +131,17 @@ on_server() {
   die "the setup on server $1 did not end"
 }
 
-# Trino with the configuration ldbench rendered, on the k3s cluster of this run. For the first configuration and,
-# after a restart, for the next ones.
-apply_trino() {
-  need LDBENCH_IMAGE LDBENCH_WORKERS LDBENCH_MEMORY LDBENCH_CONFIG_DIR
-  local dir=$LDBENCH_CONFIG_DIR found id ip memory limits files unit=Gi
+# The engine that ldbench rendered the configuration of, on the k3s cluster of this run. For the first configuration
+# and, after a restart, for the next ones, also of another engine.
+apply_engine() {
+  need LDBENCH_WORKERS LDBENCH_MEMORY LDBENCH_CONFIG_DIR
+  local dir=$LDBENCH_CONFIG_DIR engine=${LDBENCH_ENGINE:-trino} found id ip memory unit=Gi files manifest
   # these values end up in a manifest and a script
-  [[ "$LDBENCH_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || die "bad LDBENCH_IMAGE"
   [[ "$LDBENCH_WORKERS" =~ ^[0-9]+$ ]] || die "bad LDBENCH_WORKERS"
   [[ "$LDBENCH_MEMORY" =~ ^([0-9]+)([gGmM])[bB]?$ ]] || die "LDBENCH_MEMORY must look like 24g"
   memory=${BASH_REMATCH[1]}
   [[ "${BASH_REMATCH[2]}" == [mM] ]] && unit=Mi
-  limits="memory: $memory$unit"
-  if [ -n "${LDBENCH_CPUS:-}" ]; then
-    [[ "$LDBENCH_CPUS" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "bad LDBENCH_CPUS"
-    limits="$limits, cpu: \"$LDBENCH_CPUS\""
-  fi
-  if grep -rqE '^(hive\.)?s3\.aws-(access|secret)-key' "$dir/catalog"; then
-    die "the catalogs contain an S3 key: set LDBENCH_S3_ENGINE_CREDENTIALS=chain, the servers have a role"
-  fi
+  [[ "${LDBENCH_CPUS:-}" =~ ^([0-9]+(\.[0-9]+)?)?$ ]] || die "bad LDBENCH_CPUS"
 
   found=$(servers cluster \
     "Reservations[].Instances[?Tags[?Key=='ldbench:node' && Value=='coordinator']][].[InstanceId,PrivateIpAddress]")
@@ -157,20 +149,20 @@ apply_trino() {
   [ -n "${ip:-}" ] || die "$(whose) has no coordinator server"
   [[ "$found" != *$'\n'* ]] || die "$(whose) has several coordinator servers: two runs use the same id"
 
-  {
-    trino_manifest coordinator Deployment "$limits"
-    [ "$LDBENCH_WORKERS" -eq 0 ] || trino_manifest worker DaemonSet "$limits"
-  } >"$work/trino.yaml"
-  cp "$work/trino.yaml" "$dir/deployment.yaml" # ldbench stores it with the result
-  files=(config.properties jvm.config catalog)
-  [ "$LDBENCH_WORKERS" -eq 0 ] || files+=(worker-config.properties)
+  case "$engine" in
+  trino) prepare_trino ;;
+  duckdb | datafusion) prepare_service ;;
+  *) die "these scripts do not know the engine $engine" ;;
+  esac
+  cp "$work/$manifest" "$dir/deployment.yaml" # ldbench stores it with the result
   tar -C "$dir" -cf "$work/config.tar" "${files[@]}"
-  tar -C "$work" -rf "$work/config.tar" trino.yaml
+  tar -C "$work" -rf "$work/config.tar" "$manifest"
   cat >"$work/setup.sh" <<EOF
 set -euo pipefail
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 kubectl() { /usr/local/bin/k3s kubectl "\$@"; }
 dir=\$(mktemp -d)
+trap 'rm -rf "\$dir"' EXIT
 base64 -d <<'CONFIG' | tar -xz -C "\$dir"
 $(gzip -c "$work/config.tar" | base64)
 CONFIG
@@ -181,7 +173,32 @@ for _ in \$(seq 120); do
   sleep 5
 done
 [ "\${ready:-0}" -ge $((LDBENCH_WORKERS + 1)) ] || { echo "only \${ready:-0} nodes are ready" >&2; exit 1; }
-config() { kubectl create configmap "\$@" --dry-run=client -o yaml | kubectl apply -f -; }
+# returns when the pods are gone too
+remove() { kubectl delete "\$@" --ignore-not-found --cascade=foreground --timeout=300s; }
+$(cat "$work/steps.sh")
+EOF
+  on_server "$id" "$work/setup.sh"
+  echo "http://$ip:8080" >"$dir/coordinator-url"
+}
+
+# For apply_engine, with its variables: sets `files` and `manifest`, writes the manifest and steps.sh.
+prepare_trino() {
+  need LDBENCH_IMAGE
+  [[ "$LDBENCH_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || die "bad LDBENCH_IMAGE"
+  if grep -rqE '^(hive\.)?s3\.aws-(access|secret)-key' "$dir/catalog"; then
+    die "the catalogs contain an S3 key: set LDBENCH_S3_ENGINE_CREDENTIALS=chain, the servers have a role"
+  fi
+  local limits="memory: $memory$unit${LDBENCH_CPUS:+, cpu: \"$LDBENCH_CPUS\"}"
+  manifest=trino.yaml
+  files=(config.properties jvm.config catalog)
+  [ "$LDBENCH_WORKERS" -eq 0 ] || files+=(worker-config.properties)
+  {
+    trino_manifest coordinator Deployment "$limits"
+    [ "$LDBENCH_WORKERS" -eq 0 ] || trino_manifest worker DaemonSet "$limits"
+  } >"$work/$manifest"
+  cat >"$work/steps.sh" <<'EOF'
+remove deployment/ldbench-service secret/ldbench-service
+config() { kubectl create configmap "$@" --dry-run=client -o yaml | kubectl apply -f -; }
 config coordinator --from-file=config.properties --from-file=jvm.config
 [ ! -e worker-config.properties ] ||
   config worker --from-file=config.properties=worker-config.properties --from-file=jvm.config
@@ -190,8 +207,68 @@ kubectl apply -f trino.yaml
 kubectl rollout status deployment/trino-coordinator --timeout=900s
 [ ! -e worker-config.properties ] || kubectl rollout status daemonset/trino-worker --timeout=900s
 EOF
-  on_server "$id" "$work/setup.sh"
-  echo "http://$ip:8080" >"$dir/coordinator-url"
+}
+
+# DuckDB and DataFusion: the service that ldbench rendered. It has the token of this start, so it goes into a Secret.
+prepare_service() {
+  [ "$LDBENCH_WORKERS" -eq 0 ] || die "$engine runs on one server: LDBENCH_WORKERS must be 0"
+  [[ "$ip" =~ ^[0-9.]+$ ]] || die "bad address of the server"
+  local digest
+  case "${LDBENCH_PYTHON:-}" in # the same Python as on the load generator; python:<version>-slim-trixie
+  3.11) digest=460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d ;;
+  3.12) digest=df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 ;;
+  3.13) digest=8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f ;;
+  3.14) digest=6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 ;;
+  *) die "no image for LDBENCH_PYTHON=${LDBENCH_PYTHON:-}" ;;
+  esac
+  manifest=service.yaml
+  files=(service)
+  service_manifest "docker.io/library/python@sha256:$digest" >"$work/$manifest"
+  cat >"$work/steps.sh" <<'EOF'
+remove deployment/trino-coordinator daemonset/trino-worker deployment/ldbench-service secret/ldbench-service
+kubectl create secret generic ldbench-service --from-file=service
+kubectl apply -f service.yaml
+kubectl rollout status deployment/ldbench-service --timeout=900s
+EOF
+}
+
+# The service itself keeps the engine within LDBENCH_MEMORY and LDBENCH_CPUS. The limit of the pod is higher, for the
+# service and for files that it reads and writes, and has no CPUs: a quota would stop the engine for parts of a second.
+# It uses the server's network, for its private address and to get the keys of the server's role.
+service_manifest() {
+  local headroom=2
+  [ "$unit" = Gi ] || headroom=2048
+  cat <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ldbench-service}
+spec:
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: ldbench-service}}
+  template:
+    metadata:
+      labels: {app: ldbench-service}
+    spec:
+      hostNetwork: true
+      nodeSelector: {ldbench: coordinator}
+      automountServiceAccountToken: false
+      securityContext:
+        {runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, fsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: service
+          image: "$1"
+          command: [python3, -I, -S, /service/_service.py, "$ip", "8080", /data]
+          resources: {limits: {memory: $((memory + headroom))$unit}}
+          securityContext:
+            {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          readinessProbe: {tcpSocket: {port: 8080}, periodSeconds: 5}
+          volumeMounts:
+            - {name: service, mountPath: /service, readOnly: true}
+            - {name: data, mountPath: /data}
+      volumes:
+        - {name: service, secret: {secretName: ldbench-service, defaultMode: 0440}}
+        - {name: data, emptyDir: {}}
+EOF
 }
 
 # The pods use the servers' network: ldbench reaches the coordinator inside the subnet, and Trino gets the

@@ -106,7 +106,7 @@ class Worker:
         self.secrets |= {x for x in (keys["secret_key"], token, token and keys["access_key"]) if x}
 
     def keys(self, m: dict) -> None:
-        """A scan that runs keeps the store, and with it the keys, that it started with."""
+        """A statement that runs keeps the store, and with it the keys, that it started with."""
         self._hide(m)
         with self.lock:
             self.request["storage"].update({k: m[k] for k in ("access_key", "secret_key", "session_token")})

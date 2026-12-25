@@ -9,6 +9,7 @@ import re
 import secrets
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -420,6 +421,25 @@ def test_when_the_server_dies_statements_fail_soon(start, machine):
         os.kill(int((machine / "pid").read_text()), signal.SIGKILL)
         assert "the connection to its server was lost" in runs.result(5)[0]
     assert "cannot reach the Small service" in fails(s.execute, "rows 1")[0]
+
+
+@pytest.mark.parametrize("last, why", [
+    (None, "the connection to its server was lost"), (b"not an answer\n", "its answers cannot be read")])
+def test_a_connection_that_breaks_leaves_nobody_waiting(last, why):
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        conn = socket.create_connection(server.getsockname())
+        there, _ = server.accept()
+    told = []
+    p = _remote.RemoteProcess("Small", conn, conn.makefile("rb"), lambda process, text: told.append(text))
+    answer = p.send("execute", 1, sql="x")
+    if last:
+        there.sendall(last)
+    else:   # closed with a reset, as with something unread
+        there.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        there.close()
+    assert why in fails(_process.result, answer, 5)[0] and why in told[0]
+    there.close()
+    p.stop()
 
 
 def test_the_engine_ends_with_its_client(start, machine):

@@ -314,6 +314,28 @@ class Process:
         return _child.exit_text(self.proc.wait())
 
     def _read(self) -> None:
+        try:
+            self._read_answers()
+        except OSError:   # the connection to another machine
+            pass
+        except Exception as e:  # noqa: BLE001 - else those who wait would wait for ever
+            self._why = self._why or f"its answers cannot be read ({type(e).__name__})"
+        how = self._end()
+        text = f"the {self.name} process ended: {self._why or how}"
+        if not self._stopped:
+            self.on_end(self, text)
+        with self._lock:
+            self.ended = True
+            waiting, self._waiting = self._waiting, {}
+        for request, (future, session) in waiting.items():
+            e = ProcessEnded(text)
+            if request in self._cancelled:
+                e.error_kind = "cancelled"
+            elif len(waiting) > 1 or self._fault not in (None, session):   # which of several ended it is not known
+                e.error_kind = "engine_restarted"
+            future.set_exception(e)
+
+    def _read_answers(self) -> None:
         for line in self._answers:
             if not line.endswith(b"\n"):
                 break
@@ -330,20 +352,6 @@ class Process:
             with self._lock:
                 future, _ = self._waiting.pop(answer.pop("id"))
             future.set_result(answer)
-        how = self._end()
-        text = f"the {self.name} process ended: {self._why or how}"
-        if not self._stopped:
-            self.on_end(self, text)
-        with self._lock:
-            self.ended = True
-            waiting, self._waiting = self._waiting, {}
-        for request, (future, session) in waiting.items():
-            e = ProcessEnded(text)
-            if request in self._cancelled:
-                e.error_kind = "cancelled"
-            elif len(waiting) > 1 or self._fault not in (None, session):   # which of several ended it is not known
-                e.error_kind = "engine_restarted"
-            future.set_exception(e)
 
     def _read_rows(self, part: dict, size: int) -> None:
         """_worker.Rows.put: rows that come before the answer."""

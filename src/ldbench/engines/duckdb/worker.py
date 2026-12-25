@@ -93,7 +93,7 @@ class Worker:
         return info
 
     def keys(self, m: dict) -> None:
-        """A statement that runs takes the new ones for the files that it opens from now on."""
+        """A statement that runs keeps the keys that it started with, and fails when it outlives them."""
         self._use_keys(self.db.cursor(), **m, **self.storage, replace=True)
 
     def _use_keys(self, con, access_key: str, secret_key: str, s3_endpoint: str, region: str, path_style: bool,
