@@ -399,6 +399,9 @@ def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, 
     bench, lay, target, ds = _dataset(benchmark, sf, layout, loader, tag_writer)
     sf = ds.scale_factor
     engine = get_engine("trino")
+    if not stack.STACK.shared and _rebuilding(ds).exists():   # not one that is running: this build has the lock
+        log.warning("the last rebuild of dataset %s did not finish; building it again", ds.key)
+        force = True
     existing = None if force else get_manifest(ds)   # asked to rebuild: also when the manifest is damaged
     if existing:
         check_shared(ds, existing, bench)

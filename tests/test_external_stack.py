@@ -337,10 +337,12 @@ def test_only_a_dataset_that_is_built_does_not_wait_for_another_build(local_buil
     sent = len(t.sent)
     assert _while_another_builds(lambda: dataset.build("tpch", "1", "unpartitioned")) == (False, m)
     assert _while_another_builds(lambda: dataset.build_many("tpch", "1", ["unpartitioned"])) == (False, [m])
-    dataset._rebuilding(DS).touch()   # its tables are dropped at the moment
-    assert _while_another_builds(lambda: dataset.build("tpch", "1", "unpartitioned")) == (True, m)
     assert len(t.sent) == sent
+    dataset._rebuilding(DS).touch()   # its tables are dropped at the moment, or the rebuild did not finish
+    waited, _ = _while_another_builds(lambda: dataset.build("tpch", "1", "unpartitioned"))
+    assert waited and len(t.sent) > sent and not dataset._rebuilding(DS).exists()
 
+    sent = len(t.sent)
     waited, _ = _while_another_builds(lambda: dataset.build("tpch", "1", "unpartitioned", force=True))
     assert waited and len(t.sent) > sent and not dataset._rebuilding(DS).exists()
     waited, two = _while_another_builds(lambda: dataset.build_many("tpch", "1", ["unpartitioned", "date-sorted"]))
@@ -350,6 +352,32 @@ def test_only_a_dataset_that_is_built_does_not_wait_for_another_build(local_buil
     monkeypatch.setattr(benchmarks, "load", lambda name: changed)
     waited, m = _while_another_builds(lambda: dataset.build("tpch", "1", "unpartitioned"))
     assert waited and m["generator"] == {"tool": "other"} and len(t.sent) > sent
+
+
+@pytest.mark.parametrize("stops", ["after the drops", "at the row check"])
+def test_a_rebuild_that_did_not_finish_is_repeated(local_builds, buckets, stops):
+    t = local_builds(Trino(buckets))
+    dataset.build("tpch", "1", "unpartitioned")
+    short = buckets / "short"
+    short.mkdir()
+    pq.write_table(pa.table({"a": [1]}), short / "a.parquet")
+
+    def fail():
+        if stops == "after the drops":
+            raise RuntimeError("stopped")
+        t.raw = dict.fromkeys(t.raw, short)   # the loader reads one row; the raw files are fine
+
+    t.before_load = fail
+    with pytest.raises(RuntimeError, match="stopped" if stops == "after the drops" else "loaded 1 rows"):
+        dataset.build("tpch", "1", "unpartitioned", force=True)
+    assert dataset._rebuilding(DS).exists() and dataset.get_manifest(DS)   # the old one
+    t.before_load = lambda: None
+    t.sent.clear()
+    m = dataset.build("tpch", "1", "unpartitioned")
+    assert f"DROP TABLE IF EXISTS iceberg.{DS.schema}.region" in t.sent
+    assert {x["rows"] for x in m["tables"].values()} == {5} and not dataset._rebuilding(DS).exists()
+    t.sent.clear()
+    assert dataset.build("tpch", "1", "unpartitioned") == m and not t.sent
 
 
 def test_two_builds_of_one_missing_dataset_load_it_once(local_builds, buckets):
