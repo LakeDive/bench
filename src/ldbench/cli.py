@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -94,13 +95,20 @@ def dataset_build(benchmark, sf, layout, loader, loader_memory, force, keep_raw,
         cluster = cluster.get("cluster", cluster)
         if cluster.get("type") not in ("command", "kubernetes"):
             raise click.UsageError("--cluster takes a cluster of type command or kubernetes")
-        if cluster["type"] == "kubernetes":
-            from . import kube
+    try:
+        dataset.check_loader_memory({"memory": loader_memory}, cluster)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    if cluster and cluster["type"] == "kubernetes":
+        from . import kube
 
-            kube.prepare(cluster)
+        kube.prepare(cluster)
     with command_cluster.guard([cluster]):
-        m = dataset.build(benchmark, sf, layout, loader=loader, force=force, keep_raw=keep_raw,
-                          resources={"memory": loader_memory}, cluster=cluster)
+        try:
+            m = dataset.build(benchmark, sf, layout, loader=loader, force=force, keep_raw=keep_raw,
+                              resources={"memory": loader_memory}, cluster=cluster)
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
     if command_cluster.failed():
         raise TeardownFailed(f"{m['id']} is built")
     click.echo(f"{m['id']}: {sum(t['rows'] for t in m['tables'].values()):,} rows")
@@ -222,14 +230,18 @@ def engines_list() -> None:
 @click.argument("name")
 @click.option("--target", "-t", default="latest", show_default=True, help="Target to start, in the engine's own form.")
 @click.option("--memory", default="4g", show_default=True, help="Engine memory limit.")
+@click.option("--timeout", "statement_timeout_s", type=float, default=None,
+              help="Time limit in seconds for each statement (default: 60).")
 @click.option("--cluster", "cluster_file", type=click.Path(exists=True), default=None,
               help="YAML with a cluster section (default: the engine's own default cluster).")
-def engines_check(name, target, memory, cluster_file) -> None:
+def engines_check(name, target, memory, statement_timeout_s, cluster_file) -> None:
     """Test an engine: start it, run a query, check the returned types, a failing query, cancel and stop.
 
     Needs the storage stack (started if necessary), but no dataset. Exits with 1 when a check fails."""
     from .engines import conformance
 
+    if statement_timeout_s is not None and (not math.isfinite(statement_timeout_s) or statement_timeout_s <= 0):
+        raise click.UsageError("--timeout must be a finite positive number")
     cluster = yaml.safe_load(Path(cluster_file).read_text()) if cluster_file else None
     cluster = cluster.get("cluster", cluster) if cluster else {}
     try:
@@ -242,8 +254,12 @@ def engines_check(name, target, memory, cluster_file) -> None:
     elif cluster.get("type") != "external":
         stack.ensure_up()
     with command_cluster.guard([cluster]):
-        ok = conformance.check(engine, target, cluster or None, {"memory": memory}, report=lambda what, error: click.echo(
-            f"{'ok ' if error is None else 'ERR'} {what}{'' if error is None else ': ' + stack.mask_secrets(error)}"))
+        ok = conformance.check(
+            engine, target, cluster or None, {"memory": memory},
+            report=lambda what, error: click.echo(
+                f"{'ok ' if error is None else 'ERR'} {what}{'' if error is None else ': ' + stack.mask_secrets(error)}"),
+            statement_timeout_s=statement_timeout_s,
+        )
     if command_cluster.failed():
         raise TeardownFailed("the engine is checked")
     sys.exit(0 if ok else 1)

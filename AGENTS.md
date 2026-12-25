@@ -426,8 +426,13 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   and mounts a full `/etc/trino` (the image's files + ldbench's rendered ones) from a Secret. Each `secretMounts` entry
   declares its own volume, so names must be unique. The chart always writes `query.max-memory` (4GB) and `-Xmx8G`; that is
   why its files are not used.
-- **Kubernetes loader size.** The dataset loader sets `query.max-memory-per-node=5GB`; with Trino's 30% heap
-  headroom and the image's 80% heap it needs pods of about 9 GB or more (default 10g; `cluster.loader`).
+- **Loader memory size.** The dataset loader sets `query.max-memory-per-node=5GB`; with Trino's 30% heap
+  headroom and the image's 80% heap it needs at least 9 GB (default 10g; `--loader-memory` or `cluster.loader`).
+  `dataset.check_loader_memory` refuses smaller values before starting the loader.
+- **Engine check time limits.** Every statement, `explain()`, `query_profile()`, `cancel()` and `close()` in
+  `engines/conformance.py` runs with a wall-clock time limit (`STATEMENT_TIMEOUT_S = 60`, `--timeout`). If a
+  statement keeps running after `cancel()` (or leaves the session wedged), the `"cancel"` check fails, later
+  checks are skipped, and the engine is stopped cleanly.
 - **Quotas and Helm.** A ResourceQuota that refuses a pod does not fail `helm install --wait`: it waits out its
   timeout. `Kube.check_quota` compares the release's pods with the quota first.
 - **Results are published.** Configuration goes into `result.json` only through `masking.py`, whose name rule is the

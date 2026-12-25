@@ -34,6 +34,34 @@ from .util import home, log, read_json, run, write_json
 
 DEFAULT_LOADER = "484"
 LOADER_CONFIG = {"query.max-memory-per-node": "5GB", "query.max-memory": "5GB"}
+# Trino's image gives the JVM 80% of container memory and reserves 30% of heap as headroom,
+# leaving 56% for the general pool. query.max-memory-per-node=5GB needs 5 / 0.56 ~= 8.93 GiB.
+MIN_LOADER_MEMORY = "9g"
+MIN_LOADER_MEMORY_BYTES = 9 * 1024**3
+_MEMORY_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:([kmgt])(?:ib|i|b)?|b)?\s*$", re.IGNORECASE)
+
+
+def _memory_bytes(size: object) -> int:
+    m = _MEMORY_RE.fullmatch(str(size))
+    value = int(float(m[1]) * 1024 ** "bkmgt".index((m[2] or "b").lower())) if m else 0
+    if not value:
+        raise ValueError(f"loader memory must be a size such as 10g, not {size!r}")
+    return value
+
+
+def check_loader_memory(resources: dict | None, cluster: dict | None = None) -> None:
+    """Refuse a loader memory limit too small for LOADER_CONFIG before starting the loader."""
+    mem = (resources or {}).get("memory")
+    if mem is None and cluster and cluster.get("loader"):
+        mem = cluster["loader"].get("memory")
+    if mem is None:
+        return   # default is 10g
+    if _memory_bytes(mem) < MIN_LOADER_MEMORY_BYTES:
+        raise ValueError(
+            f"loader memory {mem} is too small for the dataset loader "
+            f"(query.max-memory-per-node={LOADER_CONFIG['query.max-memory-per-node']} needs at least "
+            f"{MIN_LOADER_MEMORY}, default 10g)"
+        )
 
 cancelled = threading.Event()   # the run was cancelled (cli._cancellable): builds that wait for another one end
 
@@ -366,6 +394,7 @@ def build_many(benchmark: str, sf: str, layouts: list[str | None], loaders: dict
                **kw) -> list[dict]:
     """Build several datasets of one benchmark and scale factor from the same raw data. `layouts` are layout
     names or "<layout>@<target name>" keys; `loaders` maps the keys written by a target to its source."""
+    check_loader_memory(kw.get("resources"), kw.get("cluster"))
     keep = kw.pop("keep_raw", False)
     loaders = loaders or {}
     builds = [(key.partition("@")[0] if key else key,
@@ -379,6 +408,7 @@ def build_many(benchmark: str, sf: str, layouts: list[str | None], loaders: dict
 
 def build(benchmark: str, sf: str, layout: str | None = None, *, keep_raw: bool = False, **kw) -> dict:
     """Build one dataset, unless it is there. Options: see _build."""
+    check_loader_memory(kw.get("resources"), kw.get("cluster"))
     if built := _all_built(benchmark, sf, [(layout, kw)]):
         return built[0]
     with _raw_prefix(benchmark, sf, keep_raw) as raw_prefix:
@@ -393,6 +423,7 @@ def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, 
     `cluster`: where the loader runs (default: docker on this host). `command` and `kubernetes` clusters load their
     own data, for stacks this host's docker cannot reach (e.g. storage inside a Kubernetes namespace); a
     `loader: {workers, memory}` section sizes that loader cluster."""
+    check_loader_memory(resources, cluster)
     if cluster and cluster.get("loader"):
         ld = cluster["loader"]
         cluster = {**cluster, "workers": ld.get("workers", cluster.get("workers", 0))}
