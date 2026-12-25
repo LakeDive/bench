@@ -10,6 +10,7 @@ Every engine and version under test then reads exactly the same Iceberg snapshot
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import re
@@ -174,6 +175,33 @@ def _trino_type(t: pa.DataType) -> str:
     raise ValueError(f"unsupported generated column type {t}")
 
 
+@contextmanager
+def _raw_data_lock(local: Path):
+    """One build at a time uses the raw data in `local`; the others wait."""
+    try:
+        import fcntl
+    except ImportError:   # Windows
+        yield
+        return
+    local.parent.mkdir(parents=True, exist_ok=True)
+    with open(local.with_name(f"{local.name}.lock"), "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log.info("waiting for another build that uses the raw data in %s", local)
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def _clear(directory: Path) -> None:
+    """Delete what is in a directory, not the directory: it may be a link or have permissions of its own."""
+    for child in directory.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
 def generate(bench: benchmarks.Benchmark, sf: str, out: Path) -> Path:
     """Generated (TPC) or downloaded (ClickBench) raw Parquet files, one directory per table."""
     g = bench.generator
@@ -181,8 +209,10 @@ def generate(bench: benchmarks.Benchmark, sf: str, out: Path) -> Path:
     if done.exists() and read_json(done) == g:
         log.info("reusing raw data in %s", out)
         return out
-    shutil.rmtree(out, ignore_errors=True)
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        log.warning("deleting the raw data in %s: it is incomplete or of another generator definition", out)
+        _clear(out)
     _generate(bench, sf, out, g)
     write_json(done, g)
     return out
@@ -229,13 +259,6 @@ def _generate(bench: benchmarks.Benchmark, sf: str, out: Path, g: dict) -> None:
         ssbgen.generate(out, sf, g["star"])
 
 
-def _upload(s3: pafs.FileSystem, src: Path, dst: str) -> None:
-    """Copy a raw file, unless an interrupted build did and the file was not generated again since."""
-    there = s3.get_file_info(dst)
-    if there.type != pafs.FileType.File or there.mtime_ns < src.stat().st_mtime_ns:
-        pafs.copy_files(str(src), dst, destination_filesystem=s3)
-
-
 def _empty_columns(bench: benchmarks.Benchmark, n: int) -> list[tuple[str, str]]:
     from .loggen import empty_table_columns
 
@@ -260,8 +283,11 @@ def _raw_prefix(benchmark: str, sf: str, keep: bool):
     """Where the raw files go in the storage. The loader reads and ldbench deletes them by directory, so on a shared
     stack every build has one of its own, gone at the end: another build may load the same benchmark at the same time."""
     prefix = f"{stack.STACK.raw_bucket}/{benchmark}/sf{benchmarks.format_sf(sf)}"
-    if not stack.STACK.shared:   # an interrupted build's files are reused; _build() deletes them
-        yield prefix
+    if not stack.STACK.shared:
+        # An interrupted build's files are reused, but only by the same generator definition; _build() deletes them
+        definition = json.dumps(benchmarks.load(benchmark).generator, sort_keys=True, default=str)
+        with _raw_data_lock(home() / "data" / benchmark / f"sf{benchmarks.format_sf(sf)}.build"):   # one load at a time
+            yield f"{prefix}/{hashlib.sha256(definition.encode()).hexdigest()[:12]}"
         return
     prefix += f"-{uuid.uuid4().hex[:12]}"
     try:
@@ -338,18 +364,22 @@ def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, 
         force = True
 
     stack.ensure_up()
-    local = generate(bench, sf, home() / "data" / bench.name / f"sf{sf}")
+    local = home() / "data" / bench.name / f"sf{sf}"
     s3 = stack.s3_filesystem()
     schemas: dict[str, pa.Schema] = {}
     generated: dict[str, int] = {}
-    for table in bench.tables:
-        files = sorted((local / table).glob("*.parquet"))
-        if not files:
-            raise RuntimeError(f"no raw data for {table} in {local / table}")
-        schemas[table] = pq.read_schema(files[0])
-        generated[table] = sum(pq.read_metadata(f).num_rows for f in files)
-        for src in files:
-            _upload(s3, src, f"{raw_prefix}/{table}/{src.name}")
+    with _raw_data_lock(local):
+        generate(bench, sf, local)
+        for table in bench.tables:
+            files = sorted((local / table).glob("*.parquet"))
+            if not files:
+                raise RuntimeError(f"no raw data for {table} in {local / table}")
+            schemas[table] = pq.read_schema(files[0])
+            generated[table] = sum(pq.read_metadata(f).num_rows for f in files)
+            for src in files:
+                dst = f"{raw_prefix}/{table}/{src.name}"
+                if s3.get_file_info(dst).type != pafs.FileType.File:
+                    pafs.copy_files(str(src), dst, destination_filesystem=s3)
     log.info("raw data uploaded to s3://%s", raw_prefix)
     staging_ddl = staging_select = None
     if bench.staging:
@@ -428,8 +458,13 @@ def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, 
 
     if not keep_raw:
         if not stack.STACK.shared:
-            s3.delete_dir(raw_prefix)
-        shutil.rmtree(local, ignore_errors=True)
+            # the local stack has one user: also what interrupted builds of other generator definitions left
+            s3.delete_dir(raw_prefix if stack.EXTERNAL else raw_prefix.rpartition("/")[0])
+        try:
+            with _raw_data_lock(local):
+                _clear(local)
+        except OSError as e:   # not worth losing a loaded dataset for
+            log.warning("could not delete the raw files in %s, please do: %s", local, e)
 
     manifest = {
         "id": ds.schema,

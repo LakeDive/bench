@@ -4,6 +4,7 @@ import dataclasses
 import math
 import os
 import re
+import threading
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -13,7 +14,6 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from pyarrow import fs
 
 from ldbench import benchmarks, dataset, site, ssbgen
 
@@ -83,6 +83,12 @@ def _sql(out: Path) -> duckdb.DuckDBPyConnection:
     return con
 
 
+@pytest.fixture(scope="module")
+def sf1(tmp_path_factory):
+    """The real tables at scale factor 1."""
+    return _sql(dataset.generate(BENCH, "1", tmp_path_factory.mktemp("sf1")))
+
+
 def test_lineorder_is_the_join_of_lineitem_and_orders(tpcgen, tmp_path, monkeypatch):
     monkeypatch.setattr(ssbgen, "BATCH", 500)   # orders and row groups end in other places than batches
     out = dataset.generate(BENCH, SF, tmp_path / "raw")
@@ -119,7 +125,19 @@ def test_dimensions(tpcgen, tmp_path):
     assert con.execute("FROM date WHERE d_datekey = 19940212").fetchall() == [
         (19940212, "February 12, 1994", "Saturday", "February", 1994, 199402, "Feb1994", 7, 12, 43, 2, 7, "Winter",
          True, False, False, False)]
-    assert con.execute("SELECT count(*) FILTER (d_lastdayinmonthfl), max(d_weeknuminyear) FROM date").fetchone() == (84, 53)
+    assert con.execute("FROM date WHERE d_datekey IN (19931231, 19940213, 19940704) ORDER BY 1").fetchall() == [
+        (19931231, "December 31, 1993", "Friday", "December", 1993, 199312, "Dec1993", 6, 31, 365, 12, 53, "Christmas",
+         False, True, False, True),
+        (19940213, "February 13, 1994", "Sunday", "February", 1994, 199402, "Feb1994", 1, 13, 44, 2, 7, "Winter",
+         False, False, False, False),
+        (19940704, "July 4, 1994", "Monday", "July", 1994, 199407, "Jul1994", 2, 4, 185, 7, 27, "Summer",
+         False, False, True, True)]
+    # 7 years: 84 months, 3 holidays a year, 365 whole weeks and Wednesday and Thursday
+    assert con.execute("""SELECT count(*) FILTER (d_lastdayinmonthfl), count(*) FILTER (d_holidayfl),
+        count(*) FILTER (d_weekdayfl), count(*) FILTER (d_lastdayinweekfl), max(d_weeknuminyear)
+        FROM date""").fetchone() == (84, 21, 365 * 5 + 2, 365, 53)
+    assert con.execute("SELECT DISTINCT d_datekey % 10000 FROM date WHERE d_holidayfl ORDER BY 1").fetchall() == [
+        (101,), (704,), (1225,)]
 
 
 def test_table_sizes_of_the_paper():
@@ -166,28 +184,65 @@ def test_two_builds_are_the_same_and_another_generator_generates_again(tpcgen, t
     assert "generator definition" in dataset._differs(manifest, ds, changed, layout)
 
 
-def test_an_uploaded_file_is_replaced_when_it_was_generated_again(tmp_path):
-    src, dst, s3 = tmp_path / "src", tmp_path / "dst", fs.LocalFileSystem()
-    src.write_text("old")
-    dataset._upload(s3, src, str(dst))
-    dst.write_text("uploaded")
-    dataset._upload(s3, src, str(dst))
-    assert dst.read_text() == "uploaded"
-    src.write_text("new")
-    os.utime(src, ns=(0, dst.stat().st_mtime_ns + 1))
-    dataset._upload(s3, src, str(dst))
-    assert dst.read_text() == "new"
+def test_storage_files_of_another_generator_are_not_reused(monkeypatch, tmp_path):
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path))
+    monkeypatch.setattr(dataset.stack, "STACK", dataclasses.replace(dataset.stack.STACK, shared=False))
+
+    def prefix(bench):
+        monkeypatch.setattr(benchmarks, "load", lambda name: bench)
+        with dataset._raw_prefix("ssb", "1", False) as p:
+            return p
+
+    changed = {**BENCH.generator, "star": {**BENCH.generator["star"], "version": 2}}
+    first = prefix(BENCH)
+    assert re.fullmatch(r"raw/ssb/sf1/[0-9a-f]{12}", first) and prefix(BENCH) == first
+    assert prefix(dataclasses.replace(BENCH, generator=changed)) != first
+
+
+def test_old_raw_data_is_deleted_but_not_its_directory(tpcgen, tmp_path, caplog):
+    real, link = tmp_path / "disk", tmp_path / "sf1"
+    (real / "lineitem").mkdir(parents=True, mode=0o700)
+    real.chmod(0o700)
+    (real / "lineitem" / "half.parquet").write_text("x")
+    link.symlink_to(real)
+    dataset.generate(BENCH, SF, link)
+    assert "deleting the raw data in" in caplog.text and link.is_symlink()
+    assert real.stat().st_mode & 0o777 == 0o700 and not (real / "lineitem").exists() and (real / "part").is_dir()
+
+
+@pytest.mark.parametrize("using", ["the local files", "a stack of one user"])
+def test_two_builds_do_not_use_the_same_raw_data_at_once(using, monkeypatch, tmp_path):
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path))
+    monkeypatch.setattr(dataset.stack, "STACK", dataclasses.replace(dataset.stack.STACK, shared=False))
+    order, started = [], threading.Event()
+
+    def lock():
+        return dataset._raw_data_lock(tmp_path / "sf1") if using == "the local files" else (
+            dataset._raw_prefix("ssb", "1", False))
+
+    def other():
+        started.set()
+        with lock():
+            order.append("second")
+
+    t = threading.Thread(target=other)
+    with lock():
+        t.start()
+        started.wait()
+        t.join(0.3)
+        order.append("first")
+    t.join(5)
+    assert order == ["first", "second"]
 
 
 @pytest.mark.skipif(not os.environ.get("LDBENCH_TEST_SSB"), reason="generates TPC-H SF1; set LDBENCH_TEST_SSB=1")
-def test_queries_read_the_share_of_lineorder_that_the_paper_says(tmp_path):
-    con = _sql(dataset.generate(BENCH, "1", tmp_path / "raw"))
-    total = con.execute("SELECT count(*) FROM lineorder").fetchone()[0]
+def test_queries_read_the_share_of_lineorder_that_the_paper_says(sf1):
+    total = sf1.execute("SELECT count(*) FROM lineorder").fetchone()[0]
     assert total == 6_001_215
     for q, factor in PAPER.items():
         body = re.search(r"^from .*?(?=^group by|;)", BENCH.query(q, "1").canonical_sql,
                          re.DOTALL | re.MULTILINE)[0]
-        rows = con.execute(f"SELECT count(*) {body}").fetchone()[0]
+        rows = sf1.execute(f"SELECT count(*) {body}").fetchone()[0]
         said, paper = (int(n.replace(",", "")) for n in re.search(r"([\d,]+) rows of .*: ([\d,]+)\)",
                                                                   BENCH.descriptions()[q]).groups())
         assert rows == said and math.isclose(paper, factor * 6e6, rel_tol=0.1), q
@@ -200,3 +255,74 @@ def test_the_site_links_the_paper_and_says_that_the_data_is_derived():
     assert ssb["spec"] == "https://www.cs.umb.edu/~poneil/StarSchemaB.PDF"
     assert "derived" in ssb["title"] and "derived" in ssb["intro"] and "not comparable" in ssb["disclaimer"]
     assert all(q["about"] for q in ssb["queries"].values()) and len(ssb["queries"]) == 13
+
+
+UK = ("UNITED KI1", "UNITED KI5")
+# The queries again, from the paper's text and without SQL: which rows of the date, customer, supplier and part tables
+# and which discounts and quantities they read, and the columns of the groups.
+FLIGHTS = {
+    "q11": {"d": lambda d: d["d_year"] == 1993, "discount": (1, 3), "quantity": (1, 24)},
+    "q12": {"d": lambda d: d["d_yearmonthnum"] == 199401, "discount": (4, 6), "quantity": (26, 35)},
+    "q13": {"d": lambda d: (d["d_year"], d["d_weeknuminyear"]) == (1994, 6), "discount": (5, 7), "quantity": (36, 40)},
+    "q21": {"p": lambda p: p["p_category"] == "MFGR#12", "s": lambda s: s["s_region"] == "AMERICA"},
+    "q22": {"p": lambda p: p["p_brand1"] in {f"MFGR#22{i}" for i in range(21, 29)},
+            "s": lambda s: s["s_region"] == "ASIA"},
+    "q23": {"p": lambda p: p["p_brand1"] == "MFGR#2339", "s": lambda s: s["s_region"] == "EUROPE"},
+    "q31": {"c": lambda c: c["c_region"] == "ASIA", "s": lambda s: s["s_region"] == "ASIA",
+            "d": lambda d: d["d_year"] < 1998, "by": ("c_nation", "s_nation")},
+    "q32": {"c": lambda c: c["c_nation"] == "UNITED STATES", "s": lambda s: s["s_nation"] == "UNITED STATES",
+            "d": lambda d: d["d_year"] < 1998, "by": ("c_city", "s_city")},
+    "q33": {"c": lambda c: c["c_city"] in UK, "s": lambda s: s["s_city"] in UK, "d": lambda d: d["d_year"] < 1998,
+            "by": ("c_city", "s_city")},
+    "q34": {"c": lambda c: c["c_city"] in UK, "s": lambda s: s["s_city"] in UK,
+            "d": lambda d: d["d_yearmonth"] == "Dec1997", "by": ("c_city", "s_city")},
+    "q41": {"c": lambda c: c["c_region"] == "AMERICA", "s": lambda s: s["s_region"] == "AMERICA",
+            "p": lambda p: p["p_mfgr"] in ("MFGR#1", "MFGR#2"), "by": ("d_year", "c_nation")},
+    "q42": {"c": lambda c: c["c_region"] == "AMERICA", "s": lambda s: s["s_region"] == "AMERICA",
+            "p": lambda p: p["p_mfgr"] in ("MFGR#1", "MFGR#2"), "d": lambda d: d["d_year"] > 1996,
+            "by": ("d_year", "s_nation", "p_category")},
+    "q43": {"c": lambda c: c["c_region"] == "AMERICA", "s": lambda s: s["s_nation"] == "UNITED STATES",
+            "p": lambda p: p["p_category"] == "MFGR#14", "d": lambda d: d["d_year"] > 1996,
+            "by": ("d_year", "s_city", "p_brand1")},
+}
+
+
+def _answer(q, lines, dimensions, discount=(0, 10), quantity=(1, 50), by=(), **keep):
+    """Rows of a query in their order, computed without SQL."""
+    chosen = (lines["lo_discount"] >= discount[0]) & (lines["lo_discount"] <= discount[1])
+    chosen &= (lines["lo_quantity"] >= quantity[0]) & (lines["lo_quantity"] <= quantity[1])
+    for d, wanted in keep.items():
+        key, rows = dimensions[d]
+        chosen &= np.isin(lines[key], [k for k, row in rows.items() if wanted(row)])
+    part = {c: values[chosen].tolist() for c, values in lines.items()}
+    groups = {}
+    for i in range(len(part["lo_revenue"])):
+        row = {c: v for key, rows in dimensions.values() for c, v in rows[part[key][i]].items()}
+        value = {"1": part["lo_extendedprice"][i] * part["lo_discount"][i],
+                 "4": part["lo_revenue"][i] - part["lo_supplycost"][i]}.get(q[1], part["lo_revenue"][i])
+        key = tuple(row[c] for c in {"1": (), "2": ("d_year", "p_brand1"), "3": (*by, "d_year"), "4": by}[q[1]])
+        groups[key] = groups.get(key, 0) + value
+    if q[1] == "2":     # sum first
+        return [(v, *k) for k, v in sorted(groups.items())]
+    if q[1] == "3":     # year, then the highest revenue
+        return [(*k, v) for k, v in sorted(groups.items(), key=lambda g: (g[0][2], -g[1], g[0]))]
+    return [(*k, v) for k, v in sorted(groups.items())]
+
+
+@pytest.mark.skipif(not os.environ.get("LDBENCH_TEST_SSB"), reason="generates TPC-H SF1; set LDBENCH_TEST_SSB=1")
+def test_answers_are_those_of_a_calculation_without_sql(sf1):
+    lines = sf1.execute("""SELECT lo_orderdate, lo_custkey, lo_suppkey, lo_partkey, lo_discount, lo_quantity,
+        lo_extendedprice, lo_revenue, lo_supplycost FROM lineorder""").fetchnumpy()
+    dimensions = {}
+    for table, columns in {"date": "d_datekey, d_year, d_yearmonthnum, d_yearmonth, d_weeknuminyear",
+                           "customer": "c_custkey, c_city, c_nation, c_region",
+                           "supplier": "s_suppkey, s_city, s_nation, s_region",
+                           "part": "p_partkey, p_mfgr, p_category, p_brand1"}.items():
+        rows = [dict(zip(columns.split(", "), r, strict=True))
+                for r in sf1.execute(f"SELECT {columns} FROM {table}").fetchall()]
+        key = "lo_orderdate" if table == "date" else "lo_" + columns.split(",")[0][2:]
+        dimensions[table[0]] = (key, {next(iter(r.values())): r for r in rows})
+    assert list(FLIGHTS) == list(BENCH.queries)
+    for q, spec in FLIGHTS.items():
+        expected = _answer(q, lines, dimensions, **spec)
+        assert expected and sf1.execute(BENCH.query(q, "1").statements[0]).fetchall() == expected, q
