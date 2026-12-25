@@ -9,7 +9,7 @@ runner: ubuntu-24.04
 cluster: {type: docker, workers: 2}
 access_control: [opa, opa-batched]   # access control profiles (profiles/access/) runs may use
 resources: {memory: 4g}
-scale_factors: {tpch: [1], tpcds: [1], clickbench: [1], hierarchy: [1], logistics: [1]}   # per benchmark
+scale_factors: {tpch: [1], tpcds: [1], clickbench: [1], ssb: [1], hierarchy: [1], logistics: [1]}   # per benchmark
 max_targets: 2
 # requests on this profile start without a maintainer: free runner, read-only token, no secrets, separate caches
 # (.github/workflows/issue-benchmark.yml, docs/how-to.md "Auto-approved requests")

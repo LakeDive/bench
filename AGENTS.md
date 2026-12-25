@@ -34,9 +34,9 @@ Principles every change must keep:
 5. **Measure fairly.** One fresh cluster per configuration (target x variant x layout), the same warmups and
    repetitions for everyone, rounds that alternate targets, preparation (builds, datasets) before the first
    measurement. All targets read the same Iceberg snapshot.
-6. **Deterministic data.** Generated data (`hiergen.py`, `loggen.py`) uses numpy's seeded generator; the
+6. **Deterministic data.** Generated data (`hiergen.py`, `loggen.py`, `ssbgen.py`) uses numpy's seeded generator; the
    generator section of `benchmark.yaml` is stored in the dataset manifest, so changing it (seed, sizes,
-   `version`) rebuilds the dataset. Bump `generator.version` when you change generator code.
+   `version`) rebuilds the dataset. Bump `generator.version` (ssb: `generator.star.version`) when you change generator code.
 7. **Say what is not standard.** Layouts that are not a published setup need a `basis:`; benchmark-level engine
    settings (`overrides:`) are recorded in every result and must be explained in a comment.
 
@@ -61,6 +61,7 @@ src/ldbench/
   external.py            discovery and data loading of an existing cluster; runs through runner.measure_query
   dataset.py             generate / download raw Parquet -> staging -> Iceberg CTAS, empty tables, manifest
   hiergen.py loggen.py   data of the hierarchy and logistics benchmarks
+  ssbgen.py              the star schema of the ssb benchmark, derived from TPC-H tables
   tags.py                query tags derived from the SQL (sqlglot) + manual tags from benchmark.yaml
   jmh.py                 JMH comparisons of two builds
   masking.py             secrets out of recorded configuration (result.json is published)
@@ -118,7 +119,7 @@ uv run ruff check src scripts tests          # lint (line length 110); must pass
 uv run pytest -q                             # the small unit tests in tests/
 uv run ldbench profiles check              # workflow and issue form choices match the profiles
 uv run python scripts/make_docs.py           # regenerate docs/benchmarks.md and the fields in query-profile.md
-uv run python scripts/make_generated_schemas.py   # after changing hiergen.py / loggen.py tables
+uv run python scripts/make_generated_schemas.py   # after changing hiergen.py / loggen.py / ssbgen.py tables
 uv run ldbench check-sql -b <benchmark> -t latest [--access-control opa-batched] [--engine duckdb]
 LDBENCH_TEST_STORAGE_PROXY=1 uv run pytest -q tests/test_storage_proxy.py   # after storage proxy changes: real servers
 ```
@@ -151,7 +152,7 @@ log file.
 ### A benchmark (`benchmarks/<name>/benchmark.yaml`)
 
 Keys: `name`, `title`, `disclaimer` (report footer), `spec`, `tables`, `queries`, `scale_factors`, `answers`
-(official answer sets), `generator` (`tool: tpcgen-cli` with `base`/`base_tables`/`hierarchies`, `tool:
+(official answer sets), `generator` (`tool: tpcgen-cli` with `base`/`base_tables`/`hierarchies`/`star`, `tool:
 download`, or `tool: ldbench` with `module` and `empty_tables`), `staging` (custom raw DDL / load SELECT),
 `subsets` (named query lists such as `quick`), `default_layout` + `layouts` (per-table partitioning, sorting,
 bloom filters, row group size, `analyze`), `overrides` (engine settings the benchmark needs: `config`,

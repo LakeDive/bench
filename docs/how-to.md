@@ -30,6 +30,7 @@ a Trino version deals with organized data, add ldbench layouts:
 | ClickBench | `sorted` | ClickBench's primary key order: row-group pruning for CounterID / EventDate filters |
 | ClickBench | `date-partitioned` | daily partitions: Q36-Q42 date ranges |
 | ClickBench | `bloom-filters` | UserID / URLHash / RefererHash point lookups (Q19, Q40, Q41) |
+| SSB | `date-partitioned` | monthly partitions of lineorder, found through the join with the date table |
 
 **For fast feedback** set Queries to `quick` (a small subset per benchmark with one query per main
 execution pattern, listed in [benchmarks.md](benchmarks.md)) and Repetitions to `quick`

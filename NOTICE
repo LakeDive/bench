@@ -9,5 +9,8 @@ benchmark tools and specifications, Copyright Transaction Processing Performance
 TPC Benchmark is a trademark of the TPC. Results produced with this project are derived from
 TPC-H / TPC-DS and are not comparable to published TPC results.
 
+The queries of the Star Schema Benchmark (src/ldbench/benchmarks/ssb) are from the paper "Star Schema Benchmark",
+revision 3, by Pat O'Neil, Betty O'Neil and Xuedong Chen (https://www.cs.umb.edu/~poneil/StarSchemaB.PDF).
+
 Test data is generated at run time with tpcgen-cli (https://github.com/datafusion-contrib/tpcgen-rs,
 Apache License 2.0).

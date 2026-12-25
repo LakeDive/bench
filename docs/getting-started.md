@@ -32,7 +32,7 @@ An AI agent can open the same request for you: [AI agents](ai-agents.md).
 | option | values | tip |
 |---|---|---|
 | **Baseline, Change** | `484`, `latest`, `pr:N`, `pr-base:N`, `github:owner/repo@branch`, `image:registry/repo:tag` | compare a pull request with `pr-base:N`, its merge base; images need no build |
-| **Benchmark** | `tpch` (22 queries), `tpcds` (99), `clickbench` (43), `hierarchy`, `logistics` | details in [benchmarks](benchmarks.md) |
+| **Benchmark** | `tpch` (22 queries), `tpcds` (99), `clickbench` (43), `ssb` (13), `hierarchy`, `logistics` | details in [benchmarks](benchmarks.md) |
 | **Scale factor** | `1`, `10`, `100`, by profile | SF1 for fast feedback |
 | **Cluster profile** | `gh-standard`, `gh-distributed`, `colab-highmem` | reviewed files in `src/ldbench/profiles/clusters/` |
 | **Preset** | `quick`, `standard`, `thorough` | `quick` while you iterate, `standard` or more before publishing |

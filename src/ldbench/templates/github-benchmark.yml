@@ -11,7 +11,7 @@ name: benchmark
 on:
   workflow_dispatch:
     inputs:
-      benchmark: {type: choice, options: [tpch, tpcds, clickbench, hierarchy, logistics], default: tpch}
+      benchmark: {type: choice, options: [tpch, tpcds, clickbench, ssb, hierarchy, logistics], default: tpch}
       scale_factor: {type: choice, options: ['1', '10', '100'], default: '10'}
       preset: {type: choice, options: [quick, standard, thorough], default: standard}
       load_preset: {type: choice, options: ['no', quick, standard, capacity], default: 'no'}

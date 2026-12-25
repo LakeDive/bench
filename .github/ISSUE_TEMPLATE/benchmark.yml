@@ -70,6 +70,7 @@ body:
         - tpch (TPC-H derived, 22 queries)
         - tpcds (TPC-DS derived, 99 queries)
         - clickbench (ClickBench derived, 43 queries on one wide table)
+        - ssb (Star Schema Benchmark derived, 13 queries on one fact table with four dimensions)
         - hierarchy (recursive queries over 30-level trees with 15+ joins, on TPC-DS tables)
         - logistics (access control - row filters, column masks, metadata - needs access control for most queries)
       default: 0
@@ -84,6 +85,7 @@ body:
         TPC-H: unpartitioned, date-sorted, date-partitioned, key-bloom-filters.
         TPC-DS: unpartitioned, date-partitioned.
         ClickBench: unpartitioned, small-row-groups, sorted, date-partitioned, bloom-filters.
+        SSB: unpartitioned, date-partitioned.
         Hierarchy and logistics: unpartitioned.
         Only "unpartitioned" (and TPC-DS date-partitioned) follow published setups; the others are
         ldbench layouts for testing partition, min/max and bloom-filter pruning.

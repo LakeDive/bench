@@ -304,7 +304,7 @@ export function Layout({ children }: { children: ReactNode }) {
               <span className="text-faint">Open-source analytical engine benchmarks</span>
             </div>
             <p className="leading-relaxed text-faint">
-              Results derived from TPC-H, TPC-DS, and ClickBench are not comparable to audited published results.
+              Results derived from TPC-H, TPC-DS, ClickBench, and SSB are not comparable to audited published results.
               Timings are only directly comparable within the same machine class and profile.
             </p>
           </div>

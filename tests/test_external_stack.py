@@ -1,5 +1,6 @@
 """LDBENCH_STACK=external: credentials, endpoints, datasets that belong to someone else, what results show."""
 
+import dataclasses
 import http.server
 import json
 import os
@@ -307,6 +308,66 @@ def test_layouts_of_one_run_share_the_upload(builds, buckets):
     dataset.build_many("tpch", "1", ["unpartitioned", "date-sorted"])
     assert len({p.parent for p in t.raw.values()}) == 1
     assert not [f for f in _files(buckets) if f.endswith(".parquet")]
+
+
+@pytest.fixture
+def local_builds(builds, monkeypatch):
+    """`builds` on a stack of one user."""
+    monkeypatch.setattr(stack, "STACK", dataclasses.replace(stack.STACK, shared=False))
+    monkeypatch.setattr(stack, "EXTERNAL", False)
+    monkeypatch.setattr(stack, "ensure_up", lambda: None)
+    return builds
+
+
+def _while_another_builds(call):
+    """(whether it waits, its result) of a call during a build of another layout, which then ends."""
+    out = []
+    thread = threading.Thread(target=lambda: out.append(call()), daemon=True)
+    with dataset._raw_data_lock(dataset.home() / "data" / "tpch" / "sf1.build"):
+        thread.start()
+        thread.join(1.5)
+        waited = thread.is_alive()
+    thread.join(20)
+    return waited, *out
+
+
+def test_only_a_dataset_that_is_built_does_not_wait_for_another_build(local_builds, buckets, monkeypatch):
+    t = local_builds(Trino(buckets))
+    m = dataset.build("tpch", "1", "unpartitioned")
+    sent = len(t.sent)
+    assert _while_another_builds(lambda: dataset.build("tpch", "1", "unpartitioned")) == (False, m)
+    assert _while_another_builds(lambda: dataset.build_many("tpch", "1", ["unpartitioned"])) == (False, [m])
+    dataset._rebuilding(DS).touch()   # its tables are dropped at the moment
+    assert _while_another_builds(lambda: dataset.build("tpch", "1", "unpartitioned")) == (True, m)
+    assert len(t.sent) == sent
+
+    waited, _ = _while_another_builds(lambda: dataset.build("tpch", "1", "unpartitioned", force=True))
+    assert waited and len(t.sent) > sent and not dataset._rebuilding(DS).exists()
+    waited, two = _while_another_builds(lambda: dataset.build_many("tpch", "1", ["unpartitioned", "date-sorted"]))
+    assert waited and [x["layout"]["name"] for x in two] == ["unpartitioned", "date-sorted"]
+    sent = len(t.sent)
+    changed = dataclasses.replace(benchmarks.load("tpch"), generator={"tool": "other"})
+    monkeypatch.setattr(benchmarks, "load", lambda name: changed)
+    waited, m = _while_another_builds(lambda: dataset.build("tpch", "1", "unpartitioned"))
+    assert waited and m["generator"] == {"tool": "other"} and len(t.sent) > sent
+
+
+def test_two_builds_of_one_missing_dataset_load_it_once(local_builds, buckets):
+    t = local_builds(Trino(buckets))
+    out = []
+    second = threading.Thread(target=lambda: out.append(dataset.build("tpch", "1", "unpartitioned")), daemon=True)
+
+    def another():
+        t.before_load = lambda: None
+        second.start()
+        second.join(1)
+        assert second.is_alive()
+
+    t.before_load = another
+    m = dataset.build("tpch", "1", "unpartitioned")
+    second.join(20)
+    assert out == [m]
+    assert len([s for s in t.sent if s.startswith("CREATE TABLE iceberg.")]) == len(m["tables"])
 
 
 @pytest.mark.parametrize("rows", [0, 4])

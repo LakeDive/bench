@@ -31,7 +31,7 @@ on:
         default: ""
       benchmark:
         type: choice
-        options: [tpch, tpcds, clickbench, hierarchy, logistics]
+        options: [tpch, tpcds, clickbench, ssb, hierarchy, logistics]
         default: tpch
       layouts:
         description: "Table layouts, comma separated (empty = benchmark default; see `ldbench layouts`), e.g. unpartitioned,sorted"

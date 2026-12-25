@@ -396,6 +396,7 @@ class Benchmark:
     # as another user
     user_queries: dict = field(default_factory=dict)
     disclaimer: str = ""   # results notice shown in reports
+    spec: str | None = None   # link to the specification or publication, shown on the site
     extra_tags: dict = field(default_factory=dict)   # query id -> tags the SQL does not show (see tags.py)
 
     @property
@@ -535,6 +536,7 @@ def load(name: str) -> Benchmark:
         access_control=dict(access),
         user_queries=user_queries,
         disclaimer=" ".join(str(d.get("disclaimer") or "").split()),
+        spec=d.get("spec"),
         extra_tags={str(k): list(v) for k, v in (d.get("tags") or {}).items()},
     )
 

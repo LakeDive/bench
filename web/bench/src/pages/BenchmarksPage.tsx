@@ -25,7 +25,7 @@ import { Badge, Button, PageHeader, SearchInput, Select, buttonClass } from '../
 import { Delta } from '../ui/Delta';
 import { EmptyState, Skeleton } from '../ui/states';
 
-const BENCH_ORDER = ['tpch', 'tpcds', 'clickbench', 'hierarchy', 'logistics'];
+const BENCH_ORDER = ['tpch', 'tpcds', 'clickbench', 'ssb', 'hierarchy', 'logistics'];
 
 export function BenchmarksPage() {
   const { benchmark } = useParams();

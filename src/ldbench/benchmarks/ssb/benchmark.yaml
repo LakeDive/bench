@@ -1,0 +1,65 @@
+name: ssb
+title: Star Schema Benchmark (SSB, derived)
+disclaimer: "Results are derived from SSB and TPC-H (the data comes from TPC-H tables) and are not comparable to published SSB or TPC-H results."
+# The Star Schema Benchmark: TPC-H turned into one fact table with four small dimensions, and 13 queries in four
+# flights that filter more and more.
+spec: https://www.cs.umb.edu/~poneil/StarSchemaB.PDF   # revision 3, 2009
+tables: [lineorder, customer, supplier, part, date]
+queries: [q11, q12, q13, q21, q22, q23, q31, q32, q33, q34, q41, q42, q43]   # Q1.1 to Q4.3 of the paper
+# Loading scale factor 100 was not tried (docs/benchmarks.md).
+scale_factors: [1, 10, 100]
+# SSB has no answer sets: results are compared between configurations only.
+#
+# Why the data is derived (src/ldbench/ssbgen.py) and not from the authors' generator: that is a changed TPC dbgen
+# ("Copyright Transaction Processing Performance Council"), and its copies on GitHub (looked at in December 2026:
+# electrum/ssb-dbgen, eyalroz/ssb-dbgen, vadimtk/ssb-dbgen, lemire/StarSchemaBenchmark) have no licence.
+# tpcgen-cli is Apache-2.0 and already used here.
+# Like the paper: columns, table sizes, value ranges, 25 nations with 10 cities each, 5 / 25 / 1,000 manufacturers,
+# categories and brands, and the share of lineorder that each query reads.
+# Like the authors' generator, where the paper says nothing: supply cost is 60% of the price, a third of the customers
+# has no orders, and orders end on 1998-08-02, so 1998 has fewer than the other years.
+# Different: the rows; a part comes from at most 4 suppliers at scale factor 1 and 12 at 10 (there: from any); at
+# 10 and 100 several TPC-H parts become one, so its price is not always the same, and at 10 half of the parts sell
+# 1.5 times as often as the others. Weeks start on January 1 and all have 7 days; there d_weeknuminyear is
+# d_daynuminyear / 7 + 1, so week 6 of Q1.3 is the days 35 to 41 of the year, here 36 to 42.
+generator:
+  tool: tpcgen-cli
+  version: "4.0.0"
+  base: tpch
+  base_tables: [lineitem, orders, customer, supplier, part, nation, region]
+  star: {version: 1, seed: 20260101}   # raise the version when ssbgen.py changes
+
+subsets:
+  quick:
+    description: >
+      Five queries: one of each flight, with one (Q1.1), two (Q2.1), three (Q3.1) and four (Q4.1) dimensions, and the
+      search for a handful of rows (Q3.4).
+    queries: [q11, q21, q31, q34, q41]
+
+default_layout: unpartitioned
+layouts:
+  unpartitioned:
+    description: >
+      Unpartitioned, unsorted tables loaded with CREATE TABLE AS SELECT from the generated data (no ANALYZE after
+      loading; Trino collects Iceberg statistics while writing).
+    validated: false
+    basis: The paper defines the tables, not how to store them; they are loaded like Trino's own TPC-H setup.
+    sources: []
+    analyze: false
+    tables: {}
+
+  date-partitioned:
+    description: >
+      lineorder partitioned by month (80 partitions): lo_orderdate is a number like 19980327, and truncate(..., 100)
+      leaves out the day. The queries filter the date table, not lineorder, so an engine skips partitions
+      only if it passes the dates it found on to the scan (dynamic filters).
+    validated: false
+    basis: >
+      ldbench layout for partition pruning through a join, not a published SSB setup. The paper names time as one
+      of the orders of lineorder that help its queries (section 3.2).
+    sources:
+      - name: Star Schema Benchmark, revision 3, section 3.2
+        url: https://www.cs.umb.edu/~poneil/StarSchemaB.PDF
+    analyze: false
+    tables:
+      lineorder: {partitioning: ["truncate(lo_orderdate, 100)"]}

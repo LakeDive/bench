@@ -5,10 +5,10 @@ Stateless MCP server with **GitHub or GitLab OAuth (SSO) + PKCE**. Gives AI codi
 ## Available MCP Tools (17)
 
 ### Benchmarks, Queries & SQL Catalog
-- `list_benchmarks` — All benchmarks (`tpch`, `tpcds`, `clickbench`, `hierarchy`, `logistics`), plain-English intros, layouts, run counts, and all 24 SQL tags with meanings.
+- `list_benchmarks` — All benchmarks (`tpch`, `tpcds`, `clickbench`, `ssb`, `hierarchy`, `logistics`), plain-English intros, layouts, run counts, and all 24 SQL tags with meanings.
 - `get_benchmark_details` — Tables, Iceberg layout details, named subsets, recent runs, and filtered queries (with optional canonical SQL).
 - `get_query_details` — Plain-English explanation of what a query examines, SQL tags with meanings, canonical SQL, official release history (with plan-change markers), and related runs.
-- `search_queries_catalog` — Search across all 218 queries by tag, description keyword, or SQL text.
+- `search_queries_catalog` — Search across all queries by tag, description keyword, or SQL text.
 
 ### Published Runs, Comparisons & Diagnostics
 - `list_published_runs` — Filter published runs by benchmark, profile, layout, kind, author/requester, PR #, free-text search, and sort order.
