@@ -43,7 +43,11 @@ paper's rules to the TPC-H tables of `tpcgen-cli`. The authors' generator is a c
 copies we looked at have no licence, so ldbench does not use it. The columns, the table sizes and the share of
 `lineorder` that the queries read are those of the paper (the rows per query below, next to its estimate); the
 rows themselves are not. What else differs is in the benchmark definition. Two queries follow the paper's text where
-its SQL contradicts it (Q1.3 and Q2.3, see the query files), and Q3.1 to Q3.4 have tie-breakers in ORDER BY.
+its SQL contradicts it, and Q3.1 to Q3.4 have tie-breakers in ORDER BY.
+
+**Q1.3 and Q2.3 are not the queries that others publish.** Q1.3 reads quantities 36 to 40 here; the ClickHouse
+documentation and Apache Doris use 26 to 35, as the paper's SQL does. Q2.3 reads brand `MFGR#2339` here; the ClickHouse
+documentation uses `MFGR#2221`, as the paper's SQL does, and Apache Doris `MFGR#2239`.
 
 SSB has no answer sets, so results are compared between configurations only. Every query returns rows at SF1 and
 SF10, so equal answers say something; Q3.4 has the fewest (from 10 and 49 rows of `lineorder`).
@@ -175,7 +179,9 @@ def main() -> None:
               "- tpcgen-cli: https://github.com/datafusion-contrib/tpcgen-rs",
               "- ClickBench: https://github.com/ClickHouse/ClickBench",
               "- Star Schema Benchmark, revision 3: https://www.cs.umb.edu/~poneil/StarSchemaB.PDF (queries, tables);",
-              "  its generator, not used here: https://github.com/electrum/ssb-dbgen, https://github.com/eyalroz/ssb-dbgen",
+              "  its generator, not used here: https://github.com/electrum/ssb-dbgen, https://github.com/eyalroz/ssb-dbgen;",
+              "  other copies of the queries: https://clickhouse.com/docs/getting-started/example-datasets/star-schema,",
+              "  https://github.com/apache/doris/tree/master/tools/ssb-tools/ssb-queries",
               "- Trino OPA access control: https://trino.io/docs/current/security/opa-access-control.html", ""]
     OUT.write_text("\n".join(lines))
     print(f"wrote {OUT}")

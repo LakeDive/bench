@@ -931,7 +931,7 @@ const TOOLS = [
   {
     name: "search_queries_catalog",
     description:
-      "Search across all 218 queries in all benchmarks by SQL tag, keyword in description/ID, or SQL text (e.g. find queries using window functions, ROLLUP, UNNEST, or a specific table) to select the best target queries for testing a Trino PR.",
+      "Search across all queries in all benchmarks by SQL tag, keyword in description/ID, or SQL text (e.g. find queries using window functions, ROLLUP, UNNEST, or a specific table) to select the best target queries for testing a Trino PR.",
     inputSchema: {
       type: "object",
       properties: {

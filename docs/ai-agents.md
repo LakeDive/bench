@@ -50,7 +50,7 @@ url = "https://bench.lakedive.org/mcp"
 
 | to | tools |
 |---|---|
-| learn the benchmarks and their 218 queries | `list_benchmarks`, `get_benchmark_details`, `get_query_details`, `search_queries_catalog` |
+| learn the benchmarks and their queries | `list_benchmarks`, `get_benchmark_details`, `get_query_details`, `search_queries_catalog` |
 | read published runs | `list_published_runs`, `list_community_prs`, `get_run_summary`, `compare_configs` |
 | find the cause of a change | `get_query_plan_diff`, `get_run_profiling`, `get_query_profile`, `explore_query_changes` |
 | request a benchmark and follow it | `open_benchmark_issue`, `open_jmh_issue`, `list_my_benchmark_requests`, `get_my_benchmark_request` |

@@ -47,7 +47,7 @@ GitHub or GitLab sign-in, so requests are opened under the developer's own accou
    against official answers for TPC-H and TPC-DS, otherwise between the builds (`get_run_summary`, `compare_configs`).
 3. **Find the cause**: query plan diffs, flame graphs and the largest regressions across all published runs
    (`get_query_plan_diff`, `get_run_profiling`, `get_query_profile`, `explore_query_changes`).
-4. **Learn the workloads**: every benchmark and its 218 queries, with plain-English descriptions and tags
+4. **Learn the workloads**: every benchmark and its queries, with plain-English descriptions and tags
    (`list_benchmarks`, `search_queries_catalog`).
 
 The same reviewed profiles and fair-measurement rules apply to agents and people, so an agent cannot tune the

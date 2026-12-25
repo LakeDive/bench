@@ -1,10 +1,10 @@
 # What each query asks. Row counts: measured, and the estimate in the paper (tests/test_ssb.py compares them).
 q11: "Q1.1: discounts given up in one year. Join with the date table, filters on discount and quantity; reads 118,598 rows of lineorder at SF1 (paper: 116,883)"
 q12: "Q1.2: the same for one month and other discounts and quantities; reads 4,301 rows of lineorder at SF1 (paper: 3,896)"
-q13: "Q1.3: the same for one week; reads 494 rows of lineorder at SF1 (paper: 450)"
+q13: "Q1.3: the same for one week (published copies often use other quantities); reads 494 rows of lineorder at SF1 (paper: 450)"
 q21: "Q2.1: revenue per year and brand of one product category, sold by suppliers of one region (3 joins); reads 45,903 rows of lineorder at SF1 (paper: 48,000)"
 q22: "Q2.2: the same for eight brands, a range of texts; reads 10,947 rows of lineorder at SF1 (paper: 9,600)"
-q23: "Q2.3: the same for one brand; reads 1,028 rows of lineorder at SF1 (paper: 1,200)"
+q23: "Q2.3: the same for one brand (published copies often use another one); reads 1,028 rows of lineorder at SF1 (paper: 1,200)"
 q31: "Q3.1: revenue per customer nation, supplier nation and year within one region (3 joins), six years; reads 246,583 rows of lineorder at SF1 (paper: 205,714)"
 q32: "Q3.2: the same per city within one nation; reads 8,736 rows of lineorder at SF1 (paper: 8,228)"
 q33: "Q3.3: the same for two cities; reads 352 rows of lineorder at SF1 (paper: 329)"

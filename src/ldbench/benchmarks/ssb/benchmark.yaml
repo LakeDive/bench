@@ -20,7 +20,8 @@ scale_factors: [1, 10, 100]
 # has no orders, and orders end on 1998-08-02, so 1998 has fewer than the other years.
 # Different: the rows; a part comes from at most 4 suppliers at scale factor 1 and 12 at 10 (there: from any); at
 # 10 and 100 several TPC-H parts become one, so its price is not always the same, and at 10 half of the parts sell
-# 1.5 times as often as the others.
+# 1.5 times as often as the others. Weeks start on January 1 and all have 7 days; there d_weeknuminyear is
+# d_daynuminyear / 7 + 1, so week 6 of Q1.3 is the days 35 to 41 of the year, here 36 to 42.
 generator:
   tool: tpcgen-cli
   version: "4.0.0"

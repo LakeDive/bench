@@ -310,7 +310,11 @@ paper's rules to the TPC-H tables of `tpcgen-cli`. The authors' generator is a c
 copies we looked at have no licence, so ldbench does not use it. The columns, the table sizes and the share of
 `lineorder` that the queries read are those of the paper (the rows per query below, next to its estimate); the
 rows themselves are not. What else differs is in the benchmark definition. Two queries follow the paper's text where
-its SQL contradicts it (Q1.3 and Q2.3, see the query files), and Q3.1 to Q3.4 have tie-breakers in ORDER BY.
+its SQL contradicts it, and Q3.1 to Q3.4 have tie-breakers in ORDER BY.
+
+**Q1.3 and Q2.3 are not the queries that others publish.** Q1.3 reads quantities 36 to 40 here; the ClickHouse
+documentation and Apache Doris use 26 to 35, as the paper's SQL does. Q2.3 reads brand `MFGR#2339` here; the ClickHouse
+documentation uses `MFGR#2221`, as the paper's SQL does, and Apache Doris `MFGR#2239`.
 
 SSB has no answer sets, so results are compared between configurations only. Every query returns rows at SF1 and
 SF10, so equal answers say something; Q3.4 has the fewest (from 10 and 49 rows of `lineorder`).
@@ -338,10 +342,10 @@ tables streams: it needed 0.6 GB of memory at SF1 and 0.7 GB at SF10.
 |---|---|---|---|
 | `q11` | Q1.1: discounts given up in one year. Join with the date table, filters on discount and quantity; reads 118,598 rows of lineorder at SF1 (paper: 116,883) | aggregation filter join |  |
 | `q12` | Q1.2: the same for one month and other discounts and quantities; reads 4,301 rows of lineorder at SF1 (paper: 3,896) | aggregation filter join |  |
-| `q13` | Q1.3: the same for one week; reads 494 rows of lineorder at SF1 (paper: 450) | aggregation filter join |  |
+| `q13` | Q1.3: the same for one week (published copies often use other quantities); reads 494 rows of lineorder at SF1 (paper: 450) | aggregation filter join |  |
 | `q21` | Q2.1: revenue per year and brand of one product category, sold by suppliers of one region (3 joins); reads 45,903 rows of lineorder at SF1 (paper: 48,000) | aggregation group-by filter join |  |
 | `q22` | Q2.2: the same for eight brands, a range of texts; reads 10,947 rows of lineorder at SF1 (paper: 9,600) | aggregation group-by filter join |  |
-| `q23` | Q2.3: the same for one brand; reads 1,028 rows of lineorder at SF1 (paper: 1,200) | aggregation group-by filter join |  |
+| `q23` | Q2.3: the same for one brand (published copies often use another one); reads 1,028 rows of lineorder at SF1 (paper: 1,200) | aggregation group-by filter join |  |
 | `q31` | Q3.1: revenue per customer nation, supplier nation and year within one region (3 joins), six years; reads 246,583 rows of lineorder at SF1 (paper: 205,714) | aggregation group-by filter join |  |
 | `q32` | Q3.2: the same per city within one nation; reads 8,736 rows of lineorder at SF1 (paper: 8,228) | aggregation group-by filter join |  |
 | `q33` | Q3.3: the same for two cities; reads 352 rows of lineorder at SF1 (paper: 329) | aggregation group-by filter join |  |
@@ -487,5 +491,7 @@ subset `portable`: every engine enforces the same rules (`benchmarks/logistics/r
 - tpcgen-cli: https://github.com/datafusion-contrib/tpcgen-rs
 - ClickBench: https://github.com/ClickHouse/ClickBench
 - Star Schema Benchmark, revision 3: https://www.cs.umb.edu/~poneil/StarSchemaB.PDF (queries, tables);
-  its generator, not used here: https://github.com/electrum/ssb-dbgen, https://github.com/eyalroz/ssb-dbgen
+  its generator, not used here: https://github.com/electrum/ssb-dbgen, https://github.com/eyalroz/ssb-dbgen;
+  other copies of the queries: https://clickhouse.com/docs/getting-started/example-datasets/star-schema,
+  https://github.com/apache/doris/tree/master/tools/ssb-tools/ssb-queries
 - Trino OPA access control: https://trino.io/docs/current/security/opa-access-control.html
