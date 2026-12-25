@@ -42,6 +42,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -60,7 +61,11 @@ def _parse_source_entry(val: Any, where: str) -> dict[str, str]:
     note = val.get("note")
     out: dict[str, str] = {}
     if url is not None and str(url).strip():
-        out["url"] = str(url).strip()
+        u = str(url).strip()
+        parsed = urlsplit(u)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or any(c.isspace() for c in u):
+            raise ValueError(f"setting source url for {where} must be an http:// or https:// URL, not {u[:80]!r}")
+        out["url"] = u
     if date is not None and str(date).strip():
         out["date"] = str(date).strip()
     if note is not None and str(note).strip():
@@ -80,8 +85,12 @@ def _parse_setting_sources(raw: Any, where: str = "setting_sources") -> dict[str
 
 def _unwrap_mapping(mapping: dict | None, prefix: str, sources: dict[str, dict[str, str]]) -> dict[str, Any]:
     """Unwrap inline `{value: ..., source: {url, date}}` or `{value: ..., url, date}` entries in an override dict."""
+    if not mapping:
+        return {}
+    if not isinstance(mapping, dict):
+        raise ValueError(f"{prefix} must be a mapping, not {type(mapping).__name__}")  # noqa: TRY004
     out: dict[str, Any] = {}
-    for k, v in (mapping or {}).items():
+    for k, v in mapping.items():
         if isinstance(v, dict) and "value" in v and any(sk in v for sk in ("source", "url", "link", "date")):
             out[k] = v["value"]
             src = v["source"] if "source" in v else {sk: v[sk] for sk in ("url", "link", "date", "note") if sk in v}
@@ -106,9 +115,12 @@ class Overrides:
     @classmethod
     def from_dict(cls, d: dict) -> Overrides:
         sources = _parse_setting_sources(d.get("setting_sources"))
+        raw_cat = d.get("catalog") or {}
+        if not isinstance(raw_cat, dict):
+            raise ValueError(f"catalog must be a mapping, not {type(raw_cat).__name__}")  # noqa: TRY004
         catalog = {
             cat: _unwrap_mapping(props, f"catalog.{cat}", sources)
-            for cat, props in (d.get("catalog") or {}).items()
+            for cat, props in raw_cat.items()
         }
         config = _unwrap_mapping(d.get("config"), "config", sources)
         session = _unwrap_mapping(d.get("session"), "session", sources)
@@ -191,13 +203,33 @@ class RunConfig:
         return next(t for t in self.targets if t.name == name) if name else None
 
 
+def _override_keys(ov: Overrides) -> set[str]:
+    """Every key form (qualified, slash-separated, and bare) that `ov` sets."""
+    keys: set[str] = set()
+    for k in ov.config:
+        keys.update((f"config.{k}", f"config / {k}", str(k)))
+    for k in ov.session:
+        keys.update((f"session.{k}", f"session / {k}", str(k)))
+    for cat, props in ov.catalog.items():
+        for k in props:
+            keys.update((f"catalog.{cat}.{k}", f"catalog / {cat} / {k}", str(k)))
+    for opt in ov.jvm:
+        k = str(opt).split("=", 1)[0]
+        keys.update((f"jvm.{k}", f"jvm / {k}", k))
+    if ov.resource_groups:
+        keys.add("resource_groups")
+    return keys
+
+
 def _combine(a: Overrides, b: Overrides) -> Overrides:
     catalog = {k: dict(v) for k, v in a.catalog.items()}
     for name, props in b.catalog.items():
         catalog.setdefault(name, {}).update(props)
+    overridden = _override_keys(b)
+    kept_sources = {k: v for k, v in a.setting_sources.items() if k not in overridden}
     return Overrides(catalog, {**a.config, **b.config}, {**a.session, **b.session}, [*a.jvm, *b.jvm],
                      b.resource_groups or a.resource_groups,
-                     {**a.setting_sources, **b.setting_sources})
+                     {**kept_sources, **b.setting_sources})
 
 
 def merged_overrides(t: TargetSpec, v: Variant, benchmark: dict | None = None) -> Overrides:

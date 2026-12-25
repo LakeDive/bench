@@ -7,6 +7,7 @@ import json
 import statistics
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
@@ -254,17 +255,28 @@ def fairness_markdown(warnings: list[dict]) -> list[str]:
     return lines
 
 
+def _is_safe_http_url(url: str) -> bool:
+    if any(c.isspace() for c in url):
+        return False
+    parsed = urlsplit(url)
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
 def _format_source(src: dict | None) -> tuple[str, str]:
     """Return (markdown_text, plain_text) for a setting source dict, or ('source not given', 'source not given')."""
-    if not src:
+    if not isinstance(src, dict):
         return "source not given", "source not given"
     url = src.get("url") or src.get("link")
     date = src.get("date")
     note = src.get("note")
     md_parts, plain_parts = [], []
     if url:
-        md_parts.append(f"[{url}]({url})")
-        plain_parts.append(str(url))
+        u = str(url).strip()
+        if _is_safe_http_url(u):
+            md_parts.append(f"[{u}]({u})")
+        else:
+            md_parts.append(html.escape(u))
+        plain_parts.append(u)
     if date:
         md_parts.append(f"({date})")
         plain_parts.append(f"({date})")
@@ -317,8 +329,9 @@ def setting_sources_markdown(rows: list[dict]) -> list[str]:
     lines = ["**Engine settings and sources:**", "",
              "| configuration | setting | value | source |", "|---|---|---|---|"]
     for r in rows:
-        val = html.escape(r["value"].replace("|", "\\|"))
-        lines.append(f"| {r['config']} | `{r['setting']}` | `{val}` | {r['source_md']} |")
+        val = html.escape(r["value"].replace("|", "\\|").replace("\n", " "))
+        src_md = r["source_md"].replace("|", "\\|").replace("\n", " ")
+        lines.append(f"| {r['config']} | `{r['setting']}` | `{val}` | {src_md} |")
     lines.append("")
     return lines
 

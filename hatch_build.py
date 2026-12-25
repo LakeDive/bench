@@ -31,7 +31,7 @@ def _git_info(root: Path) -> tuple[str | None, bool]:
             capture_output=True, text=True, check=False, timeout=5,
         )
         return commit, bool((st.stdout or "").strip())
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return None, False
 
 

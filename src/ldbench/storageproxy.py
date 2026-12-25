@@ -468,7 +468,8 @@ def _count_configuration(cfg, bench, t, v, manifest: dict, target, config_id: st
     res: dict[str, Any] = {"queries": {}, "unreadable_footers": 0}
     collected: dict[str, dict[str, list[list[dict]]]] = {}
     config_reads = 0
-    with open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources, cfg.timeout,
+    res_lim = t.resources if t.resources is not None else cfg.resources
+    with open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, res_lim, cfg.timeout,
                             manifest["schema"], cfg.access_of(v), label=f"storage-{config_id}",
                             storage_proxy={"delay": cfg.storage_delay, "count": True}) as conf:
         proxy = conf.storage_proxy

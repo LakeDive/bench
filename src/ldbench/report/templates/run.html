@@ -352,7 +352,9 @@ if (D.setting_sources && D.setting_sources.length) {
   settingsHtml += `<h2>Engine settings and sources</h2>
   <table class="t"><thead><tr><th>configuration</th><th>setting</th><th>value</th><th>source</th></tr></thead><tbody>${D.setting_sources.map(s => {
     const src = s.source;
-    const srcHtml = src ? `${src.url ? `<a href="${esc(src.url)}">${esc(src.url)}</a>` : ''}${src.date ? ` (${esc(src.date)})` : ''}${src.note ? ` — ${esc(src.note)}` : ''}` : '<span class="muted">source not given</span>';
+    const safeUrl = src && typeof src.url === 'string' && /^https?:\/\/\S+$/i.test(src.url);
+    const urlHtml = src && src.url ? (safeUrl ? `<a href="${esc(src.url)}">${esc(src.url)}</a>` : esc(src.url)) : '';
+    const srcHtml = src ? `${urlHtml}${src.date ? ` (${esc(src.date)})` : ''}${src.note ? ` — ${esc(src.note)}` : ''}` : '<span class="muted">source not given</span>';
     return `<tr><td>${esc(s.config)}</td><td><code>${esc(s.setting)}</code></td><td><code>${esc(s.value)}</code></td><td>${srcHtml}</td></tr>`;
   }).join('')}</tbody></table>`;
 }

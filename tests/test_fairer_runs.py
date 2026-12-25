@@ -520,3 +520,119 @@ def test_old_result_opens_cleanly(tmp_path):
     assert "old-run" in html
     g = gate.evaluate(loaded)
     assert g["verdict"] in ("pass", "inconclusive")
+
+
+# ---------------------------------------------------------------- 7. Security & correctness regression tests
+def test_gate_rejects_malicious_per_target_resources():
+    bad = {
+        "benchmark": "tpch", "scale_factor": "1",
+        "targets": [{"name": "a", "source": "484", "resources": {"memory": "4g\n-XX:OnOutOfMemoryError=id"}}],
+    }
+    with pytest.raises(gate.GateError, match="resources cannot be used"):
+        gate._checked_config(bad)
+
+    good = {
+        "benchmark": "tpch", "scale_factor": "1",
+        "targets": [{"name": "a", "source": "484", "resources": {"memory": "4g", "cpus": 2}}],
+    }
+    assert gate._checked_config(good)["targets"][0]["resources"] == {"memory": "4g", "cpus": 2}
+
+
+def test_setting_sources_rejects_non_http_url_and_escapes_in_reports():
+    for bad_url in ("javascript:alert(1)", "data:text/html,<script>alert(1)</script>", "file:///etc/passwd", "https://"):
+        with pytest.raises(ValueError, match="http:// or https://"):
+            runconfig.from_dict({
+                "targets": [{
+                    "name": "a", "source": "484",
+                    "config": {"task.concurrency": 2},
+                    "setting_sources": {"config.task.concurrency": {"url": bad_url, "date": "2026-12-25"}},
+                }],
+            })
+
+    # Defense-in-depth: even if a crafted result.json contains a javascript: URL, reports never emit a link
+    crafted = _minimal_result([{
+        "id": "a/default", "target": "a", "variant": "default", "layout": "unpartitioned",
+        "engine": "trino", "target_spec": "484", "version": "484",
+        "overrides": {"config": {"task.concurrency": 2}},
+        "setting_sources": {
+            "config.task.concurrency": {"url": "javascript:alert(1)", "date": "2026-12-25", "note": "a|b"},
+        },
+        "effective_config": {"resources": {"memory": "4g"}, "cluster": {"type": "docker", "workers": 0, "nodes": 1}},
+    }])
+    a = report.analyze(crafted)
+    md = report.markdown(crafted, a)
+    html = report.html_report(crafted, a)
+    assert "[javascript:alert(1)](" not in md
+    assert "a\\|b" in md
+    assert 'href="javascript:' not in html
+
+
+def test_secret_named_setting_source_does_not_crash_reports(monkeypatch, tmp_path):
+    events: list[tuple] = []
+    starts: list[str] = []
+    eng = _RecordingEngine(events, starts)
+    bench = _fake_bench(["q01"])
+    _patch_fake_run(monkeypatch, eng, bench)
+
+    cfg = runconfig.from_dict({
+        "name": "secret-source",
+        "benchmark": "tpch",
+        "queries": ["q01"],
+        "warmup": 0,
+        "repetitions": 1,
+        "rounds": 1,
+        "targets": [{
+            "name": "a", "source": "1.0", "engine": "fake",
+            "config": {"s3.aws-secret-key": "dummy"},
+            "setting_sources": {
+                "config.s3.aws-secret-key": {"url": "https://example.org/s3-docs", "date": "2026-12-25"},
+            },
+        }],
+    })
+    out = runner.run_benchmark(cfg, tmp_path)
+    res = read_json(out)
+    assert isinstance(res["configurations"][0]["setting_sources"]["config.s3.aws-secret-key"], dict)
+    a = report.analyze(res)
+    md = report.markdown(res, a)
+    assert "https://example.org/s3-docs" in md
+
+    # Legacy/corrupted non-dict source entry degrades cleanly to "source not given"
+    assert report._format_source("***") == ("source not given", "source not given")
+
+
+def test_gate_accepts_duckdb_with_setting_sources_and_inline_source():
+    cfg_dict = {
+        "benchmark": "tpch", "scale_factor": "1",
+        "targets": [
+            {
+                "name": "d1", "source": "2.0.1", "engine": "duckdb",
+                "config": {"threads": 2},
+                "setting_sources": {"config.threads": {"url": "https://duckdb.org/docs/", "date": "2026-12-25"}},
+            },
+            {
+                "name": "d2", "source": "2.0.1", "engine": "duckdb",
+                "config": {"threads": {"value": 2, "source": {"url": "https://duckdb.org/docs/", "date": "2026-12-25"}}},
+            },
+        ],
+    }
+    checked = gate._checked_config(cfg_dict)
+    assert len(checked["targets"]) == 2
+
+
+def test_variant_override_drops_stale_target_setting_source():
+    cfg = runconfig.from_dict({
+        "targets": [{
+            "name": "a", "source": "484",
+            "config": {"task.concurrency": 4, "query.max-memory": "2GB"},
+            "setting_sources": {
+                "config.task.concurrency": {"url": "https://example.org/old", "date": "2026-01-01"},
+                "config.query.max-memory": {"url": "https://example.org/mem", "date": "2026-01-01"},
+            },
+        }],
+        "variants": [{"name": "v", "config": {"task.concurrency": 8}}],
+    })
+    merged = runconfig.merged_overrides(cfg.targets[0], cfg.variants[0])
+    assert merged.config["task.concurrency"] == 8
+    assert "config.task.concurrency" not in merged.setting_sources
+    assert merged.setting_sources["config.query.max-memory"]["url"] == "https://example.org/mem"
+

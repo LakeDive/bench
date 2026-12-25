@@ -380,7 +380,7 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
             "target_spec": t.source, "version": version, "version_number": version_number,
             "image": target.image, "source": target.source,
             "variant_description": v.description, "overrides": mask_tree(ov.as_dict()),
-            **({"setting_sources": mask_tree(merged_sources)} if merged_sources else {}),
+            **({"setting_sources": {k: mask_tree(v) for k, v in merged_sources.items()}} if merged_sources else {}),
             "session": props, "access_control": access_mode,
             "effective_config": effective_config,
         }
