@@ -11,8 +11,10 @@ correctly in any form: the query is reported as an error with that text and neve
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import cache
+from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 
 import sqlglot
@@ -23,6 +25,8 @@ from sqlglot.optimizer.qualify import qualify
 
 BENCH_DIR = Path(__file__).resolve().parent
 CANONICAL_DIALECT = "trino"
+GROUP = "ldbench.benchmarks"
+_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")   # used in paths and reports
 
 
 @dataclass(frozen=True)
@@ -95,8 +99,11 @@ class NotSupported(TranslationError):
 
 @cache
 def column_types(benchmark: str) -> dict[str, dict[str, str]]:
-    """Table -> column -> Trino type, from the benchmark's schema.yaml."""
-    tables = yaml.safe_load((BENCH_DIR / benchmark / "schema.yaml").read_text())["tables"]
+    """Table -> column -> Trino type, from the benchmark's schema.yaml (or its dataset's schema.yaml)."""
+    path = load(benchmark).schema_path()
+    if not path.exists():
+        return {}
+    tables = yaml.safe_load(path.read_text())["tables"]
     return {t: dict(cols) for t, cols in tables.items()}
 
 
@@ -398,10 +405,25 @@ class Benchmark:
     disclaimer: str = ""   # results notice shown in reports
     spec: str | None = None   # link to the specification or publication, shown on the site
     extra_tags: dict = field(default_factory=dict)   # query id -> tags the SQL does not show (see tags.py)
+    root: Path | None = None   # directory with benchmark.yaml, queries/, ... (None: BENCH_DIR / name)
+    dataset: str | None = None   # another benchmark whose tables, layouts and data this benchmark reuses
+    builtin: bool = True   # True for benchmarks shipped in this repository, False for installed plugins
 
     @property
     def dir(self) -> Path:
-        return BENCH_DIR / self.name
+        return self.root if self.root is not None else BENCH_DIR / self.name
+
+    @property
+    def dataset_name(self) -> str:
+        """The benchmark whose dataset (tables, Iceberg schema, generator) this benchmark reads."""
+        return self.dataset or self.name
+
+    def schema_path(self) -> Path:
+        """schema.yaml for this benchmark, falling back to the reused dataset's schema.yaml."""
+        own = self.dir / "schema.yaml"
+        if own.exists() or not self.dataset:
+            return own
+        return load(self.dataset_name).dir / "schema.yaml"
 
     def descriptions(self) -> dict[str, str]:
         p = self.dir / "descriptions.yaml"
@@ -429,7 +451,13 @@ class Benchmark:
         dirs += [(n, self.dir / "overrides" / n, "") for n in dict.fromkeys((engine.name, engine.sql_dialect))]
         for name, root, prefix in dirs:
             for cand in (root / f"sf{sf}" / f"{qid}.sql", root / f"{qid}.sql"):
-                yield name, cand, prefix + str(cand.relative_to(Path(own) if prefix else BENCH_DIR))
+                if prefix:
+                    shown = prefix + str(cand.relative_to(Path(own)))
+                elif self.builtin:
+                    shown = str(cand.relative_to(BENCH_DIR))
+                else:
+                    shown = f"{self.name}/{cand.relative_to(self.dir)}"
+                yield name, cand, shown
 
     def query(self, qid: str, sf: str | float, engine: str | None = None) -> Query:
         """`engine`: the SQL this engine runs: its override, else the canonical SQL in the engine's dialect."""
@@ -486,19 +514,57 @@ class Benchmark:
         return sorted(adir.glob(f"{n}_NULLS_*.ans"))
 
 
-@cache
-def load(name: str) -> Benchmark:
-    path = BENCH_DIR / name / "benchmark.yaml"
-    if not path.exists():
-        raise ValueError(f"unknown benchmark {name!r}; available: {available()}")
-    d = yaml.safe_load(path.read_text())
+def builtin() -> list[str]:
+    """Benchmarks shipped in this repository (the only ones requests and public publishing allow)."""
+    return sorted(p.parent.name for p in BENCH_DIR.glob("*/benchmark.yaml"))
+
+
+def is_builtin(name: str) -> bool:
+    return bool(_NAME.fullmatch(name)) and (BENCH_DIR / name / "benchmark.yaml").is_file()
+
+
+def _plugins(name: str | None = None) -> list[EntryPoint]:
+    return sorted(entry_points(group=GROUP, **({"name": name} if name else {})), key=lambda ep: (ep.name, ep.value))
+
+
+def origin(ep: EntryPoint) -> str:
+    return f"{ep.dist.name} {ep.dist.version}" if ep.dist else ep.value
+
+
+def _plugin_dir(name: str) -> tuple[Path, str]:
+    found = _plugins(name) if _NAME.fullmatch(name) else []
+    if not found:
+        known = sorted({*builtin(), *(ep.name for ep in _plugins() if _NAME.fullmatch(ep.name))})
+        raise ValueError(f"unknown benchmark {name!r}; available: {known}")
+    if len(found) > 1:
+        raise ValueError(f"benchmark {name!r} is announced by several packages: {', '.join(map(origin, found))}")
+    ep = found[0]
+    where = origin(ep)
+    try:
+        raw = ep.load()
+        if callable(raw):
+            raw = raw()
+    except Exception as e:
+        raise ValueError(f"benchmark {name!r} ({where}) cannot be loaded: {type(e).__name__}: {e}") from e
+    try:
+        root = Path(raw).resolve()
+    except TypeError as e:
+        raise ValueError(f"benchmark {name!r} ({where}) must expose a directory path, not {type(raw).__name__}") from e
+    if not (root / "benchmark.yaml").is_file():
+        raise ValueError(f"benchmark {name!r} ({where}) has no benchmark.yaml in {root}")
+    return root, where
+
+
+def _parse_layouts(name: str, raw_layouts: dict, valid_tables: tuple[str, ...]) -> dict[str, Layout]:
     layouts = {}
-    for lname, ld in d["layouts"].items():
+    for lname, ld in raw_layouts.items():
+        if not isinstance(ld, dict):
+            raise ValueError(f"{name}: layout {lname!r} must be a mapping")  # noqa: TRY004
         tables = {
             t: TableLayout(**{k: (v if isinstance(v, (str, int)) else tuple(v)) for k, v in (spec or {}).items()})
             for t, spec in (ld.get("tables") or {}).items()
         }
-        unknown = set(tables) - set(d["tables"])
+        unknown = set(tables) - set(valid_tables)
         if unknown:
             raise ValueError(f"layout {lname} references unknown tables {unknown}")
         if not ld.get("validated") and not ld.get("basis"):
@@ -506,31 +572,99 @@ def load(name: str) -> Benchmark:
         layouts[lname] = Layout(lname, ld.get("description", ""), bool(ld.get("validated")),
                                 tuple(ld.get("sources") or []), bool(ld.get("analyze", True)), tables,
                                 ld.get("basis", ""))
+    return layouts
+
+
+def _load(name: str, seen: frozenset[str]) -> Benchmark:
+    if is_builtin(name):
+        root, is_built_in, where = BENCH_DIR / name, True, "built-in"
+    else:
+        root, where = _plugin_dir(name)
+        is_built_in = False
+    path = root / "benchmark.yaml"
+    try:
+        d = yaml.safe_load(path.read_text())
+    except (OSError, yaml.YAMLError) as e:
+        raise ValueError(f"benchmark {name!r} ({where}) has unreadable benchmark.yaml: {e}") from e
+    if not isinstance(d, dict):
+        raise ValueError(f"benchmark {name!r} ({where}) benchmark.yaml must be a mapping")  # noqa: TRY004
+    if d.get("name") != name:
+        raise ValueError(f"benchmark {name!r} ({where}) calls itself {d.get('name')!r}; "
+                         "the entry point and benchmark.yaml need the same name")
+
+    base: Benchmark | None = None
+    dataset_ref = d.get("dataset")
+    if dataset_ref is not None:
+        if not isinstance(dataset_ref, str) or not dataset_ref.strip():
+            raise ValueError(f"{name}: 'dataset' must name another benchmark")
+        if dataset_ref in seen:
+            raise ValueError(f"{name}: cyclic dataset reference ({dataset_ref!r})")
+        try:
+            base = _load(dataset_ref, seen | {dataset_ref})
+        except ValueError as e:
+            raise ValueError(f"{name}: dataset {dataset_ref!r} cannot be loaded: {e}") from e
+
+    if not d.get("title"):
+        raise ValueError(f"{name}: benchmark.yaml must define 'title'")
+    if not d.get("queries"):
+        raise ValueError(f"{name}: benchmark.yaml must define 'queries'")
+
+    if base is not None:
+        tables = tuple(d["tables"]) if d.get("tables") else base.tables
+        if extra := set(tables) - set(base.tables):
+            raise ValueError(f"{name}: tables {sorted(extra)} are not in dataset {base.dataset_name!r}")
+        supported_sf = tuple(format_sf(x) for x in d["scale_factors"]) if d.get("scale_factors") else base.supported_sf
+        if extra_sf := set(supported_sf) - set(base.supported_sf):
+            raise ValueError(f"{name}: scale factors {sorted(extra_sf)} are not in dataset {base.dataset_name!r}")
+        if d.get("layouts"):
+            layouts = _parse_layouts(name, d["layouts"], tables)
+        else:
+            layouts = base.layouts
+        default_layout = d.get("default_layout") or base.default_layout
+        if default_layout not in layouts:
+            raise ValueError(f"{name}: default_layout {default_layout!r} is not in layouts {sorted(layouts)}")
+        generator = d.get("generator") if d.get("generator") is not None else base.generator
+        staging = d.get("staging") if d.get("staging") is not None else base.staging
+        dataset_name: str | None = base.dataset_name
+    else:
+        for req in ("tables", "scale_factors", "layouts", "default_layout"):
+            if not d.get(req):
+                raise ValueError(f"{name}: benchmark.yaml must define {req!r}")
+        tables = tuple(d["tables"])
+        supported_sf = tuple(format_sf(x) for x in d["scale_factors"])
+        layouts = _parse_layouts(name, d["layouts"], tables)
+        default_layout = d["default_layout"]
+        if default_layout not in layouts:
+            raise ValueError(f"{name}: default_layout {default_layout!r} is not in layouts {sorted(layouts)}")
+        generator = d.get("generator", {})
+        staging = d.get("staging")
+        dataset_name = None
+
     answers = d.get("answers") or {}
     queries = list(d["queries"])
     user_queries = {}
     # user_queries: [{queries: [j05, ...], users: [bench_exists, ...], requires: opa}] adds j05_exists, ...: the
     # canonical query j05 run as user bench_exists ("bench_" is dropped from the id)
     for group in d.get("user_queries") or []:
-        for base in group["queries"]:
-            if base not in d["queries"]:
-                raise ValueError(f"{name}: user_queries references unknown query {base}")
+        for base_q in group["queries"]:
+            if base_q not in d["queries"]:
+                raise ValueError(f"{name}: user_queries references unknown query {base_q}")
             for user in group["users"]:
-                qid = f"{base}_{user.removeprefix('bench_')}"
-                user_queries[qid] = {"sql": base, "user": user, "requires": group.get("requires")}
+                qid = f"{base_q}_{user.removeprefix('bench_')}"
+                user_queries[qid] = {"sql": base_q, "user": user, "requires": group.get("requires")}
                 queries.append(qid)
     access = d.get("access_control") or {}
     for group in user_queries.values():
         if group["requires"] and group["requires"] not in access:
             raise ValueError(f"{name}: queries require access control {group['requires']!r} without a policy for it")
     return Benchmark(
-        name=d["name"], title=d["title"], tables=tuple(d["tables"]), queries=tuple(queries),
+        name=d["name"], title=d["title"], tables=tables, queries=tuple(queries),
         answers_sf=format_sf(answers["scale_factor"]) if answers else None,
-        answers_format=answers.get("format"), default_layout=d["default_layout"], layouts=layouts,
-        generator=d.get("generator", {}),
-        supported_sf=tuple(format_sf(x) for x in d["scale_factors"]),
+        answers_format=answers.get("format"), default_layout=default_layout, layouts=layouts,
+        generator=generator,
+        supported_sf=supported_sf,
         answer_exceptions=answers.get("exceptions"),
-        staging=d.get("staging"),
+        staging=staging,
         subsets=d.get("subsets") or {},
         overrides=dict(d.get("overrides") or {}),
         access_control=dict(access),
@@ -538,8 +672,99 @@ def load(name: str) -> Benchmark:
         disclaimer=" ".join(str(d.get("disclaimer") or "").split()),
         spec=d.get("spec"),
         extra_tags={str(k): list(v) for k, v in (d.get("tags") or {}).items()},
+        root=None if is_built_in else root,
+        dataset=dataset_name,
+        builtin=is_built_in,
     )
 
 
+@cache
+def load(name: str) -> Benchmark:
+    return _load(name, frozenset({name}))
+
+
+def clear_cache() -> None:
+    """Drop cached benchmark definitions and column types (used after plugins change in tests)."""
+    from .. import tags
+
+    load.cache_clear()
+    column_types.cache_clear()
+    tags.query_tags.cache_clear()
+
+
 def available() -> list[str]:
-    return sorted(p.parent.name for p in BENCH_DIR.glob("*/benchmark.yaml"))
+    """Built-in benchmarks plus loadable plugin benchmarks (broken plugins are skipped here; see listing())."""
+    built = set(builtin())
+    names = set(built)
+    for ep in _plugins():
+        if ep.name in built or not _NAME.fullmatch(ep.name):
+            continue
+        try:
+            load(ep.name)
+            names.add(ep.name)
+        except (ValueError, KeyError, TypeError, OSError):
+            continue
+    return sorted(names)
+
+
+def listing() -> list[dict]:
+    """Every built-in benchmark and every announced plugin, also those that cannot be used (`error` says why)."""
+    built = set(builtin())
+    out = []
+    entries = [(n, "built-in", None) for n in sorted(built)] + [
+        (ep.name, origin(ep),
+         "ignored: the name of a built-in benchmark" if ep.name in built else
+         None if _NAME.fullmatch(ep.name) else "ignored: not a valid benchmark name")
+        for ep in _plugins()
+    ]
+    for name, where, ignored in entries:
+        row: dict = {"name": name, "origin": where, "error": ignored}
+        if not ignored:
+            try:
+                b = load(name)
+                row.update(title=b.title, queries=len(b.queries), scale_factors=b.scale_factors(),
+                           dataset=b.dataset)
+            except (ValueError, KeyError, TypeError, OSError) as e:
+                row["error"] = str(e)
+        out.append(row)
+    return out
+
+
+def result_metadata(bench: Benchmark, scale_factor: str, layouts: Sequence[str],
+                    queries: Sequence[str] | None = None) -> dict:
+    """The `benchmark` section of result.json. Plugin benchmarks also record their descriptions, tags and
+    disclaimer so reports and private sites build on machines where the plugin package is not installed."""
+    meta: dict = {
+        "name": bench.name,
+        "title": bench.title,
+        "scale_factor": scale_factor,
+        "layout": ", ".join(layouts),
+        "layouts": list(layouts),
+    }
+    if not bench.builtin:
+        from .. import tags
+
+        meta["plugin"] = True
+        if bench.dataset:
+            meta["dataset"] = bench.dataset_name
+        if bench.disclaimer:
+            meta["disclaimer"] = bench.disclaimer
+        if bench.spec:
+            meta["spec"] = bench.spec
+        meta["tables"] = list(bench.tables)
+        qids = list(queries) if queries is not None else list(bench.queries)
+        descs = bench.descriptions()
+        recorded_descs = {q: str(descs[q]) for q in qids if descs.get(q)}
+        if recorded_descs:
+            meta["descriptions"] = recorded_descs
+        recorded_tags = {}
+        for q in qids:
+            try:
+                qtags = list(tags.query_tags(bench.name, q))
+                if qtags:
+                    recorded_tags[q] = qtags
+            except (ValueError, KeyError, OSError):
+                pass
+        if recorded_tags:
+            meta["query_tags"] = recorded_tags
+    return meta

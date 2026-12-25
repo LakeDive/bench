@@ -1,0 +1,9 @@
+name: acme-dash
+title: Acme SSB Dashboards
+dataset: ssb
+disclaimer: "Private example dashboard queries on the SSB tables; not comparable to published SSB results."
+queries: [d01, d02]
+subsets:
+  quick:
+    description: Both dashboard queries.
+    queries: [d01, d02]

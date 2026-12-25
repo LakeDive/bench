@@ -80,19 +80,14 @@ def served(results_dir: Path) -> set[str]:
     return {f"runs/{_safe_name(r['run_id'])}" for _, r in _runs(results_dir)} | {f"u/{t}" for t in unlisted}
 
 
-_TITLES: dict[str, str | None] = {}
-
-
 def _current_title(name: str | None) -> str | None:
     """A benchmark's title as defined today, so runs published under an older name show the current one."""
     if not name:
         return None
-    if name not in _TITLES:
-        try:
-            _TITLES[name] = benchmarks.load(name).title
-        except (ValueError, KeyError, OSError):   # replay and removed benchmarks have no definition: keep the run's own title
-            _TITLES[name] = None
-    return _TITLES[name]
+    try:
+        return benchmarks.load(name).title
+    except (ValueError, KeyError, OSError):   # replay, uninstalled plugin and removed benchmarks: keep the run's title
+        return None
 
 
 def _normalize(r: dict) -> dict:
@@ -677,11 +672,88 @@ BENCHMARK_INTROS: dict[str, dict[str, str]] = {
 }
 
 
-def _build_meta(out: Path | None = None) -> dict:
-    """Export benchmark intros, query tags, descriptions, layouts, profiles, presets, and lazy SQL."""
+def _recorded_benchmark_meta(name: str, runs: list[tuple[Path, dict]], sql_dir: Path | None) -> dict | None:
+    """Fallback benchmark metadata for runs whose plugin package is not installed on the machine building the site."""
+    matched = [r for _, r in runs if (r.get("benchmark") or {}).get("name") == name]
+    if not matched:
+        return None
+    newest = matched[0]
+    b = newest.get("benchmark") or {}
+    title = str(b.get("title") or name)
+    descs: dict[str, str] = {}
+    qtags: dict[str, list[str]] = {}
+    qsql: dict[str, str] = {}
+    sfs: set[str] = set()
+    layouts: list[str] = []
+    layout_details: dict[str, dict] = {}
+    tables: list[str] = list(b.get("tables") or [])
+    qids: list[str] = []
+    for r in reversed(matched):   # oldest -> newest so newer runs win on descriptions/tags/SQL
+        rb = r.get("benchmark") or {}
+        if rb.get("scale_factor") and rb.get("scale_factor") != "-":
+            sfs.add(str(rb["scale_factor"]))
+        for lay in rb.get("layouts") or ([rb["layout"]] if rb.get("layout") and rb.get("layout") != "-" else []):
+            if lay not in layouts:
+                layouts.append(lay)
+                layout_details[lay] = {"description": "", "validated": False, "basis": ""}
+        for k, v in (rb.get("descriptions") or {}).items():
+            descs[str(k)] = str(v)
+        for k, v in (rb.get("query_tags") or {}).items():
+            if isinstance(v, list):
+                qtags[str(k)] = [str(t) for t in v]
+        for q in r.get("queries") or []:
+            qid = q.get("query")
+            if qid and qid not in qids:
+                qids.append(qid)
+            if qid and q.get("sql"):
+                qsql[qid] = q["sql"]
+        for qid in (r.get("load") or {}).get("queries") or []:
+            if qid and qid not in qids:
+                qids.append(qid)
+        for qid in rb.get("descriptions") or ():
+            if qid not in qids:
+                qids.append(qid)
+    if sql_dir is not None and qsql:
+        bdir = sql_dir / _safe_name(name)
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / "sql.json").write_text(json.dumps(qsql, separators=(",", ":")))
+    qmap: dict[str, dict] = {}
+    for qid in qids:
+        entry: dict = {"tags": qtags.get(qid, [])}
+        if descs.get(qid):
+            entry["about"] = descs[qid]
+        qmap[qid] = entry
+    return {
+        "title": title,
+        "short": title,
+        "intro": "",
+        "validation": "",
+        "disclaimer": str(b.get("disclaimer") or ""),
+        "spec": b.get("spec"),
+        "tables": tables,
+        "scale_factors": sorted(sfs, key=_sf_sort_key),
+        "layouts": layouts,
+        "layout_details": layout_details,
+        "subsets": [],
+        "subset_details": {},
+        "queries": qmap,
+    }
+
+
+def _build_meta(out: Path | None = None, runs: list[tuple[Path, dict]] | None = None) -> dict:
+    """Export benchmark intros, query tags, descriptions, layouts, profiles, presets, and lazy SQL.
+
+    Includes built-in benchmarks plus any benchmark that appears in `runs` (live definition if its plugin is
+    installed, else the metadata recorded in the runs' result.json). Installed plugins with no runs are left out
+    so a public site build on a machine with private plugins installed never lists them."""
     benches: dict[str, dict] = {}
     sql_dir = (out / "data" / "benchmarks") if out else None
-    for name in benchmarks.available():
+    run_benches = {
+        str((r.get("benchmark") or {}).get("name"))
+        for _, r in (runs or ())
+        if (r.get("benchmark") or {}).get("name") and (r.get("run_config") or {}).get("kind") != "replay"
+    }
+    for name in sorted(set(benchmarks.builtin()) | run_benches):
         try:
             b = benchmarks.load(name)
             descs = b.descriptions()
@@ -749,6 +821,8 @@ def _build_meta(out: Path | None = None) -> dict:
                 "queries": qmap,
             }
         except (ValueError, OSError):
+            if fallback := _recorded_benchmark_meta(name, runs or [], sql_dir):
+                benches[name] = fallback
             continue
     prof_map: dict[str, dict] = {}
     for pname, p in profiles.clusters().items():
@@ -895,7 +969,8 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workfl
     """Build pure JSON data files (no HTML) for the LakeDive web frontend. Without `links` the site belongs to no
     repository: it links to none and offers no requests. `repo_url`: link to this one [default: from the environment]."""
     repo = repo or os.environ.get("GITHUB_REPOSITORY") or "LakeDive/bench"
-    runs = _runs(results_dir)
+    all_runs = _runs(results_dir)
+    runs = all_runs
     out.mkdir(parents=True, exist_ok=True)
     (out / "data").mkdir(exist_ok=True)
     summaries, qrows = [], []
@@ -940,7 +1015,7 @@ def build_data(results_dir: Path, out: Path, repo: str | None = None, run_workfl
         "queries": len(qrows),
         "releases": len({(s["engine"], p["version"]) for s in series for p in s["points"]}),
     }
-    (out / "data" / "meta.json").write_text(json.dumps(_build_meta(out), separators=(",", ":")))
+    (out / "data" / "meta.json").write_text(json.dumps(_build_meta(out, all_runs), separators=(",", ":")))
     (out / "data" / "runs.json").write_text(json.dumps(summaries, indent=2))
     (out / "data" / "releases.json").write_text(json.dumps(series, indent=2))
     (out / "data" / "series.json").write_text(json.dumps(series, indent=2))

@@ -518,7 +518,7 @@ _REPEATED = {
     # only a label, but part of the machine fingerprint: never looked up, and no path
     "profile": lambda v: v is None or (isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", v)),
     "engine": lambda v: _rerun_engine(v),
-    "benchmark": lambda v: v in benchmarks.available(),
+    "benchmark": lambda v: v in benchmarks.builtin(),
     "scale_factor": lambda v: re.fullmatch(r"\d{1,6}(\.\d{1,6})?", str(v)),
     "layout": lambda v: v is None or isinstance(v, str), "layouts": lambda v: _all_text(v),
     "loaders": lambda v: _all_text(v), "access_control": lambda v: v is None or isinstance(v, str),

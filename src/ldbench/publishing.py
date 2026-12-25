@@ -19,6 +19,7 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
+from . import benchmarks
 from .util import log, read_json, result_file, run, write_json_gz
 
 # files of a run directory that go to the results repository (besides result.json)
@@ -40,18 +41,33 @@ def _check_sizes(dest: Path) -> None:
         raise RuntimeError(f"files too large for the results branch (GitHub's limit is 100 MB): {listed}")
 
 
-def publish_run(run_dir: Path, results_repo: Path, unlisted: bool) -> tuple[Path, str | None]:
+def _check_public_benchmark(data: dict) -> None:
+    """Refuse to publish a non-built-in (plugin) benchmark to a public results repository."""
+    if (data.get("run_config") or {}).get("kind") == "replay":
+        return
+    bname = (data.get("benchmark") or {}).get("name")
+    if bname and not benchmarks.is_builtin(bname):
+        raise ValueError(
+            f"benchmark {bname!r} is not built in and cannot be published to a public results repository; "
+            "use `ldbench publish-private-site` for private benchmarks"
+        )
+
+
+def publish_run(run_dir: Path, results_repo: Path, unlisted: bool, *, private: bool = False) -> tuple[Path, str | None]:
     """Copy result.json (gzip-compressed), summary.md, load-test files and profiles into a results repository
     checkout; returns the destination and, for unlisted runs, the share token (kept when the run was published
-    unlisted before). Raises when a file would exceed GitHub's file size limit. A run that was stopped while it was
-    profiled is published without its profiles: its measurements are complete."""
+    unlisted before). Raises when a file would exceed GitHub's file size limit, or when `private` is False and the
+    run is of a benchmark that is not built in. A run that was stopped while it was profiled is published without its
+    profiles: its measurements are complete."""
+    src = result_file(run_dir)
+    data = read_json(src) if src else None
+    if data is not None and not private:
+        _check_public_benchmark(data)
     dest = results_repo / ("unlisted" if unlisted else "runs") / run_dir.name
     dest.mkdir(parents=True, exist_ok=True)
     token: str | None = None
     pending = False
-    src = result_file(run_dir)
-    if src:
-        data = read_json(src)
+    if data is not None:
         pending = bool(data.get("profile_pending"))
         if data.get("storage_requests_pending"):
             log.warning("the storage requests of %s were not counted: publishing its measurements without them. If it "
@@ -83,7 +99,7 @@ def publish_run(run_dir: Path, results_repo: Path, unlisted: bool) -> tuple[Path
 
 def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "results", replace: bool = True,
                  env: dict[str, str] | None = None, login: dict[str, str] | None = None,
-                 before_push: Callable[[Path], None] | None = None) -> str | None:
+                 before_push: Callable[[Path], None] | None = None, *, private: bool = False) -> str | None:
     """Clone the results branch of `repo_url`, publish the run into it and push (retrying on concurrent pushes);
     returns the share token of an unlisted run. Without `replace`, a run that the branch has already may only be
     published again unchanged, which does nothing. `env` is for git only, and `login` [default: env]
@@ -101,7 +117,7 @@ def push_results(run_dir: Path, repo_url: str, unlisted: bool, branch: str = "re
             git(["git", "-C", str(dest), "checkout", "-q", "--orphan", branch])
             git(["git", "-C", str(dest), "remote", "add", "origin", repo_url])
         known = (dest / ("unlisted" if unlisted else "runs") / run_dir.name).exists()
-        _, token = publish_run(run_dir, dest, unlisted)
+        _, token = publish_run(run_dir, dest, unlisted, private=private)
         if known and not replace:
             if git(["git", "-C", str(dest), "status", "--porcelain"], capture=True).stdout.strip():
                 raise RuntimeError(f"{branch} already has a run {run_dir.name} with other content; it was not changed")

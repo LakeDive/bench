@@ -451,14 +451,15 @@ def prepare(cfg: RunConfig) -> tuple[benchmarks.Benchmark, dict[str, ResolvedTar
     for t in cfg.targets:
         log.info("resolving target %s = %s", t.name, t.source)
         resolved[t.name] = get_engine(t.engine).resolve(t.source)
+    ds_bench = benchmarks.load(bench.dataset_name)
     manifests = {}
     for lay in cfg.layouts:
-        ds = dataset.dataset_id(bench.name, cfg.scale_factor, lay, resolved)
+        ds = dataset.dataset_id(ds_bench.name, cfg.scale_factor, lay, resolved)
         manifests[lay] = dataset.get_manifest(ds)
         if not manifests[lay]:
             raise RuntimeError(f"dataset {ds.key} is not built; run `ldbench dataset build --benchmark "
-                               f"{bench.name} --sf {cfg.scale_factor} --layout {ds.layout}` first")
-        dataset.check_shared(ds, manifests[lay], bench)
+                               f"{ds_bench.name} --sf {cfg.scale_factor} --layout {ds.layout}` first")
+        dataset.check_shared(ds, manifests[lay], ds_bench)
     stack.ensure_up()
     for engine in {t.engine for t in cfg.targets}:
         if hook := getattr(get_engine(engine), "prepare_tables", None):
@@ -494,8 +495,9 @@ def _external_datasets(cfg: RunConfig, bench: benchmarks.Benchmark) -> tuple[dic
     engine = get_engine(cfg.targets[0].engine)
     if "external" not in engine.capabilities:
         raise ValueError(f"the engine {engine.name} does not support an existing cluster (cluster.type: external)")
-    schemas = {lay: external_schema(cl, bench.name, cfg.scale_factor, lay) for lay in cfg.layouts}
-    engine.prepare_external(cl, bench, cfg.scale_factor, schemas)
+    ds_bench = benchmarks.load(bench.dataset_name)
+    schemas = {lay: external_schema(cl, ds_bench.name, cfg.scale_factor, lay) for lay in cfg.layouts}
+    engine.prepare_external(cl, ds_bench, cfg.scale_factor, schemas)
     catalog = cl.get("catalog") or "iceberg"
     manifests = {lay: {"id": f"{catalog}.{schema}", "schema": schema, "catalog": catalog, "external": True,
                        "layout": {"name": lay, "description": f"tables of {catalog}.{schema} on the cluster"},
@@ -650,8 +652,7 @@ def run_benchmark(cfg: RunConfig, output_dir: Path, began: float | None = None) 
         "duration_seconds": round(time.time() - started, 1),
         "harness": _harness_info(),
         "machine": describe_machine(cfg, next((c for c in configurations.values() if "start_error" not in c), None)),
-        "benchmark": {"name": bench.name, "title": bench.title, "scale_factor": cfg.scale_factor,
-                      "layout": ", ".join(cfg.layouts), "layouts": cfg.layouts},
+        "benchmark": benchmarks.result_metadata(bench, cfg.scale_factor, cfg.layouts, cfg.queries),
         "dataset": _dataset_summary(manifests[cfg.layouts[0]]),
         "datasets": {lay: _dataset_summary(m) for lay, m in manifests.items()},
         "settings": {"warmup": cfg.warmup, "repetitions": cfg.repetitions, "rounds": cfg.rounds,
