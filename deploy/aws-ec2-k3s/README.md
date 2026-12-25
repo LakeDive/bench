@@ -2,16 +2,16 @@
 
 **Not run on AWS yet.** The scripts pass shellcheck, and their logic is tested against a fake `aws` command
 (`tests/test_aws_example.py`). An earlier version also launched, found and terminated servers with the real AWS CLI
-(version 1) in a local simulator of EC2; k3s, Systems Manager and Trino on such servers were never tried. Read them,
+(version 1) in a local simulator of EC2; k3s, Systems Manager and the engines on such servers were never tried. Read them,
 and try them with small servers first. They are a starting point for your own profile, not a supported product.
 
 For every run they launch one coordinator and `workers` worker servers, install k3s, start Trino with the
-configuration ldbench rendered, and terminate the servers at the end. ldbench runs the scripts as a
+configuration ldbench rendered (or [DuckDB or DataFusion](#duckdb-and-datafusion)), and terminate the servers at the end. ldbench runs the scripts as a
 [command cluster](../../docs/how-to.md#servers-that-your-own-scripts-start).
 
 | script | what it does |
 |---|---|
-| `deploy.sh`, `restart.sh` | launch the servers and start Trino; start Trino again for the next configuration |
+| `deploy.sh`, `restart.sh` | launch the servers and start the engine; start the next configuration's, which can be another engine |
 | `teardown.sh`, `verify.sh` | terminate the servers of the deployment; succeed only if AWS lists no server and no disk of it |
 | `sweep.sh` | terminate the servers of any run after their expiry; for a schedule |
 | `loadgen.sh start`, `loadgen.sh stop` | the small server that runs ldbench |
@@ -50,6 +50,25 @@ So **use an AWS account that is used for nothing else**. An image also answers t
 make its own run look better than it is. It must not be able to change other runs: that is why the workflow below keeps
 results in a bucket of its own.
 
+## DuckDB and DataFusion
+
+Set `workers: 0` in the profile; both run on one server. `LDBENCH_ENGINE` decides what the scripts start: Trino, or the
+[service that ldbench renders](../../docs/how-to.md#duckdb-and-datafusion-on-a-server-of-their-own), in a pod with the official
+Python image. That image is pinned by digest for each version of Python that ldbench runs on; the version must be the one on
+the load generator. The scripts remove one engine, and wait until its pods are gone, before they start the next.
+
+- **The service listens on the server's private address, port 8080.** The connection is not encrypted. The security group
+  must let nothing else in, as described below.
+- **Its token** is in a Kubernetes Secret on the server, and in the command that Systems Manager keeps in its history. Who may
+  read that history can read it. It is random for each start, and useless outside the security group.
+- **Keys.** Set `LDBENCH_S3_ENGINE_CREDENTIALS=chain`. The service gets the keys of the server's role from the metadata service and renews
+  them. A statement that runs while they expire fails, see the page above.
+- **Memory.** The pod gets 2 GB more than `resources.memory`, for the service itself. What an engine spills goes to the
+  server's disk (`LDBENCH_AWS_DISK_GB`, 100 by default).
+
+**This part has not been run on AWS either.** The pod's command, user and read-only file system were tried in a Docker
+container, not in k3s. The size of the command for Systems Manager (about 35 KB) was not tried.
+
 ## What you prepare once
 
 - A private subnet with a NAT gateway (the servers download k3s and images) and, for S3, a gateway endpoint. No server
@@ -65,7 +84,7 @@ results in a bucket of its own.
 - An Iceberg REST catalog that the subnet can reach.
 
 There are no access keys: both kinds of servers use the short-lived credentials of their role, and `deploy.sh` stops
-if a catalog file contains a key. Commands reach the servers through Systems Manager, so there is no SSH.
+if a catalog file of Trino contains a key. Commands reach the servers through Systems Manager, so there is no SSH.
 The k3s token of a run is part of the servers' user data. Who may read user data in the account can read it; it is
 random for each run and useless outside the security group.
 

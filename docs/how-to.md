@@ -536,7 +536,8 @@ load: {users: [1, 4], duration: 1m, ramp: 10s}
   an error. A run of Trino alone is not changed by this. Runs have the same `workload_id` when they did the same work,
   also on different engines.
 - **Wall time** is measured by the client until the last row is read, including any wait inside the harness. For an
-  engine that runs on the harness's machine without a server there is no network in it; the report says so.
+  engine that runs on the harness's machine without a server there is no network in it; the report says so. DuckDB and
+  DataFusion [on a server of their own](#duckdb-and-datafusion-on-a-server-of-their-own) have it in their times.
 - **Between queries** is what a user waits from the end of one query to the start of the next, without the think time
   (median). A Trino user fetches the statistics of the query in that time, about 30 to 100 ms. Another engine may need
   almost nothing, and then has more queries per second at the same wall times. So compare wall times too.
@@ -977,8 +978,9 @@ cluster:
 | `LDBENCH_DEPLOYMENT_ID` | a random id of this one deployment, always made by ldbench. Tag everything with it, and remove and check only what carries it |
 | `LDBENCH_EXPIRES_AT` | UTC time (`2026-01-31T18:00:00Z`) after which the servers may be removed by anybody. Set it yourself when the whole run must be over by then: no deployment of the run gets a later time |
 | `LDBENCH_CONFIG_DIR` | folder with the rendered `config.properties`, `worker-config.properties`, `jvm.config` and `catalog/` |
-| `LDBENCH_ENGINE` | the engine's name, `trino` or that of a plugin |
+| `LDBENCH_ENGINE` | the engine's name: `trino`, `duckdb`, `datafusion` or that of a plugin |
 | `LDBENCH_IMAGE`, `LDBENCH_VERSION`, `LDBENCH_LABEL` | the engine's image, its version, the configuration |
+| `LDBENCH_PYTHON` | only for DuckDB and DataFusion: the version of Python that their server needs |
 | `LDBENCH_WORKERS`, `LDBENCH_MEMORY`, `LDBENCH_CPUS` | size of the cluster and of each server |
 
 - **Two ids.** Two runs can have the same `LDBENCH_RUN_ID` by mistake, for example from one `tmux` session. A teardown
@@ -1015,8 +1017,9 @@ cluster:
   take turns so that a change over time (a busy cloud, a warmer cache) hits all configurations alike, and
   without them it can look like a difference between two configurations.
 - **Several engines on the same servers.** `restart` also works from one engine to another, if both have the
-  same `cluster` section and resources. This is for engines that can run on a command cluster, Trino and
-  plugins with the capability `command`; DuckDB runs on the machine of ldbench. One `restart.sh` for both,
+  same `cluster` section and resources. This is for engines that can run on a command cluster: Trino,
+  [DuckDB and DataFusion](#duckdb-and-datafusion-on-a-server-of-their-own), and plugins with the capability `command`.
+  One `restart.sh` for Trino and a plugin,
   where `list-servers.sh` prints the coordinator first:
 
 ```bash
@@ -1152,7 +1155,8 @@ What to know before reading the numbers:
   (`workers: 0`), and do not read the result as a statement about clusters.
 - **Wall time.** DuckDB runs in a process of its own, and its time goes from the call until all rows are Python values
   in that process. Trino's time also has HTTP and JSON between the server and the client. For short queries and large
-  results that is a visible part of the difference.
+  results that is a visible part of the difference. It is smaller when DuckDB runs
+  [on a server of its own](#duckdb-and-datafusion-on-a-server-of-their-own): then it is timed like Trino.
 - **CPU and memory.** Both get `resources`. Trino in Docker gets a share of all CPUs and the kernel's memory limit.
   In the process runtime (no Docker) nothing enforces Trino's limits: it sees `cpus` processors but can use more CPU
   time, and `memory` only sizes its heap. DuckDB always runs as a process, bound to that many CPUs with as many
@@ -1216,8 +1220,9 @@ targets:
   - {name: datafusion, engine: datafusion, source: "56.0.0"}    # an exact release, or latest
 ```
 
-Apache DataFusion comes as its Python package, from release 56.0.0 on, on this machine only. ldbench needs PyIceberg
-to find the files of a table: `uv sync --extra datafusion`. It installs each version once below
+Apache DataFusion comes as its Python package, from release 56.0.0 on, on this machine or
+[on a server of its own](#duckdb-and-datafusion-on-a-server-of-their-own). ldbench needs PyIceberg to find the files of
+a table: `uv sync --extra datafusion`. It installs each version once below
 `$LDBENCH_HOME/datafusion`, together with PyArrow, and records versions and hashes in the results. `config` takes the
 settings listed in `engines/datafusion/__init__.py` (`SETTINGS`), with their full names
 (`datafusion.execution.batch_size`). [What to know](#trino-and-duckdb-in-one-run) about one node, wall time, limits,
@@ -1255,3 +1260,76 @@ restarts and load tests with DuckDB is true for DataFusion too. The differences:
   with a partitioned layout it can have several times as many. Spilled bytes are what the operators report. Planning
   time ends when the physical plan is there. There is no CPU time as Trino defines it; `process_cpu_ms` in
   `result.json` is that of the process.
+
+### DuckDB and DataFusion on a server of their own
+
+On a [command cluster](#servers-that-your-own-scripts-start) both run on the server that your scripts deploy, next to
+Trino or alone. One deployment then serves all three, with a `restart` from one engine to the next:
+
+```yaml
+# uv run ldbench run three-engines.yaml
+benchmark: tpch
+scale_factor: 100
+resources: {memory: 48g}
+cluster:
+  type: command
+  workers: 0                      # both run on one server and refuse workers
+  deploy: ./deploy.sh
+  restart: ./restart.sh
+  teardown: ./teardown.sh
+targets:
+  - {name: trino, source: "484"}
+  - {name: duckdb, engine: duckdb, source: "2.0.1"}
+  - {name: datafusion, engine: datafusion, source: "56.0.0"}
+```
+
+For these engines `LDBENCH_IMAGE` is empty, and `LDBENCH_PYTHON` is the version of Python that the server needs, for
+example `3.13`. `$LDBENCH_CONFIG_DIR/service` has all that the script copies to the server: a small service that needs
+only Python. The script ends the engine that ran before, starts the service on an address of the private network, and
+writes `http://<address>:<port>` to `$LDBENCH_CONFIG_DIR/coordinator-url`. As one more `case` of the script above:
+
+```bash
+    duckdb | datafusion)
+      tar -C "$LDBENCH_CONFIG_DIR" -c service | ssh "$1" "umask 077 && tar -x -C engine-config"
+      ssh "$1" "mkdir -p engine-data && docker run -d --name engine --network host --user \$(id -u) \
+        -v \$PWD/engine-config/service:/service:ro -v \$PWD/engine-data:/data python:$LDBENCH_PYTHON-slim \
+        python3 -I -S /service/_service.py $PRIVATE_ADDRESS 8080 /data"
+      echo "http://$PRIVATE_ADDRESS:8080" >"$LDBENCH_CONFIG_DIR/coordinator-url" ;;
+```
+
+[`deploy/aws-ec2-k3s/`](../deploy/aws-ec2-k3s/README.md) does the same with a pod. It has not been run on AWS yet.
+
+- **The engine's packages** are installed on ldbench's machine as for a local run, with the same recorded hashes.
+  ldbench sends them to the service, which uses them only when they have the SHA-256 that came with the scripts. The
+  server downloads nothing. It needs Linux, the same version of Python, the same kind of CPU and a glibc that is new
+  enough; ldbench refuses another one before the first measurement.
+- **Limits.** `resources` are checked against the server, not against ldbench's machine. The service binds the engine to
+  that many whole CPUs and ends it when it uses more than `memory`, as in a local run. Spill files go to the directory
+  in the last argument of the service. Give its container about 2 GB more than `resources.memory`, and no CPU limit.
+- **Wall time** is measured by ldbench from sending the statement until the last row is read, as for Trino. All rows
+  cross the network, also in measured runs, which only count them: then as Arrow data, where Trino sends JSON. At
+  most about 16 MB per statement are on the way, so a slow client or network slows the statement down but needs no
+  memory. The times in a [query profile](query-profile.md) and `process_cpu_ms` are measured on the server, and the
+  second one includes preparing the rows for the network.
+- **Do not mix the two ways.** The result has `client: network`, and with the `cluster` of the run the machine class is
+  another one. When one run has both, the report says that their times do not compare, and `ldbench gate` does not
+  compare their wall time.
+- **Who can use the service.** Each start has a random token of 32 bytes in `service/service.json`. Both sides prove that
+  they know it (HMAC-SHA256 over random numbers of this one connection); it is never sent over this connection. Who
+  does not know it gets no answer and is disconnected after 5 seconds at the latest. The service of the configuration
+  before has another token, so it cannot be measured by mistake. When ldbench's connection ends, the engine ends.
+- **The network has to be private.** The connection is not encrypted: who sees the traffic can read SQL, rows and, with
+  a key pair, the storage's secret key, and who can change it can change the results or send statements. Let only
+  ldbench's machine reach the port. The service refuses `0.0.0.0` unless the last argument is `--every-address`, for a
+  container with a network of its own.
+- **Keys of the storage.** With a key pair, ldbench sends it after the handshake, and the service keeps it in memory
+  only. With `LDBENCH_S3_ENGINE_CREDENTIALS=chain` the service itself gets the temporary keys of the server's role
+  (IMDSv2) or of its container (ECS, EKS Pod Identity). They never reach ldbench. A local run still needs a key pair.
+- **Runs that are longer than the life of those keys** work: the engine gets new keys before the old ones expire, in all
+  sessions. **A statement that runs at that moment does not get them.** DuckDB and DataFusion end it with the keys it
+  started with, and it fails with `ExpiredToken` when it outlives them. AWS has new keys at least five minutes before
+  that and the service looks once a minute, so statements of up to about four minutes are safe. A longer one fails when
+  it runs while its keys expire. Use a key pair when queries take longer. This was tested with stand-ins for AWS, not
+  on AWS.
+
+**What the network costs.** NUMBERS

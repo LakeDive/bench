@@ -493,6 +493,8 @@ def test_the_wall_time_in_this_process_is_measured_around_the_call():
 
     ev = _driver(execute, client="in-process").execute(_job(), "l")
     assert ev["wall_ms"] >= 50 and ev["engine_wall_ms"] == 1.0
+    ev = _driver(execute, client="network").execute(_job(), "l")   # a library on a server of its own
+    assert ev["wall_ms"] >= 50 and "engine_wall_ms" not in ev
     ev = _driver(execute).execute(_job(), "l")
     assert ev["wall_ms"] == 1.0 and "engine_wall_ms" not in ev
 

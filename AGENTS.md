@@ -92,7 +92,9 @@ src/ldbench/
                          config.py), engine start incl. OPA (__init__.py), profiler, query info -> query profile
                          (queryprofile.py), opa/default.rego
   engines/_process.py    engines that are a Python library: packages from PyPI, the process and its limits, sessions,
-                         restarts; _worker.py is the side in that process and imports only the standard library
+                         restarts; _worker.py is the side in that process and imports only the standard library.
+                         On a command cluster: _remote.py is the client, _service.py runs on the server, _child.py is
+                         what both share with _process.py; _child.py and _service.py import only the standard library
   engines/duckdb/        installs, settings list (__init__.py); DuckDB's part in the process (worker.py)
   engines/datafusion/    installs, SQL dialect, the files of the tables, settings list (__init__.py); DataFusion's part
                          in the process (worker.py); its operators as a query profile (queryprofile.py)
@@ -252,7 +254,7 @@ today:
 
 | capability | why |
 |---|---|
-| `external`; `kubernetes`, `command` (clusters that ldbench or your scripts deploy) | they need a server that is reached over the network; DuckDB and DataFusion run in a process next to ldbench |
+| `external`, `kubernetes` | they need a server that is reached over the network. DuckDB and DataFusion are libraries: they run in a process next to ldbench, or with `command` on a server where your scripts start `engines/_service.py` |
 | `cluster_profile`, `telemetry` | they read the settings and the state of a cluster from its coordinator; a process has its settings in `effective_config`, and nothing outside of it that could be asked |
 | `cpu_profile` (flame graphs) | async-profiler attaches to a JVM |
 | `access_control` | `opa` and `opa-batched` in `profiles/access/` start OPA with policies for Trino's access control plugin; other engines use `rules` (a plugin with this capability; DuckDB and DataFusion have no access control) |
@@ -346,6 +348,12 @@ small wall-time differences; a change counts only when its 95% interval excludes
   which is a DOUBLE in Trino, so the dialect writes `CAST('1e0' AS DOUBLE)`. A DOUBLE that is compared with a
   DECIMAL becomes a DECIMAL (`benchmarks._refuse_by_type`). `test_answers_are_those_of_trino` has answers
   recorded from Trino: add a line for every function or type that a new query needs.
+- **DuckDB and DataFusion on a server of their own.** `_service.py` puts its folder first in `sys.path`, where `duckdb` and
+  `datafusion` are the folders of ldbench's engines, so never import it in a test: start it as a process. A statement
+  keeps the storage keys it started with in all tested versions, also when a new secret or object store is set.
+  Everything that ends the thread that reads answers must also end those who wait (`Process._read`): a reset
+  connection once left them waiting for ever. Keep the images in `deploy/aws-ec2-k3s/common.sh` at every version of Python
+  that ldbench supports.
 - **DataFusion's threads and memory.** Some joins do not give their thread back while they have work: a cancel does not
   stop them, only the end of the process does (`Worker.wait_until_idle`), and with one thread per CPU they block the
   other sessions (`THREADS_PER_CPU`). They also ignore the memory pool, so the limit of the process is what protects
