@@ -19,8 +19,9 @@ Principles every change must keep:
    at run time.
 2. **Requests only pick reviewed names.** Cluster profiles, presets, variants and access control profiles live in
    `src/ldbench/profiles/` and are added by pull request. Nobody passes Trino properties, worker counts or
-   shell text through a request. Requests run the engines in `request.ENGINES`; an installed engine plugin is
-   code of whoever runs ldbench and must never be reachable from a request.
+   shell text through a request. Requests run only built-in benchmarks (`benchmarks.builtin()`) and the engines in
+   `request.ENGINES`; an installed engine or benchmark plugin is code/data of whoever runs ldbench and must never be
+   reachable from a request, `gate --confirm`, or public `publishing.publish_run`.
 3. **Untrusted input never reaches a shell.** Workflow inputs and issue text go to Python through environment
    variables and are validated (`request.py`, `jmh.py`) before anything is built or run. In workflows, never
    interpolate `${{ inputs.* }}` into `run:` scripts; pass them through `env:`.
@@ -165,6 +166,15 @@ To add one: write the yaml, the queries (one file per query, a `--` comment at t
 its join count), `descriptions.yaml` (from the comments), `schema.yaml` (columns for `check-sql`), register it in
 `.github/workflows/{benchmark,sweep,ci}.yml`, the issue form and the cluster profiles' `scale_factors`, then
 `make_docs.py`, `check-sql` and a real run.
+
+External packages can also add private benchmarks through the `ldbench.benchmarks` entry-point group (example:
+`tests/plugins/acme-benchmarks`, listed by `ldbench benchmarks list`). A plugin cannot shadow a built-in name, broken
+plugins are reported without hiding others, and `dataset: <other>` reuses another benchmark's tables, schema, layouts,
+scale factors and built Iceberg dataset. `request.py`, `gate --confirm`, `scripts/make_docs.py` and public publishing
+(`publishing.publish_run(..., private=False)`) accept `benchmarks.builtin()` only; `private_publish.py` /
+`private_site.py` pass `private=True`. Plugin runs record their title, disclaimer, query descriptions and tags in
+`result["benchmark"]` (`benchmarks.result_metadata`), so `report/` and `site.build_data` render them even without the
+plugin package installed.
 
 ### Queries
 
