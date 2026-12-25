@@ -7,7 +7,8 @@ status: planned
 runner: aws-loadgen                      # label of a runner on the load generator
 cluster:
   type: command
-  workers: 4                             # 0 for DuckDB and DataFusion, and to compare Trino with them
+  # 0 for DuckDB and DataFusion, and to compare Trino with them
+  workers: 4
   deploy: deploy/aws-ec2-k3s/deploy.sh   # it writes the coordinator's private address, so there is no `url`
   restart: deploy/aws-ec2-k3s/restart.sh # one set of servers for all configurations; leave it out for fresh servers
   teardown: deploy/aws-ec2-k3s/teardown.sh
