@@ -696,7 +696,8 @@ export interface LoadEntry {
   config_id: string;
   /** absent in runs from before other engines existed: Trino */
   engine?: string;
-  /** "in-process": the engine runs in the harness's process or in a child of it, without a network in between */
+  /** "in-process": the engine runs in the harness's process or in a child of it, without a network in between.
+   *  "network": a library engine on a server of its own; its times include sending the rows */
   client?: string;
   version?: string | null;
   labels: string[];

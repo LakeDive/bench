@@ -884,6 +884,7 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
                   <span className="font-medium text-fg">{e.label}</span>
                   {e.version && <Badge>{engineLabel(e.engine)} {e.version}</Badge>}
                   {e.client === 'in-process' && <Badge title="without a network in between">on the harness's machine</Badge>}
+                  {e.client === 'network' && <Badge title="the times include sending the rows over the network">on its own server</Badge>}
                   {(e.labels || []).map((l) => (
                     <Badge key={l} tone="accent">
                       {l}

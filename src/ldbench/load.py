@@ -99,7 +99,9 @@ class Driver:
         self._stop = threading.Event()     # set after the drain timeout: jobs that have not started are skipped
         self._in_flight = 0
         self._started = 0                  # executions so far, to see whether one ran alone
-        self._in_process = (conf.running.effective_config or {}).get("client") == "in-process"
+        client = (conf.running.effective_config or {}).get("client")
+        self._in_process = client == "in-process"
+        self._library = client in ("in-process", "network")   # a statement may wait for a new process of the engine
         if conf.sampler is not None:
             conf.sampler.in_flight = self.in_flight
 
@@ -188,7 +190,7 @@ class Driver:
                 called = time.perf_counter()
                 r = session.execute(stmt, fetch=False)
                 took = (time.perf_counter() - called) * 1000
-                wall += took if self._in_process else r.wall_ms
+                wall += took if self._library else r.wall_ms
                 engine_wall += r.wall_ms
                 count = r.row_count if r.row_count is not None or r.rows is None else len(r.rows)
                 rows = None if rows is None or count is None else rows + count
