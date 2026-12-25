@@ -642,6 +642,18 @@ BENCHMARK_INTROS: dict[str, dict[str, str]] = {
         ),
         "validation": "Cross-configuration fingerprint check (no published answers)",
     },
+    "ssb": {
+        "short": "Star schema for dashboards: one fact table, four small dimensions, and 13 queries in four flights that filter more and more.",
+        "intro": (
+            "The Star Schema Benchmark (O'Neil, O'Neil, Chen, 2009) turns TPC-H into a star: the fact table lineorder "
+            "(6 million rows at SF1) and the dimensions customer, supplier, part and date. Its 13 queries come in four "
+            "flights that filter on one to four dimensions, and each query of a flight reads fewer rows. The data is "
+            "derived from tpcgen-cli's TPC-H tables by the paper's rules, not written by the authors' generator: the "
+            "table sizes and the share of rows each query reads follow the paper, but the rows differ from published "
+            "SSB data."
+        ),
+        "validation": "Cross-configuration fingerprint check (no published answers)",
+    },
     "hierarchy": {
         "short": "ldbench stress test for WITH RECURSIVE over 30-level trees combined with 15–22 joins, ROLLUP/CUBE, and CTE reuse.",
         "intro": (
@@ -727,7 +739,7 @@ def _build_meta(out: Path | None = None) -> dict:
                 "intro": info.get("intro") or "",
                 "validation": info.get("validation") or "",
                 "disclaimer": b.disclaimer or "",
-                "spec": getattr(b, "spec", None),
+                "spec": b.spec,
                 "tables": list(b.tables),
                 "scale_factors": b.scale_factors(),
                 "layouts": list((b.layouts or {}).keys()),

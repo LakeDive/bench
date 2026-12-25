@@ -3,6 +3,7 @@
 
 * hierarchy: the TPC-DS tables it reuses (tpcds/schema.yaml) plus the hierarchy tables (hiergen.TABLES)
 * logistics: the tables of loggen.TABLES (the empty meta_ tables are created by check-sql from the generator spec)
+* ssb: the tables of ssbgen.TABLES
 
 `ldbench check-sql` creates empty tables from schema.yaml. Re-run after changing a generator:
 
@@ -11,7 +12,7 @@
 
 import yaml
 
-from ldbench import benchmarks, hiergen, loggen
+from ldbench import benchmarks, hiergen, loggen, ssbgen
 
 HEADER = ("# Column names and types of the tables after load. Written by scripts/make_generated_schemas.py from\n"
           "# {source}; used to create empty tables for SQL checks.\n")
@@ -31,6 +32,8 @@ def main() -> None:
           "tpcds/schema.yaml and hiergen.TABLES")
     bench = benchmarks.load("logistics")
     write("logistics", {t: [list(c) for c in loggen.TABLES[t]] for t in bench.tables}, "loggen.TABLES")
+    bench = benchmarks.load("ssb")
+    write("ssb", {t: [list(c) for c in ssbgen.TABLES[t]] for t in bench.tables}, "ssbgen.TABLES")
 
 
 if __name__ == "__main__":

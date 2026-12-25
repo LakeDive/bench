@@ -8,7 +8,7 @@ and, for local runs, **DuckDB** and **DataFusion** (it reads the Parquet files o
 Other table formats or connectors (Hive, Delta Lake, ...) need a loader
 and other engines a plugin; see "Adding an engine or connector" in the README.
 
-Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results; the
+Results derived from TPC-H / TPC-DS / ClickBench / SSB are not comparable to published results; the
 ldbench benchmarks (hierarchy, logistics) are only comparable between configurations of a run.
 
 Every query has tags that say what kind of work it does (derived from the SQL by
@@ -16,32 +16,32 @@ Every query has tags that say what kind of work it does (derived from the SQL by
 (comma separated: any of them) in a run, request or `ldbench queries`; the `by-tag` workflow runs the
 queries with the tags from every benchmark.
 
-| tag | meaning | clickbench | hierarchy | logistics | tpcds | tpch |
-|---|---|---|---|---|---|---|
-| `aggregation` | aggregate functions (sum, count, avg, ...) | 38 | 20 | 38 | 96 | 22 |
-| `group-by` | GROUP BY | 29 | 20 | 36 | 82 | 16 |
-| `grouping-sets` | ROLLUP, CUBE or GROUPING SETS | 0 | 4 | 0 | 11 | 0 |
-| `distinct` | SELECT DISTINCT or an aggregate over DISTINCT values | 8 | 17 | 34 | 9 | 1 |
-| `window` | window functions (OVER) | 0 | 12 | 0 | 15 | 0 |
-| `filter` | WHERE / HAVING conditions beyond join conditions | 26 | 20 | 34 | 99 | 21 |
-| `point-lookup` | a few rows from a large table by key | 3 | 0 | 1 | 0 | 0 |
-| `top-n` | ORDER BY with LIMIT | 31 | 18 | 1 | 80 | 5 |
-| `join` | at least one join | 0 | 20 | 28 | 97 | 18 |
-| `many-joins` | at least 8 joins | 0 | 20 | 10 | 18 | 0 |
-| `outer-join` | LEFT, RIGHT or FULL OUTER JOIN | 0 | 14 | 28 | 11 | 1 |
-| `semi-join` | EXISTS or IN sub-query | 0 | 2 | 0 | 15 | 4 |
-| `anti-join` | NOT EXISTS or NOT IN sub-query | 0 | 1 | 0 | 3 | 3 |
-| `subquery` | scalar or correlated sub-query | 0 | 0 | 0 | 14 | 6 |
-| `cte` | WITH | 0 | 20 | 0 | 30 | 0 |
-| `cte-reuse` | a common table expression read more than once | 0 | 7 | 0 | 18 | 0 |
-| `recursive` | WITH RECURSIVE | 0 | 19 | 0 | 0 | 0 |
-| `set-operation` | UNION, INTERSECT or EXCEPT | 0 | 3 | 1 | 21 | 0 |
-| `string-match` | LIKE or regular expressions | 5 | 0 | 0 | 1 | 6 |
-| `unnest` | UNNEST (lateral explode) | 0 | 2 | 0 | 0 | 0 |
-| `metadata` | information_schema, SHOW or system tables | 0 | 0 | 6 | 0 | 0 |
-| `authorization` | row filters or column masks of an access control policy | 0 | 0 | 28 | 0 | 0 |
-| `wide-table` | a table with very many columns | 0 | 0 | 5 | 0 | 0 |
-| `many-tables` | very many tables in one query or listing | 0 | 0 | 6 | 0 | 0 |
+| tag | meaning | clickbench | hierarchy | logistics | ssb | tpcds | tpch |
+|---|---|---|---|---|---|---|---|
+| `aggregation` | aggregate functions (sum, count, avg, ...) | 38 | 20 | 38 | 13 | 96 | 22 |
+| `group-by` | GROUP BY | 29 | 20 | 36 | 10 | 82 | 16 |
+| `grouping-sets` | ROLLUP, CUBE or GROUPING SETS | 0 | 4 | 0 | 0 | 11 | 0 |
+| `distinct` | SELECT DISTINCT or an aggregate over DISTINCT values | 8 | 17 | 34 | 0 | 9 | 1 |
+| `window` | window functions (OVER) | 0 | 12 | 0 | 0 | 15 | 0 |
+| `filter` | WHERE / HAVING conditions beyond join conditions | 26 | 20 | 34 | 13 | 99 | 21 |
+| `point-lookup` | a few rows from a large table by key | 3 | 0 | 1 | 0 | 0 | 0 |
+| `top-n` | ORDER BY with LIMIT | 31 | 18 | 1 | 0 | 80 | 5 |
+| `join` | at least one join | 0 | 20 | 28 | 13 | 97 | 18 |
+| `many-joins` | at least 8 joins | 0 | 20 | 10 | 0 | 18 | 0 |
+| `outer-join` | LEFT, RIGHT or FULL OUTER JOIN | 0 | 14 | 28 | 0 | 11 | 1 |
+| `semi-join` | EXISTS or IN sub-query | 0 | 2 | 0 | 0 | 15 | 4 |
+| `anti-join` | NOT EXISTS or NOT IN sub-query | 0 | 1 | 0 | 0 | 3 | 3 |
+| `subquery` | scalar or correlated sub-query | 0 | 0 | 0 | 0 | 14 | 6 |
+| `cte` | WITH | 0 | 20 | 0 | 0 | 30 | 0 |
+| `cte-reuse` | a common table expression read more than once | 0 | 7 | 0 | 0 | 18 | 0 |
+| `recursive` | WITH RECURSIVE | 0 | 19 | 0 | 0 | 0 | 0 |
+| `set-operation` | UNION, INTERSECT or EXCEPT | 0 | 3 | 1 | 0 | 21 | 0 |
+| `string-match` | LIKE or regular expressions | 5 | 0 | 0 | 0 | 1 | 6 |
+| `unnest` | UNNEST (lateral explode) | 0 | 2 | 0 | 0 | 0 | 0 |
+| `metadata` | information_schema, SHOW or system tables | 0 | 0 | 6 | 0 | 0 | 0 |
+| `authorization` | row filters or column masks of an access control policy | 0 | 0 | 28 | 0 | 0 | 0 |
+| `wide-table` | a table with very many columns | 0 | 0 | 5 | 0 | 0 | 0 |
+| `many-tables` | very many tables in one query or listing | 0 | 0 | 6 | 0 | 0 | 0 |
 
 ## TPC-H (derived)
 
@@ -298,6 +298,58 @@ configurations only.
 | `q41` | CounterID = 62 and July 2013: URLHash = constant, group by window size, OFFSET | aggregation group-by filter point-lookup top-n |  |
 | `q42` | CounterID = 62 and two days: page views per minute (DATE_TRUNC), OFFSET | aggregation group-by filter top-n |  |
 
+## Star Schema Benchmark (SSB, derived)
+
+The Star Schema Benchmark (O'Neil, O'Neil, Chen, revision 3, 2009) turns TPC-H into a star, the
+usual shape of tables behind a dashboard: the fact table `lineorder` (6 million rows at SF1) and the small
+dimensions `customer`, `supplier`, `part` and `date`. The 13 queries of the paper come in four flights that filter
+on one to four dimensions, and each query of a flight reads fewer rows, down to a handful in Q3.4.
+
+**The data is derived, so results are not comparable to published SSB results.** `src/ldbench/ssbgen.py` applies the
+paper's rules to the TPC-H tables of `tpcgen-cli`. The authors' generator is a changed TPC `dbgen`, and the published
+copies we looked at have no licence, so ldbench does not use it. The columns, the table sizes and the share of
+`lineorder` that the queries read are those of the paper (the rows per query below, next to its estimate); the
+rows themselves are not. What else differs is in the benchmark definition. Two queries follow the paper's text where
+its SQL contradicts it (Q1.3 and Q2.3, see the query files), and Q3.1 to Q3.4 have tie-breakers in ORDER BY.
+
+SSB has no answer sets, so results are compared between configurations only. Every query returns rows at SF1 and
+SF10, so equal answers say something; Q3.4 has the fewest (from 10 and 49 rows of `lineorder`).
+**Scale factor 100 (600 million rows) was not tried**, neither generating nor loading it. The join of the two TPC-H
+tables streams: it needed 0.6 GB of memory at SF1 and 0.7 GB at SF10.
+
+- Tables: `lineorder`, `customer`, `supplier`, `part`, `date`
+- Scale factors: 1, 10, 100
+- Definition: [`src/ldbench/benchmarks/ssb/benchmark.yaml`](../src/ldbench/benchmarks/ssb/benchmark.yaml)
+
+### Table layouts
+
+| layout | published setup | what it is |
+|---|---|---|
+| `unpartitioned` (default) | no | Unpartitioned, unsorted tables loaded with CREATE TABLE AS SELECT from the generated data (no ANALYZE after loading; Trino collects Iceberg statistics while writing). _The paper defines the tables, not how to store them; they are loaded like Trino's own TPC-H setup._ |
+| `date-partitioned` | no | lineorder partitioned by month (80 partitions): lo_orderdate is a number like 19980327, and truncate(..., 100) leaves out the day. The queries filter the date table, not lineorder, so an engine skips partitions only if it passes the dates it found on to the scan (dynamic filters). _ldbench layout for partition pruning through a join, not a published SSB setup. The paper names time as one of the orders of lineorder that help its queries (section 3.2)._ |
+
+### Query subsets
+
+- `quick`: Five queries: one of each flight, with one (Q1.1), two (Q2.1), three (Q3.1) and four (Q4.1) dimensions, and the search for a handful of rows (Q3.4).
+
+### Queries
+
+| query | what it does | tags | Trino override |
+|---|---|---|---|
+| `q11` | Q1.1: discounts given up in one year. Join with the date table, filters on discount and quantity; reads 118,598 rows of lineorder at SF1 (paper: 116,883) | aggregation filter join |  |
+| `q12` | Q1.2: the same for one month and other discounts and quantities; reads 4,301 rows of lineorder at SF1 (paper: 3,896) | aggregation filter join |  |
+| `q13` | Q1.3: the same for one week; reads 494 rows of lineorder at SF1 (paper: 450) | aggregation filter join |  |
+| `q21` | Q2.1: revenue per year and brand of one product category, sold by suppliers of one region (3 joins); reads 45,903 rows of lineorder at SF1 (paper: 48,000) | aggregation group-by filter join |  |
+| `q22` | Q2.2: the same for eight brands, a range of texts; reads 10,947 rows of lineorder at SF1 (paper: 9,600) | aggregation group-by filter join |  |
+| `q23` | Q2.3: the same for one brand; reads 1,028 rows of lineorder at SF1 (paper: 1,200) | aggregation group-by filter join |  |
+| `q31` | Q3.1: revenue per customer nation, supplier nation and year within one region (3 joins), six years; reads 246,583 rows of lineorder at SF1 (paper: 205,714) | aggregation group-by filter join |  |
+| `q32` | Q3.2: the same per city within one nation; reads 8,736 rows of lineorder at SF1 (paper: 8,228) | aggregation group-by filter join |  |
+| `q33` | Q3.3: the same for two cities; reads 352 rows of lineorder at SF1 (paper: 329) | aggregation group-by filter join |  |
+| `q34` | Q3.4: the same for two cities in one month, a needle in a haystack; reads 10 rows of lineorder at SF1 (paper: 5) | aggregation group-by filter join |  |
+| `q41` | Q4.1: profit per year and customer nation, with filters on customer, supplier and part (4 joins); reads 90,070 rows of lineorder at SF1 (paper: 96,000) | aggregation group-by filter join |  |
+| `q42` | Q4.2: drill down to two years, per supplier nation and category; reads 21,703 rows of lineorder at SF1 (paper: 27,428) | aggregation group-by filter join |  |
+| `q43` | Q4.3: drill down to one supplier nation and one category, per city and brand; reads 484 rows of lineorder at SF1 (paper: 549) | aggregation group-by filter join |  |
+
 ## Hierarchy (TPC-DS based, derived)
 
 A ldbench benchmark for recursive queries and wide joins. It reuses 14 TPC-DS tables
@@ -434,4 +486,6 @@ subset `portable`: every engine enforces the same rules (`benchmarks/logistics/r
   taken from the specifications; TPC-DS business questions from Appendix B, v2.10.0).
 - tpcgen-cli: https://github.com/datafusion-contrib/tpcgen-rs
 - ClickBench: https://github.com/ClickHouse/ClickBench
+- Star Schema Benchmark, revision 3: https://www.cs.umb.edu/~poneil/StarSchemaB.PDF (queries, tables);
+  its generator, not used here: https://github.com/electrum/ssb-dbgen, https://github.com/eyalroz/ssb-dbgen
 - Trino OPA access control: https://trino.io/docs/current/security/opa-access-control.html

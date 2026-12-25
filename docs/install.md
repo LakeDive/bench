@@ -497,7 +497,7 @@ set in the profile ([profiles.md](profiles.md), [how-to](how-to.md#load-tests-an
 
 - **Internal CA.** When Trino or GitLab use certificates from your own CA, add a CI/CD variable of type *File*
   named `LDBENCH_CA_BUNDLE` with the CA bundle. For the Helm chart, also set `caBundle` in `values.yaml`.
-- **No internet.** Use TPC-H, TPC-DS, hierarchy or logistics. ClickBench downloads its data from the internet.
+- **No internet.** Use TPC-H, TPC-DS, SSB, hierarchy or logistics. ClickBench downloads its data from the internet.
 - **Profiles that start their own Trino** (`cluster.type: docker`) also need these images in your registry, named
   in CI/CD variables: `LDBENCH_TRINO_IMAGE_REPO` (for example `registry.internal/trinodb/trino`; name releases by
   number, such as `484`), `LDBENCH_SEAWEEDFS_IMAGE`, `LDBENCH_REST_CATALOG_IMAGE` and, for access control,

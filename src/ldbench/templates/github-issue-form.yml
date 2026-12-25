@@ -8,7 +8,7 @@ body:
   - {type: input, id: change, attributes: {label: Change, description: A second target to compare with the baseline}}
   - {type: input, id: more, attributes: {label: More targets, description: Space separated}}
   - {type: input, id: profile, attributes: {label: Cluster profile, description: "A name from profiles/clusters of this repository, for example `__PROFILE__`"}, validations: {required: true}}
-  - {type: input, id: benchmark, attributes: {label: Benchmark, description: "`tpch` (default), `tpcds`, `clickbench`, `hierarchy` or `logistics`"}}
+  - {type: input, id: benchmark, attributes: {label: Benchmark, description: "`tpch` (default), `tpcds`, `clickbench`, `ssb`, `hierarchy` or `logistics`"}}
   - {type: input, id: scale_factor, attributes: {label: Scale factor, description: "One that the cluster profile allows (default `1`)"}}
   - {type: input, id: layouts, attributes: {label: Table layouts, description: Comma separated}}
   - {type: input, id: preset, attributes: {label: Repetitions, description: "`quick`, `standard` (default) or `thorough`"}}

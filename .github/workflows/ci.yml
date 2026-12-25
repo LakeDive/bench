@@ -14,6 +14,9 @@ jobs:
       - run: uv sync --extra dev
       - run: uv run ruff check src scripts tests
       - run: uv run pytest -q
+      - name: The Star Schema Benchmark on real TPC-H data reads the rows that its docs say
+        env: {LDBENCH_TEST_SSB: "1"}
+        run: uv run pytest -q tests/test_ssb.py
       - name: Benchmark docs are up to date
         run: uv run python scripts/make_docs.py && git diff --exit-code docs/benchmarks.md docs/query-profile.md
       - name: CLI loads and benchmark definitions parse
@@ -71,7 +74,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        benchmark: [tpch, tpcds, clickbench, hierarchy, logistics]
+        benchmark: [tpch, tpcds, clickbench, ssb, hierarchy, logistics]
     env:
       LDBENCH_HOME: ${{ github.workspace }}/.ldbench
     steps:

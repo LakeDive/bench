@@ -33,6 +33,22 @@ Parquet dataset (100 files of about 1 million rows); SF N loads the first N file
 the full ClickBench dataset. The queries and the load (raw table plus timestamp conversion) are
 ClickBench's own Trino versions. ClickBench publishes no answers, so results are compared between
 configurations only.""",
+    "ssb": """The Star Schema Benchmark (O'Neil, O'Neil, Chen, revision 3, 2009) turns TPC-H into a star, the
+usual shape of tables behind a dashboard: the fact table `lineorder` (6 million rows at SF1) and the small
+dimensions `customer`, `supplier`, `part` and `date`. The 13 queries of the paper come in four flights that filter
+on one to four dimensions, and each query of a flight reads fewer rows, down to a handful in Q3.4.
+
+**The data is derived, so results are not comparable to published SSB results.** `src/ldbench/ssbgen.py` applies the
+paper's rules to the TPC-H tables of `tpcgen-cli`. The authors' generator is a changed TPC `dbgen`, and the published
+copies we looked at have no licence, so ldbench does not use it. The columns, the table sizes and the share of
+`lineorder` that the queries read are those of the paper (the rows per query below, next to its estimate); the
+rows themselves are not. What else differs is in the benchmark definition. Two queries follow the paper's text where
+its SQL contradicts it (Q1.3 and Q2.3, see the query files), and Q3.1 to Q3.4 have tie-breakers in ORDER BY.
+
+SSB has no answer sets, so results are compared between configurations only. Every query returns rows at SF1 and
+SF10, so equal answers say something; Q3.4 has the fewest (from 10 and 49 rows of `lineorder`).
+**Scale factor 100 (600 million rows) was not tried**, neither generating nor loading it. The join of the two TPC-H
+tables streams: it needed 0.6 GB of memory at SF1 and 0.7 GB at SF10.""",
     "hierarchy": """A ldbench benchmark for recursive queries and wide joins. It reuses 14 TPC-DS tables
 (`tpcgen-cli`) and adds three trees of exactly 30 levels generated from the TPC-DS keys by
 `src/ldbench/hiergen.py` (numpy, seeded): employees (`employee`, one per 10 customers), product
@@ -114,7 +130,7 @@ def main() -> None:
              "and, for local runs, **DuckDB** and **DataFusion** (it reads the Parquet files of the tables).",
              "Other table formats or connectors (Hive, Delta Lake, ...) need a loader",
              "and other engines a plugin; see \"Adding an engine or connector\" in the README.", "",
-             "Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results; the",
+             "Results derived from TPC-H / TPC-DS / ClickBench / SSB are not comparable to published results; the",
              "ldbench benchmarks (hierarchy, logistics) are only comparable between configurations of a run.", "",
              "Every query has tags that say what kind of work it does (derived from the SQL by",
              "`src/ldbench/tags.py`, plus a few the SQL does not show). Select them with `queries: tag:<name>`",
@@ -126,7 +142,7 @@ def main() -> None:
         lines.append(f"| `{tag}` | {meaning} | "
                      + " | ".join(str(len(tags.tagged(n, tag))) for n in benchmarks.available()) + " |")
     lines.append("")
-    for name in ("tpch", "tpcds", "clickbench", "hierarchy", "logistics"):
+    for name in ("tpch", "tpcds", "clickbench", "ssb", "hierarchy", "logistics"):
         b = benchmarks.load(name)
         lines += [f"## {b.title}", "", INTRO[name], "",
                   f"- Tables: {', '.join(f'`{t}`' for t in b.tables)}",
@@ -158,6 +174,8 @@ def main() -> None:
               "  taken from the specifications; TPC-DS business questions from Appendix B, v2.10.0).",
               "- tpcgen-cli: https://github.com/datafusion-contrib/tpcgen-rs",
               "- ClickBench: https://github.com/ClickHouse/ClickBench",
+              "- Star Schema Benchmark, revision 3: https://www.cs.umb.edu/~poneil/StarSchemaB.PDF (queries, tables);",
+              "  its generator, not used here: https://github.com/electrum/ssb-dbgen, https://github.com/eyalroz/ssb-dbgen",
               "- Trino OPA access control: https://trino.io/docs/current/security/opa-access-control.html", ""]
     OUT.write_text("\n".join(lines))
     print(f"wrote {OUT}")

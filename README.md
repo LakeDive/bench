@@ -32,7 +32,7 @@ request a benchmark of its change, read the verified results and plan diffs, and
 The same pages, easier to read: [bench.lakedive.org/docs](https://bench.lakedive.org/docs).
 Also: [hardware and funding](docs/funding.md) · [governance](GOVERNANCE.md)
 
-> Results derived from TPC-H / TPC-DS / ClickBench are not comparable to published results.
+> Results derived from TPC-H / TPC-DS / ClickBench / SSB are not comparable to published results.
 
 ## Built for AI coding agents
 
@@ -66,7 +66,8 @@ benchmark to flatter its change. Branch and pull request runs are listed on the
   [plugins](#adding-an-engine-or-connector) for local runs; requests on bench.lakedive.org run Trino only, and so do
   replays and JMH. Load tests run Trino, DuckDB, DataFusion and plugins with the capability `concurrent_sessions`,
   `check-sql` those with `explain`.
-- **Benchmarks:** TPC-H (22 queries), TPC-DS (99) and ClickBench (43), and two ldbench benchmarks:
+- **Benchmarks:** TPC-H (22 queries), TPC-DS (99), ClickBench (43) and the Star Schema Benchmark
+  (SSB, 13, on data derived from TPC-H), and two ldbench benchmarks:
   **hierarchy** (20 queries: `WITH RECURSIVE` over 30-level trees, 15 to 22 joins of every kind, CTEs
   read several times, windows, ROLLUP / CUBE; on TPC-DS tables) and **logistics** (42 queries: Trino
   with Open Policy Agent row filters, column masks and metadata access checks, a 1,000-column table
@@ -375,7 +376,7 @@ stored as `runs/<run_id>/result.json` on the `results` branch.
 
 ```
 ldbench stack up|down|export FILE|import FILE
-ldbench dataset build -b tpch|tpcds|clickbench|hierarchy|logistics --sf N [--layout NAME] [--loader 484]
+ldbench dataset build -b tpch|tpcds|clickbench|ssb|hierarchy|logistics --sf N [--layout NAME] [--loader 484]
 ldbench dataset list
 ldbench layouts [-b BENCHMARK]
 ldbench queries -b tpcds|all [-q quick|tag:window] [-t TAG] [-m REGEX] [--show]   # selection and tags
@@ -422,6 +423,7 @@ src/ldbench/
   stack.py dataset.py     shared storage and catalog, dataset build
   storageproxy.py         optional S3 proxy: requests per query, simulated latency
   hiergen.py loggen.py    generated data of the hierarchy and logistics benchmarks (numpy, seeded)
+  ssbgen.py               the star schema of SSB from TPC-H tables
   tags.py jmh.py          query tags (from the SQL), JMH comparisons
   runner.py validate.py   execution, metrics, plans, answer validation
   timeuse.py              where the time of a run went

@@ -47,7 +47,7 @@ function providerConfig(env: Env) {
   };
 }
 
-const BENCHMARKS = ["tpch", "tpcds", "clickbench", "hierarchy", "logistics"] as const;
+const BENCHMARKS = ["tpch", "tpcds", "clickbench", "ssb", "hierarchy", "logistics"] as const;
 const PROFILES = ["gh-standard", "gh-distributed", "colab-highmem"] as const;
 const PRESETS = ["quick", "standard", "thorough"] as const;
 const VARIANTS = ["defaults", "access-control", "dynamic-filtering", "large-dynamic-filters", "resource-groups"] as const;
@@ -896,7 +896,7 @@ const TOOLS = [
   {
     name: "list_benchmarks",
     description:
-      "List all available LakeDive benchmarks (tpch, tpcds, clickbench, hierarchy, logistics) with plain-English explanations of what each models, tables, scale factors, Iceberg layouts, validation policy, published run counts, and the full catalog of 24 SQL tags with meanings.",
+      "List all available LakeDive benchmarks (tpch, tpcds, clickbench, ssb, hierarchy, logistics) with plain-English explanations of what each models, tables, scale factors, Iceberg layouts, validation policy, published run counts, and the full catalog of 24 SQL tags with meanings.",
     inputSchema: { type: "object", properties: {} },
   },
   {
