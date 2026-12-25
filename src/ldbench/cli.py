@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -239,8 +240,8 @@ def engines_check(name, target, memory, statement_timeout_s, cluster_file) -> No
     Needs the storage stack (started if necessary), but no dataset. Exits with 1 when a check fails."""
     from .engines import conformance
 
-    if statement_timeout_s is not None and statement_timeout_s <= 0:
-        raise click.UsageError("--timeout must be positive")
+    if statement_timeout_s is not None and (not math.isfinite(statement_timeout_s) or statement_timeout_s <= 0):
+        raise click.UsageError("--timeout must be a finite positive number")
     cluster = yaml.safe_load(Path(cluster_file).read_text()) if cluster_file else None
     cluster = cluster.get("cluster", cluster) if cluster else {}
     try:

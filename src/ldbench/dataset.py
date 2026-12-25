@@ -38,7 +38,7 @@ LOADER_CONFIG = {"query.max-memory-per-node": "5GB", "query.max-memory": "5GB"}
 # leaving 56% for the general pool. query.max-memory-per-node=5GB needs 5 / 0.56 ~= 8.93 GiB.
 MIN_LOADER_MEMORY = "9g"
 MIN_LOADER_MEMORY_BYTES = 9 * 1024**3
-_MEMORY_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([bkmgt]?)(?:i?b?)?\s*$", re.IGNORECASE)
+_MEMORY_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:([kmgt])(?:ib|i|b)?|b)?\s*$", re.IGNORECASE)
 
 
 def _memory_bytes(size: object) -> int:
@@ -52,9 +52,9 @@ def _memory_bytes(size: object) -> int:
 def check_loader_memory(resources: dict | None, cluster: dict | None = None) -> None:
     """Refuse a loader memory limit too small for LOADER_CONFIG before starting the loader."""
     mem = (resources or {}).get("memory")
-    if not mem and cluster and cluster.get("loader"):
+    if mem is None and cluster and cluster.get("loader"):
         mem = cluster["loader"].get("memory")
-    if not mem:
+    if mem is None:
         return   # default is 10g
     if _memory_bytes(mem) < MIN_LOADER_MEMORY_BYTES:
         raise ValueError(

@@ -579,9 +579,114 @@ def test_check_times_out_a_hanging_statement_and_stops_engine(monkeypatch):
     assert len(engine.procs) == 1 and engine.procs[0].poll() is not None
 
 
-def test_engines_check_rejects_non_positive_timeout(acme, monkeypatch):
-    out, _ = _check(monkeypatch, "acme", "--timeout", "0")
-    assert out.exit_code != 0 and "--timeout must be positive" in out.output
+@pytest.mark.parametrize("bad", ["0", "-1", "nan", "inf", "-inf"])
+def test_engines_check_rejects_non_positive_timeout(acme, monkeypatch, bad):
+    out, _ = _check(monkeypatch, "acme", "--timeout", bad)
+    assert out.exit_code != 0 and "--timeout must be a finite positive number" in out.output
+    with pytest.raises(ValueError, match="must be a finite positive number"):
+        conformance.check(acme, "latest", statement_timeout_s=float(bad))
+
+
+def test_check_marks_engine_stuck_when_cancel_raises_while_query_runs(monkeypatch):
+    monkeypatch.setattr(conformance, "CANCEL_AFTER_S", 0.2)
+    monkeypatch.setattr(conformance, "CANCEL_WITHIN_S", 0.5)
+    engine = _SubprocessStubbornEngine()
+    orig_start = engine.start
+
+    def start(*args, **kwargs):
+        running = orig_start(*args, **kwargs)
+        orig_session = running.session
+
+        def session(*a, **kw):
+            s = orig_session(*a, **kw)
+            calls = [0]
+
+            def failing_cancel() -> None:
+                calls[0] += 1
+                if calls[0] > 1:
+                    raise RuntimeError("cancel RPC failed")
+
+            s.cancel = failing_cancel
+            return s
+
+        running.session = session
+        return running
+
+    engine.start = start
+    reports: list[tuple[str, str | None]] = []
+    started = time.monotonic()
+    try:
+        ok = conformance.check(engine, "latest", report=lambda what, err: reports.append((what, err)),
+                               statement_timeout_s=0.5)
+    finally:
+        for p in engine.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+    assert not ok
+    assert time.monotonic() - started < 5.0
+    by_name = dict(reports)
+    assert by_name["cancel"] is not None and "cancel() failed: cancel RPC failed" in by_name["cancel"], reports
+    assert by_name["stop"] is None, reports
+    assert "explain" not in by_name
+    assert len(engine.procs) == 1 and engine.procs[0].poll() is not None
+
+
+def test_time_limit_check_honors_statement_timeout_s(monkeypatch):
+    monkeypatch.setattr(conformance, "CANCEL_AFTER_S", 0.2)
+    monkeypatch.setattr(conformance, "CANCEL_WITHIN_S", 60)
+    seen: list[float] = []
+    real_together = conformance._together
+
+    def spy_together(fn, sessions, within_s):
+        seen.append(within_s)
+        return real_together(fn, sessions, within_s)
+
+    monkeypatch.setattr(conformance, "_together", spy_together)
+    engine = _SubprocessStubbornEngine()
+    orig_start = engine.start
+
+    def start(*args, **kwargs):
+        running = orig_start(*args, **kwargs)
+        orig_session = running.session
+
+        def session(*a, **kw):
+            s = orig_session(*a, **kw)
+            orig_exec = s.execute
+
+            def execute(sql, fetch=True):
+                if "d12" in sql:
+                    s._client_cancel.clear()
+                    if s._client_cancel.wait(30):
+                        raise RuntimeError("cancelled")
+                return orig_exec(sql, fetch=fetch)
+
+            s.execute = execute
+            s.cancel = s._client_cancel.set
+            return s
+
+        running.session = session
+        return running
+
+    engine.start = start
+    try:
+        ok = conformance.check(engine, "latest", statement_timeout_s=1.5)
+    finally:
+        for p in engine.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+    assert ok
+    assert any(abs(w - 1.7) < 1e-6 for w in seen), seen
+
+
+def test_best_effort_cancel_swallows_cancel_errors():
+    class _FailingCancelSession:
+        def cancel(self) -> None:
+            raise RuntimeError("boom")
+
+    bounded = conformance._BoundedSession(_FailingCancelSession(), 0.5)
+    bounded._best_effort_cancel()
 
 
 # ---------------------------------------------------------------- a run with two engines

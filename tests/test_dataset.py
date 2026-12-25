@@ -25,11 +25,22 @@ def test_default_loader_memory_is_accepted():
     dataset.check_loader_memory({})
 
 
-def test_invalid_loader_memory_is_refused():
+@pytest.mark.parametrize("bad", ["0g", "not-a-size", "", 0, "10ib", "10bi", "10bib"])
+def test_invalid_loader_memory_is_refused(bad):
     with pytest.raises(ValueError, match="loader memory must be a size"):
-        dataset.check_loader_memory({"memory": "0g"})
+        dataset.check_loader_memory({"memory": bad})
+
+
+def test_empty_cluster_loader_memory_is_refused():
     with pytest.raises(ValueError, match="loader memory must be a size"):
-        dataset.check_loader_memory({"memory": "not-a-size"})
+        dataset.check_loader_memory(None, {"type": "kubernetes", "loader": {"memory": ""}})
+
+
+def test_cli_dataset_build_refuses_empty_loader_memory(monkeypatch):
+    monkeypatch.setattr(stack, "ensure_up", lambda: (_ for _ in ()).throw(AssertionError("stack started")))
+    res = CliRunner().invoke(main, ["dataset", "build", "-b", "tpch", "--sf", "1", "--loader-memory", ""])
+    assert res.exit_code == 1
+    assert "loader memory must be a size" in res.output
 
 
 def test_cluster_loader_memory_is_validated():

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -87,7 +88,11 @@ class _BoundedSession:
         self._timeout_s = timeout_s
 
     def _best_effort_cancel(self) -> None:
-        t = threading.Thread(target=self.raw.cancel, daemon=True)
+        def _cancel() -> None:
+            with suppress(Exception):
+                self.raw.cancel()
+
+        t = threading.Thread(target=_cancel, daemon=True)
         t.start()
         t.join(min(2.0, self._timeout_s))
 
@@ -116,8 +121,8 @@ def check(engine: Engine, spec: str, cluster: dict | None = None, resources: dic
     """Runs every check, tells `report(check, error or None)` and returns whether all passed. After a failed
     resolve or start the rest cannot run; a started engine is always stopped."""
     timeout_s = STATEMENT_TIMEOUT_S if statement_timeout_s is None else float(statement_timeout_s)
-    if timeout_s <= 0:
-        raise ValueError(f"statement_timeout_s must be positive, not {timeout_s}")
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError(f"statement_timeout_s must be a finite positive number, not {timeout_s}")
     passed = True
     stuck = False
 
@@ -180,7 +185,7 @@ def check(engine: Engine, spec: str, cluster: dict | None = None, resources: dic
 
                     run("concurrent sessions", lambda: _concurrent_sessions(sessions, sql, timeout_s))
                     run("closing sessions", lambda: _closing_sessions(running, sessions, sql))
-                    run("time limit in every session", lambda: _time_limit(engine, running, sessions, sql))
+                    run("time limit in every session", lambda: _time_limit(engine, running, sessions, sql, timeout_s))
                     run("cancel one of several sessions", lambda: _cancel_one(running, sessions, sql, timeout_s))
     finally:
         run("stop", lambda: _stop(running, external, timeout_s))
@@ -268,6 +273,10 @@ def _cancel(session: _BoundedSession, sql: Callable[[str], str], timeout_s: floa
         session.cancel()
     except _TimedOut as e:
         raise _EngineStuck(f"cancel() did not finish within {timeout_s:g} s") from e
+    except Exception as e:
+        if thread.is_alive():
+            raise _EngineStuck(f"cancel() failed: {e}") from e
+        raise
     wait_s = min(CANCEL_WITHIN_S, timeout_s)
     thread.join(wait_s)
     if thread.is_alive():
@@ -408,7 +417,7 @@ def _restart_said(running) -> Callable[[Exception | None], str | None]:
     return wrong
 
 
-def _time_limit(engine: Engine, running, sessions, sql: Callable[[str], str]) -> None:
+def _time_limit(engine: Engine, running, sessions, sql: Callable[[str], str], timeout_s: float) -> None:
     """Every session reaches the limit, or fails because the engine had to restart for the limit of another one."""
     not_restarted, reached = _restart_said(running), []
     settings = engine.timeout_settings(f"{CANCEL_AFTER_S}s") if hasattr(engine, "timeout_settings") else None
@@ -430,7 +439,7 @@ def _time_limit(engine: Engine, running, sessions, sql: Callable[[str], str]) ->
                 return None
             return f"returned {rows!r}"
 
-        for wrong in _together(limited, opened, CANCEL_AFTER_S + CANCEL_WITHIN_S):
+        for wrong in _together(limited, opened, CANCEL_AFTER_S + min(CANCEL_WITHIN_S, timeout_s)):
             _expect(not wrong, f"a query over the time limit {wrong}")
         _expect(reached, "no query over the time limit failed because of it; all failed because of a restart")
         for s in opened:
