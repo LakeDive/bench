@@ -1307,10 +1307,11 @@ writes `http://<address>:<port>` to `$LDBENCH_CONFIG_DIR/coordinator-url`. As on
   that many whole CPUs and ends it when it uses more than `memory`, as in a local run. Spill files go to the directory
   in the last argument of the service. Give its container about 2 GB more than `resources.memory`, and no CPU limit.
 - **Wall time** is measured by ldbench from sending the statement until the last row is read, as for Trino. All rows
-  cross the network, also in measured runs, which only count them: then as Arrow data, where Trino sends JSON. At
-  most about 16 MB per statement are on the way, so a slow client or network slows the statement down but needs no
-  memory. The times in a [query profile](query-profile.md) and `process_cpu_ms` are measured on the server, and the
-  second one includes preparing the rows for the network.
+  cross the network, also in measured runs, which only count them: DuckDB 1.5 and DataFusion send counted rows as Arrow
+  data, while DuckDB 2.x sends the first 2,000 rows as JSON (to keep its profiling statistics) and streams any further
+  rows as Arrow; Trino sends JSON. At most about 16 MB per statement are on the way, so a slow client or network slows
+  the statement down but needs no memory. The times in a [query profile](query-profile.md) and `process_cpu_ms` are
+  measured on the server, and the second one includes preparing the rows for the network.
 - **Do not mix the two ways.** The result has `client: network`, and with the `cluster` of the run the machine class is
   another one. When one run has both, the report says that their times do not compare, and `ldbench gate` does not
   compare their wall time.

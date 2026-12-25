@@ -488,13 +488,13 @@ def test_trino_names_its_errors():
 
 def test_the_wall_time_in_this_process_is_measured_around_the_call():
     def execute(session, sql, fetch):
-        time.sleep(0.05)   # e.g. a wait for the engine's lock
+        time.sleep(0.05)   # e.g. a wait for the engine's lock or post-row stats collection
         return StatementResult(None, [], None, 1.0, {}, 0)
 
     ev = _driver(execute, client="in-process").execute(_job(), "l")
     assert ev["wall_ms"] >= 50 and ev["engine_wall_ms"] == 1.0
-    ev = _driver(execute, client="network").execute(_job(), "l")   # a library on a server of its own
-    assert ev["wall_ms"] >= 50 and "engine_wall_ms" not in ev
+    ev = _driver(execute, client="network").execute(_job(), "l")   # _execute_there() stops at end_of_rows
+    assert ev["wall_ms"] == 1.0 and "engine_wall_ms" not in ev
     ev = _driver(execute).execute(_job(), "l")
     assert ev["wall_ms"] == 1.0 and "engine_wall_ms" not in ev
 

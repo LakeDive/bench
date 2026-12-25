@@ -509,12 +509,14 @@ class ProcessSession:
         return StatementResult(rows, r["columns"], None, r["wall_ms"], r["stats"], r["row_count"])
 
     def _execute_there(self, sql: str, fetch: bool) -> StatementResult:
-        """`wall_ms` is measured here, from sending the statement until the last row is read, as for an engine that is a
-        server. So the rows come here also with `fetch=False`: as Arrow batches, which are counted and dropped."""
+        """`wall_ms` is measured here, from waiting for the process until the last row is read (before stats
+        collection), as for an engine that is a server. So the rows come here also with `fetch=False`: DuckDB
+        1.5 and DataFusion send counted rows as Arrow batches, while DuckDB 2.x sends the first 2,000 rows as
+        JSON (to keep its profiling statistics) and streams any further rows as Arrow."""
         rows, count, wall_ms = [] if fetch else None, 0, None
         with self._statement():
-            process = self.running.ready(self)
             started = time.perf_counter()
+            process = self.running.ready(self)
             answer = self.send(process, "execute", self.key, sql=sql, fetch=fetch, stream=True)
             try:
                 while (part := answer.rows.get()) is not None:

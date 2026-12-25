@@ -53,6 +53,14 @@ class Session:
                     raise RuntimeError("interrupted")
         elif what == "crash":
             os._exit(3)
+        elif what == "partial":
+            m["stream"].requests.send(b'{"id": 2, "arrow": true, "bytes": 100')
+            os._exit(3)
+        elif what == "slow_stats":
+            m["stream"].values([[1]], [None])
+            m["stream"].end()
+            time.sleep(float(n))
+            return {"wall_ms": 0.0, "columns": ["a"], "kinds": [None], "row_count": 1, "rows": None, "stats": {}}
         elif what == "eat":
             w.eaten = bytearray(os.urandom(2**20)) * 400
             time.sleep(10)
@@ -440,6 +448,34 @@ def test_a_connection_that_breaks_leaves_nobody_waiting(last, why):
     assert why in fails(_process.result, answer, 5)[0] and why in told[0]
     there.close()
     p.stop()
+
+
+def test_a_worker_dying_mid_line_does_not_hang_the_client(start):
+    r = start()
+    s = r.session(None, {})
+    with ThreadPoolExecutor(1) as pool:
+        text, _ = pool.submit(fails, s.execute, "partial").result(5)
+    assert "exit code 3" in text
+    assert s.execute("rows 1").row_count == 1
+
+
+def test_remote_wall_ms_stops_at_end_of_rows_and_includes_restart_wait(start, monkeypatch):
+    r = start()
+    s = r.session(None, {})
+    s.execute("rows 1")   # open the session first
+    called = time.perf_counter()
+    out = s.execute("slow_stats 0.3", fetch=False)
+    took_ms = (time.perf_counter() - called) * 1000
+    assert took_ms >= 300 and out.wall_ms < 200 and out.row_count == 1
+
+    real_ready = _process.RunningProcess.ready
+
+    def slow_ready(self, session):
+        time.sleep(0.2)
+        return real_ready(self, session)
+
+    monkeypatch.setattr(_process.RunningProcess, "ready", slow_ready)
+    assert s.execute("rows 1", fetch=False).wall_ms >= 200
 
 
 def test_the_engine_ends_with_its_client(start, machine):

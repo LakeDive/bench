@@ -167,9 +167,16 @@ class Engine:
         """Whole lines only, with the bytes that belong to them, so that the client can always read the last one."""
         try:
             for line in self.proc.stdout:
-                size = json.loads(line).get("bytes", 0) if line.startswith(b'{"id"') and b'"bytes": ' in line[-32:] else 0
+                if not line.endswith(b"\n"):
+                    break
+                try:
+                    size = (json.loads(line).get("bytes", 0)
+                            if line.startswith(b'{"id"') and b'"bytes": ' in line[-32:] else 0)
+                except ValueError:
+                    self.kill("its answers cannot be read")
+                    break
                 data = self.proc.stdout.read(size) if size else b""
-                if not line.endswith(b"\n") or len(data) < size:
+                if len(data) < size:
                     break
                 self.conn.sendall(line + data)
             code = self.proc.wait()
