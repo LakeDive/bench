@@ -404,6 +404,186 @@ def test_the_check_finds_a_capability_without_its_hook(acme, monkeypatch, capabi
     assert out.exit_code == 1 and any(message in e for e in errors), out.output
 
 
+class _SubprocessStubbornEngine:
+    """Test engine backed by a real subprocess that ignores cancel() and blocks subsequent statements."""
+
+    name = "stubborn"
+    sql_dialect = "duckdb"
+    capabilities = frozenset({"explain", "concurrent_sessions"})
+
+    def __init__(self, *, cancel_raises_client: bool = False, hang_explain: bool = False):
+        self.cancel_raises_client = cancel_raises_client
+        self.hang_explain = hang_explain
+        self.procs: list[subprocess.Popen] = []
+
+    def resolve(self, spec: str) -> ResolvedTarget:
+        return ResolvedTarget(self.name, spec, None, "1.0", None)
+
+    def start(self, target, overrides, resources, *, cluster=None, catalogs=("iceberg",), label="run",
+              access_control=None):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.procs.append(proc)
+        return _SubprocessStubbornRunning(proc, self.cancel_raises_client, self.hang_explain)
+
+
+class _SubprocessStubbornRunning:
+    def __init__(self, proc: subprocess.Popen, cancel_raises_client: bool, hang_explain: bool):
+        self.proc = proc
+        self.cancel_raises_client = cancel_raises_client
+        self.hang_explain = hang_explain
+        self.effective_config = {"client": "subprocess-test"}
+        self._busy_lock = threading.Lock()
+        self._stopped = threading.Event()
+
+    def session(self, schema, properties, user=None):
+        if self._stopped.is_set() or self.proc.poll() is not None:
+            raise RuntimeError("engine stopped")
+        return _SubprocessStubbornSession(self)
+
+    def stop(self) -> None:
+        self._stopped.set()
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+
+
+class _SubprocessStubbornSession:
+    def __init__(self, running: _SubprocessStubbornRunning):
+        self._running = running
+        self._client_cancel = threading.Event()
+
+    def execute(self, sql: str, fetch: bool = True) -> StatementResult:
+        if self._running._stopped.is_set() or self._running.proc.poll() is not None:
+            raise RuntimeError("engine stopped")
+        if "ldbench_no_such_table" in sql:
+            raise RuntimeError("no such table")
+        if "d12" in sql:
+            self._client_cancel.clear()
+            # Keep the engine wedged until the subprocess is killed by stop().
+            self._running._busy_lock.acquire()
+            try:
+                if self._running.cancel_raises_client:
+                    self._client_cancel.wait(30)
+                    # Simulate a client error while the server keeps the lock held in the background.
+                    def hold_lock() -> None:
+                        self._running._stopped.wait(30)
+                        self._running._busy_lock.release()
+
+                    threading.Thread(target=hold_lock, daemon=True).start()
+                    raise RuntimeError("client gave up on cancel")
+                self._running._stopped.wait(30)
+                return StatementResult([(0,)], ["c"], None, 1.0, {}, 1)
+            finally:
+                if not self._running.cancel_raises_client:
+                    self._running._busy_lock.release()
+        with self._running._busy_lock:
+            if "an_int" in sql:
+                cols = ["an_int", "a_decimal", "a_double", "a_string", "a_date", "a_bool", "a_null"]
+                row = (7, Decimal("12.34"), 1.5, "x", dt.date(2020, 2, 29), True, None)
+                return StatementResult([row] if fetch else None, cols, None, 1.0, {}, 1)
+            rows = [(1,), (2,), (3,)]
+            return StatementResult(rows if fetch else None, ["x"], None, 1.0, {}, 3)
+
+    def explain(self, sql: str) -> str:
+        if self._running.hang_explain:
+            self._running._stopped.wait(30)
+        with self._running._busy_lock:
+            return "SCAN"
+
+    def cancel(self) -> None:
+        if self._running.cancel_raises_client:
+            self._client_cancel.set()
+
+    def close(self) -> None:
+        with self._running._busy_lock:
+            return
+
+
+@pytest.mark.parametrize(("cancel_raises_client", "expected_msg"), [
+    (False, "still runs"),
+    (True, "did not finish within"),
+])
+def test_check_fails_and_stops_subprocess_engine_that_ignores_cancel(monkeypatch, cancel_raises_client, expected_msg):
+    monkeypatch.setattr(conformance, "CANCEL_AFTER_S", 0.2)
+    monkeypatch.setattr(conformance, "CANCEL_WITHIN_S", 0.5)
+    engine = _SubprocessStubbornEngine(cancel_raises_client=cancel_raises_client)
+    reports: list[tuple[str, str | None]] = []
+    started = time.monotonic()
+    try:
+        ok = conformance.check(engine, "latest", report=lambda what, err: reports.append((what, err)),
+                               statement_timeout_s=0.6)
+    finally:
+        for p in engine.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+    elapsed = time.monotonic() - started
+    assert not ok
+    assert elapsed < 5.0, f"conformance.check took {elapsed:.1f}s: {reports}"
+    by_name = dict(reports)
+    assert by_name["cancel"] is not None and expected_msg in by_name["cancel"], reports
+    assert by_name["stop"] is None, reports
+    assert "explain" not in by_name and "concurrent sessions" not in by_name
+    assert len(engine.procs) == 1 and engine.procs[0].poll() is not None
+
+
+def test_check_times_out_a_hanging_statement_and_stops_engine(monkeypatch):
+    monkeypatch.setattr(conformance, "CANCEL_AFTER_S", 0.2)
+    monkeypatch.setattr(conformance, "CANCEL_WITHIN_S", 0.5)
+    engine = _SubprocessStubbornEngine(hang_explain=True)
+    # Allow cancel() to succeed by using a minimal subclass that stops SLOW on cancel.
+    orig_start = engine.start
+
+    def start(*args, **kwargs):
+        running = orig_start(*args, **kwargs)
+        orig_session = running.session
+
+        def session(*a, **kw):
+            s = orig_session(*a, **kw)
+            orig_exec = s.execute
+
+            def execute(sql, fetch=True):
+                if "d12" in sql:
+                    s._client_cancel.clear()
+                    if s._client_cancel.wait(30):
+                        raise RuntimeError("cancelled")
+                return orig_exec(sql, fetch=fetch)
+
+            s.execute = execute
+            s.cancel = s._client_cancel.set
+            return s
+
+        running.session = session
+        return running
+
+    engine.start = start
+    reports: list[tuple[str, str | None]] = []
+    started = time.monotonic()
+    try:
+        ok = conformance.check(engine, "latest", report=lambda what, err: reports.append((what, err)),
+                               statement_timeout_s=0.5)
+    finally:
+        for p in engine.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+    assert not ok
+    assert time.monotonic() - started < 5.0
+    by_name = dict(reports)
+    assert by_name["explain"] is not None and "did not finish within" in by_name["explain"], reports
+    assert by_name["stop"] is None, reports
+    assert len(engine.procs) == 1 and engine.procs[0].poll() is not None
+
+
+def test_engines_check_rejects_non_positive_timeout(acme, monkeypatch):
+    out, _ = _check(monkeypatch, "acme", "--timeout", "0")
+    assert out.exit_code != 0 and "--timeout must be positive" in out.output
+
+
 # ---------------------------------------------------------------- a run with two engines
 class _Trino:
     """Stands in for a started Trino cluster (RunningTrino)."""
