@@ -185,16 +185,16 @@ def check_start(engine: str, overrides: dict, cluster: dict | None = None,
 def storage(engine: str, cluster: dict | None = None) -> dict[str, Any]:
     """The catalog and the storage as this machine reaches them, or the server of a command `cluster`, with the engines'
     keys. The stack is read now: a Kubernetes cluster section chooses it during the run. A server without keys gets those
-    of its role itself (_service.py)."""
+    of its role itself (_service.py). While `stack.s3_through()` is active, S3 traffic goes through the storage proxy."""
     s, remote = stack.STACK, (cluster or {}).get("type") == "command"
-    access, secret = ((s.access_key, s.secret_key) if s.engine_access_key is None else
-                      (s.engine_access_key, s.engine_secret_key))
-    if not access and not remote:
+    s3 = stack.engine_s3_config(host=not remote)
+    if not s3["access_key"] and not remote:
         raise ValueError(f"{engine} cannot use the AWS credential chain here: give engines a key pair of their own "
                          "(LDBENCH_S3_ENGINE_ACCESS_KEY, LDBENCH_S3_ENGINE_SECRET_KEY)")
     return {"uri": s.catalog_uri_internal if remote else s.catalog_uri_host,
-            "s3_endpoint": s.s3_endpoint_internal if remote else s.s3_endpoint_host,
-            "access_key": access, "secret_key": secret, "region": s.region, "path_style": s.path_style}
+            "s3_endpoint": s3["endpoint"],
+            "access_key": s3["access_key"], "secret_key": s3["secret_key"],
+            "region": s.region, "path_style": s3["path_style"]}
 
 
 # ---------------------------------------------------------------- limits

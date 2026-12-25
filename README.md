@@ -268,7 +268,8 @@ Per query and configuration, over the measured runs:
 - the distributed plan (and whether it changed), its joins by kind and distribution (e.g. `SemiJoin
   PARTITIONED`), the result fingerprint, and validation status
 - optional: **S3 requests** per query by operation and purpose, counted by a proxy in a separate untimed pass
-  (`--storage-requests`), and runs with the simulated latency of a cloud object store (`--storage-delay`); see
+  (`--storage-requests`, across Trino, DuckDB, and DataFusion, locally and on external S3 / `command` clusters), and
+  runs with the simulated latency of a cloud object store (`--storage-delay`, local storage only); see
   [Storage requests and simulated latency](docs/how-to.md#storage-requests-and-simulated-latency)
 
 The summary lists significant changes of wall time **and of CPU time** (what Trino's own release benchmarks flag

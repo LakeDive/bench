@@ -315,7 +315,7 @@ def plan_joins(text: str) -> dict[str, int]:
 class DataFusionEngine:
     name = "datafusion"
     sql_dialect = "datafusion"
-    capabilities = frozenset({"explain", "query_profile", "concurrent_sessions", "command"})
+    capabilities = frozenset({"explain", "query_profile", "concurrent_sessions", "command", "storage_proxy"})
     single_node = True
     release = _process.RELEASE
 

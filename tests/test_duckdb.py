@@ -884,8 +884,6 @@ def test_on_an_external_stack_duckdb_gets_the_keys_of_the_engines(start, monkeyp
 
 
 @pytest.mark.parametrize("changes, message", [
-    ({"storage_requests": True}, "engine duckdb: it would read past"),
-    ({"storage_delay": "s3-standard"}, "engine duckdb: it would read past"),
     ({"cluster": {"type": "kubernetes", "namespace": "bench"}}, "duckdb does not support a kubernetes"),
     ({"cluster": {"type": "command", "deploy": "x", "workers": 2}}, "duckdb runs on a single node")])
 def test_what_only_trino_supports_is_refused_before_anything_starts(changes, message):

@@ -302,7 +302,8 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
         from . import storageproxy
 
         with (storageproxy.running(storage_proxy.get("delay"), storage_proxy.get("round", 0),
-                                   storage_proxy.get("count", False)) as proxy,
+                                   storage_proxy.get("count", False), cluster=cluster,
+                                   host_engine=target.image is None) as proxy,
               open_configuration(config_id, t, v, target, bench, cluster, resources, timeout, schema, access_mode,
                                  layout, monitoring, label, telemetry, extra_session, cluster_profile) as conf):
             conf.storage_proxy = proxy
