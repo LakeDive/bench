@@ -154,9 +154,9 @@ def test_nothing_is_sent_before_first_execution_by_default(monkeypatch, tmp_path
     a = report.analyze(res)
     md = report.markdown(res, a)
     html = report.html_report(res, a)
-    assert "Query plans were captured after the last timed execution." in md
+    assert "Query plans were taken after the last timed execution." in md
     assert "Its plan was read just before" not in md
-    assert "Query plans were captured after the last timed execution." in html
+    assert "Query plans were taken after the last timed execution." in html
 
 
 def test_plans_timing_before_runs_explain_first(monkeypatch, tmp_path):
@@ -183,7 +183,7 @@ def test_plans_timing_before_runs_explain_first(monkeypatch, tmp_path):
     assert res["settings"]["plans_timing"] == "before"
     a = report.analyze(res)
     md = report.markdown(res, a)
-    assert "Query plans were captured before the first execution." in md
+    assert "Query plans were taken before the first execution." in md
 
 
 def test_invalid_plans_timing_rejected():
@@ -515,7 +515,7 @@ def test_old_result_opens_cleanly(tmp_path):
     a = report.analyze(loaded)
     md = report.markdown(loaded, a)
     html = report.html_report(loaded, a)
-    assert "Query plans were captured before the first execution." in md
+    assert "Query plans were taken before the first execution." in md
     assert "Warning: unequal limits" not in md
     assert "old-run" in html
     g = gate.evaluate(loaded)

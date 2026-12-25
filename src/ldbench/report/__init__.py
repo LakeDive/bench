@@ -80,9 +80,9 @@ def _plans_note(result: dict) -> str:
         return note
     timing = _plans_timing(result)
     if timing == "after":
-        return "Query plans were captured after the last timed execution."
+        return "Query plans were taken after the last timed execution."
     if timing == "before":
-        return "Query plans were captured before the first execution."
+        return "Query plans were taken before the first execution."
     return "Query plans were not captured in this run, so it is not known whether they changed."
 
 
