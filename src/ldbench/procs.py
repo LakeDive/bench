@@ -42,10 +42,21 @@ def pid_of(name: str) -> int | None:
 
 def start(name: str, cmd: list[str], env: dict[str, str] | None = None, cwd: Path | None = None) -> int:
     """Start `cmd` (stopping an earlier process of the same name) with a clean environment plus `env`."""
+    import shutil
+
+    from .engines import _child
+
     stop(name)
     base = {k: os.environ[k] for k in _PASS_ENV if k in os.environ}
+    proc_env = {**base, **(env or {})}
+    run_cmd = cmd
+    if _child._can_systemd_scope():
+        env_bin = shutil.which("env") or "/usr/bin/env"
+        run_cmd = ["systemd-run", "--user", "--scope", "-q", "--", env_bin, "-i",
+                   *(f"{k}={v}" for k, v in proc_env.items()), *cmd]
+        proc_env = {k: os.environ[k] for k in ("PATH", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
     with open(log_path(name), "w") as out:
-        p = subprocess.Popen(cmd, env={**base, **(env or {})}, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+        p = subprocess.Popen(run_cmd, env=proc_env, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, start_new_session=True)
     (_dir() / f"{name}.pid").write_text(str(p.pid))
     log.info("started %s (pid %d), log %s", name, p.pid, log_path(name))

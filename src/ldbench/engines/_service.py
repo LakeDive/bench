@@ -43,6 +43,11 @@ sys.path.insert(0, str(HERE))
 
 import _child
 
+try:
+    import _cpumeter
+except ImportError:
+    _cpumeter = None
+
 HANDSHAKE_S = 5
 STRANGERS = 16           # connections at a time that did not show the token yet
 BEFORE_S = 30            # the process of the connection before gets this long to end
@@ -218,6 +223,7 @@ class Service:
         self.build = directory / f"build-{self.sha256[:16]}"
         self.strangers = threading.BoundedSemaphore(STRANGERS)
         self.engine = threading.Lock()   # one process at a time: it has the whole server
+        self.active_engine: Engine | None = None
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         for old in directory.glob("build-*"):
             if old != self.build:
@@ -272,7 +278,17 @@ class Service:
         while line := lines.readline(MAX_LINE):
             m = json.loads(line)
             try:
-                if m["op"] == "build":
+                if m["op"] == "cpu":
+                    eng = self.active_engine
+                    if _cpumeter is None:
+                        say(ok=False, role="engine", name="engine", error="cpu meter module not installed")
+                    elif eng is None or eng.proc.poll() is not None:
+                        say(ok=False, role="engine", name="engine", error="no engine process running")
+                    else:
+                        say(**_cpumeter.read_pid_sample(eng.proc.pid, role="engine", name="engine",
+                                                        allow_namespace_root=True))
+                    return
+                elif m["op"] == "build":
                     self.install(lines, m["size"])
                     say(id=m["id"], ok=True)
                 elif m["op"] == "start":
@@ -323,9 +339,11 @@ class Service:
             raise RuntimeError("the engine of another connection still runs")
         try:
             engine = Engine(self, conn, m)
+            self.active_engine = engine
             try:
                 yield engine
             finally:
+                self.active_engine = None
                 engine.end()
         finally:
             self.engine.release()

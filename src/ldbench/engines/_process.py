@@ -702,6 +702,13 @@ class RunningProcess:
             raise ValueError(f"{self.name} has no session properties and no users; its settings go under `config`")
         return self.session_class(self, next(self._keys), schema)
 
+    def cpu_targets(self) -> list[dict[str, Any]]:
+        """Declare this engine's process (or remote server) for external cgroup v2 CPU measurement."""
+        if self.place.server:
+            return [{"name": self.name.lower(), "role": "engine", "service": self.place.server}]
+        return [{"name": self.name.lower(), "role": "engine",
+                 "pid": lambda: self.process.proc.pid if self.process and not self.process.ended else None}]
+
     def stop(self) -> None:
         self.stopped = True   # before looking for the process: _start() looks after it made one
         while True:

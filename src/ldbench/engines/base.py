@@ -165,6 +165,11 @@ class RunningEngine(Protocol):
     #                                                    stack) for the hottest frames
     #   opa_request_count() -> int | None                (access_control) requests the policy server answered so
     #                                                    far; the core reads it before and after every query
+    #   cpu_targets() -> list[dict]                      (optional) control groups, processes, Docker containers,
+    #                                                    Kubernetes pods or remote CPU meters to measure with cgroup
+    #                                                    v2 (`engine_cpu_ms`), e.g. [{"name": ..., "role": ...,
+    #                                                    "pid": ... | "docker": ... | "cgroup": ... | "meter": ...}].
+    #                                                    Leave unimplemented (or return []) when not measurable.
 
 
 class Engine(Protocol):
