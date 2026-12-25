@@ -1332,4 +1332,7 @@ writes `http://<address>:<port>` to `$LDBENCH_CONFIG_DIR/coordinator-url`. As on
   it runs while its keys expire. Use a key pair when queries take longer. This was tested with stand-ins for AWS, not
   on AWS.
 
-**What the network costs.** NUMBERS
+**What the network costs.** A short result costs one round trip. A large one costs what it takes to send it: all 16 columns
+of `lineitem` at scale factor 1 (6 million rows) are 1.0 GB as Arrow data, 169 bytes per row, for both engines, and its
+first column alone is 48 MB. Over 10 Gbit/s the 1.0 GB takes at least 0.8 seconds, whatever the engine does. Most queries of
+the benchmarks return few rows, so look at the number of rows before you compare a query that returns many.
