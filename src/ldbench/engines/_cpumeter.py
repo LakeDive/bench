@@ -211,6 +211,13 @@ def read_pid_ppid(pid: int, proc_root: Path = PROC_ROOT) -> int | None:
         return None
 
 
+def _forbids(cgroup: str, forbid_cgroup: str | None) -> bool:
+    """True when `cgroup` is the harness's own cgroup or an ancestor containing it."""
+    if not forbid_cgroup:
+        return False
+    return cgroup == forbid_cgroup or forbid_cgroup.startswith(cgroup.rstrip("/") + "/")
+
+
 def read_pid_sample(
     pid: int,
     *,
@@ -241,7 +248,7 @@ def read_pid_sample(
             cg_dir = cgroup_root.resolve()
         else:
             cgroup = parse_proc_cgroup(raw_cg)
-            if forbid_cgroup and cgroup == forbid_cgroup:
+            if _forbids(cgroup, forbid_cgroup):
                 raise MeterError("engine shares a cgroup with ldbench (dedicated cgroup v2 required)")
             cg_dir = resolve_cgroup_path(cgroup, cgroup_root)
         counters = read_cgroup_counters(cg_dir)
@@ -275,12 +282,15 @@ def read_cgroup_sample(
     cgroup_root: Path = CGROUP_ROOT,
     proc_root: Path = PROC_ROOT,
     include_pod: bool = True,
+    forbid_cgroup: str | None = None,
 ) -> dict[str, Any]:
     """Read a sample directly from a known cgroup path (e.g. a plugin-declared cgroup)."""
     label = name or role
     try:
         parts = _check_rel_path(cgroup)
         norm = "/" + "/".join(parts)
+        if _forbids(norm, forbid_cgroup):
+            raise MeterError("engine shares a cgroup with ldbench (dedicated cgroup v2 required)")
         boot_id = read_boot_id(proc_root)
         cg_dir = resolve_cgroup_path(norm, cgroup_root)
         counters = read_cgroup_counters(cg_dir)
@@ -385,6 +395,8 @@ def diff_samples(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> d
         return {"ok": False, "reason": "no CPU meter samples"}
     by_b = {s.get("name", f"#{i}"): s for i, s in enumerate(before)}
     by_a = {s.get("name", f"#{i}"): s for i, s in enumerate(after)}
+    if len(by_b) != len(before) or len(by_a) != len(after):
+        return {"ok": False, "reason": "duplicate CPU meter target names"}
     if set(by_b) != set(by_a):
         return {"ok": False, "reason": "CPU meter targets changed between before and after"}
 
@@ -539,7 +551,7 @@ class MeterServer:
                 if not line:
                     return
                 req = json.loads(line)
-                if req.get("op") != "sample":
+                if not isinstance(req, dict) or req.get("op") != "sample":
                     ans: dict[str, Any] = {"ok": False, "role": self.role, "name": self.name, "error": "unknown op"}
                 else:
                     ans = self.sample()

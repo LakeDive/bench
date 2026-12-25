@@ -559,8 +559,11 @@ def summarize_level(events: list[dict], level: dict, samples: list[dict] | None 
     if ec := level.get("engine_cpu"):
         if ec.get("ok"):
             out["engine_cpu_ms_total"] = round(ec["engine_cpu_ms"], 1)
-            if ok:
-                out["engine_cpu_ms_per_query"] = round(ec["engine_cpu_ms"] / len(ok), 3)
+            # engine_cpu_ms spans the full level window [start, end] including ramp and drain,
+            # so divide by all finished ok queries in that same window (not only post-ramp).
+            all_ok_count = sum(1 for e in ev if e.get("status") == "ok")
+            if all_ok_count:
+                out["engine_cpu_ms_per_query"] = round(ec["engine_cpu_ms"] / all_ok_count, 3)
             if ec.get("by_role"):
                 out["engine_cpu_by_role"] = ec["by_role"]
         else:

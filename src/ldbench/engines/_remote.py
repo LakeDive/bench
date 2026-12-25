@@ -177,6 +177,7 @@ class Server:
         """Read-only cgroup v2 CPU sample from `_service.py` on a short separate connection."""
         conn, lines, _ = self.connect()
         with conn, lines:
+            conn.settimeout(5.0)
             conn.sendall(b'{"op": "cpu", "id": 0}\n')
             line = lines.readline(65536)
             if not line:

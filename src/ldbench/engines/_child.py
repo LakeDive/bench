@@ -50,9 +50,11 @@ def start(site: Path, worker: Path, workdir: Path, stderr, spill_lock: int | Non
     proc_env = worker_env
     if _can_systemd_scope():
         env_bin = shutil.which("env") or "/usr/bin/env"
-        cmd = ["systemd-run", "--user", "--scope", "-q", "--", env_bin, "-i",
-               *(f"{k}={v}" for k, v in worker_env.items()), *cmd]
-        proc_env = {k: os.environ[k] for k in ("PATH", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
+        # Pass env via Popen(env=...) and unset only the systemd bus vars so no env values ever appear in argv
+        proc_env = {**worker_env,
+                    **{k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}}
+        cmd = ["systemd-run", "--user", "--scope", "-q", "--", env_bin,
+               "-u", "XDG_RUNTIME_DIR", "-u", "DBUS_SESSION_BUS_ADDRESS", "--", *cmd]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, cwd=workdir,
                             env=proc_env, start_new_session=True,
                             pass_fds=[] if spill_lock is None else [spill_lock])

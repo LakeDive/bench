@@ -119,6 +119,8 @@ def _read_kubernetes_pod(target: dict[str, Any]) -> dict[str, Any]:
         if len(fields) < 20 or not fields[19].isdigit():
             raise _cpumeter.MeterError("malformed /proc/1/stat")
         start_time = int(fields[19])
+        if not any(ln.startswith("0::") for ln in sections[2].splitlines()):
+            raise _cpumeter.MeterError("no cgroup v2 entry (0::) in /proc/1/cgroup")
         cpu_stat = _cpumeter.parse_cpu_stat(sections[3])
         cpu_max = _cpumeter.parse_cpu_max(sections[4])
         memory_max = _cpumeter.parse_memory_max(sections[5])
@@ -156,7 +158,7 @@ def _read_single(target: dict[str, Any], self_cg: str | None) -> dict[str, Any]:
         return _cpumeter.read_pid_sample(int(pid), role=role, name=label, forbid_cgroup=self_cg)
     if "cgroup" in target:
         return _cpumeter.read_cgroup_sample(str(target["cgroup"]), role=role, name=label,
-                                            identity=target.get("identity"))
+                                            identity=target.get("identity"), forbid_cgroup=self_cg)
     if "service" in target:
         srv = target["service"]
         try:
@@ -218,21 +220,31 @@ def parse_meter_file(path: Path, token: bytes) -> list[dict[str, Any]]:
             entries.append({"role": str(item.get("role") or "engine"),
                             "name": str(item.get("name") or item.get("role") or "engine"),
                             "meter": (host, port), "token": token})
-        return entries
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) == 2:
-            role, addr = parts
-            name = role
-        elif len(parts) >= 3:
-            role, name, addr = parts[0], parts[1], parts[2]
-        else:
-            raise ValueError(f"invalid cpu-meters line: {line!r}")
-        host, port = _parse_host_port(addr)
-        entries.append({"role": role, "name": name, "meter": (host, port), "token": token})
+    else:
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) == 2:
+                role, addr = parts
+                name = role
+            elif len(parts) >= 3:
+                role, name, addr = parts[0], parts[1], parts[2]
+            else:
+                raise ValueError(f"invalid cpu-meters line: {line!r}")
+            host, port = _parse_host_port(addr)
+            entries.append({"role": role, "name": name, "meter": (host, port), "token": token})
+    # Disambiguate duplicate names (e.g. multiple `worker <host:port>` lines) so every target is unique
+    counts: dict[str, int] = {}
+    for entry in entries:
+        counts[entry["name"]] = counts.get(entry["name"], 0) + 1
+    seen: dict[str, int] = {}
+    for entry in entries:
+        base = entry["name"]
+        if counts[base] > 1:
+            seen[base] = seen.get(base, 0) + 1
+            entry["name"] = f"{base}-{seen[base]}"
     return entries
 
 

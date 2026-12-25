@@ -138,8 +138,9 @@ Engines report their own CPU counters differently:
 How `engine_cpu_ms` is measured:
 
 - **Before and after only.** Counters are read immediately before and after each query (in `compare` / `run`) or each
-  user level (in `load`), with nothing read in between so measuring does not disturb the query. Load reports show both
-  the level total and the CPU per finished query.
+  user level (in `load`), with nothing read in between so measuring does not disturb the query. In load tests,
+  `engine_cpu_ms_total` covers the full level window (including ramp and drain) and `engine_cpu_ms_per_query` divides
+  by all finished queries in that same window.
 - **Idle CPU cost.** Background work of an idle engine (heartbeats, JIT/GC idle work) is measured once after startup
   and shown beside `engine_cpu_ms` (`idle: X ms/s (not subtracted)`).
 - **Fail-closed.** Both reads check the process identity (`boot_id`, `pid`, `start_time`, `cgroup`), kernel limits

@@ -424,3 +424,178 @@ def test_measurement_overhead_is_within_noise():
     finally:
         proc.kill()
         proc.wait()
+
+
+# ---------------------------------------------------------------- review regression tests (P0, P1, P2)
+def test_diff_samples_rejects_duplicate_target_names():
+    # P0: duplicate target names must fail closed even if the duplicate hides an OOM/error
+    before = [_sample("worker", "worker", 1_000_000, pid=10), _sample("worker", "worker", 2_000_000, pid=20)]
+    after = [{"ok": False, "role": "worker", "name": "worker", "error": "oom"},
+             _sample("worker", "worker", 2_500_000, pid=20)]
+    d = _cpumeter.diff_samples(before, after)
+    assert d["ok"] is False
+    assert "duplicate" in d["reason"].lower()
+    assert "engine_cpu_ms" not in d
+
+
+def test_parse_meter_file_disambiguates_duplicate_names(tmp_path):
+    # P0: 2-column format with multiple workers gets unique names
+    f = tmp_path / "cpu-meters"
+    f.write_text("coordinator 10.0.0.1:19100\nworker 10.0.0.2:19100\nworker 10.0.0.3:19100\n")
+    entries = cpumeter.parse_meter_file(f, b"\x00" * 32)
+    assert [e["name"] for e in entries] == ["coordinator", "worker-1", "worker-2"]
+    assert [e["role"] for e in entries] == ["coordinator", "worker", "worker"]
+
+
+def test_report_analyze_partial_invalid_and_empty_all_ok_never_becomes_zero():
+    # P1-1: empty all_ok must give None ("not measured"), never 0
+    res_empty = _old_result(with_ecpu=True)
+    res_empty["queries"][0]["status"] = "error"
+    a_empty = report.analyze(res_empty)
+    assert a_empty["totals"]["base/default"]["total_engine_cpu_ms"] is None
+    assert a_empty["totals"]["head/default"]["total_engine_cpu_ms"] is None
+    assert "not measured" in report.markdown(res_empty, a_empty)
+
+    # P1-1: partial invalid (one query valid, one query invalid) must give None total and surface reason
+    res_partial = _old_result(with_ecpu=True)
+    q2_base = {
+        "config_id": "base/default", "query": "q02", "status": "ok", "error": None,
+        "sql_sha256": "def", "sql": "SELECT 2", "override": None, "validation": {"status": "match"},
+        "result": {"rows": 1, "fingerprint": "fp2", "data": [[2]]}, "plan": None,
+        "summary": {"wall_ms": {"n": 3, "median": 50.0, "mean": 50.0, "min": 50.0, "max": 50.0, "stdev": 0, "cv": 0}},
+        "executions": [{"round": 0, "rep": i, "warmup": False, "ok": True, "wall_ms": 50.0, "query_ids": [],
+                        "stats": {}, "engine_cpu": {"invalid": True, "reason": "coord: engine restarted"}}
+                       for i in range(3)],
+    }
+    q2_head = {**q2_base, "config_id": "head/default"}
+    res_partial["queries"].extend([q2_base, q2_head])
+    a_partial = report.analyze(res_partial)
+    assert a_partial["totals"]["base/default"]["total_engine_cpu_ms"] is None
+    assert a_partial["totals"]["base/default"]["engine_cpu_by_role"] is None
+    assert a_partial["totals"]["base/default"]["engine_cpu_invalid_count"] == 3
+    md = report.markdown(res_partial, a_partial)
+    assert "not measured" in md
+    assert "3 invalid execution(s): coord: engine restarted" in md
+
+
+def test_load_summarize_level_with_ramp_does_not_inflate_per_query():
+    # P1-2: 2 ok queries during ramp + 2 ok queries post-ramp = 4 ok queries in [start, end]
+    ev = [
+        {"level": "u2", "start": 11.0, "end": 12.0, "status": "ok", "wall_ms": 100.0},
+        {"level": "u2", "start": 15.0, "end": 16.0, "status": "ok", "wall_ms": 100.0},
+        {"level": "u2", "start": 21.0, "end": 22.0, "status": "ok", "wall_ms": 100.0},
+        {"level": "u2", "start": 25.0, "end": 26.0, "status": "ok", "wall_ms": 100.0},
+    ]
+    lv = {"name": "u2", "users": 2, "start": 10.0, "measure_start": 20.0, "end": 30.0, "duration_s": 10.0,
+          "engine_cpu": {"ok": True, "engine_cpu_ms": 400.0, "by_role": {"coordinator": 400.0}}}
+    s = load.summarize_level(ev, lv)
+    assert s["ok"] == 2
+    assert s["engine_cpu_ms_total"] == 400.0
+    assert s["engine_cpu_ms_per_query"] == 100.0
+
+
+def test_kubernetes_multi_container_pod_and_invalid_proc_cgroup():
+    # P1-3: sidecar containers in same pod are enumerated with -c <container>, and /proc/1/cgroup is validated
+    import json
+    from types import SimpleNamespace
+
+    from ldbench.engines.trino import RunningTrino
+
+    pods_json = json.dumps({"items": [{
+        "metadata": {"name": "trino-coord-0", "labels": {"app.kubernetes.io/component": "coordinator"}},
+        "spec": {"containers": [{"name": "trino"}, {"name": "tls-proxy"}]},
+    }]})
+    calls: list[list[str]] = []
+
+    class FakeKube:
+        release = "rel"
+
+        def kubectl(self, args, check=True):
+            calls.append(args)
+            if args[0] == "get":
+                return pods_json
+            return "\n---\n".join([
+                "boot-1",
+                "1 (trino) S 0 " + " ".join(["0"] * 17) + " 12345 0",
+                "1:cpu:/legacy",   # invalid: no cgroup v2 0:: line
+                "usage_usec 1000\n",
+                "max 100000\n",
+                "max\n",
+                "oom_kill 0\n",
+            ])
+
+    running = RunningTrino(SimpleNamespace(version="484"), {}, Path("/tmp"), "http://localhost:8080", [])
+    running.kube_cluster = FakeKube()
+    targets = running.cpu_targets()
+    assert [(t["name"], t["role"], t["container"]) for t in targets] == [
+        ("trino-coord-0/trino", "coordinator", "trino"),
+        ("trino-coord-0/tls-proxy", "sidecar", "tls-proxy"),
+    ]
+    sample = cpumeter._read_kubernetes_pod(targets[1])
+    assert "-c" in calls[-1] and "tls-proxy" in calls[-1]
+    assert sample["ok"] is False and "0::" in sample["error"]
+
+
+def test_systemd_scope_never_puts_env_values_in_argv(tmp_path, monkeypatch):
+    # P2-1: secrets/env values must never appear in systemd-run argv
+    from ldbench import procs
+
+    captured: list[tuple[list[str], dict[str, str]]] = []
+
+    class FakeProc:
+        pid = 12345
+
+    def fake_popen(cmd, **kwargs):
+        captured.append((list(cmd), dict(kwargs.get("env") or {})))
+        return FakeProc()
+
+    monkeypatch.setattr(_child, "_can_systemd_scope", lambda: True)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+
+    secret = "super-secret-value-xyz"
+    procs.start("test-proc", ["echo", "hi"], env={"AWS_SECRET_ACCESS_KEY": secret})
+    cmd, env = captured[-1]
+    assert not any(secret in arg for arg in cmd), f"secret leaked into argv: {cmd}"
+    assert "-u" in cmd and "DBUS_SESSION_BUS_ADDRESS" in cmd and "--" in cmd
+    assert env["AWS_SECRET_ACCESS_KEY"] == secret
+
+    _child.start(tmp_path, tmp_path / "w.py", tmp_path, subprocess.DEVNULL)
+    cmd2, env2 = captured[-1]
+    assert not any(str(tmp_path) in arg and arg.startswith("HOME=") for arg in cmd2)
+    assert "-u" in cmd2 and "XDG_RUNTIME_DIR" in cmd2 and "--" in cmd2
+    assert env2["HOME"] == str(tmp_path)
+
+
+def test_forbid_ancestor_cgroup_and_non_dict_json_request(tmp_path):
+    # P2-2: ancestor cgroups containing ldbench must be refused too
+    cg_root, proc = tmp_path / "cg", tmp_path / "proc"
+    _write_fake_cgroup(cg_root, "/user.slice")
+    _write_fake_proc(proc, 10, cgroup="/user.slice")
+    s = _cpumeter.read_cgroup_sample(
+        "/user.slice", cgroup_root=cg_root, proc_root=proc,
+        forbid_cgroup="/user.slice/user-1000.slice/app.scope",
+    )
+    assert s["ok"] is False and "shares a cgroup" in s["error"]
+
+    # P2-2: non-dict JSON request to MeterServer returns ok=False without crashing
+    token = secrets.token_bytes(32)
+    srv = _cpumeter.MeterServer(token, pid=10, cgroup_root=cg_root, proc_root=proc)
+    sock = socket.create_server(("127.0.0.1", 0))
+    addr = sock.getsockname()
+    threading.Thread(target=srv.accept, args=(sock,), daemon=True).start()
+    try:
+        import time
+        with socket.create_connection(addr, 2.0) as conn:
+            deadline = time.monotonic() + 5.0
+            ours = secrets.token_bytes(_cpumeter.NONCE)
+            theirs = _cpumeter._receive(conn, _cpumeter.NONCE, deadline)
+            conn.sendall(ours + _cpumeter.proof(token, b"client", theirs, ours))
+            _cpumeter._receive(conn, _cpumeter.PROOF, deadline)
+            conn.sendall(b"[1, 2, 3]\n")
+            resp = conn.makefile("rb").readline(4096)
+            assert b'"ok": false' in resp
+    finally:
+        sock.close()

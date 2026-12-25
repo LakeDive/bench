@@ -463,15 +463,38 @@ class RunningTrino:
                 name = (item.get("metadata") or {}).get("name")
                 comp = ((item.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/component", "engine")
                 role = "coordinator" if comp == "coordinator" else "worker" if comp == "worker" else comp
-                if name:
-                    out.append({"name": name, "role": role, "pod": name, "kube": k})
+                if not name:
+                    continue
+                containers = [c.get("name") for c in ((item.get("spec") or {}).get("containers") or []) if c.get("name")]
+                if len(containers) <= 1:
+                    t: dict[str, Any] = {"name": name, "role": role, "pod": name, "kube": k}
+                    if containers:
+                        t["container"] = containers[0]
+                    out.append(t)
+                else:
+                    primary = next((c for c in containers if "trino" in c or c == comp), containers[0])
+                    for cname in containers:
+                        crole = role if cname == primary else "sidecar"
+                        out.append({"name": f"{name}/{cname}", "role": crole, "pod": name,
+                                    "container": cname, "kube": k})
             if self.opa_metrics_url:
                 opa_raw = k.kubectl(["get", "pods", "-l", "app=ldbench-opa", "-o", "json"], check=False)
                 if opa_raw:
                     for item in (json.loads(opa_raw).get("items") or []):
                         name = (item.get("metadata") or {}).get("name")
-                        if name:
-                            out.append({"name": name, "role": "sidecar", "pod": name, "kube": k})
+                        if not name:
+                            continue
+                        containers = [c.get("name") for c in ((item.get("spec") or {}).get("containers") or [])
+                                      if c.get("name")]
+                        if len(containers) <= 1:
+                            t = {"name": name, "role": "sidecar", "pod": name, "kube": k}
+                            if containers:
+                                t["container"] = containers[0]
+                            out.append(t)
+                        else:
+                            for cname in containers:
+                                out.append({"name": f"{name}/{cname}", "role": "sidecar", "pod": name,
+                                            "container": cname, "kube": k})
         except Exception as e:  # noqa: BLE001
             self.cpu_meter_reason = f"cannot list Kubernetes pods for CPU meter: {e}"
             return []

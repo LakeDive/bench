@@ -163,6 +163,11 @@ def _sum(values: list[float | None]) -> float | None:
     return None if values and all(v is None for v in values) else sum(v or 0 for v in values)
 
 
+def _sum_complete(values: list[float | None]) -> float | None:
+    """None when there are no values or any query is missing/invalid — never turns missing into 0."""
+    return sum(values) if values and all(v is not None for v in values) else None
+
+
 def _role_medians(q: dict | None) -> dict[str, float]:
     """Median per-role engine CPU (ms) across measured ok executions of one query."""
     if not q:
@@ -265,18 +270,30 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
                       if r["query"] in all_ok and r["cells"][cid] and r["cells"][cid].get("cpu_ratio")]
         engine_cpu_ratios = [r["cells"][cid]["engine_cpu_ratio"]["ratio"] for r in rows
                              if r["query"] in all_ok and r["cells"][cid] and r["cells"][cid].get("engine_cpu_ratio")]
+        ecpu_vals = [r["cells"][cid]["engine_cpu_ms"] for r in rows if r["query"] in all_ok]
+        total_ecpu = _sum_complete(ecpu_vals)
         role_totals: dict[str, float] = {}
-        for r in rows:
-            if r["query"] in all_ok and r["cells"][cid]:
-                for role, ms in (r["cells"][cid].get("engine_cpu_by_role") or {}).items():
-                    role_totals[role] = role_totals.get(role, 0.0) + ms
+        if total_ecpu is not None:
+            for r in rows:
+                if r["query"] in all_ok and r["cells"][cid]:
+                    for role, ms in (r["cells"][cid].get("engine_cpu_by_role") or {}).items():
+                        role_totals[role] = role_totals.get(role, 0.0) + ms
+        invalid_reasons: list[str] = []
+        for q in result["queries"]:
+            if q.get("config_id") != cid:
+                continue
+            for ex in q.get("executions") or []:
+                if not ex.get("warmup") and ex.get("ok") and (ex.get("engine_cpu") or {}).get("invalid"):
+                    invalid_reasons.append(str((ex.get("engine_cpu") or {}).get("reason") or "invalid"))
         statuses = [r["cells"][cid]["status"] for r in rows if r["cells"][cid]]
         validations = [r["cells"][cid]["validation"] for r in rows if r["cells"][cid]]
         totals[cid] = {
             "total_ms": sum(m for m in medians if m is not None),
             "total_cpu_ms": _sum([r["cells"][cid]["cpu_ms"] for r in rows if r["query"] in all_ok]),
-            "total_engine_cpu_ms": _sum([r["cells"][cid]["engine_cpu_ms"] for r in rows if r["query"] in all_ok]),
+            "total_engine_cpu_ms": total_ecpu,
             "engine_cpu_by_role": {k: round(v, 3) for k, v in role_totals.items()} if role_totals else None,
+            "engine_cpu_invalid_count": len(invalid_reasons),
+            "engine_cpu_invalid_reasons": list(dict.fromkeys(invalid_reasons))[:5],
             "total_input_bytes": _sum([r["cells"][cid]["input_bytes"] for r in rows if r["query"] in all_ok]),
             "geomean_ratio": stats.geomean(ratios) if cid != base else 1.0,
             "cpu_geomean_ratio": stats.geomean(cpu_ratios) if cid != base else 1.0,
@@ -406,6 +423,9 @@ def _engine_cpu_notes(configs: list[dict], totals: dict[str, dict]) -> list[str]
             parts.append("by role: " + ", ".join(f"{r} {fmt_ms(ms)}" for r, ms in sorted(roles.items())))
         if cm.get("idle_cpu_ms_per_s") is not None:
             parts.append(f"idle: {cm['idle_cpu_ms_per_s']:.1f} ms/s (not subtracted)")
+        if t.get("engine_cpu_invalid_count"):
+            reasons = "; ".join(t.get("engine_cpu_invalid_reasons") or ["invalid"])
+            parts.append(f"{t['engine_cpu_invalid_count']} invalid execution(s): {reasons}")
         lines.append(f"- **{c['id']}** Engine CPU: " + "; ".join(parts))
     if not lines:
         return []
