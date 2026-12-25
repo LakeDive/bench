@@ -4,7 +4,12 @@ import dataclasses
 import math
 import os
 import re
+import shutil
+import signal
+import subprocess
+import sys
 import threading
+import time
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -208,6 +213,56 @@ def test_old_raw_data_is_deleted_but_not_its_directory(tpcgen, tmp_path, caplog)
     dataset.generate(BENCH, SF, link)
     assert "deleting the raw data in" in caplog.text and link.is_symlink()
     assert real.stat().st_mode & 0o777 == 0o700 and not (real / "lineitem").exists() and (real / "part").is_dir()
+
+
+def test_raw_data_left_by_an_interrupted_deletion_is_not_reused(tpcgen, tmp_path, monkeypatch):
+    raw = dataset.generate(BENCH, SF, tmp_path / "raw")
+    rmtree, deleted = shutil.rmtree, []
+
+    def interrupted(path):
+        if len(deleted) == 2:
+            raise KeyboardInterrupt
+        rmtree(path)
+        deleted.append(path)
+
+    # the marker last, as a directory may list it
+    listed = sorted(raw.iterdir(), key=lambda p: p.name == "generator.json")
+    with monkeypatch.context() as m:
+        m.setattr(dataset.shutil, "rmtree", interrupted)
+        m.setattr(type(raw), "iterdir", lambda self: iter(listed))
+        with pytest.raises(KeyboardInterrupt):
+            dataset._clear(raw)
+    assert any(raw.iterdir()) and len(tpcgen) == 1
+    dataset.generate(BENCH, SF, raw)
+    assert len(tpcgen) == 2 and all((raw / t).is_dir() for t in BENCH.tables)
+
+
+CANCELLED = """
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from ldbench import cli, dataset
+logging.basicConfig(level="INFO")
+dataset._build = lambda *a, **kw: print("STARTED", flush=True)
+with ThreadPoolExecutor() as pool, cli._cancellable(pool):
+    pool.submit(dataset.build_many, "ssb", "1", ["unpartitioned"]).result()
+"""
+
+
+def test_a_cancelled_run_does_not_wait_for_another_build(tmp_path):
+    log = tmp_path / "log"
+    with dataset._raw_data_lock(tmp_path / "data" / "ssb" / "sf1.build"), open(log, "w") as f:
+        run = subprocess.Popen([sys.executable, "-c", CANCELLED], stdout=f, stderr=f,
+                               env={**os.environ, "LDBENCH_HOME": str(tmp_path)})
+        try:
+            deadline = time.monotonic() + 30
+            while "waiting for another build" not in log.read_text() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            run.send_signal(signal.SIGINT)
+            assert run.wait(10) != 0   # while the other build goes on
+        finally:
+            run.kill()
+            run.wait()
+    assert "waiting for another build" in log.read_text() and "STARTED" not in log.read_text()
 
 
 @pytest.mark.parametrize("using", ["the local files", "a stack of one user"])

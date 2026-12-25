@@ -15,6 +15,7 @@ import importlib
 import json
 import re
 import shutil
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -33,6 +34,12 @@ from .util import home, log, read_json, run, write_json
 
 DEFAULT_LOADER = "484"
 LOADER_CONFIG = {"query.max-memory-per-node": "5GB", "query.max-memory": "5GB"}
+
+cancelled = threading.Event()   # the run was cancelled (cli._cancellable): builds that wait for another one end
+
+
+class Cancelled(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -185,16 +192,25 @@ def _raw_data_lock(local: Path):
         return
     local.parent.mkdir(parents=True, exist_ok=True)
     with open(local.with_name(f"{local.name}.lock"), "w") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            log.info("waiting for another build that uses the raw data in %s", local)
-            fcntl.flock(f, fcntl.LOCK_EX)
+        waited = False
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not waited:
+                    log.info("waiting for another build that uses the raw data in %s", local)
+                waited = True
+                if cancelled.wait(0.5):
+                    break
+        if waited and cancelled.is_set():
+            raise Cancelled(f"cancelled while waiting for another build that uses the raw data in {local}")
         yield
 
 
 def _clear(directory: Path) -> None:
     """Delete what is in a directory, not the directory: it may be a link or have permissions of its own."""
+    (directory / "generator.json").unlink(missing_ok=True)   # first: what an interruption leaves is not complete
     for child in directory.iterdir():
         if child.is_dir() and not child.is_symlink():
             shutil.rmtree(child)
@@ -312,23 +328,57 @@ def _check_no_tables(q, ds: DatasetId, bench: benchmarks.Benchmark) -> None:
                            "dataset build --force`")
 
 
+def _dataset(benchmark: str, sf: str, layout: str | None, loader: str = DEFAULT_LOADER, tag_writer: bool = False):
+    """(benchmark, layout, loader if it is part of the id, id) of a dataset."""
+    bench = benchmarks.load(benchmark)
+    sf = benchmarks.format_sf(sf)
+    if sf not in bench.scale_factors():
+        raise ValueError(f"{benchmark} has canonical queries for scale factors {bench.scale_factors()}, not {sf}")
+    lay = bench.layout(layout)
+    target = get_engine("trino").resolve(loader) if tag_writer else None
+    return bench, lay, target, DatasetId(bench.name, sf, lay.name, writer_tag(target) if target else "")
+
+
+def _rebuilding(ds: DatasetId) -> Path:
+    """There while a dataset with a manifest is built again."""
+    return manifest_path(ds).with_suffix(".rebuilding")
+
+
+def _all_built(benchmark: str, sf: str, builds: list[tuple[str | None, dict]]) -> list[dict] | None:
+    """The manifests of (layout, options of _build) if there is nothing to build, so nothing to wait for. Else None:
+    _build() looks again when it is its turn. On a shared stack it always is."""
+    out = []
+    for layout, kw in builds:
+        if stack.STACK.shared or kw.get("force"):
+            return None
+        bench, lay, _, ds = _dataset(benchmark, sf, layout, **{k: kw[k] for k in ("loader", "tag_writer") if k in kw})
+        manifest = get_manifest(ds)
+        if not manifest or _differs(manifest, ds, bench, lay) or _rebuilding(ds).exists():
+            return None
+        out.append(manifest)
+    log.info("already built: %s", ", ".join(m["id"] for m in out))
+    return out
+
+
 def build_many(benchmark: str, sf: str, layouts: list[str | None], loaders: dict[str, str] | None = None,
                **kw) -> list[dict]:
     """Build several datasets of one benchmark and scale factor from the same raw data. `layouts` are layout
     names or "<layout>@<target name>" keys; `loaders` maps the keys written by a target to its source."""
     keep = kw.pop("keep_raw", False)
     loaders = loaders or {}
-    out = []
+    builds = [(key.partition("@")[0] if key else key,
+               {**kw, **({"loader": loaders[key], "tag_writer": True} if key in loaders else {})}) for key in layouts]
+    if (built := _all_built(benchmark, sf, builds)) is not None:
+        return built
     with _raw_prefix(benchmark, sf, keep) as raw_prefix:
-        for i, key in enumerate(layouts):
-            layout = key.partition("@")[0] if key else key
-            extra = {"loader": loaders[key], "tag_writer": True} if key in loaders else {}
-            out.append(_build(raw_prefix, benchmark, sf, layout, keep_raw=keep or i < len(layouts) - 1, **kw, **extra))
-    return out
+        return [_build(raw_prefix, benchmark, sf, layout, keep_raw=keep or i < len(builds) - 1, **options)
+                for i, (layout, options) in enumerate(builds)]
 
 
 def build(benchmark: str, sf: str, layout: str | None = None, *, keep_raw: bool = False, **kw) -> dict:
     """Build one dataset, unless it is there. Options: see _build."""
+    if built := _all_built(benchmark, sf, [(layout, kw)]):
+        return built[0]
     with _raw_prefix(benchmark, sf, keep_raw) as raw_prefix:
         return _build(raw_prefix, benchmark, sf, layout, keep_raw=keep_raw, **kw)
 
@@ -346,14 +396,9 @@ def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, 
         cluster = {**cluster, "workers": ld.get("workers", cluster.get("workers", 0))}
         if ld.get("memory") and not resources:
             resources = {"memory": str(ld["memory"]), **({"cpus": ld["cpus"]} if ld.get("cpus") else {})}
-    bench = benchmarks.load(benchmark)
-    sf = benchmarks.format_sf(sf)
-    if sf not in bench.scale_factors():
-        raise ValueError(f"{benchmark} has canonical queries for scale factors {bench.scale_factors()}, not {sf}")
-    lay = bench.layout(layout)
+    bench, lay, target, ds = _dataset(benchmark, sf, layout, loader, tag_writer)
+    sf = ds.scale_factor
     engine = get_engine("trino")
-    target = engine.resolve(loader) if tag_writer else None
-    ds = DatasetId(bench.name, sf, lay.name, writer_tag(target) if target else "")
     existing = None if force else get_manifest(ds)   # asked to rebuild: also when the manifest is damaged
     if existing:
         check_shared(ds, existing, bench)
@@ -401,6 +446,8 @@ def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, 
         staging = f"staging.{ds.schema}" + (f"_{build_id}" if build_id else "")
         q(f"CREATE SCHEMA IF NOT EXISTS {staging} WITH (location = 's3://{raw_prefix}/')")
         if force:
+            _rebuilding(ds).parent.mkdir(parents=True, exist_ok=True)
+            _rebuilding(ds).touch()
             for table in bench.tables:
                 q(f"DROP TABLE IF EXISTS iceberg.{ds.schema}.{table}")
         q(f"CREATE SCHEMA IF NOT EXISTS iceberg.{ds.schema}")
@@ -463,7 +510,7 @@ def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, 
         try:
             with _raw_data_lock(local):
                 _clear(local)
-        except OSError as e:   # not worth losing a loaded dataset for
+        except (OSError, Cancelled) as e:   # not worth losing a loaded dataset for
             log.warning("could not delete the raw files in %s, please do: %s", local, e)
 
     manifest = {
@@ -488,6 +535,7 @@ def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, 
     if stack.EXTERNAL:
         with s3.open_output_stream(_stack_manifest(ds)) as f:
             f.write(json.dumps(manifest, indent=2, default=str).encode())
+    _rebuilding(ds).unlink(missing_ok=True)
     log.info("dataset %s ready: %d tables, %.1f MB", ds.key, len(tables),
              sum(t["data_bytes"] or 0 for t in tables.values()) / 1e6)
     return manifest

@@ -379,13 +379,16 @@ def _finish(result_path: Path) -> None:
 
 @contextmanager
 def _cancellable(pool):
-    """Leaving a pool waits for its threads: when the run is cancelled, end a dataset build on Kubernetes first."""
+    """Leaving a pool waits for its threads: when the run is cancelled, first end a dataset build on Kubernetes, or one
+    that waits for another build."""
+    dataset.cancelled.clear()
     try:
         yield
     except (KeyboardInterrupt, SystemExit):
         from . import kube
 
         pool.shutdown(wait=False, cancel_futures=True)
+        dataset.cancelled.set()
         kube.interrupt_all()
         raise
 
