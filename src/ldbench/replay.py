@@ -752,8 +752,9 @@ def run_replay(cfg_dict: dict, output: Path) -> Path:
             config_id = f"{t.name}/{v.name}"
             config_index = config_index % n_configs + 1
             target = get_engine(t.engine).resolve(t.source)
-            clock = times.next(config_id, rnd, t.cluster or cfg.cluster, cfg.resources)
-            with runner.open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources,
+            res_lim = t.resources if t.resources is not None else cfg.resources
+            clock = times.next(config_id, rnd, t.cluster or cfg.cluster, res_lim)
+            with runner.open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, res_lim,
                                            cfg.timeout, None, None, telemetry=tele, label=f"replay-{config_id}",
                                            cluster_profile={"annotations": cfg.raw.get("annotations")}) as conf:
                 clock.switch("other")

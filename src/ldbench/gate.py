@@ -513,7 +513,7 @@ def _to_confirm(gate: dict) -> list[dict]:
 # A result file may come from someone else, so nothing in its run config is trusted: every setting is known, has the
 # expected form, and cannot name a command, or a file or program of this machine. Other settings refuse the re-run.
 _NOT_REPEATED = {"name", "kind", "description", "queries", "match", "preset", "profile_mode", "storage_requests",
-                 "manifest", "request", "annotations"}     # do not change what is measured
+                 "manifest", "request", "annotations", "setting_sources"}     # do not change what is measured
 _OVERRIDES = {"catalog", "config", "session", "jvm", "resource_groups"}
 _REPEATED = {
     # only a label, but part of the machine fingerprint: never looked up, and no path
@@ -524,13 +524,15 @@ _REPEATED = {
     "layout": lambda v: v is None or isinstance(v, str), "layouts": lambda v: _all_text(v),
     "loaders": lambda v: _all_text(v), "access_control": lambda v: v is None or isinstance(v, str),
     "warmup": lambda v: _count(v, 0), "repetitions": lambda v: _count(v, 1), "rounds": lambda v: _count(v, 1),
+    "reverse_rounds": lambda v: isinstance(v, bool),
     "timeout": lambda v: re.fullmatch(r"\d{1,6}(\.\d{1,3})?(ms|s|m|h)", str(v)),
     "capture_plans": lambda v: isinstance(v, bool),
+    "plans_timing": lambda v: v in ("after", "before"),
     "storage_delay": lambda v: v is None or (isinstance(v, str) and v in profiles.storage_delays()),
     # both end up in jvm.config or in the arguments of docker run
     "resources": lambda v: isinstance(v, dict) and set(v) <= {"memory", "cpus"}
-    and re.fullmatch(r"\d{1,6}([kmg]i?b?)?", str(v.get("memory", 1)).lower())
-    and re.fullmatch(r"\d{1,4}(\.\d{1,3})?", str(v.get("cpus", 1))),
+    and (v.get("memory") is None or re.fullmatch(r"\d{1,6}([kmg]i?b?)?", str(v["memory"]).lower()))
+    and (v.get("cpus") is None or re.fullmatch(r"\d{1,4}(\.\d{1,3})?", str(v["cpus"]))),
     "cluster": lambda v: _local_cluster(v),
     "targets": lambda v: isinstance(v, list) and all(isinstance(t, (str, int, dict)) for t in v),
     "variants": lambda v: v is None or (isinstance(v, list) and all(isinstance(x, dict) for x in v)),
@@ -585,7 +587,10 @@ def _check_settings(d: dict, what: str, keys: set[str], process: bool, engines: 
         raise GateError(f"{what} has settings a re-run does not know: {', '.join(unknown)}")
     if clean(d.get("name", "")) != str(d.get("name", "")):
         raise GateError(f"{what}: the name has control characters or a workflow command")
-    mine = {k: d[k] for k in _OVERRIDES if d.get(k)}
+    try:
+        mine = runconfig.Overrides.from_dict(d).as_dict()
+    except ValueError as e:
+        raise GateError(f"{what}: {e}") from e
     for engine in sorted(engines - {"trino"}):
         try:
             get_engine(engine).check_config(mine)
@@ -629,6 +634,8 @@ def _checked_config(recorded) -> dict:
         name, engine = str(t.get("name") or t.get("source"))[:80], t.get("engine", raw.get("engine", "trino"))
         if not _rerun_engine(engine) or not _local_cluster(t.get("cluster")):
             raise GateError(f"target {name}: the recorded cluster cannot be used")
+        if t.get("resources") is not None and not _REPEATED["resources"](t["resources"]):
+            raise GateError(f"target {name}: the recorded resources cannot be used: {str(t['resources'])[:80]!r}")
         engines.add(engine)
         _check_source(name, str(t.get("source")), engine)
         _check_settings(t, f"target {name}", runconfig.TARGET_KEYS, process, {engine})

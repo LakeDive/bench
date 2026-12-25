@@ -48,11 +48,52 @@ def _telemetry_setting(value) -> dict | None:
     return {"interval": "5s"} if value is True else dict(value)
 
 
-def _harness_info() -> dict:
-    out = run(["git", "-C", str(PACKAGE_DIR), "rev-parse", "HEAD"], capture=True, check=False)
-    dirty = run(["git", "-C", str(PACKAGE_DIR), "status", "--porcelain"], capture=True, check=False)
-    return {"version": __version__, "commit": (out.stdout or "").strip() or None,
-            "dirty": bool((dirty.stdout or "").strip())}
+def _read_build_info(pkg_dir: Path) -> tuple[str | None, bool]:
+    """Read built-in commit metadata written by hatch_build.py when the package was built."""
+    info_file = pkg_dir / "_build_info.py"
+    if not info_file.is_file():
+        return None, False
+    ns: dict[str, Any] = {}
+    try:
+        exec(compile(info_file.read_text(encoding="utf-8"), str(info_file), "exec"), {"__builtins__": {}}, ns)  # noqa: S102
+    except Exception:  # noqa: BLE001
+        return None, False
+    commit = ns.get("COMMIT")
+    return (str(commit).strip() if isinstance(commit, str) and commit.strip() else None), bool(ns.get("DIRTY"))
+
+
+def _is_ldbench_checkout(pkg_dir: Path) -> Path | None:
+    """Return the ldbench git checkout root iff `pkg_dir` is `<root>/src/ldbench` and `<root>` is the git toplevel
+    of `lakedive-bench` (never a surrounding repository)."""
+    try:
+        resolved = pkg_dir.resolve()
+        if resolved.name != "ldbench" or resolved.parent.name != "src":
+            return None
+        expected_root = resolved.parents[1]
+        pyproject = expected_root / "pyproject.toml"
+        if not pyproject.is_file() or 'name = "lakedive-bench"' not in pyproject.read_text(encoding="utf-8"):
+            return None
+        top = run(["git", "-C", str(resolved), "rev-parse", "--show-toplevel"], capture=True, check=False)
+        if top.returncode != 0:
+            return None
+        if Path((top.stdout or "").strip()).resolve() != expected_root:
+            return None
+        return expected_root
+    except (OSError, IndexError):
+        return None
+
+
+def _harness_info(package_dir: Path | None = None) -> dict:
+    pkg_dir = (package_dir or PACKAGE_DIR).resolve()
+    root = _is_ldbench_checkout(pkg_dir)
+    if root is not None:
+        out = run(["git", "-C", str(root), "rev-parse", "HEAD"], capture=True, check=False)
+        dirty = run(["git", "-C", str(root), "status", "--porcelain"], capture=True, check=False)
+        commit = (out.stdout or "").strip() if out.returncode == 0 else ""
+        if commit:
+            return {"version": __version__, "commit": commit, "dirty": bool((dirty.stdout or "").strip())}
+    commit, dirty = _read_build_info(pkg_dir)
+    return {"version": __version__, "commit": commit or "unknown", "dirty": dirty if commit else False}
 
 
 def _sum_stats(parts: list[dict]) -> dict:
@@ -291,7 +332,8 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
                        schema: str | None, access_mode: str | None, layout: str | None = None,
                        monitoring: bool = False, label: str | None = None,
                        telemetry: dict | None = None, extra_session: dict | None = None,
-                       cluster_profile: dict | None = None, storage_proxy: dict | None = None):
+                       cluster_profile: dict | None = None, storage_proxy: dict | None = None,
+                       setting_sources: dict | None = None):
     """Start a fresh cluster with the configuration's settings (benchmark < target < variant), yield it, stop it.
     `telemetry` ({interval: 5s}) samples the cluster in the background while the block runs; with `harness: true` an
     engine without telemetry still gets samples of the harness itself. It and `monitoring` (the profile pass) add the
@@ -305,11 +347,13 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
                                    storage_proxy.get("count", False), cluster=cluster,
                                    host_engine=target.image is None) as proxy,
               open_configuration(config_id, t, v, target, bench, cluster, resources, timeout, schema, access_mode,
-                                 layout, monitoring, label, telemetry, extra_session, cluster_profile) as conf):
+                                 layout, monitoring, label, telemetry, extra_session, cluster_profile,
+                                 setting_sources=setting_sources) as conf):
             conf.storage_proxy = proxy
             yield conf
         return
     ov = merged_overrides(t, v, bench.engine_overrides(t.engine))
+    merged_sources = {**(setting_sources or {}), **ov.setting_sources}
     engine = get_engine(t.engine)
     catalogs = ("iceberg", *(getattr(engine, "monitoring_catalogs", ()) if telemetry or monitoring else ()))
     not_applied: dict = {}
@@ -317,7 +361,7 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
         # an existing cluster keeps its own config, catalogs, JVM and resource groups: only session properties
         # apply; what the benchmark or variant would have set is recorded instead of failing the run
         not_applied = {k: v for k, v in ov.as_dict().items() if k != "session"}
-        ov = runconfig.Overrides(session=ov.session)
+        ov = runconfig.Overrides(session=ov.session, setting_sources=ov.setting_sources)
     limit = engine.timeout_settings(timeout) if hasattr(engine, "timeout_settings") else None
     limit_s = None if limit else seconds(timeout)
     conf = sampler = None
@@ -336,6 +380,7 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
             "target_spec": t.source, "version": version, "version_number": version_number,
             "image": target.image, "source": target.source,
             "variant_description": v.description, "overrides": mask_tree(ov.as_dict()),
+            **({"setting_sources": {k: mask_tree(v) for k, v in merged_sources.items()}} if merged_sources else {}),
             "session": props, "access_control": access_mode,
             "effective_config": effective_config,
         }
@@ -377,17 +422,23 @@ def _version_number(version: str | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _capture_query_plan(conf: Configuration, session, q: benchmarks.Query, rec: QueryRecord) -> None:
+    try:
+        with conf.clock.part("plans"):
+            rec.plan = _capture_plan(conf.engine, session, q)
+    except Exception as e:  # noqa: BLE001
+        rec.plan = {"error": mask_secrets(str(e))[:1000]}
+
+
 def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmarks.Query, rec: QueryRecord,
-                  rnd: int, warmup: int, repetitions: int, capture_plans: bool, sf: str) -> None:
-    """Warmup and measured executions of one query on one configuration, with plan capture (once) and answer
-    validation (first execution). Errors end the query's executions in this configuration."""
+                  rnd: int, warmup: int, repetitions: int, capture_plans: bool, sf: str,
+                  plans_timing: str = "after") -> None:
+    """Warmup and measured executions of one query on one configuration, with plan capture (once, after the last
+    timed execution by default so EXPLAIN never warms metadata before the first run) and answer validation (first
+    execution). Errors end the query's executions in this configuration."""
     session = conf.session(q.user)
-    if capture_plans and rec.plan is None and conf.supports("explain"):
-        try:
-            with conf.clock.part("plans"):
-                rec.plan = _capture_plan(conf.engine, session, q)
-        except Exception as e:  # noqa: BLE001
-            rec.plan = {"error": mask_secrets(str(e))[:1000]}
+    if capture_plans and plans_timing == "before" and rec.plan is None and conf.supports("explain"):
+        _capture_query_plan(conf, session, q, rec)
     for i in range(warmup + repetitions):
         warm = i < warmup
         opa_before = conf.opa_request_count()
@@ -422,6 +473,8 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
         if rec.validation is None:
             with conf.clock.part("results"):
                 _check_result(bench, q, rec, sf, result_sets)
+    if capture_plans and plans_timing == "after" and rec.plan is None and conf.supports("explain"):
+        _capture_query_plan(conf, session, q, rec)
 
 
 def _check_result(bench: benchmarks.Benchmark, q: benchmarks.Query, rec: QueryRecord, sf: str,
@@ -592,23 +645,32 @@ def run_benchmark(cfg: RunConfig, output_dir: Path, began: float | None = None) 
     prog = progress.get()
     prog.plan(sum(len(q) for q in planned.values()) * cfg.rounds, cfg.rounds, len(plan))
     prog.phase("measuring")
+    round_orders: list[dict[str, Any]] = []
     for rnd in range(cfg.rounds):
-        for i, ((t, v), lay) in enumerate(plan):
+        order = (list(reversed(list(enumerate(plan))))
+                 if (cfg.reverse_rounds and rnd % 2 == 1) else list(enumerate(plan)))
+        round_orders.append({
+            "round": rnd,
+            "order": [f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "") for _, ((t, v), lay) in order],
+        })
+        for step, (i, ((t, v), lay)) in enumerate(order):
             manifest = manifests[lay]
             config_id = f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "")
             target = resolved[t.name]
             mode = cfg.access_of(v)
+            res = t.resources if t.resources is not None else cfg.resources
             log.info("round %d/%d: %s (%s %s)", rnd + 1, cfg.rounds, config_id, t.engine, target.version)
-            prog.at(round=rnd + 1, configuration=config_id, index=i + 1)
+            prog.at(round=rnd + 1, configuration=config_id, index=step + 1)
             left = len(planned[i])   # units of this configuration not counted yet (a failed start skips them)
-            clock = times.next(config_id, rnd, t.cluster or cfg.cluster, cfg.resources)
+            clock = times.next(config_id, rnd, t.cluster or cfg.cluster, res)
             try:
-                opened = open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources,
+                opened = open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, res,
                                             cfg.timeout, manifest["schema"], mode, layout=lay,
                                             telemetry=telemetry_cfg,
                                             cluster_profile={"annotations": cfg.raw.get("annotations")}
                                             if telemetry_cfg else None,
-                                            storage_proxy=proxy_settings(cfg, rnd))
+                                            storage_proxy=proxy_settings(cfg, rnd),
+                                            setting_sources=cfg.setting_sources)
                 conf = opened.__enter__()
             except Exception as e:  # noqa: BLE001
                 times.done()
@@ -641,9 +703,9 @@ def run_benchmark(cfg: RunConfig, output_dir: Path, began: float | None = None) 
                         left -= 1
                         prog.advance(1)
                         continue
-                    prog.at(round=rnd + 1, configuration=config_id, index=i + 1, query=qid)
+                    prog.at(round=rnd + 1, configuration=config_id, index=step + 1, query=qid)
                     measure_query(conf, bench, q, rec, rnd, cfg.warmup, cfg.repetitions, cfg.capture_plans,
-                                  cfg.scale_factor)
+                                  cfg.scale_factor, plans_timing=cfg.plans_timing)
                     with clock.part("results"):
                         compare_engines(t.engine, rec, answers)
                     left -= 1
@@ -677,8 +739,11 @@ def run_benchmark(cfg: RunConfig, output_dir: Path, began: float | None = None) 
         "dataset": _dataset_summary(manifests[cfg.layouts[0]]),
         "datasets": {lay: _dataset_summary(m) for lay, m in manifests.items()},
         "settings": {"warmup": cfg.warmup, "repetitions": cfg.repetitions, "rounds": cfg.rounds,
+                     "reverse_rounds": cfg.reverse_rounds,
+                     "plans_timing": cfg.plans_timing if cfg.capture_plans else "none",
                      "timeout": cfg.timeout, "resources": cfg.resources, "cluster": mask_tree(cfg.cluster),
                      "queries": cfg.queries, "match": cfg.raw.get("match")},
+        "rounds": round_orders,
         "run_config": mask_tree(cfg.raw),
         # commits of each target on top of the baseline, resolved when the request was validated
         "manifest": cfg.raw.get("manifest"),

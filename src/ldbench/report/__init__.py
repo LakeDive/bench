@@ -7,6 +7,7 @@ import json
 import statistics
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
@@ -37,8 +38,12 @@ def load_results(paths: list[Path]) -> dict:
     for r in results:
         prefix = r["run_id"].split("-")[0] + ":"
         for c in r["configurations"]:
+            lay = c.get("layout") or (r.get("benchmark") or {}).get("layout")
+            ds = (r.get("datasets") or {}).get(lay) or r.get("dataset") or {}
             merged["configurations"].append({**c, "id": prefix + c["id"], "run_id": r["run_id"],
-                                             "storage": (r.get("settings") or {}).get("storage")})
+                                             "storage": (r.get("settings") or {}).get("storage"),
+                                             **({"dataset_id": ds.get("id"), "dataset_built_at": ds.get("built_at")}
+                                                if ds.get("id") else {})})
         for cid, conf in ((r.get("storage_requests") or {}).get("configurations") or {}).items():
             counted[prefix + cid] = {**conf, "simulated_delay": r["storage_requests"].get("simulated_delay")}
         for q in r["queries"]:
@@ -58,6 +63,320 @@ def load_results(paths: list[Path]) -> dict:
 
 def _captured_plans(result: dict) -> bool:
     return (result.get("run_config") or {}).get("capture_plans") is not False
+
+
+def _plans_timing(result: dict) -> str:
+    """When query plans were captured: 'after', 'before', or 'none' (old results without the field took them before)."""
+    if _no_plans(result) is not None:
+        return "none"
+    val = (result.get("settings") or {}).get("plans_timing") or (result.get("run_config") or {}).get("plans_timing")
+    if val in ("after", "before", "none"):
+        return str(val)
+    return "before"
+
+
+def _plans_note(result: dict) -> str:
+    if note := _no_plans(result):
+        return note
+    timing = _plans_timing(result)
+    if timing == "after":
+        return "Query plans were taken after the last timed execution."
+    if timing == "before":
+        return "Query plans were taken before the first execution."
+    return "Query plans were not captured in this run, so it is not known whether they changed."
+
+
+def _parse_size_bytes(val: Any) -> int | None:
+    """Parse a memory string like '4g', '512m', '4294967296' into bytes; None if unlimited or unparseable."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return int(val) if val > 0 else None
+    s = str(val).strip().lower()
+    if not s or s in ("none", "null", "unlimited", "max"):
+        return None
+    import re as _re
+
+    m = _re.fullmatch(r"(\d+(?:\.\d+)?)\s*([kmgt]i?b?|b)?", s)
+    if not m:
+        return None
+    n = float(m.group(1))
+    unit = (m.group(2) or "b").rstrip("b").rstrip("i")
+    mult = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}.get(unit)
+    return int(n * mult) if mult else None
+
+
+def _fmt_mem_gib(n: int) -> str:
+    for unit, size in (("TiB", 1024**4), ("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024)):
+        if n >= size:
+            v = n / size
+            return f"{v:.0f} {unit}" if abs(v - round(v)) < 0.05 else f"{v:.1f} {unit}"
+    return f"{n} B"
+
+
+def _engine_cpu_targets(c: dict) -> list[dict]:
+    targets = ((c.get("cpu_meter") or {}).get("targets") or [])
+    non_sidecar = [t for t in targets if t.get("role") != "sidecar"]
+    return non_sidecar or targets
+
+
+def _effective_memory(c: dict) -> tuple[tuple[str, Any], str] | None:
+    targets = [t for t in _engine_cpu_targets(c) if t.get("memory_max") is not None]
+    eff_res = (c.get("effective_config") or {}).get("resources")
+    if targets:
+        vals = [None if str(t["memory_max"]).strip() == "max" else _parse_size_bytes(t["memory_max"]) for t in targets]
+        if all(v is not None for v in vals):
+            total = sum(vals)
+            if len(vals) == 1:
+                return (("bytes", total), _fmt_mem_gib(total))
+            if len(set(vals)) == 1:
+                return (("bytes", total), f"{len(vals)}x {_fmt_mem_gib(vals[0])} ({_fmt_mem_gib(total)} total)")
+            return (("bytes", total), " + ".join(_fmt_mem_gib(v) for v in vals))
+        if all(v is None for v in vals):
+            if isinstance(eff_res, dict) and (b := _parse_size_bytes(eff_res.get("memory"))):
+                return (("soft_bytes", b), f"{_fmt_mem_gib(b)} (no cgroup limit)")
+            return (("unlimited", None), "no memory limit")
+        parts = [_fmt_mem_gib(v) if v is not None else "no limit" for v in vals]
+        return (("mixed", tuple(vals)), ", ".join(parts))
+    if eff_res == "managed externally":
+        return (("external", None), "managed externally")
+    if isinstance(eff_res, dict):
+        if b := _parse_size_bytes(eff_res.get("memory")):
+            return (("bytes", b), _fmt_mem_gib(b))
+        return (("unlimited", None), "no memory limit")
+    return None
+
+
+def _effective_cpus(c: dict) -> tuple[tuple[str, Any], str] | None:
+    targets = [t for t in _engine_cpu_targets(c) if t.get("cpu_max") is not None]
+    eff_res = (c.get("effective_config") or {}).get("resources")
+    if targets:
+        vals: list[float | None] = []
+        for t in targets:
+            parts = str(t["cpu_max"]).strip().split()
+            if len(parts) == 2 and parts[0] != "max" and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) > 0:
+                vals.append(int(parts[0]) / int(parts[1]))
+            else:
+                vals.append(None)
+        if all(v is not None for v in vals):
+            total = round(sum(vals), 3)
+            if len(vals) == 1:
+                return (("cpus", total), f"{total:g} CPUs")
+            return (("cpus", total), f"{len(vals)}x {vals[0]:g} CPUs ({total:g} total)"
+                    if len(set(vals)) == 1 else f"{total:g} CPUs total")
+        if all(v is None for v in vals):
+            if isinstance(eff_res, dict) and eff_res.get("cpus") is not None:
+                try:
+                    n = round(float(eff_res["cpus"]), 3)
+                    return (("soft_cpus", n), f"{n:g} CPUs (no cgroup limit)")
+                except (TypeError, ValueError):
+                    pass
+            return (("unlimited", None), "no CPU limit")
+        parts = [f"{v:g} CPUs" if v is not None else "no limit" for v in vals]
+        return (("mixed", tuple(vals)), ", ".join(parts))
+    if eff_res == "managed externally":
+        return (("external", None), "managed externally")
+    if isinstance(eff_res, dict):
+        if eff_res.get("cpus") is not None:
+            try:
+                n = round(float(eff_res["cpus"]), 3)
+                return (("cpus", n), f"{n:g} CPUs")
+            except (TypeError, ValueError):
+                pass
+        return (("unlimited", None), "no CPU limit")
+    return None
+
+
+def _effective_servers(c: dict) -> tuple[tuple[str, Any], str] | None:
+    cl = (c.get("effective_config") or {}).get("cluster") or {}
+    nodes = cl.get("nodes")
+    workers = cl.get("workers")
+    if isinstance(nodes, int) and nodes > 0:
+        w = f" ({workers} worker{'s' if workers != 1 else ''})" if isinstance(workers, int) and workers > 0 else ""
+        return (("nodes", nodes), f"{nodes} server{'s' if nodes != 1 else ''}{w}")
+    if isinstance(workers, int) and workers >= 0:
+        n = 1 + workers
+        w = f" ({workers} worker{'s' if workers != 1 else ''})" if workers > 0 else ""
+        return (("nodes", n), f"{n} server{'s' if n != 1 else ''}{w}")
+    targets = _engine_cpu_targets(c)
+    if (c.get("cpu_meter") or {}).get("measured") and targets:
+        n = len(targets)
+        return (("nodes", n), f"{n} server{'s' if n != 1 else ''}")
+    return None
+
+
+def _effective_dataset(c: dict, result: dict) -> tuple[tuple[str, Any], str] | None:
+    lay = c.get("layout")
+    ds_id = c.get("dataset_id")
+    built = c.get("dataset_built_at")
+    if not ds_id and lay and isinstance(result.get("datasets"), dict) and lay in result["datasets"]:
+        ds = result["datasets"][lay] or {}
+        ds_id = ds.get("id")
+        built = ds.get("built_at")
+    if ds_id:
+        lbl = f"{ds_id}" + (f" ({lay})" if lay and lay not in str(ds_id) else "")
+        return (("ds", (ds_id, built, lay)), lbl)
+    if lay:
+        return (("layout", lay), f"layout `{lay}`")
+    return None
+
+
+def fairness_warnings(result: dict, configs: list[dict]) -> list[dict]:
+    """Detect unequal effective CPU, memory, server count, or table data across configurations."""
+    if len(configs) < 2:
+        return []
+    checks = [
+        ("memory", lambda c: _effective_memory(c)),
+        ("CPU", lambda c: _effective_cpus(c)),
+        ("servers", lambda c: _effective_servers(c)),
+        ("table data", lambda c: _effective_dataset(c, result)),
+    ]
+    warnings: list[dict] = []
+    for dim, fn in checks:
+        seen = {c["id"]: fn(c) for c in configs}
+        known = {cid: v for cid, v in seen.items() if v is not None}
+        if not known:
+            continue
+        keys = {v[0] for v in known.values()}
+        if len(keys) > 1 or (len(known) < len(configs) and len(known) > 0):
+            vals = {c["id"]: (seen[c["id"]][1] if seen[c["id"]] is not None else "unknown") for c in configs}
+            detail = "; ".join(f"`{cid}` = {lbl}" for cid, lbl in vals.items())
+            warnings.append({"dimension": dim, "detail": detail, "values": vals})
+    return warnings
+
+
+def fairness_markdown(warnings: list[dict]) -> list[str]:
+    if not warnings:
+        return []
+    lines = ["> **Warning: unequal limits or conditions** — configurations in the table below did not run under the same limits:"]
+    for w in warnings:
+        lines.append(f"> - **{w['dimension']}**: {w['detail']}")
+    lines.append("")
+    return lines
+
+
+def _is_safe_http_url(url: str) -> bool:
+    if any(c.isspace() for c in url):
+        return False
+    parsed = urlsplit(url)
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
+def _format_source(src: dict | None) -> tuple[str, str]:
+    """Return (markdown_text, plain_text) for a setting source dict, or ('source not given', 'source not given')."""
+    if not isinstance(src, dict):
+        return "source not given", "source not given"
+    url = src.get("url") or src.get("link")
+    date = src.get("date")
+    note = src.get("note")
+    md_parts, plain_parts = [], []
+    if url:
+        u = str(url).strip()
+        if _is_safe_http_url(u):
+            md_parts.append(f"[{u}]({u})")
+        else:
+            md_parts.append(html.escape(u))
+        plain_parts.append(u)
+    if date:
+        md_parts.append(f"({date})")
+        plain_parts.append(f"({date})")
+    if note:
+        md_parts.append(f"— {note}")
+        plain_parts.append(f"— {note}")
+    return (" ".join(md_parts) or "source not given"), (" ".join(plain_parts) or "source not given")
+
+
+def _lookup_setting_source(sources: dict, qualified: str, bare: str) -> dict | None:
+    for k in (qualified, qualified.replace(".", " / "), bare):
+        if k in sources:
+            return sources[k]
+    return None
+
+
+def setting_source_rows(configs: list[dict]) -> list[dict]:
+    """Every configured engine setting (from `overrides`) with its source (link + date) or 'source not given'."""
+    rows: list[dict] = []
+    for c in configs:
+        ov = c.get("overrides") or {}
+        sources = c.get("setting_sources") or {}
+        items: list[tuple[str, str, Any]] = []
+        for k, v in (ov.get("config") or {}).items():
+            items.append((f"config.{k}", k, v))
+        for k, v in (ov.get("session") or {}).items():
+            items.append((f"session.{k}", k, v))
+        for cat, props in (ov.get("catalog") or {}).items():
+            for k, v in (props or {}).items():
+                items.append((f"catalog.{cat}.{k}", k, v))
+        for opt in ov.get("jvm") or []:
+            key = str(opt).split("=", 1)[0]
+            items.append((f"jvm.{key}", key, opt))
+        if ov.get("resource_groups") and "resource_groups" in sources:
+            items.append(("resource_groups", "resource_groups", "configured"))
+        for qualified, bare, val in items:
+            src = _lookup_setting_source(sources, qualified, bare)
+            md_src, plain_src = _format_source(src)
+            rows.append({
+                "config": c["id"], "setting": qualified, "value": str(val),
+                "source": src, "source_md": md_src, "source_text": plain_src,
+                "missing_source": src is None,
+            })
+    return rows
+
+
+def setting_sources_markdown(rows: list[dict]) -> list[str]:
+    if not rows:
+        return []
+    lines = ["**Engine settings and sources:**", "",
+             "| configuration | setting | value | source |", "|---|---|---|---|"]
+    for r in rows:
+        val = html.escape(r["value"].replace("|", "\\|").replace("\n", " "))
+        src_md = r["source_md"].replace("|", "\\|").replace("\n", " ")
+        lines.append(f"| {r['config']} | `{r['setting']}` | `{val}` | {src_md} |")
+    lines.append("")
+    return lines
+
+
+def round_summaries(result: dict, configs: list[dict], common_queries: list[str]) -> list[dict]:
+    """Per-round totals over common queries (wall_ms, total_cpu_ms, engine_cpu_ms) and execution order."""
+    order_map = {r["round"]: list(r.get("order") or []) for r in (result.get("rounds") or []) if "round" in r}
+    exec_rounds = {e.get("round") for q in result.get("queries") or [] for e in q.get("executions") or []
+                   if e.get("round") is not None and not e.get("warmup") and e.get("ok")}
+    round_nums = sorted(set(order_map) | exec_rounds)
+    if len(round_nums) <= 1:
+        return []
+    by = {(q["config_id"], q["query"]): q for q in result.get("queries") or []}
+    qids = common_queries or list(dict.fromkeys(q["query"] for q in result.get("queries") or []))
+    out: list[dict] = []
+    for rnd in round_nums:
+        per_cfg: dict[str, dict] = {}
+        for c in configs:
+            cid = c["id"]
+            walls, cpus, ecpus = [], [], []
+            for qid in qids:
+                q = by.get((cid, qid))
+                if not q:
+                    continue
+                evs = [e for e in q.get("executions") or []
+                       if e.get("round") == rnd and not e.get("warmup") and e.get("ok")]
+                if not evs:
+                    continue
+                walls.append(statistics.median(e["wall_ms"] for e in evs))
+                c_vals = [e["stats"]["total_cpu_ms"] for e in evs
+                          if isinstance((e.get("stats") or {}).get("total_cpu_ms"), (int, float))]
+                if c_vals:
+                    cpus.append(statistics.median(c_vals))
+                e_vals = [e["stats"]["engine_cpu_ms"] for e in evs
+                          if isinstance((e.get("stats") or {}).get("engine_cpu_ms"), (int, float))]
+                if e_vals:
+                    ecpus.append(statistics.median(e_vals))
+            per_cfg[cid] = {
+                "wall_ms": round(sum(walls), 3) if walls else None,
+                "cpu_ms": round(sum(cpus), 3) if cpus and len(cpus) == len(walls) else None,
+                "engine_cpu_ms": round(sum(ecpus), 3) if ecpus and len(ecpus) == len(walls) else None,
+                "queries": len(walls),
+            }
+        out.append({"round": rnd, "order": order_map.get(rnd), "configs": per_cfg})
+    return out
 
 
 def _measured(q: dict, metric: str) -> list[float]:
@@ -312,7 +631,10 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
             "totals": totals, "changes": changes, "cpu_changes": cpu_changes,
             "engine_cpu_changes": engine_cpu_changes, "input_changes": input_changes,
             "common_queries": len(all_ok),
-            "config_diff": config_diff(configs)}
+            "config_diff": config_diff(configs),
+            "rounds": round_summaries(result, configs, all_ok),
+            "fairness_warnings": fairness_warnings(result, configs),
+            "setting_sources": setting_source_rows(configs)}
 
 
 def _flatten(d: Any, prefix: str = "") -> dict[str, str]:
@@ -465,8 +787,8 @@ def markdown(result: dict, a: dict) -> str:
     lines += command_cluster.notes(result)
     if used := timeuse.text(result):
         lines += [used, ""]
-    if note := _no_plans(result):
-        lines += [note, ""]
+    lines += [_plans_note(result), ""]
+    lines += fairness_markdown(a.get("fairness_warnings") or [])
     lines += [("| configuration | target | total (common queries) | vs baseline (geomean) | CPU "
                "| CPU vs baseline (geomean) | Engine CPU (cgroup) | Engine CPU vs baseline | ok | errors | "
                "wrong results | validated |"),
@@ -488,6 +810,24 @@ def markdown(result: dict, a: dict) -> str:
     for c in a["failed_configs"]:
         lines.append(f"| {c['id']} | – | failed to start | | | | | | | | | |")
     lines.append("")
+    if a.get("rounds"):
+        has_order = any(r.get("order") for r in a["rounds"])
+        header = ["round", *(["order"] if has_order else []), *(c["id"] for c in a["configs"])]
+        lines += ["**Per-round results** (wall time over common queries):", "",
+                  "| " + " | ".join(header) + " |",
+                  "|---" * len(header) + "|"]
+        for r in a["rounds"]:
+            ord_col = [" → ".join(f"`{cid}`" for cid in r["order"])] if (has_order and r.get("order")) else (
+                ["–"] if has_order else [])
+            vals = []
+            for c in a["configs"]:
+                rc = r["configs"].get(c["id"]) or {}
+                cell = fmt_ms(rc.get("wall_ms"))
+                if rc.get("engine_cpu_ms") is not None:
+                    cell += f" (cgroup CPU {fmt_ms(rc['engine_cpu_ms'])})"
+                vals.append(cell)
+            lines.append("| " + " | ".join([f"Round {r['round'] + 1}", *ord_col, *vals]) + " |")
+        lines.append("")
     ecpu_notes = _engine_cpu_notes(a["configs"], a["totals"])
     if ecpu_notes:
         lines += ecpu_notes
@@ -573,8 +913,9 @@ def markdown(result: dict, a: dict) -> str:
                 lines.append(f"| {r['query']} | " + " | ".join("–" if v is None else f"{v:,.0f}" for v in vals) + " |")
         lines += ["", "</details>", ""]
     lines += _cold_markdown(cold_and_warm(result, a["configs"]),
-                            _no_plans(result) is None and any(q.get("plan") for q in result["queries"]))
+                            _plans_timing(result) == "before" and any(q.get("plan") for q in result["queries"]))
     lines += storageproxy.markdown(result)
+    lines += setting_sources_markdown(a.get("setting_sources") or [])
     differ = [r["query"] for r in a["queries"] if r["results_differ"]]
     if differ:
         lines += [f"**Result sets differ between configurations:** {', '.join(differ)}", ""]
@@ -741,6 +1082,9 @@ def payload(result: dict, a: dict) -> dict:
                  "settings": result.get("settings"), "comparable": result.get("comparable", True),
                  "simulated": storageproxy.simulated_notices(result), "time_use": timeuse.text(result),
                  "no_plans": _no_plans(result),
+                 "plans_timing": _plans_timing(result),
+                 "plans_note": _plans_note(result),
+                 "fairness_warnings": a.get("fairness_warnings") or [],
                  "description": (result.get("run_config") or {}).get("description"),
                  "request": (result.get("run_config") or {}).get("request"),
                  "kind": (result.get("run_config") or {}).get("kind", "manual"),
@@ -761,6 +1105,8 @@ def payload(result: dict, a: dict) -> dict:
         "totals": totals,
         "changes": a["changes"],
         "config_diff": a["config_diff"],
+        "rounds": a.get("rounds") or [],
+        "setting_sources": a.get("setting_sources") or [],
         "significant_change": SIGNIFICANT_CHANGE,
         **({"engine_rules": validate.ENGINE_RULES} if _several_engines(a) else {}),
     }

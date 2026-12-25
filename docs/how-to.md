@@ -203,11 +203,30 @@ The log and `summary.md` say in how much of the time queries ran, the run page s
   first.
 - Results of older versions have no `time_use`.
 
-Plans are captured in every run, because a changed plan is often the reason for a changed time. `ldbench
-compare --no-plans` leaves them out of one run. That saves one `EXPLAIN` per query and configuration (with
-Trino 484 and TPC-DS at scale factor 1, 21 of 369 seconds), but the report then cannot show which plans
-changed. The `EXPLAIN` also loads metadata before the first execution, so compare runs with and without plans
-only with a warmup.
+Plans are captured in every run, because a changed plan is often the reason for a changed time. By default,
+`EXPLAIN` runs **after** the last timed execution of each query (`plans_timing: after`), so nothing is sent to the
+engine for a query before its first execution (apart from opening the session). Set `plans_timing: before` (or
+`--plans-timing before` on `compare`) to capture plans before the first execution, or `--no-plans`
+(`capture_plans: false`) to skip them. The report states when plans were taken.
+
+### Fairer comparisons
+
+- **Opposite round order (`reverse_rounds: true` / `--reverse-rounds`).** In runs with `rounds: 2` or more
+  (both `compare`/`run` and `load`), every second round runs configurations in reverse order (`A, B` then `B, A`),
+  spreading host and cache state evenly. Every round's execution order and per-round totals appear in `result.json`,
+  `summary.md` and the HTML report.
+- **Warning when limits or conditions differ.** Whenever configurations in a comparison table ran with different
+  effective memory limits (for example one with a hard limit and another with none), CPU limits, server counts,
+  table data/layouts, or (for load tests) load settings, a warning banner appears above the table listing each
+  configuration's actual values.
+- **Sources for engine settings (`setting_sources`).** Any target, variant or run config may attach an optional
+  `url` (or `link`) and `date` to engine settings — either in a `setting_sources:` mapping or inline as
+  `{value: ..., source: {url: ..., date: ...}}`. The report lists each configured setting with its source, and marks
+  settings without one as `source not given`.
+- **Harness commit.** Wheels and source distributions embed the `ldbench` commit at build time (`hatch_build.py`).
+  At run time, `git` is only queried when running directly from an `ldbench` checkout; an installed copy without
+  git metadata or inside another repository never records the surrounding repository's commit (it uses its built-in
+  commit or `"unknown"`).
 
 ## A regression gate
 
@@ -454,6 +473,11 @@ read-only single-bucket/single-prefix policy before forwarding over TLS to S3.
 credential renewal, failure modes, signature-verifying stand-in store, and timed-run isolation) and live 3-engine
 TPC-H SF1 counting runs (Trino, DuckDB, DataFusion against a stand-in external stack) were run locally. Live runs
 against real AWS S3 and EC2 IAM roles have not been executed on AWS yet.
+
+**Plugin engines and `storage_proxy`:** an engine plugin that supports `--storage-requests` or `--storage-delay`
+must include `"storage_proxy"` in its `capabilities` and, in `start()`, read its S3 endpoint and credentials from
+`stack.engine_s3_config(host=...)` (or `stack.engine_s3_endpoint()`) so all S3 reads pass through the proxy when
+one is active.
 
 ### Simulate a slower object store
 

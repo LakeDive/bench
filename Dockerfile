@@ -65,7 +65,7 @@ RUN case "${TARGETARCH:-amd64}" in \
 COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 
 WORKDIR /app
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md hatch_build.py ./
 COPY src ./src
 # the dataset generator runs as `uvx --from tpcgen-cli==<version>`: fill uv's cache now, offline later
 RUN uv sync --frozen --no-dev \

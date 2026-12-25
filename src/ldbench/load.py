@@ -761,11 +761,19 @@ def run_load(cfg_dict: dict, output: Path, began: float | None = None) -> Path:
     prog = progress.get()   # a load test counts levels (user counts) per configuration and round
     prog.plan(len(plan) * cfg.rounds * len(spec.users), cfg.rounds, len(plan))
     prog.phase("measuring", "load test")
+    round_orders: list[dict[str, Any]] = []
     for rnd in range(cfg.rounds):
-        for i, ((t, v), lay) in enumerate(plan):
+        order = (list(reversed(list(enumerate(plan))))
+                 if (cfg.reverse_rounds and rnd % 2 == 1) else list(enumerate(plan)))
+        round_orders.append({
+            "round": rnd,
+            "order": [f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "") for _, ((t, v), lay) in order],
+        })
+        for step, (_i, ((t, v), lay)) in enumerate(order):
             config_id = f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "")
             mode = cfg.access_of(v)
-            prog.at(round=rnd + 1, configuration=config_id, index=i + 1)
+            res = t.resources if t.resources is not None else cfg.resources
+            prog.at(round=rnd + 1, configuration=config_id, index=step + 1)
             levels_left = len(spec.users)
             jobs = lists[t.name, v.name]
             if not jobs:
@@ -774,12 +782,13 @@ def run_load(cfg_dict: dict, output: Path, began: float | None = None) -> Path:
                 continue
             log.info("load round %d/%d: %s, users %s, %s per level", rnd + 1, cfg.rounds, config_id, spec.users,
                      f"{spec.duration:.0f}s")
-            clock = times.next(config_id, rnd, t.cluster or cfg.cluster, cfg.resources)
+            clock = times.next(config_id, rnd, t.cluster or cfg.cluster, res)
             try:
                 with runner.open_configuration(config_id, t, v, resolved[t.name], bench, t.cluster or cfg.cluster,
-                                               cfg.resources, cfg.timeout, manifests[lay]["schema"], mode, layout=lay,
+                                               res, cfg.timeout, manifests[lay]["schema"], mode, layout=lay,
                                                telemetry={**tele, "harness": True},
-                                               cluster_profile={"annotations": cfg.raw.get("annotations")}) as conf:
+                                               cluster_profile={"annotations": cfg.raw.get("annotations")},
+                                               setting_sources=cfg.setting_sources) as conf:
                     clock.switch("other")
                     runner._keep_restarts(conf.record, configurations.get(config_id))
                     configurations[config_id] = conf.record
@@ -855,8 +864,10 @@ def run_load(cfg_dict: dict, output: Path, began: float | None = None) -> Path:
         "harness": runner._harness_info(),
         "machine": runner.describe_machine(cfg, next(iter(configurations.values()), None)),
         "benchmark": benchmarks.result_metadata(bench, cfg.scale_factor, cfg.layouts, cfg.queries),
-        "settings": {"warmup": spec.warmup, "repetitions": 0, "rounds": cfg.rounds, "timeout": cfg.timeout,
+        "settings": {"warmup": spec.warmup, "repetitions": 0, "rounds": cfg.rounds,
+                     "reverse_rounds": cfg.reverse_rounds, "timeout": cfg.timeout,
                      "resources": cfg.resources, "cluster": mask_tree(cfg.cluster), "queries": cfg.queries},
+        "rounds": round_orders,
         "run_config": {**mask_tree(cfg.raw), "kind": "load"},
         "workload_id": wid,
         "load": {**spec.__dict__, "queries": [j for j in cfg.queries], **({"left_out": left_out} if left_out else {})},

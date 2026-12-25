@@ -56,7 +56,8 @@ def _profile_configuration(cfg: RunConfig, bench, t, v, manifest, target, label:
             continue   # the measured runs report it
         if not q.requires or q.requires == access_family(access):
             queries.append(q)
-    with open_configuration(label, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources, cfg.timeout,
+    res_lim = t.resources if t.resources is not None else cfg.resources
+    with open_configuration(label, t, v, target, bench, t.cluster or cfg.cluster, res_lim, cfg.timeout,
                             manifest["schema"], access, monitoring=True, label=label,
                             storage_proxy=proxy_settings(cfg)) as conf:
         if conf.supports("cpu_profile"):

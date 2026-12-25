@@ -42,12 +42,62 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
 from . import benchmarks, login, profiles, stack, tags
 from .engines import get as get_engine
 from .engines import need, trino_only
+
+
+def _parse_source_entry(val: Any, where: str) -> dict[str, str]:
+    """Validate one setting source: `{url|link, date, note}` (all optional strings, at least url/link or date)."""
+    if not isinstance(val, dict):
+        raise ValueError(f"setting source for {where} must be a mapping with url/link and/or date")  # noqa: TRY004
+    check_keys(val, {"url", "link", "date", "note"}, f"setting source for {where}")
+    url = val.get("url") or val.get("link")
+    date = val.get("date")
+    note = val.get("note")
+    out: dict[str, str] = {}
+    if url is not None and str(url).strip():
+        u = str(url).strip()
+        parsed = urlsplit(u)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or any(c.isspace() for c in u):
+            raise ValueError(f"setting source url for {where} must be an http:// or https:// URL, not {u[:80]!r}")
+        out["url"] = u
+    if date is not None and str(date).strip():
+        out["date"] = str(date).strip()
+    if note is not None and str(note).strip():
+        out["note"] = str(note).strip()
+    if not out:
+        raise ValueError(f"setting source for {where} must give at least a url/link or date")
+    return out
+
+
+def _parse_setting_sources(raw: Any, where: str = "setting_sources") -> dict[str, dict[str, str]]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} must be a mapping of setting name to {{url, date}}")  # noqa: TRY004
+    return {str(k): _parse_source_entry(v, f"{where}.{k}") for k, v in raw.items()}
+
+
+def _unwrap_mapping(mapping: dict | None, prefix: str, sources: dict[str, dict[str, str]]) -> dict[str, Any]:
+    """Unwrap inline `{value: ..., source: {url, date}}` or `{value: ..., url, date}` entries in an override dict."""
+    if not mapping:
+        return {}
+    if not isinstance(mapping, dict):
+        raise ValueError(f"{prefix} must be a mapping, not {type(mapping).__name__}")  # noqa: TRY004
+    out: dict[str, Any] = {}
+    for k, v in mapping.items():
+        if isinstance(v, dict) and "value" in v and any(sk in v for sk in ("source", "url", "link", "date")):
+            out[k] = v["value"]
+            src = v["source"] if "source" in v else {sk: v[sk] for sk in ("url", "link", "date", "note") if sk in v}
+            sources[f"{prefix}.{k}"] = _parse_source_entry(src, f"{prefix}.{k}")
+        else:
+            out[k] = v
+    return out
 
 
 @dataclass
@@ -59,11 +109,25 @@ class Overrides:
     jvm: list[str] = field(default_factory=list)
     # resource group configuration (the JSON of Trino's file-based manager); the last one set wins
     resource_groups: dict | None = None
+    # optional provenance (link and date) for engine settings
+    setting_sources: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, d: dict) -> Overrides:
-        return cls(catalog=d.get("catalog") or {}, config=d.get("config") or {}, session=d.get("session") or {},
-                   jvm=[str(x) for x in d.get("jvm") or []], resource_groups=d.get("resource_groups") or None)
+        sources = _parse_setting_sources(d.get("setting_sources"))
+        raw_cat = d.get("catalog") or {}
+        if not isinstance(raw_cat, dict):
+            raise ValueError(f"catalog must be a mapping, not {type(raw_cat).__name__}")  # noqa: TRY004
+        catalog = {
+            cat: _unwrap_mapping(props, f"catalog.{cat}", sources)
+            for cat, props in raw_cat.items()
+        }
+        config = _unwrap_mapping(d.get("config"), "config", sources)
+        session = _unwrap_mapping(d.get("session"), "session", sources)
+        return cls(catalog=catalog, config=config, session=session,
+                   jvm=[str(x) for x in d.get("jvm") or []],
+                   resource_groups=d.get("resource_groups") or None,
+                   setting_sources=sources)
 
     def as_dict(self) -> dict:
         return {k: v for k, v in {"catalog": self.catalog, "config": self.config, "session": self.session,
@@ -77,6 +141,7 @@ class TargetSpec:
     engine: str
     overrides: Overrides
     cluster: dict | None = None
+    resources: dict[str, Any] | None = None
 
 
 @dataclass
@@ -113,6 +178,9 @@ class RunConfig:
     storage_delay: str | None = None
     # access control the engines run with: None or "opa" (an OPA server with the benchmark's policy)
     access_control: str | None = None
+    plans_timing: str = "after"      # "after" (default: after last timed execution) | "before"
+    reverse_rounds: bool = False     # True: reverse configuration order in every second round (A,B then B,A)
+    setting_sources: dict[str, dict[str, str]] = field(default_factory=dict)
     raw: dict = field(default_factory=dict)
 
     def storage_request_warmup(self) -> int:
@@ -135,12 +203,33 @@ class RunConfig:
         return next(t for t in self.targets if t.name == name) if name else None
 
 
+def _override_keys(ov: Overrides) -> set[str]:
+    """Every key form (qualified, slash-separated, and bare) that `ov` sets."""
+    keys: set[str] = set()
+    for k in ov.config:
+        keys.update((f"config.{k}", f"config / {k}", str(k)))
+    for k in ov.session:
+        keys.update((f"session.{k}", f"session / {k}", str(k)))
+    for cat, props in ov.catalog.items():
+        for k in props:
+            keys.update((f"catalog.{cat}.{k}", f"catalog / {cat} / {k}", str(k)))
+    for opt in ov.jvm:
+        k = str(opt).split("=", 1)[0]
+        keys.update((f"jvm.{k}", f"jvm / {k}", k))
+    if ov.resource_groups:
+        keys.add("resource_groups")
+    return keys
+
+
 def _combine(a: Overrides, b: Overrides) -> Overrides:
     catalog = {k: dict(v) for k, v in a.catalog.items()}
     for name, props in b.catalog.items():
         catalog.setdefault(name, {}).update(props)
+    overridden = _override_keys(b)
+    kept_sources = {k: v for k, v in a.setting_sources.items() if k not in overridden}
     return Overrides(catalog, {**a.config, **b.config}, {**a.session, **b.session}, [*a.jvm, *b.jvm],
-                     b.resource_groups or a.resource_groups)
+                     b.resource_groups or a.resource_groups,
+                     {**kept_sources, **b.setting_sources})
 
 
 def merged_overrides(t: TargetSpec, v: Variant, benchmark: dict | None = None) -> Overrides:
@@ -292,13 +381,14 @@ def _storage_delay(d: dict, capabilities: dict[str, frozenset[str]]) -> str | No
     return delay
 
 
-_OVERRIDE_KEYS = {"catalog", "config", "session", "jvm", "resource_groups"}
-TARGET_KEYS = {"name", "source", "label", "engine", "cluster", *_OVERRIDE_KEYS}
+_OVERRIDE_KEYS = {"catalog", "config", "session", "jvm", "resource_groups", "setting_sources"}
+TARGET_KEYS = {"name", "source", "label", "engine", "cluster", "resources", *_OVERRIDE_KEYS}
 VARIANT_KEYS = {"name", "description", "access_control", *_OVERRIDE_KEYS}
 RUN_KEYS = {
     "name", "description", "engine", "benchmark", "scale_factor", "layout", "layouts", "loaders", "queries", "match",
-    "warmup", "repetitions", "rounds", "timeout", "resources", "cluster", "targets", "variants", "access_control",
-    "capture_plans", "profile_mode", "storage_requests", "storage_delay", "telemetry", "load", "replay",
+    "warmup", "repetitions", "rounds", "reverse_rounds", "timeout", "resources", "cluster", "targets", "variants",
+    "access_control", "capture_plans", "plans_timing", "setting_sources", "profile_mode", "storage_requests",
+    "storage_delay", "telemetry", "load", "replay",
     # labels and records: they do not change what is measured
     "kind", "preset", "profile", "manifest", "request", "annotations"}
 
@@ -340,7 +430,7 @@ def from_dict(d: dict) -> RunConfig:
             t = {"source": str(t)}
         targets.append(TargetSpec(name=str(t.get("name") or t["source"]), source=str(t["source"]),
                                   engine=t.get("engine", engine), overrides=Overrides.from_dict(t),
-                                  cluster=t.get("cluster")))
+                                  cluster=t.get("cluster"), resources=t.get("resources")))
     if not targets:
         raise ValueError("a run needs at least one target")
 
@@ -384,17 +474,25 @@ def from_dict(d: dict) -> RunConfig:
     trino_only("datasets are written", {x: engines[x] for x in loaders if x != "default"})
     layouts = [lay if loader == "default" else f"{lay}@{loader}" for lay in layouts for loader in dict.fromkeys(loaders)]
     sr_enabled, sr_warmup = _storage_requests(d)
+    plans_timing = str(d.get("plans_timing", "after")).strip().lower()
+    if plans_timing not in ("after", "before"):
+        raise ValueError(f"plans_timing must be 'after' or 'before', not {d.get('plans_timing')!r}")
+    reverse_rounds = bool(d.get("reverse_rounds", False))
+    run_sources = _parse_setting_sources(d.get("setting_sources"))
     return RunConfig(
         name=d.get("name") or " vs ".join(t.name for t in targets),
         benchmark=bench.name, scale_factor=sf, layout=layout,
         queries=queries, warmup=int(d.get("warmup", 1)), repetitions=int(d.get("repetitions", 3)),
         rounds=int(d.get("rounds", 1)), timeout=str(d.get("timeout", "10m")),
-        resources=d.get("resources") or {"memory": "10g"}, capture_plans=bool(d.get("capture_plans", True)),
+        resources=dict(d["resources"]) if isinstance(d.get("resources"), dict) else (
+            {} if "resources" in d and d["resources"] is None else {"memory": "10g"}),
+        capture_plans=bool(d.get("capture_plans", True)),
         cluster=d.get("cluster") or _default_cluster(targets),
         targets=targets, variants=variants, layouts=layouts, profile_mode=bool(d.get("profile_mode")),
         storage_requests=sr_enabled, storage_requests_warmup=sr_warmup,
         storage_delay=_storage_delay(d, capabilities),
-        access_control=access, raw=d,
+        access_control=access, plans_timing=plans_timing, reverse_rounds=reverse_rounds,
+        setting_sources=run_sources, raw=d,
     )
 
 

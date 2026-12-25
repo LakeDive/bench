@@ -265,8 +265,13 @@ Per query and configuration, over the measured runs:
 - **Iceberg scan metrics** (recent Trino versions): data files and manifests scanned or skipped,
   bytes read from storage or from Trino's file cache, Parquet row-selection pushdowns, delete files,
   dynamic filters
-- the distributed plan (and whether it changed), its joins by kind and distribution (e.g. `SemiJoin
-  PARTITIONED`), the result fingerprint, and validation status
+- the distributed plan (captured **after** the last timed execution by default so `EXPLAIN` never warms metadata
+  before the first run; configurable via `plans_timing`), whether it changed, its joins by kind and distribution
+  (e.g. `SemiJoin PARTITIONED`), the result fingerprint, and validation status
+- fairer comparisons: `--reverse-rounds` (`reverse_rounds: true`) reverses configuration order in every second round
+  for both normal runs and load tests (with per-round results in the report), unequal CPU/memory/server/data/load
+  limits trigger a warning above the table with each engine's real limits, and engine settings support optional
+  `setting_sources` (link and date; settings without one are marked `source not given`)
 - optional: **S3 requests** per query by operation and purpose, counted by a proxy in a separate untimed pass
   (`--storage-requests`, across Trino, DuckDB, and DataFusion, locally and on external S3 / `command` clusters), and
   runs with the simulated latency of a cloud object store (`--storage-delay`, local storage only); see

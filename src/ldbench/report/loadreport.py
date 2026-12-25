@@ -16,7 +16,16 @@ from typing import Any
 
 from .. import attributes, clusterprofile, command_cluster, sqlgroups, stats, telemetry, timeuse
 from ..util import read_json, result_file
-from . import config_diff, engine_notes, fmt_bytes, fmt_ms
+from . import (
+    config_diff,
+    engine_notes,
+    fairness_markdown,
+    fairness_warnings,
+    fmt_bytes,
+    fmt_ms,
+    setting_source_rows,
+    setting_sources_markdown,
+)
 
 MAX_GROUPS = 15
 # others by their name; web/bench/src/loadCompare.ts has the same
@@ -89,9 +98,16 @@ def _ci(lat: dict | None, p: int) -> str:
 
 
 def _level_label(s: dict) -> str:
+    rnd_prefix = ""
+    lv = str(s.get("level") or "")
+    m = re.match(r"^r(\d+)-", lv)
+    if m:
+        rnd_prefix = f"Round {int(m.group(1)) + 1}, "
+    elif isinstance(s.get("round"), int):
+        rnd_prefix = f"Round {s['round'] + 1}, "
     if "users" in s:
-        return f"{s['users']} users"
-    return f"speed {s.get('speed', 1)}x, multiplier {s.get('multiplier', 1)}x"
+        return f"{rnd_prefix}{s['users']} users"
+    return f"{rnd_prefix}speed {s.get('speed', 1)}x, multiplier {s.get('multiplier', 1)}x"
 
 
 def level_rows(es: list[dict]) -> list[dict]:
@@ -928,6 +944,24 @@ def _cpu_meter_line(cm: dict | None) -> str | None:
     return f"Engine CPU counted: {counted or 'engine cgroup'}{idle}"
 
 
+def _load_fairness_warnings(results: list[dict], es: list[dict]) -> list[dict]:
+    """Unequal limits (CPU, memory, servers, table data) plus unequal load settings across runs/configurations."""
+    cfgs = [{**e["config"], "id": e["label"]} for e in es if e.get("config")]
+    warnings = fairness_warnings(results[0], cfgs) if len(cfgs) >= 2 else []
+    if len(results) >= 2:
+        by_run = {r["run_id"]: r.get("load") or {} for r in results}
+        keys = ("users", "duration", "ramp", "think_time", "seed", "mix", "warmup")
+        diffs = []
+        for k in keys:
+            vals = {rid: ld.get(k) for rid, ld in by_run.items()}
+            if len({json.dumps(v, sort_keys=True) for v in vals.values()}) > 1:
+                diffs.append(f"{k} (" + ", ".join(f"`{rid}`={v}" for rid, v in vals.items()) + ")")
+        if diffs:
+            warnings.append({"dimension": "load settings", "detail": "; ".join(diffs),
+                             "values": {rid: str(ld) for rid, ld in by_run.items()}})
+    return warnings
+
+
 def markdown(results: list[dict]) -> str:
     es = entries(results)
     r0 = results[0]
@@ -935,18 +969,26 @@ def markdown(results: list[dict]) -> str:
     lines = [f"## ldbench {kind}: {' + '.join(r['name'] for r in results)}", ""]
     if kind == "load":
         b, ld = r0["benchmark"], r0.get("load") or {}
+        rounds_n = (r0.get("settings") or {}).get("rounds", 1)
+        rev = " (opposite order)" if (r0.get("settings") or {}).get("reverse_rounds") else ""
+        rounds_txt = f", {rounds_n} round(s){rev}" if (rounds_n and rounds_n > 1) or rev else ""
         lines.append(f"{b['title']} SF{b['scale_factor']}, layout `{b['layout']}`: users {ld.get('users')}, "
                      f"{ld.get('duration', 0):.0f} s per level after a {ld.get('ramp', 0):.0f} s ramp, "
-                     f"think time {ld.get('think_time', 0):.0f} s, seed {ld.get('seed')}.")
+                     f"think time {ld.get('think_time', 0):.0f} s, seed {ld.get('seed')}{rounds_txt}.")
     else:
         rp = r0.get("replay") or {}
         lines.append(f"Replay of `{rp.get('table')}` from {rp.get('from')} to {rp.get('to')} "
                      f"({rp.get('selected', '?')} queries after filters), identity `{rp.get('identity')}`, "
                      f"source `{rp.get('source_from', 'audit')}`, client tags `{rp.get('client_tags_from', 'audit')}`.")
     lines += ["", f"Workload `{r0.get('workload_id')}`. Machine: {r0['machine'].get('display')}.", ""]
+    if len(results) == 1 and len(r0.get("rounds") or []) > 1:
+        order_parts = [f"Round {x['round'] + 1}: " + " → ".join(f"`{cid}`" for cid in x.get("order") or [])
+                       for x in r0["rounds"]]
+        lines += ["Round order: " + "; ".join(order_parts) + ".", ""]
     wids = {r.get("workload_id") for r in results}
     if len(wids) > 1:
         lines += ["> **Warning:** these runs have different workloads; levels are not comparable.", ""]
+    lines += fairness_markdown(_load_fairness_warnings(results, es))
     lines += [line for r in results for line in command_cluster.notes(r)]
     for r in results:
         if used := timeuse.text(r):
@@ -1068,6 +1110,8 @@ def markdown(results: list[dict]) -> str:
             tpl = (g.get("template") or "")[:160]
             lines.append(f"| `{g['group']}` | " + " | ".join(cells) + f" | {('`' + _md(tpl) + '`') if tpl else ''} |")
         lines.append("")
+    cfgs_for_sources = [{**e["config"], "id": e["label"]} for e in es if e.get("config")]
+    lines += setting_sources_markdown(setting_source_rows(cfgs_for_sources))
     diff = profile_diff(es)
     if diff:
         lines += ["<details><summary>Cluster profile and settings that differ</summary>", "",
