@@ -441,7 +441,7 @@ read-only single-bucket/single-prefix policy before forwarding over TLS to S3.
 - `storage_requests: {warmup: 1}` in a run config sets a smaller warmup count for the counting pass alone (by default
   it repeats the run's own `warmup`, which can take longer than the timed part when `warmup` is 15 or 20).
 - `LDBENCH_STORAGE_PROXY_BIND`: private-network `IP[:port]` the proxy listens on for engines (required for
-  `cluster.type: command`, e.g. `10.0.1.5:18334`; on this machine defaults to `127.0.0.1:0`, or the `ldbench` Docker
+  `cluster.type: command`, e.g. `<private-ip>:18334`; on this machine defaults to `127.0.0.1:0`, or the `ldbench` Docker
   bridge gateway for containerized Trino). Wildcard (`0.0.0.0`, `::`) and public IPs are refused unless
   `LDBENCH_STORAGE_PROXY_ALLOW_WILDCARD=1` is explicitly set (for example inside a container on a private network).
 - `LDBENCH_STORAGE_PROXY_ENDPOINT`: optional URL advertised to engines if they reach the proxy under another private
@@ -826,9 +826,27 @@ It is published where the deployment publishes its runs: an on-prem deployment's
 uv run ldbench publish-private-site results/<run_id> --results-repo https://github.com/acme/bench-results --dry-run
 ```
 
-It adds the run to a private repository or a folder, builds and deploys the site, and checks that nobody gets in without a
-login. `--dry-run` only builds. It needs Node.js, a domain on Cloudflare and an Access application; a real deploy has
-not been tested yet. Setup, settings and exit codes: [install: Without GitHub
+It adds the run to a private repository or a folder, builds the site (with fonts bundled locally so the browser makes no
+third-party requests), scans every built file — including compressed `.gz`, `.bz2`, `.xz`, `.zip` and `.br` files — for
+keys, tokens, passwords, AWS account IDs, private addresses, e-mail addresses, home folders and any custom words listed
+in `--forbid-words FILE` (`LDBENCH_FORBID_WORDS`, one per line, `#` comments ignored). Any finding stops the command
+before anything is deployed and names only the file and kind, never the matched value.
+
+Before deploying, it reads the Cloudflare Access application and its policies from the Cloudflare API and refuses a
+missing policy, a `bypass` rule, or an `everyone` rule without a restricting `require` rule. After deploying, it probes
+every kind of path without a login (`/`, `/index.html`, `/data/index.json`, `/data/runs.json`, `/data/meta.json`,
+`/mcp`, a static asset and a run result) and replaces the Worker with one that refuses everything if any path answers.
+
+**Offline dry run** (no network after preparing `node_modules` once):
+
+```bash
+npm ci --prefix web/bench --ignore-scripts --no-audit --no-fund
+npm ci --prefix src/ldbench/templates/private-site/wrangler --ignore-scripts --no-audit --no-fund
+uv run ldbench publish-private-site results/<run_id> --results-repo ~/bench-results --dry-run --offline
+```
+
+`--dry-run` builds and scans everything without pushing, deploying or contacting Cloudflare. `--offline` requires
+`--dry-run` and a local results folder. Setup, settings and exit codes: [install: Without GitHub
 Actions](install.md#without-github-actions).
 
 ## Cluster profiles

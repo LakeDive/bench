@@ -18,6 +18,7 @@ the build get none: what they start with is listed in PASSED_ON. When something 
 from __future__ import annotations
 
 import filecmp
+import ipaddress
 import json
 import os
 import re
@@ -34,7 +35,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
-from . import private_site, site
+from . import private_site, site, site_scan
 from .onprem import REPO_ROOT, TEMPLATES
 from .private_site import FOLDER_ID, SOURCE_VAR, InstallError
 from .publishing import publish_run, push_results
@@ -79,7 +80,7 @@ SERVICES = (
 )
 
 LOGIN, CLOSED, OPEN, UNKNOWN = "login", "closed", "open", "unknown"
-PATHS = ("data/index.json", "mcp")   # what the check asks for
+PATHS = ("", "index.html", "data/index.json", "data/runs.json", "data/meta.json", "mcp")   # what the check asks for
 SETTLE_S, RETRY_S, CHECK_S = 10, 10, 300
 VERIFIED, FAILED, NOT_VERIFIED = 0, 1, 3   # exit codes (2: wrong command line)
 
@@ -335,8 +336,8 @@ def add_run(run_dir: Path, folder: Path) -> None:
             shutil.rmtree(part, ignore_errors=True)
 
 
-def check_shown(runs: Sequence[Path], tmp: Path) -> None:
-    """Stop when the site cannot show one of the runs: it would be in the results for good, and in everybody's way."""
+def check_shown(runs: Sequence[Path], tmp: Path, forbid_words: Path | None = None) -> None:
+    """Stop when the site cannot show one of the runs or it holds private values: nothing is added or pushed."""
     for run in runs:
         trial = tmp / "trial" / run.name
         publish_run(run, trial / "results", unlisted=False, private=True)
@@ -347,6 +348,8 @@ def check_shown(runs: Sequence[Path], tmp: Path) -> None:
             problem = f"{type(e).__name__}: {e}"
         if problem:
             raise InstallError(f"the site cannot show run {run.name} ({problem}); nothing was added")
+        site_scan.check_directory(trial / "site", forbid_words)
+        site_scan.check_directory(trial / "results", forbid_words)
 
 
 def _check_links(folder: Path) -> None:
@@ -433,7 +436,8 @@ def terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def build_app(tmp: Path, env: Mapping[str, str], site_dir: Path | None, mcp: Path | None) -> tuple[Path, Path]:
+def build_app(tmp: Path, env: Mapping[str, str], site_dir: Path | None, mcp: Path | None, *,
+              offline: bool = False) -> tuple[Path, Path]:
     """The built web app and MCP server: those given, else built from copies of this checkout's sources."""
     if site_dir and mcp:
         return site_dir.absolute(), mcp.absolute()
@@ -451,7 +455,17 @@ def build_app(tmp: Path, env: Mapping[str, str], site_dir: Path | None, mcp: Pat
 
     shutil.copytree(web, work, ignore=skip)
     shutil.copytree(REPO_ROOT / "docs", tmp / "src" / "docs")   # the site's docs pages
-    _step("npm ci (web app)", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], env, work)
+    if offline:
+        nm = web / "node_modules"
+        need_esbuild = not mcp and not (nm / ".bin" / "esbuild").is_file()
+        need_vite = not site_dir and not (nm / ".bin" / "vite").is_file()
+        if not nm.is_dir() or need_esbuild or need_vite:
+            raise InstallError(
+                "offline mode needs web/bench/node_modules prepared first. Run once with a network:\n"
+                "  npm ci --prefix web/bench --ignore-scripts --no-audit --no-fund")
+        (work / "node_modules").symlink_to(nm)
+    else:
+        _step("npm ci (web app)", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], env, work)
     if not site_dir:
         _step("build the web app", ["npm", "run", "build"], env, work)
     if not mcp:
@@ -461,8 +475,15 @@ def build_app(tmp: Path, env: Mapping[str, str], site_dir: Path | None, mcp: Pat
     return (site_dir or work / "dist").absolute(), (mcp or tmp / "mcp" / "index.js").absolute()
 
 
-def install_wrangler(tmp: Path, env: Mapping[str, str]) -> Path:
-    shutil.copytree(WRANGLER, tmp / "wrangler")
+def install_wrangler(tmp: Path, env: Mapping[str, str], *, offline: bool = False) -> Path:
+    if offline:
+        program = WRANGLER / "node_modules" / ".bin" / "wrangler"
+        if not program.is_file():
+            raise InstallError(
+                "offline mode needs wrangler's node_modules prepared first. Run once with a network:\n"
+                "  npm ci --prefix src/ldbench/templates/private-site/wrangler --ignore-scripts --no-audit --no-fund")
+        return program
+    shutil.copytree(WRANGLER, tmp / "wrangler", ignore=shutil.ignore_patterns("node_modules"))
     _step(f"install wrangler {private_site.WRANGLER_VERSION}",
           ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], env, tmp / "wrangler")
     return tmp / "wrangler" / "node_modules" / ".bin" / "wrangler"
@@ -592,6 +613,131 @@ def address_problem(token: str | None, s: Mapping[str, str]) -> str | None:
     return None
 
 
+MAX_CF_PAGES = 50
+
+
+def _covers_domain(app_domain: str, site_domain: str) -> bool:
+    """Whether a Cloudflare Access application domain pattern covers the entire site domain."""
+    cleaned = app_domain.strip().lower().removeprefix("https://").removeprefix("http://")
+    host, _, path = cleaned.partition("/")
+    if path and path != "*":
+        return False
+    host, target = host.rstrip("."), site_domain.strip().lower().rstrip(".")
+    if host == target:
+        return True
+    return host.startswith("*.") and target.endswith(host[1:]) and target.count(".") >= host.count(".")
+
+
+def _is_unrestricted(rule: object) -> bool:
+    """Whether an Access rule lets everyone in (everyone, or 0.0.0.0/0 / ::/0 CIDR)."""
+    if not isinstance(rule, dict):
+        return False
+    if "everyone" in rule:
+        return True
+    ip_rule = rule.get("ip")
+    if isinstance(ip_rule, dict) and isinstance(ip_rule.get("ip"), str):
+        try:
+            if ipaddress.ip_network(ip_rule["ip"].strip(), strict=False).prefixlen == 0:
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+def _has_restricting_rule(rules: object) -> bool:
+    return isinstance(rules, list) and any(isinstance(r, dict) and bool(r) and not _is_unrestricted(r) for r in rules)
+
+
+def _cf_get(token: str, path: str, what: str) -> list:
+    """Fetch every page of a Cloudflare v4 list endpoint; fail closed on errors or page cap."""
+    items: list = []
+    for page in range(1, MAX_CF_PAGES + 1):
+        try:
+            r = requests.get(f"{CLOUDFLARE_API}{path}", params={"page": page, "per_page": 100},
+                             auth=_bearer(token), timeout=30, allow_redirects=False)
+            data = r.json() if r.status_code == 200 else None
+        except (requests.RequestException, ValueError) as e:
+            raise InstallError(f"the site was not deployed: cannot read {what} (Cloudflare gave no answer: "
+                               f"{type(e).__name__})") from None
+        result = data.get("result") if isinstance(data, dict) and data.get("success") is True else None
+        if not isinstance(result, list):
+            raise InstallError(f"the site was not deployed: cannot read {what} (Cloudflare answers with HTTP "
+                               f"{r.status_code})")
+        items.extend(result)
+        info = data.get("result_info")
+        if isinstance(info, dict) and isinstance(info.get("total_pages"), int):
+            total_pages = info["total_pages"]
+            if total_pages <= 0 or page >= total_pages:
+                return items
+        elif len(result) < 100:
+            return items
+    raise InstallError(f"the site was not deployed: {what} has more than {MAX_CF_PAGES} pages")
+
+
+def check_access_policy(token: str | None, s: Mapping[str, str]) -> None:
+    """Read the Cloudflare Access application and its policies before deploying; refuse a missing or open rule.
+    https://developers.cloudflare.com/api/resources/zero_trust/subresources/access/subresources/applications/"""
+    if not token:
+        raise InstallError(
+            f"the site was not deployed: {CLOUDFLARE_TOKEN} is not set, so ldbench cannot read the Cloudflare Access "
+            f"policy for {s['domain']}. Set {CLOUDFLARE_TOKEN} with Account -> Access: Apps and Policies -> Read")
+    apps = _cf_get(token, f"accounts/{s['account']}/access/apps", "Cloudflare Access applications")
+    app = next((a for a in apps if isinstance(a, dict) and a.get("aud") == s["aud"]), None)
+    if not app:
+        raise InstallError(
+            f"the site was not deployed: no Cloudflare Access application matching LAKEDIVE_ACCESS_AUD was found "
+            f"for {s['domain']}")
+    app_type = app.get("type")
+    if app_type is not None and app_type != "self_hosted":
+        raise InstallError(
+            f"the site was not deployed: the Cloudflare Access application type {app_type!r} is not self_hosted")
+    domains: list[str] = []
+    if isinstance(app.get("domain"), str) and app["domain"].strip():
+        domains.append(app["domain"])
+    if isinstance(app.get("self_hosted_domains"), list):
+        domains.extend(d for d in app["self_hosted_domains"] if isinstance(d, str) and d.strip())
+    if not domains or not any(_covers_domain(d, s["domain"]) for d in domains):
+        raise InstallError(
+            f"the site was not deployed: the Cloudflare Access application does not cover {s['domain']}")
+    inline = app.get("policies")
+    if isinstance(inline, list) and inline and all(isinstance(p, dict) and "decision" in p and "include" in p for p in inline):
+        policies = inline
+    else:
+        app_id = app.get("id")
+        if not isinstance(app_id, str) or not app_id.strip():
+            raise InstallError("the site was not deployed: the Cloudflare Access application has no login policy")
+        policies = _cf_get(token, f"accounts/{s['account']}/access/apps/{app_id}/policies",
+                           "Cloudflare Access policies")
+    if not policies:
+        raise InstallError("the site was not deployed: the Cloudflare Access application has no login policy")
+    has_allow = False
+    for policy in policies:
+        if not isinstance(policy, dict):
+            raise InstallError("the site was not deployed: the Cloudflare Access application has a malformed policy")
+        decision = policy.get("decision")
+        if decision == "bypass":
+            raise InstallError(
+                "the site was not deployed: the Cloudflare Access application has a bypass policy that skips login")
+        if decision in ("allow", "non_identity"):
+            include = policy.get("include")
+            require = policy.get("require") or []
+            if not isinstance(include, list) or not include or not all(isinstance(r, dict) and r for r in include):
+                raise InstallError(
+                    "the site was not deployed: a Cloudflare Access policy has no valid include rules")
+            if any(_is_unrestricted(r) for r in include) and not _has_restricting_rule(require):
+                raise InstallError(
+                    "the site was not deployed: a Cloudflare Access policy lets everyone in without restricting who "
+                    "may sign in")
+            has_allow = True
+        elif decision == "deny":
+            continue
+        else:
+            raise InstallError(
+                f"the site was not deployed: unknown Cloudflare Access policy decision {decision!r}")
+    if not has_allow:
+        raise InstallError("the site was not deployed: the Cloudflare Access application has no allow policy")
+
+
 def check_deployed(wrangler: Wrangler, tmp: Path, s: Mapping[str, str], source: str, served: set[str]) -> None:
     """Stop when the deploy would take something away: runs of the site that is there, or an address in use."""
     folder = tmp / "now"
@@ -637,14 +783,32 @@ def ask(url: str, team: str) -> tuple[str, str]:
     return (CLOSED if code in (403, 503) else UNKNOWN), f"HTTP {code}"
 
 
-def check(base: str, team: str, seconds: float) -> dict[str, tuple[str, str]]:
-    """Ask for the data and the MCP server without a login, until both give a clear answer, one is open, or the time
+def check_paths(public: Path) -> tuple[str, ...]:
+    """Every kind of path on the built site to probe without a login after deploy."""
+    found = list(PATHS)
+    if (public / "assets").is_dir():
+        asset = next((p for p in sorted((public / "assets").rglob("*")) if p.is_file()), None)
+        if asset:
+            found.append(asset.relative_to(public).as_posix())
+    for top in ("runs", "u"):
+        if (public / top).is_dir():
+            res = next((p for p in sorted((public / top).glob("*/result.json")) if p.is_file()), None)
+            if res:
+                found.append(res.relative_to(public).as_posix())
+            prof = next((p for p in sorted((public / top).glob("*/profiles/*.html")) if p.is_file()), None)
+            if prof:
+                found.append(prof.relative_to(public).as_posix())
+    return tuple(dict.fromkeys(found))
+
+
+def check(base: str, team: str, seconds: float, paths: Sequence[str] = PATHS) -> dict[str, tuple[str, str]]:
+    """Ask for every kind of path without a login, until all give a clear answer, one is open, or the time
     is up. Ctrl-C ends it with the answers so far."""
     end = time.monotonic() + seconds
-    answers = dict.fromkeys(PATHS, (UNKNOWN, "not asked: interrupted"))
+    answers = dict.fromkeys(paths, (UNKNOWN, "not asked: interrupted"))
     try:
         while True:
-            for path in PATHS:
+            for path in paths:
                 if answers[path][0] == UNKNOWN:
                     answers[path] = ask(f"{base}/{path}", team)
             states = {state for state, _ in answers.values()}
@@ -676,7 +840,8 @@ def verdict(base: str, answers: Mapping[str, tuple[str, str]]) -> int:
     return VERIFIED
 
 
-def close(wrangler: Wrangler, folder: Path, s: Mapping[str, str], variables: Mapping[str, str]) -> None:
+def close(wrangler: Wrangler, folder: Path, s: Mapping[str, str], variables: Mapping[str, str],
+          paths: Sequence[str] = PATHS) -> None:
     """Put a Worker that refuses everything in the place of the site, and check again. It keeps the variables of the
     site, so that the next publish still compares."""
     base = address(s)
@@ -694,7 +859,7 @@ def close(wrangler: Wrangler, folder: Path, s: Mapping[str, str], variables: Map
     end = time.monotonic() + CHECK_S
     while True:   # the old version answers for a few seconds more
         time.sleep(SETTLE_S)
-        states = {ask(f"{base}/{path}", s["team"])[0] for path in PATHS}
+        states = {ask(f"{base}/{path}", s["team"])[0] for path in paths}
         if OPEN not in states:
             break
         if time.monotonic() >= end:
@@ -722,13 +887,20 @@ def check_only(env: Mapping[str, str]) -> int:
 
 
 def publish(run_dirs: Sequence[Path], results_repo: str, *, said_private: bool = False, site_dir: Path | None = None,
-            mcp: Path | None = None, replace_site: bool = False, dry_run: bool = False) -> int:
+            mcp: Path | None = None, replace_site: bool = False, dry_run: bool = False,
+            forbid_words: Path | None = None, offline: bool = False) -> int:
     """Everything; the exit code. Raises before the deploy when something is wrong, and then the site is unchanged."""
     tokens = take_tokens(os.environ)
     s = private_site.settings(os.environ)
     env = clean_env(os.environ)
+    if offline and not dry_run:
+        raise InstallError("--offline only works with --dry-run")
     check_tools(env)
     at = results_at(results_repo)
+    if offline and not isinstance(at, Path):
+        raise InstallError("--offline needs a local folder for --results-repo, not a repository URL")
+    if forbid_words is not None:
+        site_scan.load_forbid_words(forbid_words)
     runs = [Path(os.path.abspath(d)) for d in run_dirs]
     for run in runs:
         private_site.check_run(run)
@@ -747,10 +919,12 @@ def publish(run_dirs: Sequence[Path], results_repo: str, *, said_private: bool =
 
     with tempfile.TemporaryDirectory(prefix="lakedive-site-") as name:   # only its owner can read it
         tmp = Path(name).resolve()
-        check_shown(runs, tmp)
+        check_shown(runs, tmp, forbid_words=forbid_words)
+        if not dry_run:
+            check_access_policy(tokens.get(CLOUDFLARE_TOKEN), s)
         results = Results(at, tmp, git, login, dry_run)
-        app, mcp_file = build_app(tmp, env, site_dir, mcp)
-        wrangler = Wrangler(install_wrangler(tmp, env), env, tokens.get(CLOUDFLARE_TOKEN))
+        app, mcp_file = build_app(tmp, env, site_dir, mcp, offline=offline)
+        wrangler = Wrangler(install_wrangler(tmp, env, offline=offline), env, tokens.get(CLOUDFLARE_TOKEN))
         folder, source = tmp / "site", results.source()
         if replace_site:
             log.warning("--replace-site: what is deployed as %s now is not compared", s["name"])
@@ -766,6 +940,7 @@ def publish(run_dirs: Sequence[Path], results_repo: str, *, said_private: bool =
             site_env["GITHUB_REPOSITORY"], repo_url = at.path, f"https://{at.host}/{at.path}"
         private_site.build(folder, site_env, results.latest(), app, mcp_file, source, repo_url)
         check_config(folder, s)
+        site_scan.check_site(folder, forbid_words)
         served = private_site.served_runs(folder / "public")
         log.info("runs on the site: %d", len(served))
         if dry_run:
@@ -774,6 +949,7 @@ def publish(run_dirs: Sequence[Path], results_repo: str, *, said_private: bool =
             return VERIFIED
         if not replace_site:   # again: somebody else may have published meanwhile
             check_deployed(wrangler, tmp, s, source, served)
+        probe_paths = check_paths(folder / "public")
         log.info("deploying %s to %s ...", s["name"], address(s))
         try:
             if problem := wrangler.deploy(folder, questions=True):
@@ -781,13 +957,14 @@ def publish(run_dirs: Sequence[Path], results_repo: str, *, said_private: bool =
                                    "ldbench publish-private-site --check-only")
             log.info("checking that the site refuses without a login (up to %d minutes) ...", CHECK_S // 60)
             time.sleep(SETTLE_S)   # the new version needs a moment to replace the previous one
-            answers = check(address(s), s["team"], CHECK_S)
+            answers = check(address(s), s["team"], CHECK_S, paths=probe_paths)
         except KeyboardInterrupt:
-            answers = {path: (UNKNOWN, "not asked: interrupted") for path in PATHS}
+            answers = {path: (UNKNOWN, "not asked: interrupted") for path in probe_paths}
         code = verdict(address(s), answers)
         if code == FAILED:
             try:
-                close(wrangler, tmp / "closed", s, private_site.wrangler_config(s, source, served)["vars"])
+                close(wrangler, tmp / "closed", s, private_site.wrangler_config(s, source, served)["vars"],
+                      paths=probe_paths)
             except (KeyboardInterrupt, OSError) as e:
                 log.error("OPEN: closing the site was interrupted (%s). Delete the Worker %s now in the Cloudflare "
                           "dashboard", type(e).__name__, s["name"])

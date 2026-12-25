@@ -325,8 +325,10 @@ Then `source ~/bench-site.env`. A new shell knows none of them: do it again ther
 Two logins are needed. Do not write tokens into that file. Type each one in the shell where you publish, so that it is
 in no file and not in the shell's history: `read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN`.
 
-- **Cloudflare**: `CLOUDFLARE_API_TOKEN` with *Account → Workers Scripts → Edit* on your account and *Zone → Workers
-  Routes → Edit* on the site's domain only. Or leave it out and sign in once with `npx wrangler@4.177.0 login`.
+- **Cloudflare**: `CLOUDFLARE_API_TOKEN` with *Account → Workers Scripts → Edit*, *Account → Access: Apps and Policies →
+  Read* (to verify the Access login rule before deploying), and *Zone → Workers Routes → Edit* on the site's domain only.
+  (You can still sign wrangler in with `npx wrangler@4.177.0 login`, but `CLOUDFLARE_API_TOKEN` is required for the
+  pre-deploy Access rule check.)
 - **The results repository**, if you use one: `GITHUB_TOKEN` or `GITLAB_TOKEN`, which may read and write that repository
   only. Or leave it out: git then uses its own login, and `gh` or `glab` must be installed and signed in, because the
   command asks whether the repository is private.
@@ -349,9 +351,16 @@ uv run ldbench publish-private-site results/<run_id> --results-repo https://gith
 uv run ldbench publish-private-site results/<run_id> --results-repo https://github.com/acme/bench-results
 ```
 
-`--dry-run` builds everything, but pushes, deploys and checks nothing. It does not ask whether the repository is private.
-The real command first compares with the site that is there, then adds the run, builds the site, deploys it, and asks for
-the data and the MCP server without a login.
+`--dry-run` builds and scans everything (every file to deploy, including compressed files, for keys, tokens, passwords,
+AWS account IDs, private addresses, e-mail addresses, home folders and optional `--forbid-words FILE`), but pushes,
+deploys and checks nothing. To run `--dry-run` without a network, prepare `node_modules` once with
+`npm ci --prefix web/bench --ignore-scripts --no-audit --no-fund` and
+`npm ci --prefix src/ldbench/templates/private-site/wrangler --ignore-scripts --no-audit --no-fund`, then pass
+`--dry-run --offline` with a local results folder.
+The real command first checks the Cloudflare Access application and policies (refusing a missing rule, a `bypass` rule,
+or an open `everyone` rule), compares with the site that is there, adds the run, builds and scans the site, deploys it,
+and probes every kind of path without a login (`/`, `/index.html`, `/data/*`, `/assets/*`, `/runs/<id>/result.json`,
+`/mcp`). If any path answers without a login, it replaces the Worker with one that refuses everything.
 Then open the address: Cloudflare asks for the login. [Connect AI agents](#connect-ai-agents) works the same.
 
 If something else uses the address already, wrangler asks before it takes it. In a script or a pipe there is no terminal

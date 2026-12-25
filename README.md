@@ -407,7 +407,7 @@ ldbench request from-inputs|from-issue|from-json|sweep|by-tag|run    # used by t
 ldbench profiles list|check
 ldbench publish RUN_DIR --results-repo PATH
 ldbench init-onprem --provider github ... | private-request | publish-github | private-site   # private GitHub install
-ldbench publish-private-site RUN_DIR... --results-repo URL|FOLDER [--dry-run]   # the same site, from your computer
+ldbench publish-private-site RUN_DIR... --results-repo URL|FOLDER [--forbid-words FILE] [--dry-run [--offline]]   # the same site, from your computer
 ldbench site build --results PATH --out _site
 ```
 

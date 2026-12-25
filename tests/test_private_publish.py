@@ -54,10 +54,13 @@ def program(path):
 NODE = 'print("{version}")\n'
 NPM = """
 if args[0] == "ci":
+    if (place / "npm-ci-fails").exists():
+        sys.exit("npm ERR! network")
     for tool in ("esbuild", "wrangler"):
         program(Path("node_modules/.bin") / tool)
 elif args == ["run", "build"]:
     Path("dist/assets").mkdir(parents=True)
+    Path("dist/assets/index-test.js").write_text("console.log('ok');")
     Path("dist/index.html").write_text("<!doctype html>")
     Path("dist/_headers").write_text("/data/*")
 if (place / "npm-fails").exists():
@@ -129,10 +132,20 @@ class World:
         self.visibility = {"visibility": "private", "full_name": "acme/bench-results",
                            "path_with_namespace": "acme/bench-results"}
         self.api_status, self.api_seen = 200, []
-        self.answers = {"data/index.json": (302, f"{TEAM}/cdn-cgi/access/login/x"), "mcp": (401, "")}
+        self.answers = {
+            "": (302, f"{TEAM}/cdn-cgi/access/login/x"),
+            "index.html": (302, f"{TEAM}/cdn-cgi/access/login/x"),
+            "data/index.json": (302, f"{TEAM}/cdn-cgi/access/login/x"),
+            "data/runs.json": (302, f"{TEAM}/cdn-cgi/access/login/x"),
+            "data/meta.json": (302, f"{TEAM}/cdn-cgi/access/login/x"),
+            "mcp": (401, ""),
+        }
+        self.default_answer = (302, f"{TEAM}/cdn-cgi/access/login/x")
         self.asked: list[tuple[str, str | None]] = []
         self.terminal = True
         self.cloudflare, self.cloudflare_seen = None, []   # (status, answer) instead of the usual one
+        self.access_apps = None   # (status, answer) override for /access/apps
+        self.access_policies = None   # (status, answer) override for /access/apps/<id>/policies
 
     def program(self, name: str, body: str) -> None:
         text = PROGRAM.format(python=sys.executable, place=str(self.place)) + body
@@ -191,7 +204,38 @@ def world(tmp_path, monkeypatch, caplog):
             self.wfile.write(json.dumps(w.visibility).encode())
 
         def cloudflare(self):
-            """Who has the address: https://developers.cloudflare.com/api/resources/workers/subresources/domains/"""
+            """Workers domains & Access apps/policies APIs."""
+            if "/access/apps" in self.path:
+                from urllib.parse import parse_qs, urlsplit
+                qs = parse_qs(urlsplit(self.path).query)
+                page = int(qs.get("page", ["1"])[0])
+                if "/policies" in self.path:
+                    default_pol = [{"id": "p1", "decision": "allow",
+                                    "include": [{"email_domain": {"domain": "acme.com"}}]}]
+                    if callable(w.access_policies):
+                        status, answer = w.access_policies(page)
+                    else:
+                        status, answer = w.access_policies or (
+                            200, {"success": True, "errors": [], "messages": [], "result": default_pol})
+                else:
+                    default_app = [{
+                        "id": "app-1",
+                        "aud": "a" * 64,
+                        "type": "self_hosted",
+                        "domain": os.environ.get("LAKEDIVE_SITE_DOMAIN", "bench.example.com"),
+                        "policies": [{"id": "p1", "decision": "allow",
+                                      "include": [{"email_domain": {"domain": "acme.com"}}]}],
+                    }]
+                    if callable(w.access_apps):
+                        status, answer = w.access_apps(page)
+                    else:
+                        status, answer = w.access_apps or (
+                            200, {"success": True, "errors": [], "messages": [], "result": default_app})
+                self.send_response(status)
+                self.send_header("Location", self.path)
+                self.end_headers()
+                self.wfile.write(answer.encode() if isinstance(answer, str) else json.dumps(answer).encode())
+                return
             w.cloudflare_seen.append((self.path, self.headers["Authorization"]))
             file, asked = w.place / "address.json", self.path.partition("hostname=")[2]
             hostname, service = json.loads(file.read_text()) if file.exists() else (None, None)
@@ -210,7 +254,8 @@ def world(tmp_path, monkeypatch, caplog):
         def do_GET(self):
             w.asked.append((self.path, self.headers["Authorization"]))
             answers = w.answers(w.worker()) if callable(w.answers) else w.answers
-            status, location = answers[self.path.lstrip("/")]
+            key = self.path.lstrip("/")
+            status, location = answers.get(key, w.default_answer)
             self.send_response(status)
             if location:
                 self.send_header("Location", location)
@@ -268,7 +313,10 @@ def test_a_run_becomes_a_site(world, tmp_path, caplog):
                               "LAKEDIVE_RESULTS_SOURCE": private_site.repository_source("github.com", "acme/bench-results")}
     assert [" ".join(p["args"][:2]) for p in world.started("wrangler")] == [
         "deployments status", "deployments status", "deploy --config"]
-    assert world.asked == [("/data/index.json", None), ("/mcp", None)]
+    asked_paths = [p for p, auth in world.asked if auth is None]
+    assert len(asked_paths) == len(world.asked)
+    assert set(asked_paths) == {"/", "/index.html", "/data/index.json", "/data/runs.json", "/data/meta.json",
+                                "/mcp", "/assets/index-test.js", f"/runs/{RUN}/result.json"}
     assert "OPEN" not in caplog.text
     # the next run: the same results, one more
     os.environ.update(TOKENS)
@@ -302,10 +350,14 @@ def test_every_token_reaches_only_its_program(world, tmp_path, caplog):
     assert not set(TOKENS) & set(os.environ)
 
 
-def test_without_a_token_wrangler_uses_its_own_login(world, folder, tmp_path):
+def test_without_a_token_deploy_stops_and_dry_run_works(world, folder, tmp_path):
+    """Without CLOUDFLARE_API_TOKEN ldbench cannot verify the Access rule, so deploy stops; dry-run still works."""
     for key in (*TOKENS, *OTHERS):
         del os.environ[key]
-    world(_run(tmp_path / "out"), "--results-repo", folder)
+    run = _run(tmp_path / "out")
+    res = world(run, "--results-repo", folder, code=1)
+    assert "CLOUDFLARE_API_TOKEN is not set" in res.output and world.deploys() == []
+    world(run, "--results-repo", folder, "--dry-run")
     assert not any("CLOUDFLARE" in k for p in world.started("wrangler") for k in p["env"])
 
 
@@ -347,6 +399,7 @@ def test_built_folders_need_no_checkout(world, folder, tmp_path, monkeypatch):
     real = private_site.build
     monkeypatch.setattr(private_site, "build", lambda out, *a: (real(out, *a), built.extend(
         p.name for p in (out / "public" / "data").iterdir())))
+    os.environ.update(TOKENS)
     world("--results-repo", folder, "--site-dir", app, "--mcp", tmp_path / "index.js")
     assert "index.json" in built and "left-over.json" not in built
     assert not world.started("esbuild") and ["run", "build"] not in [p["args"] for p in world.started("npm")]
@@ -445,6 +498,7 @@ def test_without_a_token_the_command_line_program_is_asked(world, tmp_path, tool
         world(run, "--results-repo", url, code=1)
         assert world.published() == []
     world.program(tool, f"print({json.dumps(world.visibility)!r})")
+    os.environ["CLOUDFLARE_API_TOKEN"] = TOKENS["CLOUDFLARE_API_TOKEN"]
     world(run, "--results-repo", url)
     assert world.published() == [RUN] and world.api_seen == []
     assert "cf-secret-1" not in json.dumps(world.started(tool))
@@ -457,6 +511,7 @@ def test_another_host_needs_the_word_of_the_person(world, tmp_path):
     for url in ("https://git.example.com/acme/bench-results", "git@git.example.com:acme/bench-results.git"):
         assert "--results-repo-is-private" in world(run, "--results-repo", url, code=1).output
         assert world.published() == []
+    os.environ.update(TOKENS)
     world(run, "--results-repo", url, "--results-repo-is-private")
     assert world.published() == [RUN]
     assert "-secret-" not in json.dumps([p["env"].get("GIT_CONFIG_VALUE_0") for p in world.started("git")])
@@ -496,6 +551,7 @@ def test_links_in_the_results_are_refused(world, folder, tmp_path):
     """They could put any file of this computer on the site."""
     world(_run(tmp_path / "out"), "--results-repo", folder)
     (folder / "runs" / RUN / "events.csv").symlink_to("/etc/hostname")
+    os.environ.update(TOKENS)
     assert "links are not allowed" in world("--results-repo", folder, code=1).output
     clone = tmp_path / "clone"
     git = [GIT, "-c", "user.name=x", "-c", "user.email=x@example.com"]
@@ -519,9 +575,9 @@ def test_unreadable_results_are_not_an_empty_site(world):
 def test_what_somebody_else_added_meanwhile_is_on_the_site(world, tmp_path, monkeypatch):
     real, theirs = pp.build_app, _run(tmp_path / "theirs", THIRD)
 
-    def slow(*args):
+    def slow(*args, **kwargs):
         publishing.push_results(theirs, f"file://{world.bare}", False, replace=False)
-        return real(*args)
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(pp, "build_app", slow)
     world(_run(tmp_path / "out"), "--results-repo", REPO)
@@ -779,6 +835,7 @@ def test_a_folder_in_a_checkout_is_refused(world, tmp_path, checkout):
     world(run, "--results-repo", folder, code=1)
     _git("-C", checkout, "rm", "-q", "--cached", folder / "old")
     assert world.worker() is None
+    os.environ.update(TOKENS)
     world(run, "--results-repo", folder)
     assert "bench" not in _git("-C", checkout, "status", "--porcelain")
 
@@ -841,7 +898,8 @@ def test_a_site_with_other_results_stays(world, folder, tmp_path):
         assert "another repository or folder" in res.output and "--replace-site" in res.output
         assert world.worker() == before
     assert list(other.iterdir()) == [] and world.published() == [], "the results stay as they were too"
-    assert world.asked == [("/data/index.json", None), ("/mcp", None)], "nothing was deployed, so nothing is checked"
+    assert len(world.asked) == len(pp.PATHS) + 2, "nothing was deployed, so nothing is checked again"
+    os.environ.update(TOKENS)
     world("--results-repo", other, "--replace-site")
     assert world.worker()["vars"]["LAKEDIVE_RUNS"] == "0"
 
@@ -857,13 +915,16 @@ def test_a_lost_run_stops_every_try(world, folder, tmp_path):
     world(new, "--results-repo", folder, code=1)
     (world.place / "npm-fails").unlink()
     for _ in range(3):
+        os.environ.update(TOKENS)
         res = world(new, "--results-repo", folder, code=1)
         assert "the results do not have: 1." in res.output and "--replace-site" in res.output
         assert world.worker() == before and [p.name for p in (folder / "runs").iterdir()] == [RUN]
     # the lost run again, or the word of the person
+    os.environ.update(TOKENS)
     world(new, out / SECOND, "--results-repo", folder)
     assert world.worker()["vars"]["LAKEDIVE_RUNS"] == "3"
     shutil.rmtree(folder / "runs" / SECOND)
+    os.environ.update(TOKENS)
     world("--results-repo", folder, "--replace-site")
     assert world.worker()["vars"]["LAKEDIVE_RUNS"] == "2"
 
@@ -872,6 +933,7 @@ def test_a_run_lost_while_the_site_is_built_stops_the_deploy(world, folder, tmp_
     world(_run(tmp_path / "out"), "--results-repo", folder)
     real = pp.Results.latest
     monkeypatch.setattr(pp.Results, "latest", lambda self: (shutil.rmtree(folder / "runs" / RUN), real(self))[1])
+    os.environ.update(TOKENS)
     assert "do not have: 1." in world(_run(tmp_path / "out", SECOND), "--results-repo", folder, code=1).output
     assert len(world.deploys()) == 1
 
@@ -880,8 +942,10 @@ def test_two_copies_of_a_folder(world, folder, tmp_path):
     world(_run(tmp_path / "out"), "--results-repo", folder)
     copy = tmp_path / "copy"
     shutil.copytree(folder, copy)
+    os.environ.update(TOKENS)
     world(_run(tmp_path / "out", SECOND), "--results-repo", folder)
     for _ in range(2):
+        os.environ.update(TOKENS)
         world(_run(tmp_path / "out", THIRD) if not (tmp_path / "out" / THIRD).exists() else tmp_path / "out" / THIRD,
               "--results-repo", copy, code=1)
 
@@ -891,6 +955,7 @@ def test_unlisted_runs_count_too(world, folder, tmp_path):
     world("--results-repo", folder)
     assert world.worker()["vars"]["LAKEDIVE_RUNS"] == "1" and "share-token" not in json.dumps(world.worker())
     shutil.rmtree(run)
+    os.environ.update(TOKENS)
     assert "do not have: 1." in world("--results-repo", folder, code=1).output
 
 
@@ -912,6 +977,7 @@ def test_without_a_terminal_no_address_is_taken(world, folder, tmp_path, caplog)
     assert len(world.deploys()) == 2 and "cf-secret-1" not in caplog.text
     seen = len(world.cloudflare_seen)
     world.terminal = True             # wrangler asks
+    os.environ.update(TOKENS)
     world("--results-repo", folder)
     assert len(world.cloudflare_seen) == seen
 
@@ -1113,7 +1179,9 @@ def test_an_open_site_is_closed(world, folder, tmp_path, caplog):
     assert worker["workers_dev"] is False and worker["preview_urls"] is False
     # what it stood for is still known: the same results may take their place again, others not
     world.answers = good
+    os.environ.update(TOKENS)
     world("--results-repo", REPO, code=1)
+    os.environ.update(TOKENS)
     world("--results-repo", folder)
     assert world.worker()["main"] == "worker.mjs"
 
@@ -1152,10 +1220,11 @@ def test_ctrl_c_keeps_the_answers_so_far(world, folder, monkeypatch, caplog, fir
 
 
 def test_ctrl_c_before_the_first_answer_is_not_verified(world, folder, monkeypatch, caplog):
-    def stop(*args):
+    def stop(*args, **kwargs):
         raise KeyboardInterrupt
 
     for name in ("ask", "check"):
+        os.environ.update(TOKENS)
         monkeypatch.setattr(pp, name, stop)
         world("--results-repo", folder, code=3)
         assert "NOT VERIFIED" in caplog.text
@@ -1198,3 +1267,391 @@ def test_the_closed_worker_refuses_everything():
     file = private_site.TEMPLATES / "private-site" / "closed.mjs"
     r = subprocess.run([node, "--input-type=module", "-e", script, str(file)], check=False, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+# ---------------------------------------------------------------- issue #129: scan, Access rules, fonts, offline
+
+
+def test_scan_catches_every_kind_without_printing_values(world, folder, tmp_path, caplog):
+    """Put one synthetic value of each kind into a result; every kind is found and none of the values is printed."""
+    secrets = {
+        "key": "AKIAIOSFODNN7EXAMPLE",
+        "token": "ghp_1234567890abcdefghijklmnopqrstuvwx",
+        "password": "password=S3cur3P@ssw0rdValue",
+        "account_id": "arn:aws:iam::123456789012:role/bench-runner",
+        "private_address": "10.42.7.99",
+        "email": "operator.alice@corp-example.org",
+        "home_folder": "/home/alice_dev/bench-work",
+        "forbidden_word": "ProjectCodenameZephyr",
+    }
+    words_file = tmp_path / "forbid.txt"
+    words_file.write_text("# comment line\n\nProjectCodenameZephyr\n")
+
+    # Each kind individually, in --dry-run, must stop before deploy and never print the secret value
+    for kind, secret_val in secrets.items():
+        caplog.clear()
+        run_id = f"20261201-101500-{kind[:6]:0<6}"
+        run = _run(tmp_path / f"one-{kind}", run_id, name=f"run with {secret_val}")
+        res = world(run, "--results-repo", folder, "--dry-run", "--forbid-words", words_file, code=1)
+        combined = res.output + caplog.text
+        assert kind in combined, f"expected kind {kind!r} in output: {combined}"
+        assert f"runs/{run_id}/result.json" in combined
+        assert secret_val not in combined, f"secret value for {kind!r} leaked into output!"
+        assert "123456789012" not in combined
+        assert "alice_dev" not in combined
+        assert world.deploys() == []
+
+    # All kinds together in one result: every kind is reported, zero values appear, and nothing is written or pushed
+    for at in (folder, REPO):
+        caplog.clear()
+        all_run = _run(tmp_path / f"all-{at == REPO}", RUN, name=" ".join(secrets.values()))
+        os.environ.update(TOKENS)
+        res = world(all_run, "--results-repo", at, "--forbid-words", words_file, code=1)
+        combined = res.output + caplog.text
+        for kind, secret_val in secrets.items():
+            assert kind in combined
+            assert secret_val not in combined
+        assert world.deploys() == []
+    assert list(folder.iterdir()) == [] and world.published() == []
+
+
+def test_scan_checks_compressed_files_and_extra_patterns(tmp_path):
+    """Compressed files (.gz, .bz2, .xz, .zip) are decompressed and scanned; corrupt ones fail closed."""
+    import bz2
+    import gzip
+    import lzma
+    import zipfile
+
+    from ldbench import site_scan
+
+    site_dir = tmp_path / "site"
+    pub = site_dir / "public"
+    pub.mkdir(parents=True)
+    (pub / "a.json.gz").write_bytes(gzip.compress(b'{"note": "-----BEGIN RSA PRIVATE KEY-----\\nabc"}'))
+    (pub / "b.txt.bz2").write_bytes(bz2.compress(b"host=db.prod.internal"))
+    (pub / "c.txt.xz").write_bytes(lzma.compress(br"path=C:\Users\bob_win\work"))
+    with zipfile.ZipFile(pub / "d.zip", "w") as zf:
+        zf.writestr("inner.txt", "contact carol@private-org.net")
+
+    findings = site_scan.scan_site(site_dir)
+    got = {(f.path, f.kind) for f in findings}
+    assert got == {
+        ("a.json.gz", "key"),
+        ("b.txt.bz2", "private_address"),
+        ("c.txt.xz", "home_folder"),
+        ("d.zip!inner.txt", "email"),
+    }
+    with pytest.raises(private_site.InstallError) as exc:
+        site_scan.check_site(site_dir)
+    msg = str(exc.value)
+    for leaked in ("PRIVATE KEY", "db.prod.internal", "bob_win", "carol@private-org.net"):
+        assert leaked not in msg
+
+    # Corrupt compressed file fails closed
+    bad_dir = tmp_path / "bad"
+    (bad_dir / "public").mkdir(parents=True)
+    (bad_dir / "public" / "broken.json.gz").write_bytes(b"not a gzip stream")
+    with pytest.raises(private_site.InstallError, match="cannot scan compressed file broken.json.gz"):
+        site_scan.check_site(bad_dir)
+
+
+def _cf_app(policies=None, **extra):
+    base = {"id": "app-1", "aud": "a" * 64, "domain": "bench.example.com"}
+    if policies is not None:
+        base["policies"] = policies
+    return base | extra
+
+
+@pytest.mark.parametrize(("apps_resp", "pols_resp", "ok"), [
+    # Missing app or wrong AUD or wrong/empty/subpath domain or non-self_hosted type -> refused
+    ((200, {"success": True, "result": []}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], aud="b" * 64)]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain="other.example.com")]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain="bench.example.com/sub")]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain="", self_hosted_domains=[])]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain=None)]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], type="saas")]}), None, False),
+    # Missing policies -> refused
+    ((200, {"success": True, "result": [_cf_app([])]}), (200, {"success": True, "result": []}), False),
+    # Bypass policy -> refused
+    ((200, {"success": True, "result": [_cf_app([{"decision": "bypass", "include": [{"everyone": {}}]}])]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([
+        {"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]},
+        {"decision": "bypass", "include": [{"ip": {"ip": "1.2.3.4/32"}}]},
+    ])]}), None, False),
+    # Everyone or unrestricted CIDR (0.0.0.0/0, ::/0) include without restricting require -> refused
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"everyone": {}}]}])]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"everyone": {}}], "require": []}])]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"ip": {"ip": "0.0.0.0/0"}}]}])]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"ip": {"ip": "::/0"}}]}])]}), None, False),
+    # Only deny policy (no allow) -> refused
+    ((200, {"success": True, "result": [_cf_app([{"decision": "deny", "include": [{"everyone": {}}]}])]}), None, False),
+    # API errors / malformed responses -> refused
+    ((403, {"success": False, "errors": [{"message": "cf-secret-1"}]}), None, False),
+    ((500, "cf-secret-1"), None, False),
+    ((200, "not json"), None, False),
+    # Valid: everyone + restricting require
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"everyone": {}}], "require": [{"email_domain": {"domain": "acme.com"}}]}])]}), None, True),
+    # Valid: policies fetched from /access/apps/<id>/policies
+    ((200, {"success": True, "result": [_cf_app()]}), (200, {"success": True, "result": [{"decision": "allow", "include": [{"email": {"email": "a@acme.com"}}]}]}), True),
+    # Valid: wildcard domain and uppercase scheme covering bench.example.com
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain="*.example.com")]}), None, True),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain="HTTPS://BENCH.EXAMPLE.COM")]}), None, True),
+])
+def test_missing_or_open_access_rule_stops_before_deploy(world, folder, tmp_path, caplog, apps_resp, pols_resp, ok):
+    world.access_apps = apps_resp
+    world.access_policies = pols_resp
+    res = world(_run(tmp_path / "out"), "--results-repo", folder, code=0 if ok else 1)
+    assert bool(world.deploys()) is ok
+    assert "cf-secret-1" not in res.output + caplog.text
+    if not ok:
+        assert list(folder.iterdir()) == []
+
+
+@pytest.mark.parametrize("open_path", [
+    "", "index.html", "data/index.json", "data/runs.json", "data/meta.json", "mcp",
+    "assets/index-test.js", f"runs/{RUN}/result.json",
+])
+def test_any_unprotected_path_after_deploy_closes_site(world, folder, tmp_path, caplog, open_path):
+    """Every kind of path is probed after deploy; if any single one answers HTTP 200, closed.mjs replaces the Worker."""
+    good = dict(world.answers)
+    opened = {**good, open_path: (200, "")}
+    world.answers = lambda worker: opened if worker["main"] == "worker.mjs" else {p: (403, "") for p in opened}
+    world(_run(tmp_path / "out"), "--results-repo", folder, code=1)
+    assert "OPEN" in caplog.text
+    assert world.worker()["main"] == "closed.mjs"
+    assert len(world.deploys()) == 2
+
+
+def test_web_app_has_no_third_party_autoloaded_urls():
+    """The web app bundles fonts locally and has no third-party URLs loaded automatically by the browser."""
+    import re
+
+    web = ROOT / "web" / "bench"
+    pkg = json.loads((web / "package.json").read_text())
+    deps = pkg.get("dependencies") or {}
+    assert "@fontsource-variable/inter" in deps
+    assert "@fontsource-variable/jetbrains-mono" in deps
+    main_tsx = (web / "src" / "main.tsx").read_text()
+    assert "@fontsource-variable/inter" in main_tsx
+    assert "@fontsource-variable/jetbrains-mono" in main_tsx
+
+    # Check source files and (if built) dist/ files for any auto-loaded third-party URLs
+    targets = [web / "index.html", *(p for p in (web / "src").rglob("*") if p.is_file())]
+    dist = web / "dist"
+    if dist.is_dir():
+        targets.extend(p for p in dist.rglob("*") if p.is_file() and p.suffix in (".html", ".css", ".js"))
+
+    auto_load_html = re.compile(
+        r"""<(?:link|script|img|iframe|source)\b[^>]*\b(?:href|src)\s*=\s*["']\s*(?:https?:)?//""", re.IGNORECASE)
+    auto_load_css = re.compile(
+        r"""(?:@import\s+(?:url\()?["']?|url\(\s*["']?)\s*(?:https?:)?//""", re.IGNORECASE)
+
+    for path in targets:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        assert "fonts.googleapis.com" not in text, f"third-party font URL in {path}"
+        assert "fonts.gstatic.com" not in text, f"third-party font URL in {path}"
+        if path.suffix == ".html":
+            assert not auto_load_html.search(text), f"third-party auto-loaded tag in {path}"
+        if path.suffix == ".css":
+            assert not auto_load_css.search(text), f"third-party CSS resource in {path}"
+
+
+def test_offline_dry_run_uses_prepared_node_modules_without_network(world, folder, tmp_path, monkeypatch):
+    """--dry-run --offline uses pre-installed node_modules and never calls npm ci."""
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "web" / "bench" / "public").mkdir(parents=True)
+    (fake_repo / "web" / "bench" / "package-lock.json").write_text("{}")
+    (fake_repo / "docs").mkdir(parents=True)
+    (fake_repo / "mcp" / "src").mkdir(parents=True)
+    (fake_repo / "mcp" / "src" / "index.ts").write_text("export const siteMcp = null;")
+    fake_wrangler = tmp_path / "wrangler-tpl"
+    fake_wrangler.mkdir()
+    (fake_wrangler / "package-lock.json").write_text("{}")
+
+    monkeypatch.setattr(pp, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(pp, "WRANGLER", fake_wrangler)
+
+    # Simulate network switched off: any `npm ci` call fails immediately
+    (world.place / "npm-ci-fails").touch()
+
+    # Without prepared node_modules -> fails clearly with preparation instructions
+    res = world("--results-repo", folder, "--dry-run", "--offline", code=1)
+    assert "npm ci --prefix web/bench" in res.output
+
+    # Prepare web/bench/node_modules with esbuild only (missing vite) -> still fails clearly
+    esbuild = fake_repo / "web" / "bench" / "node_modules" / ".bin" / "esbuild"
+    esbuild.parent.mkdir(parents=True)
+    esbuild.write_text((world.bin / "npm").read_text())
+    esbuild.chmod(0o755)
+    res = world("--results-repo", folder, "--dry-run", "--offline", code=1)
+    assert "npm ci --prefix web/bench" in res.output
+
+    # Add vite -> now fails clearly about wrangler/node_modules
+    vite = fake_repo / "web" / "bench" / "node_modules" / ".bin" / "vite"
+    vite.write_text((world.bin / "npm").read_text())
+    vite.chmod(0o755)
+    res = world("--results-repo", folder, "--dry-run", "--offline", code=1)
+    assert "npm ci --prefix src/ldbench/templates/private-site/wrangler" in res.output
+
+    # Prepare wrangler/node_modules too -> offline dry-run succeeds with zero `npm ci` calls
+    wrangler_bin = fake_wrangler / "node_modules" / ".bin" / "wrangler"
+    wrangler_bin.parent.mkdir(parents=True)
+    wrangler_bin.write_text((world.bin / "npm").read_text())
+    wrangler_bin.chmod(0o755)
+    world(_run(tmp_path / "out"), "--results-repo", folder, "--dry-run", "--offline")
+    assert not [p for p in world.started("npm") if p["args"] and p["args"][0] == "ci"]
+    assert any("--dry-run" in p["args"] for p in world.started("wrangler"))
+
+    # --offline requires --dry-run and a local folder
+    world("--results-repo", folder, "--offline", code=2)
+    world("--results-repo", REPO, "--dry-run", "--offline", code=1)
+
+
+@pytest.mark.parametrize("bad_page2", [
+    {"id": "p2", "decision": "bypass", "include": [{"everyone": {}}]},
+    {"id": "p2", "decision": "allow", "include": [{"everyone": {}}]},
+])
+def test_access_policy_paginates_and_catches_page2_bypass_or_everyone(world, folder, tmp_path, bad_page2):
+    """P1-1: Cloudflare /access/apps and /policies pagination is followed; page 2 bypass/everyone fails closed."""
+    world.access_apps = lambda page: (
+        200,
+        {"success": True, "result": [_cf_app(aud="b" * 64)] if page == 1 else [_cf_app()],
+         "result_info": {"page": page, "per_page": 100, "total_pages": 2}},
+    )
+    world.access_policies = lambda page: (
+        200,
+        {"success": True,
+         "result": [{"id": "p1", "decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}]
+         if page == 1 else [bad_page2],
+         "result_info": {"page": page, "per_page": 100, "total_pages": 2}},
+    )
+    res = world(_run(tmp_path / "out"), "--results-repo", folder, code=1)
+    assert world.deploys() == [] and list(folder.iterdir()) == []
+    assert "bypass" in res.output or "everyone" in res.output
+
+
+def test_access_policy_page_cap_fails_closed(world, folder, tmp_path, monkeypatch):
+    """Exceeding MAX_CF_PAGES fails closed instead of silently trusting partial results."""
+    monkeypatch.setattr(pp, "MAX_CF_PAGES", 2)
+    world.access_apps = lambda page: (
+        200,
+        {"success": True, "result": [_cf_app(aud="b" * 64)],
+         "result_info": {"page": page, "per_page": 100, "total_pages": 5}},
+    )
+    res = world(_run(tmp_path / "out"), "--results-repo", folder, code=1)
+    assert "more than 2 pages" in res.output and world.deploys() == []
+
+
+def test_scan_catches_json_escaped_assignments(tmp_path):
+    """P1-4: JSON-escaped quotes around key/token/password/account_id assignments are all caught."""
+    from ldbench import site_scan
+
+    cases = [
+        ("password", 'password="S3cur3P@ss"'),
+        ("key", 'api_key="sk-secretkey12345"'),
+        ("token", 'access_token="tok_secret123456"'),
+        ("account_id", 'aws_account_id="123456789012"'),
+    ]
+    for expected_kind, snippet in cases:
+        site_dir = tmp_path / expected_kind
+        pub = site_dir / "public"
+        pub.mkdir(parents=True)
+        (pub / "result.json").write_text(json.dumps({"err": snippet}))
+        findings = site_scan.scan_site(site_dir)
+        assert (expected_kind in {f.kind for f in findings}), (expected_kind, findings)
+        with pytest.raises(private_site.InstallError) as exc:
+            site_scan.check_site(site_dir)
+        assert expected_kind in str(exc.value)
+        assert "S3cur3P@ss" not in str(exc.value)
+        assert "sk-secretkey12345" not in str(exc.value)
+        assert "tok_secret123456" not in str(exc.value)
+        assert "123456789012" not in str(exc.value)
+
+
+def test_scan_nested_archives_and_decompression_limits(tmp_path, monkeypatch):
+    """P1-5: nested archives (.zip containing .gz) are scanned, and oversized/deep/many-entry archives fail closed."""
+    import gzip
+    import zipfile
+
+    from ldbench import site_scan
+
+    # Nested .zip -> inner/result.json.gz containing a secret
+    nested = tmp_path / "nested"
+    (nested / "public").mkdir(parents=True)
+    inner_gz = gzip.compress(b'{"note": "operator.nested@corp-example.org"}')
+    with zipfile.ZipFile(nested / "public" / "bundle.zip", "w") as zf:
+        zf.writestr("inner/result.json.gz", inner_gz)
+    findings = site_scan.scan_site(nested)
+    assert {(f.path, f.kind) for f in findings} == {("bundle.zip!inner/result.json.gz", "email")}
+    with pytest.raises(private_site.InstallError) as exc:
+        site_scan.check_site(nested)
+    assert "operator.nested@corp-example.org" not in str(exc.value)
+
+    # Oversized compressed entry (bomb) fails closed
+    bomb = tmp_path / "bomb"
+    (bomb / "public").mkdir(parents=True)
+    (bomb / "public" / "bomb.txt.gz").write_bytes(gzip.compress(b"a" * 4096))
+    monkeypatch.setattr(site_scan, "MAX_ENTRY_BYTES", 1024)
+    with pytest.raises(private_site.InstallError, match="uncompressed size exceeds limit"):
+        site_scan.check_site(bomb)
+
+    # Total uncompressed budget exceeded across multiple files fails closed
+    monkeypatch.setattr(site_scan, "MAX_ENTRY_BYTES", 8192)
+    monkeypatch.setattr(site_scan, "MAX_TOTAL_BYTES", 1500)
+    total = tmp_path / "total"
+    (total / "public").mkdir(parents=True)
+    (total / "public" / "a.txt.gz").write_bytes(gzip.compress(b"a" * 1000))
+    (total / "public" / "b.txt.gz").write_bytes(gzip.compress(b"b" * 1000))
+    with pytest.raises(private_site.InstallError, match="total uncompressed size exceeds limit"):
+        site_scan.check_site(total)
+
+    # Excessive zip entry count fails closed
+    monkeypatch.setattr(site_scan, "MAX_TOTAL_BYTES", 1024 * 1024)
+    monkeypatch.setattr(site_scan, "MAX_ZIP_ENTRIES", 3)
+    many = tmp_path / "many"
+    (many / "public").mkdir(parents=True)
+    with zipfile.ZipFile(many / "public" / "many.zip", "w") as zf:
+        for i in range(4):
+            zf.writestr(f"f{i}.txt", "ok")
+    with pytest.raises(private_site.InstallError, match="too many entries"):
+        site_scan.check_site(many)
+
+    # Excessive archive nesting depth fails closed
+    deep = tmp_path / "deep"
+    (deep / "public").mkdir(parents=True)
+    blob = b"ok"
+    for _ in range(site_scan.MAX_ARCHIVE_DEPTH + 1):
+        blob = gzip.compress(blob)
+    (deep / "public" / "a.txt.gz.gz.gz.gz").write_bytes(blob)
+    with pytest.raises(private_site.InstallError, match="archive nesting exceeds limit"):
+        site_scan.check_site(deep)
+
+
+def test_scan_refuses_symlinks(tmp_path):
+    """P2: symlinks in the site directory are refused by site_scan."""
+    from ldbench import site_scan
+
+    site_dir = tmp_path / "sym"
+    (site_dir / "public").mkdir(parents=True)
+    (site_dir / "public" / "leak.txt").symlink_to("/etc/hostname")
+    with pytest.raises(private_site.InstallError, match="links are not allowed"):
+        site_scan.check_site(site_dir)
+
+
+def test_scan_has_no_false_positives_on_worker_and_mcp_source(tmp_path):
+    """Real worker.mjs, mcp/src/index.ts (and compiled mcp.mjs when esbuild is present) have zero scan findings."""
+    from ldbench import site_scan
+
+    worker = private_site.TEMPLATES / "private-site" / "worker.mjs"
+    assert site_scan.scan_text(worker.read_text(), "worker.mjs") == []
+
+    mcp_src = ROOT / "mcp" / "src" / "index.ts"
+    assert site_scan.scan_text(mcp_src.read_text(), "mcp.mjs") == []
+
+    esbuild = ROOT / "web" / "bench" / "node_modules" / ".bin" / "esbuild"
+    if esbuild.is_file():
+        mcp_out = tmp_path / "mcp.mjs"
+        subprocess.run([str(esbuild), str(mcp_src), "--format=esm", "--target=es2022", f"--outfile={mcp_out}"],
+                       check=True, capture_output=True)
+        assert site_scan.scan_text(mcp_out.read_text(), "mcp.mjs") == []

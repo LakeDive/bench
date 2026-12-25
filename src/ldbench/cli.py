@@ -1308,15 +1308,21 @@ def private_site_cmd(out: Path, results_dir: Path | None, site_dir: Path | None)
 @click.option("--replace-site", is_flag=True,
               help="Replace what is deployed even if it shows other results, or runs that the results no longer have. "
                    "Also needed without a terminal, unless Cloudflare says that the site's Worker has the address.")
-@click.option("--dry-run", is_flag=True, help="Build everything, but push, deploy and check nothing.")
+@click.option("--dry-run", is_flag=True, help="Build and scan everything, but push, deploy and check nothing.")
+@click.option("--offline", is_flag=True,
+              help="Use pre-installed node_modules without running npm ci (only with --dry-run and a local folder).")
+@click.option("--forbid-words", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None,
+              envvar="LDBENCH_FORBID_WORDS",
+              help="File with extra words that must not appear in the built site (one per line, # comments ignored).")
 @click.option("--check-only", is_flag=True, help="Only check that the site refuses without a login.")
 def publish_private_site_cmd(run_dirs, results_repo, said_private, site_dir, mcp, replace_site, dry_run,
-                             check_only) -> None:
+                             offline, forbid_words, check_only) -> None:
     """Add runs to private results and publish them as a login-protected site from this computer, without GitHub
     Actions. Without RUN_DIR it publishes the results as they are.
 
     Settings come from the environment: CLOUDFLARE_ACCOUNT_ID, LAKEDIVE_SITE_NAME, LAKEDIVE_SITE_DOMAIN,
-    LAKEDIVE_ACCESS_TEAM and LAKEDIVE_ACCESS_AUD; CLOUDFLARE_API_TOKEN, GITHUB_TOKEN and GITLAB_TOKEN are optional.
+    LAKEDIVE_ACCESS_TEAM and LAKEDIVE_ACCESS_AUD; CLOUDFLARE_API_TOKEN is needed to check the Cloudflare Access rule
+    before deploying (GITHUB_TOKEN and GITLAB_TOKEN are optional).
     Guide: docs/install.md, "Without GitHub Actions".
 
     Exit codes: 0 published and closed to everybody without a login, 1 stopped or failed (the message says OPEN if the
@@ -1324,14 +1330,16 @@ def publish_private_site_cmd(run_dirs, results_repo, said_private, site_dir, mcp
     """
     from . import private_publish
 
-    if check_only and (run_dirs or results_repo or dry_run or replace_site):
+    if check_only and (run_dirs or results_repo or dry_run or replace_site or offline or forbid_words):
         raise click.UsageError("--check-only takes no runs and no other options")
+    if offline and not dry_run:
+        raise click.UsageError("--offline only works with --dry-run")
     if not check_only and not results_repo:
         raise click.UsageError("--results-repo is required: a private repository or a folder")
     try:
         code = private_publish.check_only(os.environ) if check_only else private_publish.publish(
             run_dirs, results_repo, said_private=said_private, site_dir=site_dir, mcp=mcp, replace_site=replace_site,
-            dry_run=dry_run)
+            dry_run=dry_run, forbid_words=forbid_words, offline=offline)
     except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as e:
         raise click.ClickException(str(e)) from None
     if code == 0 and not dry_run:
