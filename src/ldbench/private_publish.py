@@ -18,6 +18,7 @@ the build get none: what they start with is listed in PASSED_ON. When something 
 from __future__ import annotations
 
 import filecmp
+import ipaddress
 import json
 import os
 import re
@@ -335,8 +336,8 @@ def add_run(run_dir: Path, folder: Path) -> None:
             shutil.rmtree(part, ignore_errors=True)
 
 
-def check_shown(runs: Sequence[Path], tmp: Path) -> None:
-    """Stop when the site cannot show one of the runs: it would be in the results for good, and in everybody's way."""
+def check_shown(runs: Sequence[Path], tmp: Path, forbid_words: Path | None = None) -> None:
+    """Stop when the site cannot show one of the runs or it holds private values: nothing is added or pushed."""
     for run in runs:
         trial = tmp / "trial" / run.name
         publish_run(run, trial / "results", unlisted=False, private=True)
@@ -347,6 +348,8 @@ def check_shown(runs: Sequence[Path], tmp: Path) -> None:
             problem = f"{type(e).__name__}: {e}"
         if problem:
             raise InstallError(f"the site cannot show run {run.name} ({problem}); nothing was added")
+        site_scan.check_directory(trial / "site", forbid_words)
+        site_scan.check_directory(trial / "results", forbid_words)
 
 
 def _check_links(folder: Path) -> None:
@@ -455,7 +458,8 @@ def build_app(tmp: Path, env: Mapping[str, str], site_dir: Path | None, mcp: Pat
     if offline:
         nm = web / "node_modules"
         need_esbuild = not mcp and not (nm / ".bin" / "esbuild").is_file()
-        if not nm.is_dir() or need_esbuild:
+        need_vite = not site_dir and not (nm / ".bin" / "vite").is_file()
+        if not nm.is_dir() or need_esbuild or need_vite:
             raise InstallError(
                 "offline mode needs web/bench/node_modules prepared first. Run once with a network:\n"
                 "  npm ci --prefix web/bench --ignore-scripts --no-audit --no-fund")
@@ -609,38 +613,65 @@ def address_problem(token: str | None, s: Mapping[str, str]) -> str | None:
     return None
 
 
+MAX_CF_PAGES = 50
+
+
 def _covers_domain(app_domain: str, site_domain: str) -> bool:
     """Whether a Cloudflare Access application domain pattern covers the entire site domain."""
-    cleaned = app_domain.strip().removeprefix("https://").removeprefix("http://")
+    cleaned = app_domain.strip().lower().removeprefix("https://").removeprefix("http://")
     host, _, path = cleaned.partition("/")
     if path and path != "*":
         return False
-    host, target = host.lower().rstrip("."), site_domain.lower().rstrip(".")
+    host, target = host.rstrip("."), site_domain.strip().lower().rstrip(".")
     if host == target:
         return True
     return host.startswith("*.") and target.endswith(host[1:]) and target.count(".") >= host.count(".")
 
 
-def _is_everyone(rule: object) -> bool:
-    return isinstance(rule, dict) and "everyone" in rule
+def _is_unrestricted(rule: object) -> bool:
+    """Whether an Access rule lets everyone in (everyone, or 0.0.0.0/0 / ::/0 CIDR)."""
+    if not isinstance(rule, dict):
+        return False
+    if "everyone" in rule:
+        return True
+    ip_rule = rule.get("ip")
+    if isinstance(ip_rule, dict) and isinstance(ip_rule.get("ip"), str):
+        try:
+            if ipaddress.ip_network(ip_rule["ip"].strip(), strict=False).prefixlen == 0:
+                return True
+        except ValueError:
+            return True
+    return False
 
 
 def _has_restricting_rule(rules: object) -> bool:
-    return isinstance(rules, list) and any(isinstance(r, dict) and bool(r) and not _is_everyone(r) for r in rules)
+    return isinstance(rules, list) and any(isinstance(r, dict) and bool(r) and not _is_unrestricted(r) for r in rules)
 
 
 def _cf_get(token: str, path: str, what: str) -> list:
-    try:
-        r = requests.get(f"{CLOUDFLARE_API}{path}", auth=_bearer(token), timeout=30, allow_redirects=False)
-        data = r.json() if r.status_code == 200 else None
-    except (requests.RequestException, ValueError) as e:
-        raise InstallError(f"the site was not deployed: cannot read {what} (Cloudflare gave no answer: "
-                           f"{type(e).__name__})") from None
-    result = data.get("result") if isinstance(data, dict) and data.get("success") is True else None
-    if not isinstance(result, list):
-        raise InstallError(f"the site was not deployed: cannot read {what} (Cloudflare answers with HTTP "
-                           f"{r.status_code})")
-    return result
+    """Fetch every page of a Cloudflare v4 list endpoint; fail closed on errors or page cap."""
+    items: list = []
+    for page in range(1, MAX_CF_PAGES + 1):
+        try:
+            r = requests.get(f"{CLOUDFLARE_API}{path}", params={"page": page, "per_page": 100},
+                             auth=_bearer(token), timeout=30, allow_redirects=False)
+            data = r.json() if r.status_code == 200 else None
+        except (requests.RequestException, ValueError) as e:
+            raise InstallError(f"the site was not deployed: cannot read {what} (Cloudflare gave no answer: "
+                               f"{type(e).__name__})") from None
+        result = data.get("result") if isinstance(data, dict) and data.get("success") is True else None
+        if not isinstance(result, list):
+            raise InstallError(f"the site was not deployed: cannot read {what} (Cloudflare answers with HTTP "
+                               f"{r.status_code})")
+        items.extend(result)
+        info = data.get("result_info")
+        if isinstance(info, dict) and isinstance(info.get("total_pages"), int):
+            total_pages = info["total_pages"]
+            if total_pages <= 0 or page >= total_pages:
+                return items
+        elif len(result) < 100:
+            return items
+    raise InstallError(f"the site was not deployed: {what} has more than {MAX_CF_PAGES} pages")
 
 
 def check_access_policy(token: str | None, s: Mapping[str, str]) -> None:
@@ -656,12 +687,16 @@ def check_access_policy(token: str | None, s: Mapping[str, str]) -> None:
         raise InstallError(
             f"the site was not deployed: no Cloudflare Access application matching LAKEDIVE_ACCESS_AUD was found "
             f"for {s['domain']}")
+    app_type = app.get("type")
+    if app_type is not None and app_type != "self_hosted":
+        raise InstallError(
+            f"the site was not deployed: the Cloudflare Access application type {app_type!r} is not self_hosted")
     domains: list[str] = []
     if isinstance(app.get("domain"), str) and app["domain"].strip():
         domains.append(app["domain"])
     if isinstance(app.get("self_hosted_domains"), list):
         domains.extend(d for d in app["self_hosted_domains"] if isinstance(d, str) and d.strip())
-    if domains and not any(_covers_domain(d, s["domain"]) for d in domains):
+    if not domains or not any(_covers_domain(d, s["domain"]) for d in domains):
         raise InstallError(
             f"the site was not deployed: the Cloudflare Access application does not cover {s['domain']}")
     inline = app.get("policies")
@@ -689,7 +724,7 @@ def check_access_policy(token: str | None, s: Mapping[str, str]) -> None:
             if not isinstance(include, list) or not include or not all(isinstance(r, dict) and r for r in include):
                 raise InstallError(
                     "the site was not deployed: a Cloudflare Access policy has no valid include rules")
-            if any(_is_everyone(r) for r in include) and not _has_restricting_rule(require):
+            if any(_is_unrestricted(r) for r in include) and not _has_restricting_rule(require):
                 raise InstallError(
                     "the site was not deployed: a Cloudflare Access policy lets everyone in without restricting who "
                     "may sign in")
@@ -884,13 +919,13 @@ def publish(run_dirs: Sequence[Path], results_repo: str, *, said_private: bool =
 
     with tempfile.TemporaryDirectory(prefix="lakedive-site-") as name:   # only its owner can read it
         tmp = Path(name).resolve()
-        check_shown(runs, tmp)
+        check_shown(runs, tmp, forbid_words=forbid_words)
+        if not dry_run:
+            check_access_policy(tokens.get(CLOUDFLARE_TOKEN), s)
         results = Results(at, tmp, git, login, dry_run)
         app, mcp_file = build_app(tmp, env, site_dir, mcp, offline=offline)
         wrangler = Wrangler(install_wrangler(tmp, env, offline=offline), env, tokens.get(CLOUDFLARE_TOKEN))
         folder, source = tmp / "site", results.source()
-        if not dry_run:
-            check_access_policy(tokens.get(CLOUDFLARE_TOKEN), s)
         if replace_site:
             log.warning("--replace-site: what is deployed as %s now is not compared", s["name"])
         elif not dry_run:   # before the results change, so that they stay as they are when this stops

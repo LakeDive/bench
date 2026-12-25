@@ -1,8 +1,9 @@
 """Pre-deploy scan of a built private site for private values, secrets and forbidden words.
 
-Every file that would be deployed (including compressed files such as .gz, .bz2, .xz, .zip and .br) is searched
-before anything is deployed, also in --dry-run. Findings name only the file path and the kind of value found,
-never the matched value itself.
+Every file that would be deployed (including compressed and nested archive files such as .gz, .bz2, .xz, .zip and .br)
+is searched before anything is deployed, also in --dry-run. Decompression is strictly bounded in size, entry count and
+nesting depth, symlinks are refused, and findings name only the file path and the kind of value found, never the
+matched value itself.
 """
 
 from __future__ import annotations
@@ -19,6 +20,13 @@ from pathlib import Path
 
 from .private_site import InstallError
 
+MAX_ENTRY_BYTES = 50 * 2**20      # 50 MiB uncompressed per file / archive entry
+MAX_TOTAL_BYTES = 200 * 2**20     # 200 MiB total uncompressed across one scan
+MAX_ZIP_ENTRIES = 1000            # max entries per zip archive
+MAX_ARCHIVE_DEPTH = 3             # max nested archive depth
+_CHUNK = 65536
+_COMPRESSED = {".gz", ".bz2", ".xz", ".br", ".zip"}
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -28,14 +36,29 @@ class Finding:
     kind: str
 
 
+class _Budget:
+    """Tracks total uncompressed bytes scanned so compressed bombs fail closed."""
+
+    def __init__(self, limit: int | None = None):
+        self.limit = MAX_TOTAL_BYTES if limit is None else limit
+        self.used = 0
+
+    def add(self, n: int) -> None:
+        self.used += n
+        if self.used > self.limit:
+            raise InstallError("cannot scan site: total uncompressed size exceeds limit")
+
+
 # Placeholder values that appear in documentation or already-masked config (never real secrets)
 _PLACEHOLDER = re.compile(r"^(?:\*+|x+|X+|<[^>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|true|false|null|none|undefined)$")
+# Unquoted JS/TS property access expressions like `env.OAUTH_CLIENT_SECRET` or `params.refresh_token`
+_JS_MEMBER = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$")
 
 _PEM_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _AWS_KEY = re.compile(r"\b(?:AKIA|ASIA|AIDA|AROA|AIPA|ANPA|ANVA|AGPA)[0-9A-Z]{16}\b")
 _KEY_ASSIGN = re.compile(
     r"(?i)(?:api[_-]?key|secret[_-]?key|aws_secret_access_key|private[_-]?key|client[_-]?secret|"
-    r"signing[_-]?key|encryption[_-]?key)[\"']?[ \t]*[:=][ \t]*[\"']?([^\s\"',;}{]{8,})")
+    r"signing[_-]?key|encryption[_-]?key)(?:\\?[\"'])?[ \t]*([:=])[ \t]*(\\?[\"'])?([^\s\"',;}{\\]{8,})")
 
 _GH_TOKEN = re.compile(r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
 _GL_TOKEN = re.compile(r"\bglpat-([A-Za-z0-9_-]{16,})\b")
@@ -44,14 +67,16 @@ _AUTH_SCHEME = re.compile(r"\b(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})\b")
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
 _TOKEN_ASSIGN = re.compile(
     r"(?i)(?:access[_-]?token|auth[_-]?token|refresh[_-]?token|cloudflare[_-]?api[_-]?token|"
-    r"bearer[_-]?token|api[_-]?token)[\"']?[ \t]*[:=][ \t]*[\"']?([^\s\"',;}{]{8,})")
+    r"bearer[_-]?token|api[_-]?token)(?:\\?[\"'])?[ \t]*([:=])[ \t]*(\\?[\"'])?([^\s\"',;}{\\]{8,})")
 
 _PASSWORD_ASSIGN = re.compile(
-    r"(?i)(?:[A-Za-z0-9_.-]*?)(?:password|passwd|passphrase)(?![A-Za-z0-9_-])[\"']?[ \t]*[:=][ \t]*[\"']?([^\s\"',;}{]{4,})")
+    r"(?i)(?:[A-Za-z0-9_.-]*?)(?:password|passwd|passphrase)(?![A-Za-z0-9_-])"
+    r"(?:\\?[\"'])?[ \t]*([:=])[ \t]*(\\?[\"'])?([^\s\"',;}{\\]{4,})")
 _URL_PASSWORD = re.compile(r"://[^/\s\"'<>:@]{1,64}:([^/\s\"'<>@]{4,128})@")
 
 _AWS_ARN = re.compile(r"\barn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:\d{12}:")
-_ACCOUNT_ID_ASSIGN = re.compile(r"(?i)(?:\"|\b)(?:aws[_-]?)?account[_-]?id(?:\"|\b)[ \t]*[:=][ \t]*[\"']?\d{12}\b")
+_ACCOUNT_ID_ASSIGN = re.compile(
+    r"(?i)(?:\\?\"|\b)(?:aws[_-]?)?account[_-]?id(?:\\?\"|\b)[ \t]*[:=][ \t]*(?:\\?[\"'])?\d{12}\b")
 
 _PRIVATE_IP = re.compile(
     r"(?<![\d.])("
@@ -77,7 +102,12 @@ def _is_placeholder(value: str) -> bool:
 
 def _has_real_match(pattern: re.Pattern[str], text: str) -> bool:
     for m in pattern.finditer(text):
-        val = m.group(1) if m.lastindex else m.group(0)
+        if m.lastindex == 3:
+            sep, quote, val = m.group(1), m.group(2), m.group(3)
+            if sep == ":" and not quote and _JS_MEMBER.fullmatch(val):
+                continue
+        else:
+            val = m.group(1) if m.lastindex else m.group(0)
         if not _is_placeholder(val):
             return True
     return False
@@ -132,82 +162,155 @@ def scan_text(text: str, rel_path: str, forbid_words: Sequence[str] = (), *, che
     return [Finding(rel_path, k) for k in kinds]
 
 
-def _decompress_brotli(raw: bytes, rel_path: str) -> bytes:
+def _read_bounded(stream, rel_path: str, budget: _Budget, max_entry: int | None = None) -> bytes:
+    limit = MAX_ENTRY_BYTES if max_entry is None else max_entry
+    buf = bytearray()
+    while chunk := stream.read(_CHUNK):
+        if len(buf) + len(chunk) > limit:
+            raise InstallError(f"cannot scan compressed file {rel_path}: uncompressed size exceeds limit")
+        budget.add(len(chunk))
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _decompress_brotli(raw: bytes, rel_path: str, budget: _Budget) -> bytes:
     for mod_name in ("brotli", "brotlicffi"):
         try:
             mod = __import__(mod_name)
-            return mod.decompress(raw)
+            data = mod.decompress(raw)
+            if len(data) > MAX_ENTRY_BYTES:
+                raise InstallError(f"cannot scan compressed file {rel_path}: uncompressed size exceeds limit")
+            budget.add(len(data))
+            return data
         except ImportError:
             continue
+        except InstallError:
+            raise
         except Exception as e:  # noqa: BLE001
             raise InstallError(f"cannot scan compressed file {rel_path}: {type(e).__name__}") from None
     raise InstallError(f"cannot scan brotli file {rel_path}: install brotli to scan .br files")
 
 
-def _iter_payloads(path: Path, rel_path: str) -> Iterable[tuple[str, bytes]]:
-    """Yield (display_path, uncompressed_bytes) for a file, expanding compressed archives."""
-    raw = path.read_bytes()
-    suffix = path.suffix.lower()
+def _suffix_of(display_path: str) -> str:
+    leaf = display_path.rsplit("!", 1)[-1]
+    return Path(leaf).suffix.lower()
+
+
+def _iter_payloads_bytes(raw: bytes, rel_path: str, budget: _Budget, depth: int = 0) -> Iterable[tuple[str, bytes]]:
+    """Yield (display_path, uncompressed_bytes) recursively, with strict size, entry and depth caps."""
+    suffix = _suffix_of(rel_path)
+    if suffix not in _COMPRESSED:
+        if depth == 0:
+            if len(raw) > MAX_ENTRY_BYTES:
+                raise InstallError(f"cannot scan {rel_path}: file size exceeds limit")
+            budget.add(len(raw))
+        yield rel_path, raw
+        return
+
+    if depth >= MAX_ARCHIVE_DEPTH:
+        raise InstallError(
+            f"cannot scan compressed file {rel_path}: archive nesting exceeds limit ({MAX_ARCHIVE_DEPTH})")
+
+    if suffix == ".zip":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                infos = [i for i in zf.infolist() if not i.is_dir()]
+                if len(infos) > MAX_ZIP_ENTRIES:
+                    raise InstallError(
+                        f"cannot scan compressed file {rel_path}: archive has too many entries ({len(infos)})")
+                for info in infos:
+                    entry_path = f"{rel_path}!{info.filename}"
+                    with zf.open(info, "r") as member:
+                        data = _read_bounded(member, entry_path, budget)
+                    yield from _iter_payloads_bytes(data, entry_path, budget, depth + 1)
+        except InstallError:
+            raise
+        except (zipfile.BadZipFile, OSError, RuntimeError) as e:
+            raise InstallError(f"cannot scan compressed file {rel_path}: {type(e).__name__}") from None
+        return
+
     if suffix == ".gz":
         try:
-            yield rel_path, gzip.decompress(raw)
+            with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as f:
+                inner = _read_bounded(f, rel_path, budget)
+        except InstallError:
+            raise
         except (OSError, EOFError, ValueError) as e:
             raise InstallError(f"cannot scan compressed file {rel_path}: {type(e).__name__}") from None
     elif suffix == ".bz2":
         try:
-            yield rel_path, bz2.decompress(raw)
-        except OSError as e:
+            with bz2.BZ2File(io.BytesIO(raw), mode="rb") as f:
+                inner = _read_bounded(f, rel_path, budget)
+        except InstallError:
+            raise
+        except (OSError, EOFError) as e:
             raise InstallError(f"cannot scan compressed file {rel_path}: {type(e).__name__}") from None
     elif suffix == ".xz":
         try:
-            yield rel_path, lzma.decompress(raw)
-        except lzma.LZMAError as e:
-            raise InstallError(f"cannot scan compressed file {rel_path}: {type(e).__name__}") from None
-    elif suffix == ".br":
-        yield rel_path, _decompress_brotli(raw, rel_path)
-    elif suffix == ".zip":
-        try:
-            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                for info in zf.infolist():
-                    if not info.is_dir():
-                        yield f"{rel_path}!{info.filename}", zf.read(info.filename)
-        except (zipfile.BadZipFile, OSError, RuntimeError) as e:
+            with lzma.LZMAFile(io.BytesIO(raw), mode="rb") as f:
+                inner = _read_bounded(f, rel_path, budget)
+        except InstallError:
+            raise
+        except (lzma.LZMAError, OSError, EOFError) as e:
             raise InstallError(f"cannot scan compressed file {rel_path}: {type(e).__name__}") from None
     else:
-        yield rel_path, raw
+        inner = _decompress_brotli(raw, rel_path, budget)
+
+    inner_name = rel_path[:-len(suffix)]
+    if _suffix_of(inner_name) in _COMPRESSED:
+        yield from _iter_payloads_bytes(inner, inner_name, budget, depth + 1)
+    else:
+        yield rel_path, inner
+
+
+def _files_under(root: Path, base: Path | None = None) -> list[tuple[Path, str]]:
+    """Every regular file under `root`, refusing symlinks."""
+    base = base or root
+    if root.is_symlink():
+        raise InstallError(f"links are not allowed in a site to deploy: {root.name}")
+    files: list[tuple[Path, str]] = []
+    if not root.is_dir():
+        return files
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(base).as_posix()
+        if p.is_symlink():
+            raise InstallError(f"links are not allowed in a site to deploy: {rel}")
+        if p.is_file():
+            files.append((p, rel))
+    return files
 
 
 def _files_to_scan(folder: Path) -> list[tuple[Path, str]]:
     """Every file in the deploy directory that would be served or executed (excluding wrangler.json)."""
-    files: list[tuple[Path, str]] = []
-    public = folder / "public"
-    if public.is_dir():
-        for p in sorted(public.rglob("*")):
-            if p.is_file():
-                files.append((p, p.relative_to(public).as_posix()))
+    files = _files_under(folder / "public")
     for name in ("worker.mjs", "mcp.mjs"):
         p = folder / name
+        if p.is_symlink():
+            raise InstallError(f"links are not allowed in a site to deploy: {name}")
         if p.is_file():
             files.append((p, name))
     return files
 
 
-def scan_site(folder: Path, forbid_words: Sequence[str] = ()) -> list[Finding]:
-    """Scan every file in a built site directory and return all findings (path + kind only)."""
+def _scan_files(files: Sequence[tuple[Path, str]], forbid_words: Sequence[str] = ()) -> list[Finding]:
+    budget = _Budget()
     findings: list[Finding] = []
-    for path, rel_path in _files_to_scan(folder):
+    for path, rel_path in files:
         # Vite bundles LakeDive's own docs (with example *.internal hostnames) into assets/*.js.
         check_internal = not rel_path.startswith("assets/")
-        for display_path, payload in _iter_payloads(path, rel_path):
+        raw = path.read_bytes()
+        for display_path, payload in _iter_payloads_bytes(raw, rel_path, budget):
             text = payload.decode("utf-8", errors="replace")
             findings.extend(scan_text(text, display_path, forbid_words, check_internal_hosts=check_internal))
     return findings
 
 
-def check_site(folder: Path, forbid_words_file: Path | None = None) -> None:
-    """Scan the built site and raise InstallError if any private value is found. Never prints values."""
-    words = load_forbid_words(forbid_words_file) if forbid_words_file else []
-    findings = scan_site(folder, words)
+def scan_site(folder: Path, forbid_words: Sequence[str] = ()) -> list[Finding]:
+    """Scan every file in a built site directory and return all findings (path + kind only)."""
+    return _scan_files(_files_to_scan(folder), forbid_words)
+
+
+def _raise_if_found(findings: Sequence[Finding]) -> None:
     if not findings:
         return
     by_path: dict[str, list[str]] = {}
@@ -221,3 +324,15 @@ def check_site(folder: Path, forbid_words_file: Path | None = None) -> None:
         + "\n".join(lines)
         + "\nRemove or mask these values before publishing."
     )
+
+
+def check_site(folder: Path, forbid_words_file: Path | None = None) -> None:
+    """Scan the built site and raise InstallError if any private value is found. Never prints values."""
+    words = load_forbid_words(forbid_words_file) if forbid_words_file else []
+    _raise_if_found(scan_site(folder, words))
+
+
+def check_directory(root: Path, forbid_words_file: Path | None = None) -> None:
+    """Scan every file under a directory (e.g. trial results/site before pushing) and raise on any finding."""
+    words = load_forbid_words(forbid_words_file) if forbid_words_file else []
+    _raise_if_found(_scan_files(_files_under(root), words))

@@ -206,21 +206,31 @@ def world(tmp_path, monkeypatch, caplog):
         def cloudflare(self):
             """Workers domains & Access apps/policies APIs."""
             if "/access/apps" in self.path:
-                if self.path.endswith("/policies"):
+                from urllib.parse import parse_qs, urlsplit
+                qs = parse_qs(urlsplit(self.path).query)
+                page = int(qs.get("page", ["1"])[0])
+                if "/policies" in self.path:
                     default_pol = [{"id": "p1", "decision": "allow",
                                     "include": [{"email_domain": {"domain": "acme.com"}}]}]
-                    status, answer = w.access_policies or (
-                        200, {"success": True, "errors": [], "messages": [], "result": default_pol})
+                    if callable(w.access_policies):
+                        status, answer = w.access_policies(page)
+                    else:
+                        status, answer = w.access_policies or (
+                            200, {"success": True, "errors": [], "messages": [], "result": default_pol})
                 else:
                     default_app = [{
                         "id": "app-1",
                         "aud": "a" * 64,
+                        "type": "self_hosted",
                         "domain": os.environ.get("LAKEDIVE_SITE_DOMAIN", "bench.example.com"),
                         "policies": [{"id": "p1", "decision": "allow",
                                       "include": [{"email_domain": {"domain": "acme.com"}}]}],
                     }]
-                    status, answer = w.access_apps or (
-                        200, {"success": True, "errors": [], "messages": [], "result": default_app})
+                    if callable(w.access_apps):
+                        status, answer = w.access_apps(page)
+                    else:
+                        status, answer = w.access_apps or (
+                            200, {"success": True, "errors": [], "messages": [], "result": default_app})
                 self.send_response(status)
                 self.send_header("Location", self.path)
                 self.end_headers()
@@ -541,6 +551,7 @@ def test_links_in_the_results_are_refused(world, folder, tmp_path):
     """They could put any file of this computer on the site."""
     world(_run(tmp_path / "out"), "--results-repo", folder)
     (folder / "runs" / RUN / "events.csv").symlink_to("/etc/hostname")
+    os.environ.update(TOKENS)
     assert "links are not allowed" in world("--results-repo", folder, code=1).output
     clone = tmp_path / "clone"
     git = [GIT, "-c", "user.name=x", "-c", "user.email=x@example.com"]
@@ -1290,16 +1301,18 @@ def test_scan_catches_every_kind_without_printing_values(world, folder, tmp_path
         assert "alice_dev" not in combined
         assert world.deploys() == []
 
-    # All kinds together in one result: every kind is reported and zero values appear
-    caplog.clear()
-    all_run = _run(tmp_path / "all", RUN, name=" ".join(secrets.values()))
-    os.environ.update(TOKENS)
-    res = world(all_run, "--results-repo", folder, "--forbid-words", words_file, code=1)
-    combined = res.output + caplog.text
-    for kind, secret_val in secrets.items():
-        assert kind in combined
-        assert secret_val not in combined
-    assert world.deploys() == []
+    # All kinds together in one result: every kind is reported, zero values appear, and nothing is written or pushed
+    for at in (folder, REPO):
+        caplog.clear()
+        all_run = _run(tmp_path / f"all-{at == REPO}", RUN, name=" ".join(secrets.values()))
+        os.environ.update(TOKENS)
+        res = world(all_run, "--results-repo", at, "--forbid-words", words_file, code=1)
+        combined = res.output + caplog.text
+        for kind, secret_val in secrets.items():
+            assert kind in combined
+            assert secret_val not in combined
+        assert world.deploys() == []
+    assert list(folder.iterdir()) == [] and world.published() == []
 
 
 def test_scan_checks_compressed_files_and_extra_patterns(tmp_path):
@@ -1350,11 +1363,14 @@ def _cf_app(policies=None, **extra):
 
 
 @pytest.mark.parametrize(("apps_resp", "pols_resp", "ok"), [
-    # Missing app or wrong AUD or wrong/subpath domain -> refused
+    # Missing app or wrong AUD or wrong/empty/subpath domain or non-self_hosted type -> refused
     ((200, {"success": True, "result": []}), None, False),
     ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], aud="b" * 64)]}), None, False),
     ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain="other.example.com")]}), None, False),
     ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain="bench.example.com/sub")]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain="", self_hosted_domains=[])]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain=None)]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], type="saas")]}), None, False),
     # Missing policies -> refused
     ((200, {"success": True, "result": [_cf_app([])]}), (200, {"success": True, "result": []}), False),
     # Bypass policy -> refused
@@ -1363,9 +1379,11 @@ def _cf_app(policies=None, **extra):
         {"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]},
         {"decision": "bypass", "include": [{"ip": {"ip": "1.2.3.4/32"}}]},
     ])]}), None, False),
-    # Everyone include without restricting require -> refused
+    # Everyone or unrestricted CIDR (0.0.0.0/0, ::/0) include without restricting require -> refused
     ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"everyone": {}}]}])]}), None, False),
     ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"everyone": {}}], "require": []}])]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"ip": {"ip": "0.0.0.0/0"}}]}])]}), None, False),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"ip": {"ip": "::/0"}}]}])]}), None, False),
     # Only deny policy (no allow) -> refused
     ((200, {"success": True, "result": [_cf_app([{"decision": "deny", "include": [{"everyone": {}}]}])]}), None, False),
     # API errors / malformed responses -> refused
@@ -1376,8 +1394,9 @@ def _cf_app(policies=None, **extra):
     ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"everyone": {}}], "require": [{"email_domain": {"domain": "acme.com"}}]}])]}), None, True),
     # Valid: policies fetched from /access/apps/<id>/policies
     ((200, {"success": True, "result": [_cf_app()]}), (200, {"success": True, "result": [{"decision": "allow", "include": [{"email": {"email": "a@acme.com"}}]}]}), True),
-    # Valid: wildcard domain covering bench.example.com
+    # Valid: wildcard domain and uppercase scheme covering bench.example.com
     ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain="*.example.com")]}), None, True),
+    ((200, {"success": True, "result": [_cf_app([{"decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}], domain="HTTPS://BENCH.EXAMPLE.COM")]}), None, True),
 ])
 def test_missing_or_open_access_rule_stops_before_deploy(world, folder, tmp_path, caplog, apps_resp, pols_resp, ok):
     world.access_apps = apps_resp
@@ -1460,11 +1479,18 @@ def test_offline_dry_run_uses_prepared_node_modules_without_network(world, folde
     res = world("--results-repo", folder, "--dry-run", "--offline", code=1)
     assert "npm ci --prefix web/bench" in res.output
 
-    # Prepare web/bench/node_modules only -> fails clearly about wrangler/node_modules
+    # Prepare web/bench/node_modules with esbuild only (missing vite) -> still fails clearly
     esbuild = fake_repo / "web" / "bench" / "node_modules" / ".bin" / "esbuild"
     esbuild.parent.mkdir(parents=True)
     esbuild.write_text((world.bin / "npm").read_text())
     esbuild.chmod(0o755)
+    res = world("--results-repo", folder, "--dry-run", "--offline", code=1)
+    assert "npm ci --prefix web/bench" in res.output
+
+    # Add vite -> now fails clearly about wrangler/node_modules
+    vite = fake_repo / "web" / "bench" / "node_modules" / ".bin" / "vite"
+    vite.write_text((world.bin / "npm").read_text())
+    vite.chmod(0o755)
     res = world("--results-repo", folder, "--dry-run", "--offline", code=1)
     assert "npm ci --prefix src/ldbench/templates/private-site/wrangler" in res.output
 
@@ -1480,3 +1506,152 @@ def test_offline_dry_run_uses_prepared_node_modules_without_network(world, folde
     # --offline requires --dry-run and a local folder
     world("--results-repo", folder, "--offline", code=2)
     world("--results-repo", REPO, "--dry-run", "--offline", code=1)
+
+
+@pytest.mark.parametrize("bad_page2", [
+    {"id": "p2", "decision": "bypass", "include": [{"everyone": {}}]},
+    {"id": "p2", "decision": "allow", "include": [{"everyone": {}}]},
+])
+def test_access_policy_paginates_and_catches_page2_bypass_or_everyone(world, folder, tmp_path, bad_page2):
+    """P1-1: Cloudflare /access/apps and /policies pagination is followed; page 2 bypass/everyone fails closed."""
+    world.access_apps = lambda page: (
+        200,
+        {"success": True, "result": [_cf_app(aud="b" * 64)] if page == 1 else [_cf_app()],
+         "result_info": {"page": page, "per_page": 100, "total_pages": 2}},
+    )
+    world.access_policies = lambda page: (
+        200,
+        {"success": True,
+         "result": [{"id": "p1", "decision": "allow", "include": [{"email_domain": {"domain": "acme.com"}}]}]
+         if page == 1 else [bad_page2],
+         "result_info": {"page": page, "per_page": 100, "total_pages": 2}},
+    )
+    res = world(_run(tmp_path / "out"), "--results-repo", folder, code=1)
+    assert world.deploys() == [] and list(folder.iterdir()) == []
+    assert "bypass" in res.output or "everyone" in res.output
+
+
+def test_access_policy_page_cap_fails_closed(world, folder, tmp_path, monkeypatch):
+    """Exceeding MAX_CF_PAGES fails closed instead of silently trusting partial results."""
+    monkeypatch.setattr(pp, "MAX_CF_PAGES", 2)
+    world.access_apps = lambda page: (
+        200,
+        {"success": True, "result": [_cf_app(aud="b" * 64)],
+         "result_info": {"page": page, "per_page": 100, "total_pages": 5}},
+    )
+    res = world(_run(tmp_path / "out"), "--results-repo", folder, code=1)
+    assert "more than 2 pages" in res.output and world.deploys() == []
+
+
+def test_scan_catches_json_escaped_assignments(tmp_path):
+    """P1-4: JSON-escaped quotes around key/token/password/account_id assignments are all caught."""
+    from ldbench import site_scan
+
+    cases = [
+        ("password", 'password="S3cur3P@ss"'),
+        ("key", 'api_key="sk-secretkey12345"'),
+        ("token", 'access_token="tok_secret123456"'),
+        ("account_id", 'aws_account_id="123456789012"'),
+    ]
+    for expected_kind, snippet in cases:
+        site_dir = tmp_path / expected_kind
+        pub = site_dir / "public"
+        pub.mkdir(parents=True)
+        (pub / "result.json").write_text(json.dumps({"err": snippet}))
+        findings = site_scan.scan_site(site_dir)
+        assert (expected_kind in {f.kind for f in findings}), (expected_kind, findings)
+        with pytest.raises(private_site.InstallError) as exc:
+            site_scan.check_site(site_dir)
+        assert expected_kind in str(exc.value)
+        assert "S3cur3P@ss" not in str(exc.value)
+        assert "sk-secretkey12345" not in str(exc.value)
+        assert "tok_secret123456" not in str(exc.value)
+        assert "123456789012" not in str(exc.value)
+
+
+def test_scan_nested_archives_and_decompression_limits(tmp_path, monkeypatch):
+    """P1-5: nested archives (.zip containing .gz) are scanned, and oversized/deep/many-entry archives fail closed."""
+    import gzip
+    import zipfile
+
+    from ldbench import site_scan
+
+    # Nested .zip -> inner/result.json.gz containing a secret
+    nested = tmp_path / "nested"
+    (nested / "public").mkdir(parents=True)
+    inner_gz = gzip.compress(b'{"note": "operator.nested@corp-example.org"}')
+    with zipfile.ZipFile(nested / "public" / "bundle.zip", "w") as zf:
+        zf.writestr("inner/result.json.gz", inner_gz)
+    findings = site_scan.scan_site(nested)
+    assert {(f.path, f.kind) for f in findings} == {("bundle.zip!inner/result.json.gz", "email")}
+    with pytest.raises(private_site.InstallError) as exc:
+        site_scan.check_site(nested)
+    assert "operator.nested@corp-example.org" not in str(exc.value)
+
+    # Oversized compressed entry (bomb) fails closed
+    bomb = tmp_path / "bomb"
+    (bomb / "public").mkdir(parents=True)
+    (bomb / "public" / "bomb.txt.gz").write_bytes(gzip.compress(b"a" * 4096))
+    monkeypatch.setattr(site_scan, "MAX_ENTRY_BYTES", 1024)
+    with pytest.raises(private_site.InstallError, match="uncompressed size exceeds limit"):
+        site_scan.check_site(bomb)
+
+    # Total uncompressed budget exceeded across multiple files fails closed
+    monkeypatch.setattr(site_scan, "MAX_ENTRY_BYTES", 8192)
+    monkeypatch.setattr(site_scan, "MAX_TOTAL_BYTES", 1500)
+    total = tmp_path / "total"
+    (total / "public").mkdir(parents=True)
+    (total / "public" / "a.txt.gz").write_bytes(gzip.compress(b"a" * 1000))
+    (total / "public" / "b.txt.gz").write_bytes(gzip.compress(b"b" * 1000))
+    with pytest.raises(private_site.InstallError, match="total uncompressed size exceeds limit"):
+        site_scan.check_site(total)
+
+    # Excessive zip entry count fails closed
+    monkeypatch.setattr(site_scan, "MAX_TOTAL_BYTES", 1024 * 1024)
+    monkeypatch.setattr(site_scan, "MAX_ZIP_ENTRIES", 3)
+    many = tmp_path / "many"
+    (many / "public").mkdir(parents=True)
+    with zipfile.ZipFile(many / "public" / "many.zip", "w") as zf:
+        for i in range(4):
+            zf.writestr(f"f{i}.txt", "ok")
+    with pytest.raises(private_site.InstallError, match="too many entries"):
+        site_scan.check_site(many)
+
+    # Excessive archive nesting depth fails closed
+    deep = tmp_path / "deep"
+    (deep / "public").mkdir(parents=True)
+    blob = b"ok"
+    for _ in range(site_scan.MAX_ARCHIVE_DEPTH + 1):
+        blob = gzip.compress(blob)
+    (deep / "public" / "a.txt.gz.gz.gz.gz").write_bytes(blob)
+    with pytest.raises(private_site.InstallError, match="archive nesting exceeds limit"):
+        site_scan.check_site(deep)
+
+
+def test_scan_refuses_symlinks(tmp_path):
+    """P2: symlinks in the site directory are refused by site_scan."""
+    from ldbench import site_scan
+
+    site_dir = tmp_path / "sym"
+    (site_dir / "public").mkdir(parents=True)
+    (site_dir / "public" / "leak.txt").symlink_to("/etc/hostname")
+    with pytest.raises(private_site.InstallError, match="links are not allowed"):
+        site_scan.check_site(site_dir)
+
+
+def test_scan_has_no_false_positives_on_worker_and_mcp_source(tmp_path):
+    """Real worker.mjs, mcp/src/index.ts (and compiled mcp.mjs when esbuild is present) have zero scan findings."""
+    from ldbench import site_scan
+
+    worker = private_site.TEMPLATES / "private-site" / "worker.mjs"
+    assert site_scan.scan_text(worker.read_text(), "worker.mjs") == []
+
+    mcp_src = ROOT / "mcp" / "src" / "index.ts"
+    assert site_scan.scan_text(mcp_src.read_text(), "mcp.mjs") == []
+
+    esbuild = ROOT / "web" / "bench" / "node_modules" / ".bin" / "esbuild"
+    if esbuild.is_file():
+        mcp_out = tmp_path / "mcp.mjs"
+        subprocess.run([str(esbuild), str(mcp_src), "--format=esm", "--target=es2022", f"--outfile={mcp_out}"],
+                       check=True, capture_output=True)
+        assert site_scan.scan_text(mcp_out.read_text(), "mcp.mjs") == []
