@@ -33,8 +33,11 @@ Principles every change must keep:
    OIDC; that token can write the run's own progress and nothing else. Never give that job a GitHub token or
    OIDC (`id-token: write`).
 5. **Measure fairly.** One fresh cluster per configuration (target x variant x layout), the same warmups and
-   repetitions for everyone, rounds that alternate targets, preparation (builds, datasets) before the first
-   measurement. All targets read the same Iceberg snapshot.
+   repetitions for everyone, rounds that alternate targets (with optional `reverse_rounds: true` to reverse the
+   order in every second round for normal runs and load tests, shown per round in the report), query plans captured
+   after the last timed execution by default (`plans_timing: after`), preparation (builds, datasets) before the
+   first measurement, and a warning above the table whenever effective CPU, memory, server count, table data or
+   load settings differ. All targets read the same Iceberg snapshot.
 6. **Deterministic data.** Generated data (`hiergen.py`, `loggen.py`, `ssbgen.py`) uses numpy's seeded generator; the
    generator section of `benchmark.yaml` is stored in the dataset manifest, so changing it (seed, sizes,
    `version`) rebuilds the dataset. Bump `generator.version` (ssb: `generator.star.version`) when you change generator code.
@@ -250,6 +253,11 @@ fake engine through every command and report.
 An engine with the capability `command` gives the scripts `LDBENCH_ENGINE` and `command_cluster.sizes()`. A loop over
 configurations calls `command_cluster.tear_down_unused()` before each one (`TimeUse.next()` and `storageproxy.run_count_pass()`
 do), so that no paid servers wait for something else.
+An engine plugin that supports `storage_proxy` (`--storage-requests`, `--storage-delay`) must declare `"storage_proxy"`
+in `capabilities` and configure its S3 endpoint/credentials/path-style/TLS in `start()` from
+`stack.engine_s3_config(host=...)` (or `stack.engine_s3_endpoint()`) so reads go through the proxy when active.
+Package builds embed the ldbench commit via `hatch_build.py` (`_build_info.py`); `_harness_info()` only queries `git`
+when running from the `lakedive-bench` checkout root itself (never a surrounding repository).
 
 What only works with Trino, and why:
 

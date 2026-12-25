@@ -306,6 +306,8 @@ class CpuMeter:
                 "name": s["name"],
                 "role": s["role"],
                 "pod": bool(s.get("pod")),
+                **({"cpu_max": s["cpu_max"]} if s.get("cpu_max") is not None else {}),
+                **({"memory_max": s["memory_max"]} if s.get("memory_max") is not None else {}),
             }
             for s in before
         ]

@@ -25,6 +25,7 @@
     <div class="card"><div class="chips" id="totalChips"></div><div class="chart" style="height:300px;margin-top:12px" id="totalChart"></div></div>
     <div class="tablewrap" style="max-height:420px"><table class="t" id="totalsTable"><thead></thead><tbody></tbody></table></div>
   </div>
+  <div id="roundsSection"></div>
 
   <h2>Per query <span class="hint">pick a metric, a reference and a configuration to compare (any two: versions, variants or layouts)</span></h2>
   <div class="card">
@@ -93,10 +94,13 @@ document.getElementById('meta').innerHTML = `${esc(m.benchmark)} · SF${esc(m.sc
   + (m.profile ? ` <span class="pill info">${esc(m.profile)}</span>` : '');
 document.getElementById('machine').innerHTML = `Machine: ${esc(m.machine)} · class <code>${esc(m.fingerprint)}</code> · run <code>${esc(m.run_id)}</code>`
   + (m.time_use ? `<br>${esc(m.time_use)}` : '')
-  + (m.no_plans ? `<br>${esc(m.no_plans)}` : '');
+  + (m.plans_note ? `<br>${esc(m.plans_note)}` : (m.no_plans ? `<br>${esc(m.no_plans)}` : ''));
 if (m.description) document.getElementById('description').textContent = m.description;
 if (m.request && m.request.issue && m.request.repo) document.getElementById('description').innerHTML += ` · requested in <a href="https://github.com/${esc(m.request.repo)}/issues/${m.request.issue}">#${m.request.issue}</a>`;
 if (!m.comparable) document.getElementById('warnings').innerHTML = '<div class="banner">These results come from different machines or datasets. Timings are shown but are not comparable.</div>';
+if (m.fairness_warnings && m.fairness_warnings.length) {
+  document.getElementById('warnings').innerHTML += `<div class="banner"><b>Warning: unequal limits or conditions</b> — configurations in this run did not run under the same limits:<ul style="margin:6px 0 0 18px">${m.fairness_warnings.map(w => `<li><b>${esc(w.dimension)}</b>: ${esc(w.detail.replace(/`/g, ''))}</li>`).join('')}</ul></div>`;
+}
 document.getElementById('warnings').innerHTML += m.simulated.map(s => `<div class="banner">${esc(s)}</div>`).join('');
 if (D.failed_configs.length) document.getElementById('warnings').innerHTML += D.failed_configs.map(f => `<div class="banner"><b>${esc(f.id)}</b> failed to start: <code>${esc((f.error || '').slice(0, 400))}</code></div>`).join('');
 
@@ -331,11 +335,32 @@ function openQuery(qid) {
 function closeDrawer() { document.getElementById('drawer').classList.remove('open'); }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
 
+// ---------- per-round results
+if (D.rounds && D.rounds.length > 1) {
+  const hasOrder = D.rounds.some(r => r.order && r.order.length);
+  document.getElementById('roundsSection').innerHTML = `<h2>Per round <span class="hint">wall time over common queries in each round</span></h2>
+  <div class="tablewrap"><table class="t"><thead><tr><th>round</th>${hasOrder ? '<th>order</th>' : ''}${D.configs.map(c => `<th class="num">${esc(c.id)}</th>`).join('')}</tr></thead><tbody>${D.rounds.map(r =>
+    `<tr><td>Round ${r.round + 1}</td>${hasOrder ? `<td>${(r.order || []).map(x => `<code>${esc(x)}</code>`).join(' → ') || '–'}</td>` : ''}${D.configs.map(c => {
+      const rc = r.configs?.[c.id];
+      return `<td class="num">${fmt(rc?.wall_ms, 'time')}${rc?.engine_cpu_ms != null ? `<div class="tiny muted">cgroup CPU ${fmt(rc.engine_cpu_ms, 'time')}</div>` : ''}</td>`;
+    }).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+
 // ---------- settings + dataset
+let settingsHtml = '';
+if (D.setting_sources && D.setting_sources.length) {
+  settingsHtml += `<h2>Engine settings and sources</h2>
+  <table class="t"><thead><tr><th>configuration</th><th>setting</th><th>value</th><th>source</th></tr></thead><tbody>${D.setting_sources.map(s => {
+    const src = s.source;
+    const srcHtml = src ? `${src.url ? `<a href="${esc(src.url)}">${esc(src.url)}</a>` : ''}${src.date ? ` (${esc(src.date)})` : ''}${src.note ? ` — ${esc(src.note)}` : ''}` : '<span class="muted">source not given</span>';
+    return `<tr><td>${esc(s.config)}</td><td><code>${esc(s.setting)}</code></td><td><code>${esc(s.value)}</code></td><td>${srcHtml}</td></tr>`;
+  }).join('')}</tbody></table>`;
+}
 if (D.config_diff.length) {
-  document.getElementById('settingsSection').innerHTML = `<h2>Settings that differ <span class="hint">effective catalog properties, config.properties, JVM options and session properties</span></h2>
+  settingsHtml += `<h2>Settings that differ <span class="hint">effective catalog properties, config.properties, JVM options and session properties</span></h2>
   <table class="t"><thead><tr><th>setting</th>${D.configs.map(c => `<th>${esc(c.id)}</th>`).join('')}</tr></thead><tbody>${D.config_diff.map(r =>
     `<tr><td><code>${esc(r.key)}</code></td>${D.configs.map(c => `<td><code>${esc(r.values[c.id] ?? '–')}</code></td>`).join('')}</tr>`).join('')}</tbody></table>`;
 }
+if (settingsHtml) document.getElementById('settingsSection').innerHTML = settingsHtml;
 </script>
 {% endblock %}

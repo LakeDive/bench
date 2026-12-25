@@ -537,6 +537,8 @@ _run_options = [
     click.option("--warmup", type=int, default=None),
     click.option("--repetitions", "-n", type=int, default=None),
     click.option("--rounds", type=int, default=None),
+    click.option("--reverse-rounds", is_flag=True, default=None,
+                 help="Reverse the configuration order in every second round (A, B then B, A)."),
     click.option("--build-dataset", is_flag=True, help="Build the dataset first if it is missing."),
 ]
 
@@ -547,9 +549,9 @@ def run_options(f):
     return f
 
 
-def _apply(d: dict, queries, warmup, repetitions, rounds, match=None) -> dict:
+def _apply(d: dict, queries, warmup, repetitions, rounds, match=None, reverse_rounds=None) -> dict:
     for k, v in (("queries", queries), ("warmup", warmup), ("repetitions", repetitions), ("rounds", rounds),
-                 ("match", match)):
+                 ("match", match), ("reverse_rounds", reverse_rounds)):
         if v is not None:
             d[k] = v
     return d
@@ -558,9 +560,9 @@ def _apply(d: dict, queries, warmup, repetitions, rounds, match=None) -> dict:
 @main.command("run")
 @click.argument("config", type=click.Path(exists=True, path_type=Path))
 @run_options
-def run_cmd(config, output, queries, match, warmup, repetitions, rounds, build_dataset) -> None:
+def run_cmd(config, output, queries, match, warmup, repetitions, rounds, reverse_rounds, build_dataset) -> None:
     """Run a benchmark described by a YAML run config (see configs/)."""
-    d = _apply(_read_config(config), queries, warmup, repetitions, rounds, match)
+    d = _apply(_read_config(config), queries, warmup, repetitions, rounds, match, reverse_rounds)
     _execute(d, output, build_dataset)
 
 
@@ -640,9 +642,11 @@ def _apply_compare_options(d: dict, kw: dict) -> dict:
 @click.option("--kind", default="manual", show_default=True, help="Recorded run kind: manual, pr, release, sweep.")
 @click.option("--no-plans", is_flag=True, help="Do not capture query plans (one EXPLAIN per query): a bit "
                                                "shorter, but changed plans are not found.")
+@click.option("--plans-timing", type=click.Choice(["after", "before"]), default=None,
+              help="When to capture query plans: after the last timed execution (default) or before the first.")
 @run_options
-def compare_cmd(targets, kind, no_plans, output, queries, match, warmup, repetitions, rounds, build_dataset,
-                **kw) -> None:
+def compare_cmd(targets, kind, no_plans, plans_timing, output, queries, match, warmup, repetitions, rounds,
+                reverse_rounds, build_dataset, **kw) -> None:
     """Compare targets, e.g. `ldbench compare 483 github:me/trino@my-branch`. The first is the baseline."""
     d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"],
                       kw["variants"], kw["name"] or " vs ".join(targets), kind, kw["workers"], kw["cluster_file"],
@@ -650,7 +654,9 @@ def compare_cmd(targets, kind, no_plans, output, queries, match, warmup, repetit
     _apply_compare_options(d, kw)
     if no_plans:
         d["capture_plans"] = False
-    _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
+    if plans_timing:
+        d["plans_timing"] = plans_timing
+    _execute(_apply(d, queries, warmup, repetitions, rounds, match, reverse_rounds), output, build_dataset)
 
 
 for _opt in reversed([_engine_option, *_compare_options, *_storage_options]):
@@ -662,7 +668,8 @@ for _opt in reversed([_engine_option, *_compare_options, *_storage_options]):
 @click.option("--from", "from_", type=int, default=None, help="Oldest version.")
 @click.option("--to", default="latest", show_default=True, help="Newest version.")
 @run_options
-def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rounds, build_dataset, **kw) -> None:
+def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rounds, reverse_rounds, build_dataset,
+              **kw) -> None:
     """Run many releases (newest, newest-10, ...) in ONE run on one machine so they are comparable."""
     versions = sweep_versions(every, from_, to)
     click.echo(f"sweeping Trino releases: {' '.join(map(str, versions))}")
@@ -672,7 +679,7 @@ def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rou
     for t, v in zip(d["targets"], sorted(versions)):
         t["name"] = f"trino-{v}"
     _apply_compare_options(d, kw)
-    _execute(_apply(d, queries, warmup, repetitions, rounds, match), output, build_dataset)
+    _execute(_apply(d, queries, warmup, repetitions, rounds, match, reverse_rounds), output, build_dataset)
 
 
 for _opt in reversed(_compare_options + _storage_options):
@@ -742,11 +749,13 @@ def _attr_labels(attrs) -> list[str]:
 @click.option("--match", "-m", default=None, help="Only queries whose canonical SQL matches this regex.")
 @click.option("--warmup", type=int, default=1, show_default=True, help="Sequential passes before the levels.")
 @click.option("--rounds", type=int, default=None, help="Repeat everything, alternating configurations.")
+@click.option("--reverse-rounds", is_flag=True, default=None,
+              help="Reverse the configuration order in every second round (A, B then B, A).")
 @click.option("--timeout", default="10m", show_default=True, help="Per-query limit.")
 @click.option("--build-dataset", is_flag=True, help="Build the dataset first if it is missing.")
 @annotation_options
-def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, queries, match, warmup, rounds, timeout,
-             build_dataset, **kw) -> None:
+def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, queries, match, warmup, rounds,
+             reverse_rounds, timeout, build_dataset, **kw) -> None:
     """Concurrent users running benchmark queries, one level of users after the other, on a fresh cluster per
     target x variant, e.g. `ldbench load 484 -b tpcds --users 1,4,16 --duration 5m`. The engine needs the capability
     concurrent_sessions (`ldbench engines list`)."""
@@ -766,7 +775,7 @@ def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, quer
             weights[sel.strip()] = float(w)
     d["load"] = {"users": users, "duration": duration, "ramp": ramp, "think_time": think_time, "mix": weights,
                  "seed": seed, "warmup": warmup}
-    _execute(_apply(d, queries, None, None, rounds, match), output, build_dataset)
+    _execute(_apply(d, queries, None, None, rounds, match, reverse_rounds), output, build_dataset)
 
 
 for _opt in reversed([_engine_option, *_compare_options]):

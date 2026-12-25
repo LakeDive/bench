@@ -513,8 +513,8 @@ def _to_confirm(gate: dict) -> list[dict]:
 # A result file may come from someone else, so nothing in its run config is trusted: every setting is known, has the
 # expected form, and cannot name a command, or a file or program of this machine. Other settings refuse the re-run.
 _NOT_REPEATED = {"name", "kind", "description", "queries", "match", "preset", "profile_mode", "storage_requests",
-                 "manifest", "request", "annotations"}     # do not change what is measured
-_OVERRIDES = {"catalog", "config", "session", "jvm", "resource_groups"}
+                 "manifest", "request", "annotations", "setting_sources"}     # do not change what is measured
+_OVERRIDES = {"catalog", "config", "session", "jvm", "resource_groups", "setting_sources"}
 _REPEATED = {
     # only a label, but part of the machine fingerprint: never looked up, and no path
     "profile": lambda v: v is None or (isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", v)),
@@ -524,8 +524,10 @@ _REPEATED = {
     "layout": lambda v: v is None or isinstance(v, str), "layouts": lambda v: _all_text(v),
     "loaders": lambda v: _all_text(v), "access_control": lambda v: v is None or isinstance(v, str),
     "warmup": lambda v: _count(v, 0), "repetitions": lambda v: _count(v, 1), "rounds": lambda v: _count(v, 1),
+    "reverse_rounds": lambda v: isinstance(v, bool),
     "timeout": lambda v: re.fullmatch(r"\d{1,6}(\.\d{1,3})?(ms|s|m|h)", str(v)),
     "capture_plans": lambda v: isinstance(v, bool),
+    "plans_timing": lambda v: v in ("after", "before"),
     "storage_delay": lambda v: v is None or (isinstance(v, str) and v in profiles.storage_delays()),
     # both end up in jvm.config or in the arguments of docker run
     "resources": lambda v: isinstance(v, dict) and set(v) <= {"memory", "cpus"}
