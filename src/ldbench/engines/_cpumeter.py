@@ -161,18 +161,38 @@ def _read_text(path: Path, label: str) -> str:
         raise MeterError(f"cannot read {label}: {e.strerror or type(e).__name__}") from None
 
 
-def read_cgroup_counters(cgroup_dir: Path) -> dict[str, Any]:
-    """Read and validate cgroup v2 CPU counters, limits, and memory.events."""
+def _read_optional_text(path: Path, label: str, *, required: bool) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if required:
+            raise MeterError(f"cannot read {label}: No such file or directory") from None
+        return None
+    except OSError as e:
+        raise MeterError(f"cannot read {label}: {e.strerror or type(e).__name__}") from None
+
+
+def read_cgroup_counters(cgroup_dir: Path, *, require_limits: bool = False) -> dict[str, Any]:
+    """Read and validate cgroup v2 CPU counters, limits, and memory.events.
+
+    `cpu.stat` (`usage_usec`) is always required. For non-root cgroups (e.g. a systemd user scope
+    where `cpu` or `memory` is not delegated in `cgroup.subtree_control`), missing `cpu.max`,
+    `memory.max`, or `memory.events` are recorded as None; if present they are still strictly parsed,
+    and any change between before/after (including None <-> value) fails closed. For cgroup-namespaced
+    roots (`require_limits=True`), all limit and event files must exist so host root `/` is refused."""
     cpu_stat = parse_cpu_stat(_read_text(cgroup_dir / "cpu.stat", "cpu.stat"))
-    cpu_max = parse_cpu_max(_read_text(cgroup_dir / "cpu.max", "cpu.max"))
-    memory_max = parse_memory_max(_read_text(cgroup_dir / "memory.max", "memory.max"))
-    mem_events = parse_memory_events(_read_text(cgroup_dir / "memory.events", "memory.events"))
+    cpu_max_raw = _read_optional_text(cgroup_dir / "cpu.max", "cpu.max", required=require_limits)
+    mem_max_raw = _read_optional_text(cgroup_dir / "memory.max", "memory.max", required=require_limits)
+    mem_ev_raw = _read_optional_text(cgroup_dir / "memory.events", "memory.events", required=require_limits)
+    cpu_max = parse_cpu_max(cpu_max_raw) if cpu_max_raw is not None else None
+    memory_max = parse_memory_max(mem_max_raw) if mem_max_raw is not None else None
+    mem_events = parse_memory_events(mem_ev_raw) if mem_ev_raw is not None else None
     out: dict[str, Any] = {
         "usage_usec": cpu_stat["usage_usec"],
         "cpu_max": cpu_max,
         "memory_max": memory_max,
-        "oom_kill": mem_events["oom_kill"],
-        "oom_group_kill": mem_events.get("oom_group_kill", 0),
+        "oom_kill": mem_events["oom_kill"] if mem_events is not None else None,
+        "oom_group_kill": mem_events.get("oom_group_kill", 0) if mem_events is not None else None,
     }
     for extra in ("user_usec", "system_usec", "nr_throttled", "throttled_usec"):
         if extra in cpu_stat:
@@ -251,7 +271,7 @@ def read_pid_sample(
             if _forbids(cgroup, forbid_cgroup):
                 raise MeterError("engine shares a cgroup with ldbench (dedicated cgroup v2 required)")
             cg_dir = resolve_cgroup_path(cgroup, cgroup_root)
-        counters = read_cgroup_counters(cg_dir)
+        counters = read_cgroup_counters(cg_dir, require_limits=is_ns_root)
         sample: dict[str, Any] = {
             "ok": True,
             "role": role,
@@ -373,6 +393,10 @@ def _check_counter_pair(label: str, before: dict[str, Any], after: dict[str, Any
         return None, f"{label}: memory.max changed ({before.get('memory_max')!r} -> {after.get('memory_max')!r})"
     for key in ("oom_kill", "oom_group_kill"):
         b_oom, a_oom = before.get(key, 0), after.get(key, 0)
+        if b_oom is None and a_oom is None:
+            continue
+        if b_oom is None or a_oom is None:
+            return None, f"{label}: {key} visibility changed ({b_oom!r} -> {a_oom!r})"
         if not isinstance(b_oom, int) or not isinstance(a_oom, int) or a_oom < b_oom:
             return None, f"{label}: invalid {key} counter"
         if a_oom > b_oom:

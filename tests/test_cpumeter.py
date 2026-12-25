@@ -599,3 +599,39 @@ def test_forbid_ancestor_cgroup_and_non_dict_json_request(tmp_path):
             assert b'"ok": false' in resp
     finally:
         sock.close()
+
+
+def test_non_root_cgroup_without_delegated_limit_files_still_measures_and_checks_changes(tmp_path):
+    # Non-root cgroup (e.g. systemd user scope without cpu/memory delegation) has cpu.stat but no cpu.max/memory.*
+    cg_root, proc = tmp_path / "cg", tmp_path / "proc"
+    cg_dir = cg_root / "user.scope"
+    cg_dir.mkdir(parents=True)
+    (cg_dir / "cpu.stat").write_text("usage_usec 1000000\n")
+    _write_fake_proc(proc, 55, cgroup="/user.scope")
+
+    s1 = _cpumeter.read_pid_sample(55, cgroup_root=cg_root, proc_root=proc)
+    assert s1["ok"] is True
+    assert s1["cpu_max"] is None and s1["memory_max"] is None and s1["oom_kill"] is None
+
+    (cg_dir / "cpu.stat").write_text("usage_usec 1250000\n")
+    s2 = _cpumeter.read_pid_sample(55, cgroup_root=cg_root, proc_root=proc)
+    assert s2["ok"] is True
+    d = _cpumeter.diff_samples([s1], [s2])
+    assert d["ok"] is True and d["engine_cpu_ms"] == pytest.approx(250.0)
+
+    # If cpu.max appears mid-measurement (None -> value), diff_samples must fail closed
+    (cg_dir / "cpu.max").write_text("200000 100000\n")
+    s3 = _cpumeter.read_pid_sample(55, cgroup_root=cg_root, proc_root=proc)
+    d_changed = _cpumeter.diff_samples([s1], [s3])
+    assert d_changed["ok"] is False and "cpu.max changed" in d_changed["reason"]
+
+    # If cpu.max exists but is malformed, sample must fail closed
+    (cg_dir / "cpu.max").write_text("bad\n")
+    s_bad = _cpumeter.read_pid_sample(55, cgroup_root=cg_root, proc_root=proc)
+    assert s_bad["ok"] is False and "cpu.max" in s_bad["error"]
+
+    # Host root `/` without cpu.max/memory.max must STILL be refused even with allow_namespace_root=True
+    (cg_root / "cpu.stat").write_text("usage_usec 999999\n")
+    _write_fake_proc(proc, 56, cgroup="/")
+    s_root = _cpumeter.read_pid_sample(56, cgroup_root=cg_root, proc_root=proc, allow_namespace_root=True)
+    assert s_root["ok"] is False and "root cgroup" in s_root["error"]
