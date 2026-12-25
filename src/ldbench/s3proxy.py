@@ -59,6 +59,11 @@ _AUTH_QUERY_PARAMS = frozenset({
     "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-amz-algorithm",
     "x-amz-signedheaders", "x-amz-date", "x-amz-expires", "awsaccesskeyid", "signature",
 })
+# Only ListObjects / ListObjectsV2 query parameters are allowed on bucket-level GET requests.
+_LIST_QUERY_PARAMS = frozenset({
+    "list-type", "prefix", "delimiter", "continuation-token", "max-keys",
+    "start-after", "marker", "encoding-type", "fetch-owner",
+})
 _WILDCARD_HOSTS = frozenset({"", "0", "0.0.0.0", "::", "*"})
 _STREAM_CHUNK = 65536
 
@@ -273,6 +278,22 @@ class CredentialProvider:
 
 
 # ---------------------------------------------------------------- bind address & request validation
+def _is_unspecified_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if ip.is_unspecified:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_unspecified
+    return False
+
+
+def _is_private_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local
+
+
 def validate_bind_address(host: str, *, allow_wildcard: bool = False) -> str:
     """Ensure the proxy binds only to a private/loopback address unless wildcard is explicitly allowed."""
     h = host.strip()
@@ -291,10 +312,17 @@ def validate_bind_address(host: str, *, allow_wildcard: bool = False) -> str:
         except OSError as e:
             raise ValueError(f"cannot resolve storage proxy bind address {host!r}") from e
         ips = [ipaddress.ip_address(info[4][0]) for info in infos]
-        if not ips or not all(a.is_private or a.is_loopback or a.is_link_local for a in ips):
+        if not ips or not all(_is_private_ip(a) or (allow_wildcard and _is_unspecified_ip(a)) for a in ips):
             raise ValueError(f"storage proxy bind address {host!r} is not on a private network")
         return h
-    if not (ip.is_private or ip.is_loopback or ip.is_link_local):
+    if _is_unspecified_ip(ip):
+        if not allow_wildcard:
+            raise ValueError(
+                f"refusing to bind storage proxy on wildcard address {host!r}; "
+                "set a private-network IP in LDBENCH_STORAGE_PROXY_BIND"
+            )
+        return h
+    if not _is_private_ip(ip):
         raise ValueError(f"storage proxy bind address {host!r} is not a private or loopback IP")
     return h
 
@@ -444,7 +472,10 @@ def validate_request(
     prefix_dir = f"{norm_prefix}/" if norm_prefix else ""
 
     if key == "":
-        # Bucket-level request: /<bucket> or /<bucket>/
+        # Bucket-level request: /<bucket> or /<bucket>/ — only ListObjects/ListObjectsV2 query params allowed
+        disallowed = [k for k in query_map if k not in _LIST_QUERY_PARAMS]
+        if disallowed:
+            raise RefusedRequest(403, f"bucket subresource or query parameter {disallowed[0]!r} is not allowed")
         if prefix_dir:
             if method != "GET":
                 raise RefusedRequest(403, "HEAD on bucket is not allowed when restricted to a prefix")
@@ -476,6 +507,13 @@ def validate_request(
 class _ThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        pass   # never dump raw tracebacks, URLs, or credentials to stderr
+
+
+class _ThreadingHTTPServerV6(_ThreadingHTTPServer):
+    address_family = socket.AF_INET6
 
 
 def _upstream_target(
@@ -566,7 +604,8 @@ class ResigningProxy:
         self._data_server = self._make_data_server(bind_host, bind_port)
         actual_host, actual_port = self._data_server.server_address[:2]
         self.bind_address = (actual_host, actual_port)
-        self.endpoint = (advertise_endpoint or f"http://{actual_host}:{actual_port}").rstrip("/")
+        url_host = f"[{actual_host}]" if ":" in actual_host else actual_host
+        self.endpoint = (advertise_endpoint or f"http://{url_host}:{actual_port}").rstrip("/")
 
         # Control port ALWAYS listens on loopback 127.0.0.1 only
         self._control_server = self._make_control_server()
@@ -623,7 +662,13 @@ class ResigningProxy:
                     return self._handle
                 raise AttributeError(name)
 
-        return _ThreadingHTTPServer((host, port), DataHandler)
+        is_v6 = False
+        try:
+            is_v6 = isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address)
+        except ValueError:
+            is_v6 = False
+        server_cls = _ThreadingHTTPServerV6 if is_v6 else _ThreadingHTTPServer
+        return server_cls((host, port), DataHandler)
 
     def _refuse(self, handler: http.server.BaseHTTPRequestHandler, status: int, reason: str) -> None:
         handler.close_connection = True   # close immediately so an unread body cannot smuggle a second request
@@ -632,6 +677,8 @@ class ResigningProxy:
             if len(self._refused_reasons) < 10:
                 self._refused_reasons.append(reason)
         try:
+            if handler.request_version == "HTTP/0.9":
+                handler.request_version = "HTTP/1.1"
             handler.send_response(status)
             handler.send_header("Content-Length", "0")
             handler.send_header("Connection", "close")
@@ -641,10 +688,20 @@ class ResigningProxy:
 
     def _process_request(self, handler: http.server.BaseHTTPRequestHandler) -> None:
         started = time.monotonic_ns() // 1000
+        # Refuse HTTP/0.9, non-single-SP request lines (e.g. tabs), and malformed headers (e.g. "Content-Length : 5").
+        if handler.request_version not in ("HTTP/1.0", "HTTP/1.1"):
+            self._refuse(handler, 400, "unsupported HTTP version")
+            return
+        req_line = handler.requestline or ""
+        req_parts = req_line.split(" ")
+        if "\t" in req_line or len(req_parts) != 3 or any(not p for p in req_parts):
+            self._refuse(handler, 400, "malformed request line")
+            return
+        if getattr(handler.headers, "defects", None):
+            self._refuse(handler, 400, "malformed HTTP headers")
+            return
         raw_headers = list(handler.headers.items())
-        # BaseHTTPRequestHandler normalizes leading '//' in handler.path; read the raw target from requestline.
-        req_parts = (handler.requestline or "").split(" ")
-        raw_target = req_parts[1] if len(req_parts) == 3 else handler.path
+        raw_target = req_parts[1]
         try:
             req = validate_request(
                 handler.command,
@@ -703,40 +760,79 @@ class ResigningProxy:
         try:
             resp_headers = [(k, v) for k, v in resp.getheaders() if k.lower() in _RESPONSE_HEADERS]
             if req.method == "HEAD" or status in (204, 304):
-                body = b""
-                resp.read()   # drain empty body
-                handler.send_response(status)
-                for k, v in resp_headers:
-                    handler.send_header(k, v)
-                if content_length:
-                    handler.send_header("Content-Length", content_length)
-                elif status not in (204, 304):
-                    handler.send_header("Content-Length", "0")
-                handler.end_headers()
+                try:
+                    resp.read()   # drain empty body
+                except (OSError, http.client.HTTPException) as e:
+                    self._record_upstream_error(handler, f"upstream:{type(e).__name__}", 502)
+                    return
+                try:
+                    handler.send_response(status)
+                    for k, v in resp_headers:
+                        handler.send_header(k, v)
+                    if content_length:
+                        handler.send_header("Content-Length", content_length)
+                    elif status not in (204, 304):
+                        handler.send_header("Content-Length", "0")
+                    handler.end_headers()
+                except OSError:
+                    term = "CD"
+                    handler.close_connection = True
             elif content_length:
-                handler.send_response(status)
-                for k, v in resp_headers:
-                    handler.send_header(k, v)
-                handler.send_header("Content-Length", content_length)
-                handler.end_headers()
-                while chunk := resp.read(_STREAM_CHUNK):
-                    handler.wfile.write(chunk)
-                    sent += len(chunk)
+                try:
+                    expected_length = int(content_length)
+                    if expected_length < 0:
+                        raise ValueError("negative Content-Length")
+                except ValueError:
+                    self._record_upstream_error(handler, "upstream:InvalidContentLength", 502)
+                    return
+                try:
+                    handler.send_response(status)
+                    for k, v in resp_headers:
+                        handler.send_header(k, v)
+                    handler.send_header("Content-Length", content_length)
+                    handler.end_headers()
+                except OSError:
+                    term = "CD"
+                    handler.close_connection = True
+                if term == "--":
+                    while True:
+                        try:
+                            chunk = resp.read(_STREAM_CHUNK)
+                        except (OSError, http.client.HTTPException) as e:
+                            self._record_upstream_error(handler, f"upstream:{type(e).__name__}", 0)
+                            return
+                        if not chunk:
+                            break
+                        try:
+                            handler.wfile.write(chunk)
+                        except OSError:
+                            term = "CD"
+                            handler.close_connection = True
+                            break
+                        sent += len(chunk)
+                    if term == "--" and sent != expected_length:
+                        self._record_upstream_error(handler, "upstream:IncompleteRead", 0)
+                        return
             else:
-                # Chunked or unknown-length response (e.g. ListObjectsV2 XML): buffer so HTTP/1.1 keep-alive stays clean
-                body = resp.read()
+                # Chunked or unknown-length response (e.g. ListObjectsV2 XML): buffer before writing to client
+                try:
+                    body = resp.read()
+                except (OSError, http.client.HTTPException) as e:
+                    self._record_upstream_error(handler, f"upstream:{type(e).__name__}", 502)
+                    return
                 content_length = str(len(body))
-                handler.send_response(status)
-                for k, v in resp_headers:
-                    handler.send_header(k, v)
-                handler.send_header("Content-Length", content_length)
-                handler.end_headers()
-                if body:
-                    handler.wfile.write(body)
-                    sent = len(body)
-        except OSError:
-            term = "CD"
-            handler.close_connection = True
+                try:
+                    handler.send_response(status)
+                    for k, v in resp_headers:
+                        handler.send_header(k, v)
+                    handler.send_header("Content-Length", content_length)
+                    handler.end_headers()
+                    if body:
+                        handler.wfile.write(body)
+                        sent = len(body)
+                except OSError:
+                    term = "CD"
+                    handler.close_connection = True
         finally:
             conn.close()
 
@@ -746,7 +842,7 @@ class ResigningProxy:
             "start": started,
             "end": ended,
             "method": req.method,
-            "path": log_path,
+            "path": uri_encode(log_path, encode_slash=False),
             "content_range": content_range,
             "length": content_length,
             "status": status,
@@ -767,6 +863,8 @@ class ResigningProxy:
             self._upstream_errors += 1
             if len(self._upstream_error_kinds) < 10:
                 self._upstream_error_kinds.append(kind)
+        if not status:
+            return
         try:
             handler.send_response(status)
             handler.send_header("Content-Length", "0")

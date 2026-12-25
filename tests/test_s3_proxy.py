@@ -332,6 +332,16 @@ def test_every_refused_request_reaches_upstream_zero_times_and_closes_connection
             b"HEAD /warehouse HTTP/1.1\r\nHost: x\r\n\r\n",
             b"GET /warehouse?list-type=2&prefix=other/ HTTP/1.1\r\nHost: x\r\n\r\n",
             b"GET /warehouse?list-type=2 HTTP/1.1\r\nHost: x\r\n\r\n",
+            # Bucket-level S3 subresources (even with valid prefix)
+            b"GET /warehouse?policy&prefix=ns/ HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET /warehouse?acl&prefix=ns/ HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET /warehouse?location&prefix=ns/ HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET /warehouse?tagging&prefix=ns/ HTTP/1.1\r\nHost: x\r\n\r\n",
+            # HTTP/0.9, tab-delimited request line, and malformed headers (headers.defects)
+            b"GET //warehouse/ns/a\r\n",
+            b"GET\t//warehouse/ns/a\tHTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET /warehouse/ns/a.parquet HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello",
+            b"GET /warehouse/ns/a.parquet HTTP/1.1\r\nHost: x\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n",
             # Path traversal (plain, single-encoded, double-encoded)
             b"GET /warehouse/ns/../secret HTTP/1.1\r\nHost: x\r\n\r\n",
             b"GET /warehouse/ns/./a.parquet HTTP/1.1\r\nHost: x\r\n\r\n",
@@ -385,10 +395,144 @@ def test_every_refused_request_reaches_upstream_zero_times_and_closes_connection
 
 
 # ---------------------------------------------------------------- bind address & credential renewal
-@pytest.mark.parametrize("bad_host", ["", "0", "0.0.0.0", "::", "*", "8.8.8.8", "1.1.1.1"])
+@pytest.mark.parametrize(
+    "bad_host",
+    ["", "0", "0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0", "::ffff:8.8.8.8", "*", "8.8.8.8", "1.1.1.1"],
+)
 def test_bind_address_refuses_wildcard_and_public_ips(bad_host):
     with pytest.raises(ValueError):
         s3proxy.validate_bind_address(bad_host)
+
+
+def test_ipv6_loopback_bind_and_request():
+    """IPv6 loopback bind ([::1]:0) uses AF_INET6, brackets the endpoint URL, and serves requests."""
+    store = _SigV4Store("AK", "SK")
+    store.objects["/warehouse/ns/v6.parquet"] = b"PAR1v6PAR1"
+    proxy = s3proxy.ResigningProxy(
+        bucket="warehouse",
+        region="us-east-1",
+        upstream_endpoint=store.endpoint,
+        upstream_path_style=True,
+        prefix="ns/",
+        bind="[::1]:0",
+        credentials=s3proxy.CredentialProvider.static("AK", "SK"),
+    )
+    try:
+        assert proxy.endpoint.startswith("http://[::1]:")
+        r = requests.get(proxy.endpoint + "/warehouse/ns/v6.parquet", timeout=10)
+        assert r.status_code == 200 and r.content == b"PAR1v6PAR1"
+        rs = proxy.requests()
+        assert len(rs) == 1 and len(store.access_log) == 1
+    finally:
+        proxy.close()
+        store.close()
+
+
+def test_truncated_upstream_content_length_and_chunked_fail_count_without_traceback(capsys):
+    """Truncated Content-Length and truncated chunked upstream responses both fail proxy.requests()
+    with upstream:IncompleteRead, close the client connection, and emit no stderr tracebacks."""
+    mode = ["cl"]
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(5)
+    srv_port = srv_sock.getsockname()[1]
+    stop_flag = threading.Event()
+
+    def serve():
+        srv_sock.settimeout(0.2)
+        while not stop_flag.is_set():
+            try:
+                conn, _ = srv_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                try:
+                    conn.recv(4096)
+                except OSError:
+                    continue
+                if mode[0] == "cl":
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+                else:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nabc")
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    proxy = s3proxy.ResigningProxy(
+        bucket="warehouse",
+        region="us-east-1",
+        upstream_endpoint=f"http://127.0.0.1:{srv_port}",
+        upstream_path_style=True,
+        bind="127.0.0.1:0",
+        credentials=s3proxy.CredentialProvider.static("AK", "SK"),
+    )
+    host, port = proxy.bind_address
+    try:
+        # 1. Truncated Content-Length upstream
+        mode[0] = "cl"
+        status, raw_resp = _raw_http(host, port, b"GET /warehouse/a.parquet HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert status == 200 and raw_resp.endswith(b"short")
+        with pytest.raises(RuntimeError, match="upstream:IncompleteRead"):
+            proxy.requests()
+        assert proxy.requests() == []
+
+        # 2. Truncated chunked upstream
+        mode[0] = "chunked"
+        status, raw_resp = _raw_http(host, port, b"GET /warehouse/a.parquet HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert status == 502 and b"Connection: close" in raw_resp
+        with pytest.raises(RuntimeError, match="upstream:IncompleteRead"):
+            proxy.requests()
+        assert proxy.requests() == []
+
+        # No raw tracebacks printed to stderr
+        assert capsys.readouterr().err == ""
+    finally:
+        proxy.close()
+        stop_flag.set()
+        srv_sock.close()
+        t.join(timeout=5)
+
+
+def test_logged_path_preserves_literal_percent_without_double_unquoting():
+    """Keys containing literal %20 or %25 are logged percent-encoded once so storageproxy.purpose()
+    does not double-unquote them."""
+    store = _SigV4Store("AK", "SK")
+    literal_key = "/warehouse/ns/file%20name%251.parquet"
+    payload = b"PAR1" + b"x" * 100 + b"PAR1"
+    store.objects[literal_key] = payload
+    proxy = s3proxy.ResigningProxy(
+        bucket="warehouse",
+        region="us-east-1",
+        upstream_endpoint=store.endpoint,
+        upstream_path_style=True,
+        prefix="ns/",
+        bind="127.0.0.1:0",
+        credentials=s3proxy.CredentialProvider.static("AK", "SK"),
+    )
+    try:
+        wire_path = s3proxy.uri_encode(literal_key, encode_slash=False)
+        assert wire_path == "/warehouse/ns/file%2520name%25251.parquet"
+        r = requests.get(proxy.endpoint + wire_path, headers={"Range": "bytes=4-50"}, timeout=10)
+        assert r.status_code == 206
+        [rec] = proxy.requests()
+        assert rec["path"] == wire_path
+        assert urllib.parse.unquote(rec["path"]).strip("/") == literal_key.lstrip("/")
+
+        seen_paths: list[str] = []
+
+        class FakeLayouts:
+            def get(self, p: str):
+                seen_paths.append(p)
+                return {"footer": 90, "chunks": [(4, 80)], "delete": False}
+
+        assert sp.purpose(rec, FakeLayouts()) == "data"
+        assert seen_paths == [literal_key.lstrip("/")]
+    finally:
+        proxy.close()
+        store.close()
 
 
 def test_bind_address_accepts_private_and_wildcard_opt_in():
