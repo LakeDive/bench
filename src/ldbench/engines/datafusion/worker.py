@@ -81,7 +81,7 @@ class Worker:
     def __init__(self, sessions) -> None:
         self.sessions = sessions
         self.request: dict = {}
-        self.secret: str | None = None
+        self.secrets: set[str] = set()
         self.contexts: dict = {}         # schema -> SessionContext
         self.lock = threading.Lock()
         self.running = 0                 # statements
@@ -90,7 +90,9 @@ class Worker:
         os.environ["TOKIO_WORKER_THREADS"] = str(THREADS_PER_CPU * len(os.sched_getaffinity(0)))
         import datafusion
 
-        self.request, self.secret = m, (m.get("storage") or {}).get("secret_key")
+        self.request = m
+        if m.get("storage"):
+            self._hide(m["storage"])
         settings = {r["name"]: r["value"] for r in self.context(None).sql(
             "SELECT name, value FROM information_schema.df_settings").to_pylist()}
         # what is not a setting of DataFusion, but was chosen here
@@ -98,6 +100,19 @@ class Worker:
                   "TOKIO_WORKER_THREADS": os.environ["TOKIO_WORKER_THREADS"]}
         return {"version": datafusion.__version__,
                 "settings": {k: settings.get(k) for k in m.get("report") or []} | chosen}
+
+    def _hide(self, keys: dict) -> None:
+        token = keys.get("session_token")
+        self.secrets |= {x for x in (keys["secret_key"], token, token and keys["access_key"]) if x}
+
+    def keys(self, m: dict) -> None:
+        """A statement that runs keeps the store, and with it the keys, that it started with."""
+        self._hide(m)
+        with self.lock:
+            self.request["storage"].update({k: m[k] for k in ("access_key", "secret_key", "session_token")})
+            for schema, ctx in self.contexts.items():
+                if schema:
+                    self.connect(ctx)
 
     def context(self, schema: str | None):
         import datafusion as df
@@ -120,22 +135,27 @@ class Worker:
 
     def register(self, ctx, schema: str) -> None:
         import pyarrow as pa
-        from datafusion.object_store import AmazonS3
 
         tables = self.request["tables"].get(schema)
         if tables is None:
             raise RuntimeError(f"the tables of the schema {schema} were not prepared")
-        s = self.request["storage"]
-        bucket = AmazonS3(
-            s["bucket"], region=s["region"], access_key_id=s["access_key"], secret_access_key=s["secret_key"],
-            endpoint=s["s3_endpoint"] or None, allow_http=s["s3_endpoint"].startswith("http://"))
-        ctx.register_object_store("s3://", bucket, s["bucket"])
+        self.connect(ctx)
         for name, table in tables.items():
             if "files" in table:
                 ctx.register_listing_table(name, table["files"], file_extension=".parquet")
             else:
                 empty = pa.ipc.read_schema(pa.py_buffer(base64.b64decode(table["schema"])))
                 ctx.register_record_batches(name, [[pa.RecordBatch.from_pylist([], empty)]])
+
+    def connect(self, ctx) -> None:
+        from datafusion.object_store import AmazonS3
+
+        s = self.request["storage"]
+        bucket = AmazonS3(
+            s["bucket"], region=s["region"], access_key_id=s["access_key"], secret_access_key=s["secret_key"],
+            session_token=s.get("session_token") or None, endpoint=s["s3_endpoint"] or None,
+            allow_http=s["s3_endpoint"].startswith("http://"))
+        ctx.register_object_store("s3://", bucket, s["bucket"])
 
     def open(self, m: dict) -> Session:
         return Session(self, self.context(m.get("schema")))
@@ -173,14 +193,21 @@ class Session:
         if task := self.task:
             self.loop.call_soon_threadsafe(task.cancel)
 
-    def read(self, stream, fetch: bool) -> tuple[int, list | None]:
+    def read(self, stream, fetch: bool, client=None, kinds=()) -> tuple[int, list | None]:
+        """`client`: on another machine (_worker.Rows), which gets the rows instead."""
         async def batches():
-            count, rows = 0, [] if fetch else None
+            count, rows = 0, [] if fetch and not client else None
             async for batch in stream:
                 batch = batch.to_pyarrow()
                 count += batch.num_rows
-                if fetch:
+                if client and fetch:
+                    client.values(values(batch), kinds)
+                elif client:
+                    client.arrow(batch)
+                elif fetch:
                     rows += values(batch)
+            if client:
+                client.end()
             return count, rows
 
         self.task = self.loop.create_task(batches())
@@ -190,7 +217,7 @@ class Session:
             self.task = None
 
     def execute(self, m: dict) -> dict:
-        return self.run(m["sql"], m["fetch"])[0]
+        return self.run(m["sql"], m["fetch"], m.get("stream"))[0]
 
     def profile(self, m: dict) -> dict:
         answer, plan = self.run(m["sql"], False)
@@ -200,10 +227,10 @@ class Session:
         inputs = [self.tree(n) for n in node.children()]
         return {"text": node.display().strip(), "inputs": inputs, **measured(node)}
 
-    def run(self, sql: str, fetch: bool) -> tuple[dict, object]:
+    def run(self, sql: str, fetch: bool, client=None) -> tuple[dict, object]:
         self.worker.count(1)
         try:
-            return self.measure(sql, fetch)
+            return self.measure(sql, fetch, client)
         except asyncio.CancelledError:
             pass   # what holds the stream is gone after this block
         except Exception as e:
@@ -215,7 +242,7 @@ class Session:
         self.worker.wait_until_idle()
         raise RuntimeError("the statement was cancelled")
 
-    def measure(self, sql: str, fetch: bool) -> tuple[dict, object]:
+    def measure(self, sql: str, fetch: bool, client=None) -> tuple[dict, object]:
         """The answer, and the plan with what its operators measured."""
         alone = self.worker.sessions.alone()
         cpu, started = time.process_time(), time.perf_counter()
@@ -223,7 +250,8 @@ class Session:
         analyzed = time.perf_counter()
         stream = frame.execute_stream()
         planned = time.perf_counter()
-        count, rows = self.read(stream, fetch)
+        kinds = [Type(t) for t in frame.schema().types] if client else ()
+        count, rows = self.read(stream, fetch, client, kinds)
         wall, cpu = time.perf_counter() - started, time.process_time() - cpu
         plan, schema = frame.execution_plan(), frame.schema()
         stats = {"analysis_ms": (analyzed - started) * 1000, "planning_ms": (planned - analyzed) * 1000,

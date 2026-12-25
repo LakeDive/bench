@@ -136,6 +136,49 @@ jobs:
                    if q["error"] or (q["validation"] or {}).get("status") != "match"]
           assert len(results) == 2 and len(queries) == 3 * 22 and not wrong, (len(queries), wrong)
           EOF
+      - name: The same answers from a server of their own
+        # a stand-in: scripts of a command cluster that start the service on this machine, reached over TCP
+        run: |
+          mkdir server
+          cat > server/start.sh <<'EOF'
+          set -eu
+          cd "$(dirname "$0")"
+          echo "$1 $LDBENCH_ENGINE" >> calls
+          if [ -e pid ]; then kill -9 "$(cat pid)"; fi
+          rm -rf service && cp -r "$LDBENCH_CONFIG_DIR/service" . && : > log
+          setsid "$PYTHON" -I -S service/_service.py 127.0.0.1 0 "$PWD/data" > log 2>&1 < /dev/null &
+          echo $! > pid
+          for _ in $(seq 100); do if grep -q "listening on port" log; then break; fi; sleep 0.1; done
+          echo "http://127.0.0.1:$(sed -n 's/.*listening on port //p' log)" > "$LDBENCH_CONFIG_DIR/coordinator-url"
+          EOF
+          cat > server/run.yaml <<EOF
+          benchmark: tpch
+          scale_factor: 1
+          warmup: 0
+          repetitions: 1
+          resources: {memory: 8g, cpus: 4}
+          cluster:
+            type: command
+            workers: 0
+            deploy: bash $PWD/server/start.sh deploy
+            restart: bash $PWD/server/start.sh restart
+            teardown: echo teardown >> $PWD/server/calls; kill -9 \$(cat $PWD/server/pid)
+          targets:
+            - {name: duckdb, engine: duckdb, source: "${DUCKDB##* }"}
+            - {name: datafusion, engine: datafusion, source: "${DATAFUSION##* }"}
+          EOF
+          PYTHON=$(uv run python -c 'import sys; print(sys.executable)')
+          export PYTHON
+          uv run ldbench run server/run.yaml -o results/server
+          uv run python - <<'EOF'
+          import json, pathlib
+          [result] = [json.loads(p.read_text()) for p in pathlib.Path("results/server").glob("*/result.json")]
+          wrong = [(q["config_id"], q["query"], q["error"], q["validation"]) for q in result["queries"]
+                   if q["error"] or (q["validation"] or {}).get("status") != "match"]
+          assert len(result["queries"]) == 2 * 22 and not wrong, wrong
+          assert [c["effective_config"]["client"] for c in result["configurations"]] == ["network"] * 2
+          EOF
+          printf 'deploy duckdb\nrestart datafusion\nteardown\n' | diff - server/calls
       - name: Load test with 2 and 4 users
         run: |
           run() {

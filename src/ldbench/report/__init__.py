@@ -501,9 +501,14 @@ def _env() -> Environment:
 
 def engine_notes(configs: list[dict]) -> list[tuple[str, str]]:
     """(configuration, text): what the engine says about itself, and that it ended during the run and was started
-    again."""
+    again. And how a library engine was reached, which its times depend on."""
     out = []
+    clients = {(c.get("effective_config") or {}).get("client") for c in configs}
     for c in configs:
+        if (c.get("effective_config") or {}).get("client") == "network":
+            out.append((c["id"], "the engine ran on a server of its own: its times include sending all rows to the harness"
+                        + (", so they do not compare with those of the engines in this run that ran in a process of the "
+                           "harness" if "in-process" in clients else "")))
         out += [(c["id"], f"the engine {note}") for note in (c.get("effective_config") or {}).get("notes") or []]
         why = (c.get("effective_config") or {}).get("restarts") or []
         if why:

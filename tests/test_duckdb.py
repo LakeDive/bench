@@ -284,7 +284,7 @@ def test_the_list_only_names_settings_that_duckdb_has(start):
 @pytest.mark.parametrize("kwargs, message", [
     ({"cluster": {"type": "docker", "workers": 2}}, "single node"),
     ({"cluster": {"type": "external", "url": "http://example.com"}}, "single node"),
-    ({"cluster": {"type": "command", "start": "x"}}, "single node"),
+    ({"cluster": {"type": "command", "deploy": "x", "workers": 1}}, "single node"),
     ({"access_control": {"mode": "opa"}}, "access control"), ({"catalogs": ("iceberg", "staging")}, "only the iceberg"),
     ({"cpus": 1.5}, "whole CPUs"), ({"cpus": 100000}, "whole CPUs"), ({"cpus": 0.5}, "whole CPUs"),
     ({"memory": "much"}, "resources.memory")])
@@ -887,7 +887,7 @@ def test_on_an_external_stack_duckdb_gets_the_keys_of_the_engines(start, monkeyp
     ({"storage_requests": True}, "engine duckdb: it would read past"),
     ({"storage_delay": "s3-standard"}, "engine duckdb: it would read past"),
     ({"cluster": {"type": "kubernetes", "namespace": "bench"}}, "duckdb does not support a kubernetes"),
-    ({"cluster": {"type": "command", "deploy": "x"}}, "duckdb does not support a command")])
+    ({"cluster": {"type": "command", "deploy": "x", "workers": 2}}, "duckdb runs on a single node")])
 def test_what_only_trino_supports_is_refused_before_anything_starts(changes, message):
     with pytest.raises(ValueError, match=message):
         runconfig.from_dict({"targets": [{"source": "484"}, {"source": "2.0.1", "engine": "duckdb"}], **changes})

@@ -60,7 +60,8 @@ benchmark to flatter its change. Branch and pull request runs are listed on the
 - **Table format: Iceberg only.** Every benchmark reads Iceberg tables (Parquet, format v2)
   through an Iceberg REST catalog on S3-compatible storage. Hive, Delta Lake or other
   connectors are not implemented yet.
-- **Engines: Trino, and for local runs DuckDB and DataFusion**
+- **Engines: Trino, DuckDB and DataFusion.** The last two run next to ldbench or
+  [on a server of their own](docs/how-to.md#duckdb-and-datafusion-on-a-server-of-their-own)
   (how they compare: [DuckDB](docs/how-to.md#trino-and-duckdb-in-one-run), [DataFusion](docs/how-to.md#datafusion)).
   The rest (data, queries, validation, reports) is shared. Other engines can be installed next to ldbench as
   [plugins](#adding-an-engine-or-connector) for local runs; requests on bench.lakedive.org run Trino only, and so do

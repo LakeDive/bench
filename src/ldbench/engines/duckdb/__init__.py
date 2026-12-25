@@ -1,4 +1,4 @@
-"""DuckDB: a single-node engine that runs in a process of its own, next to the harness.
+"""DuckDB: a single-node engine that runs in a process of its own, next to the harness or on a server of its own.
 
 A target is an exact DuckDB release ("2.0.1"; "latest" becomes one). Its Python package (PyPI) and the extensions that
 read Iceberg tables (extensions.duckdb.org, signed by the DuckDB team) are installed once per version below
@@ -103,8 +103,10 @@ def _ask_once(build: Path, extensions: list[str]) -> dict:
 
 
 class RunningDuckDB(RunningProcess):
-    def __init__(self, target: ResolvedTarget, workdir: Path, request: dict, resources: dict, memory: int | None):
-        super().__init__(target, "DuckDB", WORKER, _build_dir(target.version) / "site", workdir, request, resources, memory)
+    def __init__(self, target: ResolvedTarget, workdir: Path, request: dict, resources: dict, memory: int | None,
+                 place: _process.Here | None = None):
+        super().__init__(target, "DuckDB", WORKER, _build_dir(target.version) / "site", workdir, request, resources, memory,
+                         place)
 
     def describe(self, info: dict) -> dict[str, Any]:
         return {**super().describe(info), "extensions": info["extensions"]}
@@ -114,7 +116,7 @@ class RunningDuckDB(RunningProcess):
 class DuckDBEngine:
     name = "duckdb"
     sql_dialect = "duckdb"
-    capabilities = frozenset({"explain", "concurrent_sessions"})
+    capabilities = frozenset({"explain", "concurrent_sessions", "command"})
     single_node = True
     release = _process.RELEASE
 
@@ -122,8 +124,8 @@ class DuckDBEngine:
         self._latest: str | None = None
         self._lock = threading.Lock()
 
-    def check_stack(self) -> None:
-        _process.storage("DuckDB")
+    def check_stack(self, cluster: dict | None = None) -> None:
+        _process.storage("DuckDB", cluster)
 
     def resolve(self, spec: str, recorded: dict[str, str] | None = None) -> ResolvedTarget:
         version = str(spec).strip()
@@ -145,22 +147,24 @@ class DuckDBEngine:
         settings = self.check_config(overrides)
         memory, cpus = resources.get("memory"), resources.get("cpus")
         memory_bytes = _process.memory_bytes(memory) if memory else None
-        defaults: dict[str, Any] = {"max_temp_directory_size": f"{_process.spill_limit(memory_bytes)}B"}
-        if memory_bytes:
-            defaults["memory_limit"] = f"{int(memory_bytes * MEMORY_SHARE)}B"
-        cpu_ids = _process.cpu_ids(cpus, "DuckDB") if cpus else None
-        if cpu_ids:   # what DuckDB takes by default on a machine with that many CPUs
-            defaults.update({"threads": len(cpu_ids), "async_threads": min(4 * len(cpu_ids), 256)})
+        storage = _process.storage("DuckDB", cluster)
         workdir = home() / "engines" / re.sub(r"[^A-Za-z0-9._-]", "_", label)
         workdir.mkdir(parents=True, exist_ok=True)
         (workdir / "duckdb.log").unlink(missing_ok=True)
-        request = {
-            "cpus": cpu_ids, "extensions": _extension_files(_build_dir(target.version)), "defaults": defaults,
-            "settings": settings, "report": [*SETTINGS, "TimeZone"],
-            "allowed": [stack.STACK.warehouse, stack.STACK.catalog_uri_host.rstrip("/") + "/"],
-            "catalog": _process.storage("DuckDB")}
-        log.info("starting DuckDB %s", target.version)
-        return RunningDuckDB(target, workdir, request, {"memory": memory, "cpus": cpus}, memory_bytes)
+        build = _build_dir(target.version)
+        with _process.place(self.name, "DuckDB", target, WORKER, build, workdir, cluster, resources, label) as place:
+            defaults: dict[str, Any] = {"max_temp_directory_size": f"{place.spill_limit(memory_bytes)}B"}
+            if memory_bytes:
+                defaults["memory_limit"] = f"{int(memory_bytes * MEMORY_SHARE)}B"
+            cpu_ids = place.cpu_ids(cpus, "DuckDB") if cpus else None
+            if cpu_ids:   # what DuckDB takes by default on a machine with that many CPUs
+                defaults.update({"threads": len(cpu_ids), "async_threads": min(4 * len(cpu_ids), 256)})
+            request = {
+                "cpus": cpu_ids, "extensions": _extension_files(build), "defaults": defaults,
+                "settings": settings, "report": [*SETTINGS, "TimeZone"],
+                "allowed": [stack.STACK.warehouse, storage["uri"].rstrip("/") + "/"], "catalog": storage}
+            log.info("starting DuckDB %s", target.version)
+            return RunningDuckDB(target, workdir, request, {"memory": memory, "cpus": cpus}, memory_bytes, place)
 
 
 ENGINE = DuckDBEngine()

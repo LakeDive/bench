@@ -397,8 +397,13 @@ def _shared_checks(result: dict, base: dict, change: dict, checks: Sequence[Chec
         return any(_measured(q, stat) for q in result["queries"] if q["config_id"] in ids)
 
     names = list(dict.fromkeys((engine(base), engine(change))))
+    clients = {(c.get("effective_config") or {}).get("client") for c in (base, change)}
     shared, missing = [], []
     for c in checks:
+        if c.stat == "wall_ms" and clients == {"in-process", "network"}:
+            missing.append((c, (f"{c.label} not compared: only one of the two ran on a server of its own, where it includes "
+                               "sending the rows")))
+            continue
         # an engine without any successful run says nothing about what it reports
         silent = [n for n in names if reports(n, "wall_ms") and not reports(n, c.stat)] if c.key in reported else []
         if silent:

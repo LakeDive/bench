@@ -315,7 +315,7 @@ def plan_joins(text: str) -> dict[str, int]:
 class DataFusionEngine:
     name = "datafusion"
     sql_dialect = "datafusion"
-    capabilities = frozenset({"explain", "query_profile", "concurrent_sessions"})
+    capabilities = frozenset({"explain", "query_profile", "concurrent_sessions", "command"})
     single_node = True
     release = _process.RELEASE
 
@@ -326,13 +326,13 @@ class DataFusionEngine:
         self._states: dict[str, dict[str, tuple]] = {}      # schema -> table -> _state()
         self._resolution_ms = 0.0
 
-    def check_stack(self) -> None:
-        self._storage()
+    def check_stack(self, cluster: dict | None = None) -> None:
+        self._storage(cluster)
         _pyiceberg()
 
     @staticmethod
-    def _storage() -> dict[str, Any]:
-        s = _process.storage("DataFusion")
+    def _storage(cluster: dict | None = None) -> dict[str, Any]:
+        s = _process.storage("DataFusion", cluster)
         if s["s3_endpoint"] and not s["path_style"]:
             raise ValueError("DataFusion only reaches an S3 endpoint with addresses in path style "
                              "(LDBENCH_S3_PATH_STYLE=true)")
@@ -397,20 +397,23 @@ class DataFusionEngine:
         settings = self.check_config(overrides)
         memory, cpus = resources.get("memory"), resources.get("cpus")
         limit = _process.memory_bytes(memory) if memory else None
-        cpu_ids = _process.cpu_ids(cpus, "DataFusion") if cpus else None
-        if cpu_ids:
-            settings = {"datafusion.execution.target_partitions": str(len(cpu_ids)), **settings}
+        storage = self._storage(cluster)
         workdir = home() / "engines" / re.sub(r"[^A-Za-z0-9._-]", "_", label)
         workdir.mkdir(parents=True, exist_ok=True)
         (workdir / "datafusion.log").unlink(missing_ok=True)
-        request = {
-            "cpus": cpu_ids, "settings": {**DEFAULTS, **settings}, "report": [*DEFAULTS, *SETTINGS],
-            "pool": int((limit or _process.machine_memory()) * MEMORY_SHARE),
-            "spill_limit": _process.spill_limit(limit), "storage": self._storage(), "tables": self._tables}
-        log.info("starting DataFusion %s", target.version)
-        site = _build_dir(target.version) / "site"
-        running = RunningDataFusion(target, "DataFusion", WORKER, site, workdir, request,
-                                    {"memory": memory, "cpus": cpus}, limit)
+        build = _build_dir(target.version)
+        with _process.place(self.name, "DataFusion", target, WORKER, build, workdir, cluster, resources,
+                            label) as place:
+            cpu_ids = place.cpu_ids(cpus, "DataFusion") if cpus else None
+            if cpu_ids:
+                settings = {"datafusion.execution.target_partitions": str(len(cpu_ids)), **settings}
+            request = {
+                "cpus": cpu_ids, "settings": {**DEFAULTS, **settings}, "report": [*DEFAULTS, *SETTINGS],
+                "pool": int((limit or place.machine_memory()) * MEMORY_SHARE),
+                "spill_limit": place.spill_limit(limit), "storage": storage, "tables": self._tables}
+            log.info("starting DataFusion %s", target.version)
+            running = RunningDataFusion(target, "DataFusion", WORKER, build / "site", workdir, request,
+                                        {"memory": memory, "cpus": cpus}, limit, place)
         running.effective_config.update(notes=[NOTE], table_resolution_ms=round(self._resolution_ms, 1))
         return running
 

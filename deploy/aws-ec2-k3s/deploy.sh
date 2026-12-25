@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch the servers of one run and start Trino on them. Example, NOT run on AWS yet: see README.md.
+# Launch the servers of one run and start the engine on them. Example, NOT run on AWS yet: see README.md.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 check_run_id
 need LDBENCH_EXPIRES_AT LDBENCH_WORKERS LDBENCH_AWS_SUBNET LDBENCH_AWS_SECURITY_GROUP \
@@ -34,4 +34,4 @@ if [ "$LDBENCH_WORKERS" -gt 0 ]; then
   launch cluster worker "$LDBENCH_WORKERS" "$LDBENCH_AWS_INSTANCE_TYPE" "$LDBENCH_AWS_INSTANCE_PROFILE" "$work/worker" \
     >/dev/null
 fi
-apply_trino
+apply_engine
