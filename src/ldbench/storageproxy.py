@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import tempfile
@@ -29,7 +30,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from . import benchmarks, images, procs, profiles, stack
+from . import benchmarks, command_cluster, images, procs, profiles, s3proxy, stack
 from .util import StopWaiting, home, log, mirrored, run, runtime, wait_until
 
 TAG = "haproxy:3.2.29-alpine"
@@ -147,7 +148,8 @@ def _process_command(config: Path) -> list[str]:
     return [str(loaders[0]), "--library-path", libs, str(root / "usr/local/sbin/haproxy"), "-f", str(config)]
 
 
-def _start(storage: str | None, count: bool, delay: dict | None, seed: int, control_dir: Path) -> Proxy:
+def _start(storage: str | None, count: bool, delay: dict | None, seed: int, control_dir: Path,
+           host_engine: bool = False) -> tuple[Proxy, str | None]:
     process = runtime() == "process"
     workdir = home() / "storage-proxy"
     workdir.mkdir(parents=True, exist_ok=True)
@@ -155,22 +157,31 @@ def _start(storage: str | None, count: bool, delay: dict | None, seed: int, cont
     config = workdir / "haproxy.cfg"
     storage = storage or stack.STACK.s3_endpoint_internal.partition("://")[2]
     control = control_dir / "control.sock"
+    host_endpoint: str | None = None
     if process:
         config.write_text(render(storage, f"127.0.0.1:{PROCESS_PORT}", str(control), count, delay, seed,
                                  str(workdir / "delay.lua")))
         procs.start(NAME, _process_command(config), cwd=workdir)
         proxy = Proxy(f"http://127.0.0.1:{PROCESS_PORT}", procs.log_path(NAME), control)
     else:
-        # in the engines' docker network only; no port on the host
+        # in the engines' docker network only; no port on the host unless a host-process engine needs loopback
         config.write_text(render(storage, ":8333", "/control/control.sock", count, delay, seed, "/proxy/delay.lua"))
         log_file = workdir / "requests.log"
         log_file.write_text("")
         run(["docker", "rm", "-f", NAME], capture=True, check=False)
-        run(["docker", "run", "-d", "--name", NAME, "--hostname", NAME, "--network", stack.NETWORK,
+        port_args = ["-p", "127.0.0.1::8333"] if host_engine else []
+        run(["docker", "run", "-d", "--name", NAME, "--hostname", NAME, "--network", stack.NETWORK, *port_args,
              "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{workdir}:/proxy", "-v", f"{control_dir}:/control",
              "--entrypoint", "sh", IMAGE, "-c", "exec haproxy -f /proxy/haproxy.cfg >> /proxy/requests.log"],
             capture=True)
         proxy = Proxy(f"http://{NAME}:8333", log_file, control)
+        if host_engine:
+            mapped = run(["docker", "port", NAME, "8333/tcp"], capture=True, check=False).stdout or ""
+            m = re.search(r"127\.0\.0\.1:(\d+)", mapped)
+            if not m:
+                stop()
+                raise RuntimeError("storage proxy did not publish its loopback port for host engines")
+            host_endpoint = f"http://127.0.0.1:{m.group(1)}"
 
     def ready() -> bool:
         if process and not procs.running(NAME):
@@ -186,8 +197,52 @@ def _start(storage: str | None, count: bool, delay: dict | None, seed: int, cont
     except Exception:
         stop()
         raise
-    log.info("storage proxy %s -> %s%s", proxy.endpoint, storage,
+    log.info("storage proxy %s -> %s%s", host_endpoint or proxy.endpoint, storage,
              f", simulated delay {delay['name']} (seed {seed})" if delay else "")
+    return proxy, host_endpoint
+
+
+def _docker_bridge_gateway() -> str:
+    """Private bridge gateway IP of the `ldbench` docker network, reachable from containers on that network."""
+    if run(["docker", "network", "inspect", stack.NETWORK], capture=True, check=False).returncode != 0:
+        run(["docker", "network", "create", stack.NETWORK], capture=True)
+    out = run(["docker", "network", "inspect", stack.NETWORK, "-f", "{{(index .IPAM.Config 0).Gateway}}"],
+              capture=True).stdout.strip()
+    if not out:
+        raise RuntimeError(f"cannot determine gateway IP of docker network {stack.NETWORK}; "
+                           "set LDBENCH_STORAGE_PROXY_BIND to a private IP reachable by engines")
+    return out
+
+
+def _start_resigning(cluster: dict | None, host_engine: bool) -> s3proxy.ResigningProxy:
+    """Start the pure-stdlib re-signing S3 counting proxy for external S3 / command clusters."""
+    s = stack.STACK
+    ctype = (cluster or {}).get("type", "docker")
+    bind = os.environ.get("LDBENCH_STORAGE_PROXY_BIND", "").strip()
+    if not bind:
+        if ctype == "command":
+            raise ValueError("counting S3 requests on a command cluster needs LDBENCH_STORAGE_PROXY_BIND "
+                             "(the private IP[:port] of this host that the remote engine can reach)")
+        bind = "127.0.0.1:0" if (host_engine or runtime() == "process") else f"{_docker_bridge_gateway()}:0"
+    advertise = os.environ.get("LDBENCH_STORAGE_PROXY_ENDPOINT", "").strip() or None
+    allow_wildcard = os.environ.get("LDBENCH_STORAGE_PROXY_ALLOW_WILDCARD", "").strip().lower() in ("1", "true", "yes")
+    bucket, _, base_prefix = s.warehouse_bucket.partition("/")
+    prefix = os.environ.get("LDBENCH_STORAGE_PROXY_PREFIX", base_prefix)
+    creds = (s3proxy.CredentialProvider.static(s.access_key, s.secret_key, s.session_token)
+             if s.access_key else s3proxy.CredentialProvider(s3proxy.default_credential_loader))
+    proxy = s3proxy.ResigningProxy(
+        bucket=bucket,
+        region=s.region,
+        upstream_endpoint=s.s3_endpoint_host,
+        upstream_path_style=s.path_style,
+        prefix=prefix,
+        bind=bind,
+        advertise_endpoint=advertise,
+        allow_wildcard=allow_wildcard,
+        credentials=creds,
+    )
+    log.info("re-signing storage proxy %s -> %s (bucket %s%s)", proxy.endpoint,
+             s.s3_endpoint_host or f"AWS S3 {s.region}", bucket, f", prefix {prefix}" if prefix else "")
     return proxy
 
 
@@ -199,17 +254,35 @@ def stop() -> None:
         run(["docker", "rm", "-f", NAME], capture=True, check=False)
 
 
+def _use_resigning(cluster: dict | None, delay: str | None) -> bool:
+    return not delay and (stack.EXTERNAL or (cluster or {}).get("type") == "command")
+
+
 @contextmanager
-def running(delay: str | None = None, round_: int = 0, count: bool = False, storage: str | None = None):
+def running(delay: str | None = None, round_: int = 0, count: bool = False, storage: str | None = None,
+            cluster: dict | None = None, host_engine: bool = False):
     """Run the proxy; engines started inside the block use it as their S3 endpoint (stack.engine_s3_endpoint()).
     `count` logs every request for Proxy.requests(). It starts fresh every time, so every configuration of a round gets
-    the same delays for the same requests; rounds differ (seed + round)."""
+    the same delays for the same requests; rounds differ (seed + round).
+
+    On external stacks or command clusters (without `delay`), runs the pure-stdlib re-signing proxy instead of HAProxy
+    and configures engines with plain HTTP, path-style, and dummy keys for the counting pass only."""
+    if _use_resigning(cluster, delay):
+        proxy = _start_resigning(cluster, host_engine)
+        try:
+            with stack.s3_through(proxy.endpoint, access_key=s3proxy.DUMMY_ACCESS_KEY,
+                                  secret_key=s3proxy.DUMMY_SECRET_KEY, path_style=True, tls=False):
+                yield proxy
+        finally:
+            proxy.close()
+        return
     prof = profiles.storage_delay(delay) if delay else None
     control_dir = Path(tempfile.mkdtemp(prefix="ldbench-proxy-"))   # short: a socket path has at most 107 characters
     try:
-        proxy = _start(storage, count, prof, (prof["seed"] + round_) if prof else 0, control_dir)
+        proxy, host_endpoint = _start(storage, count, prof, (prof["seed"] + round_) if prof else 0, control_dir,
+                                      host_engine=host_engine)
         try:
-            with stack.s3_through(proxy.endpoint):
+            with stack.s3_through(proxy.endpoint, host_endpoint=host_endpoint):
                 yield proxy
         finally:
             stop()
@@ -391,8 +464,10 @@ def _count_configuration(cfg, bench, t, v, manifest: dict, target, config_id: st
     from .runconfig import access_family
     from .runner import open_configuration
 
+    warmup = cfg.storage_request_warmup() if hasattr(cfg, "storage_request_warmup") else cfg.warmup
     res: dict[str, Any] = {"queries": {}, "unreadable_footers": 0}
     collected: dict[str, dict[str, list[list[dict]]]] = {}
+    config_reads = 0
     with open_configuration(config_id, t, v, target, bench, t.cluster or cfg.cluster, cfg.resources, cfg.timeout,
                             manifest["schema"], cfg.access_of(v), label=f"storage-{config_id}",
                             storage_proxy={"delay": cfg.storage_delay, "count": True}) as conf:
@@ -407,10 +482,15 @@ def _count_configuration(cfg, bench, t, v, manifest: dict, target, config_id: st
             try:
                 session = conf.session(q.user)
                 proxy.requests()   # what belongs to no query: the cluster's start, an execution that failed before
-                counted = [_counted(proxy, session, q) for _ in range(cfg.warmup + 1)]
+                counted = [_counted(proxy, session, q) for _ in range(warmup + 1)]
+                q_reads = sum(len(stmt_reqs) for exec_reqs, _ in counted for stmt_reqs in exec_reqs)
+                if q_reads == 0 and config_reads == 0:
+                    raise RuntimeError("storage proxy counted 0 reads for this query; "
+                                       "the engine may have bypassed the proxy")
+                config_reads += q_reads
                 # the last one has the same cache state as the measured executions
                 collected[qid] = {"storage": counted[-1][0]}
-                if cfg.warmup and not counted[0][1]:   # a repeated one is not the first: the caches are no longer cold
+                if warmup and not counted[0][1]:   # a repeated one is not the first: the caches are no longer cold
                     collected[qid]["first_execution"] = counted[0][0]
             except Exception as e:  # noqa: BLE001 - the other queries keep their counts
                 res["queries"][qid] = {"error": stack.mask_secrets(str(e))[:500]}
@@ -428,12 +508,16 @@ def run_count_pass(cfg, bench, resolved: dict, manifests: dict) -> dict:
     """Storage requests of every query on every configuration, one query at a time: `storage` is an execution after the
     run's warmups, like the measured ones (an engine that caches files may need no request at all then), `statements` the
     same for each statement of a query with several, and `first_execution` the query's first one on the fresh cluster. A failure is recorded and never fails the run."""
-    out: dict[str, Any] = {"simulated_delay": cfg.storage_delay, "warmup": cfg.warmup, "proxy": IMAGE,
+    uses_resigning = any(_use_resigning(t.cluster or cfg.cluster, cfg.storage_delay) for t in cfg.targets)
+    warmup = cfg.storage_request_warmup() if hasattr(cfg, "storage_request_warmup") else cfg.warmup
+    out: dict[str, Any] = {"simulated_delay": cfg.storage_delay, "warmup": warmup,
+                           "proxy": "ldbench-s3proxy" if uses_resigning else IMAGE,
                            "configurations": {}}
     multi_layout = len(cfg.layouts) > 1
     for (t, v), lay in ((tv, lay) for tv in cfg.configurations() for lay in cfg.layouts):
         config_id = f"{t.name}/{v.name}" + (f"/{lay}" if multi_layout else "")
         log.info("counting storage requests: %s", config_id)
+        command_cluster.tear_down_unused(t.cluster or cfg.cluster, cfg.resources, measuring=False)
         try:
             out["configurations"][config_id] = _count_configuration(cfg, bench, t, v, manifests[lay], resolved[t.name],
                                                                     config_id)

@@ -15,7 +15,7 @@ Example::
     repetitions: 3                 # measured executions per query
     rounds: 1                      # >1 alternates targets (A B A B) to spread machine noise
     profile_mode: false            # true: one profiled pass per configuration after the measurements
-    storage_requests: false        # true: count S3 requests per query in a separate untimed pass (storageproxy.py)
+    storage_requests: false        # true or {warmup: 1}: count S3 requests per query in an untimed pass (storageproxy.py)
     storage_delay: null            # a name from profiles/storage/: simulate a slower object store in the whole run
     timeout: 10m                   # per-query limit
     resources: {memory: 10g, cpus: 4}   # per engine container
@@ -109,10 +109,15 @@ class RunConfig:
     layouts: list[str] = field(default_factory=list)
     profile_mode: bool = False
     storage_requests: bool = False
+    storage_requests_warmup: int | None = None
     storage_delay: str | None = None
     # access control the engines run with: None or "opa" (an OPA server with the benchmark's policy)
     access_control: str | None = None
     raw: dict = field(default_factory=dict)
+
+    def storage_request_warmup(self) -> int:
+        """Warmup executions per query in the counting pass (defaults to the run's `warmup`)."""
+        return self.warmup if self.storage_requests_warmup is None else self.storage_requests_warmup
 
     def configurations(self) -> list[tuple[TargetSpec, Variant]]:
         return [(t, v) for t in self.targets for v in self.variants]
@@ -245,16 +250,36 @@ def check_stack(engine, cluster: dict | None = None) -> None:
         hook(*([cluster] if inspect.signature(hook).parameters else []))
 
 
+def _storage_requests(d: dict) -> tuple[bool, int | None]:
+    """Parse `storage_requests`: bool or `{warmup: N}`."""
+    val = d.get("storage_requests")
+    if val is None or val is False:
+        return False, None
+    if val is True:
+        return True, None
+    if isinstance(val, dict):
+        check_keys(val, {"warmup"}, "storage_requests")
+        w = val.get("warmup")
+        if w is not None and (isinstance(w, bool) or not isinstance(w, int) or w < 0):
+            raise ValueError("storage_requests.warmup must be a non-negative integer")
+        return True, w
+    raise ValueError("storage_requests must be true, false, or a mapping with warmup")
+
+
 def _storage_delay(d: dict, capabilities: dict[str, frozenset[str]]) -> str | None:
     """The run's storage delay profile, after checking that the storage proxy can sit where it is needed."""
     delay = d.get("storage_delay") or None
-    if not delay and not d.get("storage_requests"):
+    requests_, _ = _storage_requests(d)
+    if not delay and not requests_:
         return None
     clusters = [d.get("cluster"), *(t.get("cluster") for t in d.get("targets") or [] if isinstance(t, dict))]
     kinds = {(c or {}).get("type", "docker") for c in clusters if c is not None}
-    if stack.EXTERNAL or kinds - {"docker", "process"}:
-        raise ValueError("storage_requests and storage_delay need the local storage and a cluster that ldbench starts "
+    if delay and (stack.EXTERNAL or kinds - {"docker", "process"}):
+        raise ValueError("storage_delay needs the local storage and a cluster that ldbench starts "
                          "on this machine (docker or process)")
+    if requests_ and (kinds - {"docker", "process", "command"}):
+        raise ValueError("storage_requests needs a cluster that ldbench starts (docker, process or command), "
+                         f"not {', '.join(sorted(kinds - {'docker', 'process', 'command'}))}")
     if d.get("replay") or d.get("load"):
         raise ValueError("storage_requests and storage_delay do not work with load tests and replays: they need one "
                          "query at a time")
@@ -358,6 +383,7 @@ def from_dict(d: dict) -> RunConfig:
         raise ValueError(f"loaders {unknown} are neither `default` nor target names {sorted(target_names)}")
     trino_only("datasets are written", {x: engines[x] for x in loaders if x != "default"})
     layouts = [lay if loader == "default" else f"{lay}@{loader}" for lay in layouts for loader in dict.fromkeys(loaders)]
+    sr_enabled, sr_warmup = _storage_requests(d)
     return RunConfig(
         name=d.get("name") or " vs ".join(t.name for t in targets),
         benchmark=bench.name, scale_factor=sf, layout=layout,
@@ -366,7 +392,8 @@ def from_dict(d: dict) -> RunConfig:
         resources=d.get("resources") or {"memory": "10g"}, capture_plans=bool(d.get("capture_plans", True)),
         cluster=d.get("cluster") or _default_cluster(targets),
         targets=targets, variants=variants, layouts=layouts, profile_mode=bool(d.get("profile_mode")),
-        storage_requests=bool(d.get("storage_requests")), storage_delay=_storage_delay(d, capabilities),
+        storage_requests=sr_enabled, storage_requests_warmup=sr_warmup,
+        storage_delay=_storage_delay(d, capabilities),
         access_control=access, raw=d,
     )
 

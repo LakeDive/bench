@@ -116,7 +116,7 @@ class RunningDuckDB(RunningProcess):
 class DuckDBEngine:
     name = "duckdb"
     sql_dialect = "duckdb"
-    capabilities = frozenset({"explain", "concurrent_sessions", "command"})
+    capabilities = frozenset({"explain", "concurrent_sessions", "command", "storage_proxy"})
     single_node = True
     release = _process.RELEASE
 

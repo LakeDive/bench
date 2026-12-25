@@ -22,14 +22,14 @@ def load_profiles() -> dict:
 
 def placeholders() -> dict[str, str]:
     STACK = _stack.STACK   # read at render time: a cluster profile can choose the stack (stack.configure)
-    own_keys = STACK.engine_access_key is None
+    s3 = _stack.engine_s3_config(host=False)
     return {
-        "s3_endpoint": _stack.engine_s3_endpoint(),
-        "s3_access_key": STACK.access_key if own_keys else STACK.engine_access_key,
-        "s3_secret_key": STACK.secret_key if own_keys else STACK.engine_secret_key,
-        "s3_region": STACK.region, "s3_region_without_endpoint": "" if STACK.s3_endpoint_internal else STACK.region,
-        "s3_path_style": str(STACK.path_style).lower(),
-        "s3_tls": str(not STACK.s3_endpoint_internal.startswith("http://")).lower(),
+        "s3_endpoint": s3["endpoint"],
+        "s3_access_key": s3["access_key"],
+        "s3_secret_key": s3["secret_key"],
+        "s3_region": STACK.region, "s3_region_without_endpoint": "" if s3["endpoint"] else STACK.region,
+        "s3_path_style": str(s3["path_style"]).lower(),
+        "s3_tls": str(s3["tls"]).lower(),
         "catalog_uri": STACK.catalog_uri_internal, "warehouse": STACK.warehouse,
         "raw_bucket": STACK.raw_bucket,
     }

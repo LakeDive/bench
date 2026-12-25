@@ -83,8 +83,11 @@ src/ldbench/
   sqlcheck.py            plan every query on empty tables, with any engine that has `explain`
   stack.py               SeaweedFS + Iceberg REST catalog (docker compose, processes) or an external stack (its
                          credentials, what results may show of it)
-  storageproxy.py        optional HAProxy between engines and local storage (templates/storage-proxy*): S3 requests per
-                         query and purpose in an untimed pass, or simulated latency (profiles/storage/)
+  storageproxy.py        optional proxy between engines and storage: HAProxy for local storage (templates/storage-proxy*,
+                         counting or simulated latency in profiles/storage/), and s3proxy.py (pure-stdlib re-signing
+                         S3 counting proxy) for external S3 / command clusters
+  s3proxy.py             pure-stdlib re-signing AWS SigV4 S3 counting proxy (read-only single bucket/prefix, loopback
+                         control port, temporary credential renewal) for external stacks and command clusters
   kube/                  cluster type kubernetes: Helm release per configuration, namespace stack, OPA, port-forwards;
                          charts/ holds the vendored Trino chart
   command_cluster.py     cluster type command: deploy, restart and teardown scripts of a profile, signals, retries
@@ -245,8 +248,8 @@ starts has the hooks `prepare_tables` and `tables_changed`. Changing the interfa
 fake engine with it. A new command belongs in `test_a_plugin_goes_through_every_command_and_report`, which runs the
 fake engine through every command and report.
 An engine with the capability `command` gives the scripts `LDBENCH_ENGINE` and `command_cluster.sizes()`. A loop over
-configurations calls `command_cluster.tear_down_unused()` before each one (`TimeUse.next()` does), so that no paid
-servers wait for something else. The request-counting pass does not: it refuses command clusters.
+configurations calls `command_cluster.tear_down_unused()` before each one (`TimeUse.next()` and `storageproxy.run_count_pass()`
+do), so that no paid servers wait for something else.
 
 What only works with Trino, and why:
 
@@ -271,7 +274,6 @@ today:
 | `cluster_profile`, `telemetry` | they read the settings and the state of a cluster from its coordinator; a process has its settings in `effective_config`, and nothing outside of it that could be asked |
 | `cpu_profile` (flame graphs) | async-profiler attaches to a JVM |
 | `access_control` | `opa` and `opa-batched` in `profiles/access/` start OPA with policies for Trino's access control plugin; other engines use `rules` (a plugin with this capability; DuckDB and DataFusion have no access control) |
-| `storage_proxy` | only Trino's start gives the engine the proxy's address; the others would read past it |
 
 `gate --confirm` repeats what a file says, so the engine must be built in, never a plugin (`gate._RERUN_ENGINES`).
 DuckDB and DataFusion are only repeated at an exact release whose files have the recorded hashes. They are compared

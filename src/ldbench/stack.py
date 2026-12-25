@@ -312,23 +312,73 @@ def _without(value: Any, keys: list[_Rule], places: list[_Rule]) -> Any:
 
     return clean(value)
 
-_s3_proxy: str | None = None
+@dataclass(frozen=True)
+class S3ProxyOverride:
+    """Active S3 proxy settings while `s3_through()` is entered (storageproxy.py)."""
+
+    endpoint: str
+    host_endpoint: str | None = None
+    access_key: str | None = None
+    secret_key: str | None = None
+    path_style: bool | None = None
+    tls: bool | None = None
+
+
+_s3_proxy: S3ProxyOverride | None = None
 
 
 def engine_s3_endpoint() -> str:
     """Where engines reach S3: the storage, or the storage proxy while one runs (storageproxy.py)."""
-    return _s3_proxy or STACK.s3_endpoint_internal
+    return _s3_proxy.endpoint if _s3_proxy else STACK.s3_endpoint_internal
+
+
+def engine_s3_config(host: bool = False) -> dict[str, Any]:
+    """Effective S3 connection settings for engines: `endpoint`, `access_key`, `secret_key`, `path_style`, `tls`.
+
+    `host`: True when the engine runs on the harness host rather than inside the docker network / remote cluster.
+    When `s3_through()` is active, returns the proxy's endpoint and any re-signing overrides (dummy keys, path-style,
+    plain HTTP); outside `s3_through()`, returns the stack's own settings with nothing left behind.
+    """
+    own_keys = STACK.engine_access_key is None
+    access = STACK.access_key if own_keys else STACK.engine_access_key
+    secret = STACK.secret_key if own_keys else STACK.engine_secret_key
+    if _s3_proxy is None:
+        endpoint = STACK.s3_endpoint_host if host else STACK.s3_endpoint_internal
+        return {
+            "endpoint": endpoint,
+            "access_key": access,
+            "secret_key": secret,
+            "path_style": STACK.path_style,
+            "tls": not endpoint.startswith("http://"),
+        }
+    endpoint = (_s3_proxy.host_endpoint or _s3_proxy.endpoint) if host else _s3_proxy.endpoint
+    return {
+        "endpoint": endpoint,
+        "access_key": access if _s3_proxy.access_key is None else _s3_proxy.access_key,
+        "secret_key": secret if _s3_proxy.secret_key is None else _s3_proxy.secret_key,
+        "path_style": STACK.path_style if _s3_proxy.path_style is None else _s3_proxy.path_style,
+        "tls": (not endpoint.startswith("http://")) if _s3_proxy.tls is None else _s3_proxy.tls,
+    }
 
 
 @contextmanager
-def s3_through(endpoint: str):
+def s3_through(
+    endpoint: str,
+    *,
+    host_endpoint: str | None = None,
+    access_key: str | None = None,
+    secret_key: str | None = None,
+    path_style: bool | None = None,
+    tls: bool | None = None,
+):
     """Engines started inside the block use `endpoint` for S3. The catalog and the harness keep using the storage."""
     global _s3_proxy
-    _s3_proxy = endpoint
+    prev = _s3_proxy
+    _s3_proxy = S3ProxyOverride(endpoint, host_endpoint, access_key, secret_key, path_style, tls)
     try:
         yield
     finally:
-        _s3_proxy = None
+        _s3_proxy = prev
 
 
 def stack_dir() -> Path:

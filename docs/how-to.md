@@ -352,13 +352,21 @@ follow **Query profile**: one configuration, or two side by side. The MCP tool `
 ## Storage requests and simulated latency
 
 The local storage answers in about a millisecond, a cloud object store in tens of milliseconds. So a change that
-doubles the number of small reads looks free locally. An optional proxy between Trino and the local storage shows it,
+doubles the number of small reads looks free locally. An optional proxy between the engine and S3 shows it,
 in two independent ways. Both are off by default, and then no request passes through a proxy.
 
-They are options of `ldbench compare`, `ldbench sweep` and run configs, not of hosted requests, and need the local
-storage and a cluster that ldbench starts on this machine. Load tests and replays refuse them, and so do DuckDB and
-DataFusion, which would read past the proxy. In the Docker runtime ldbench reads the proxy's counters through a socket
-in a mounted folder; Docker Desktop for macOS may not support that (not tested).
+They are options of `ldbench compare`, `ldbench sweep` and run configs, not of hosted requests. Load tests and replays
+refuse both (they need one query at a time). All three built-in engines (`trino`, `duckdb`, `datafusion`) support the
+storage proxy:
+
+- `--storage-requests` (`storage_requests: true`) works with the local stack (`docker` / `process`), with an external
+  S3 / AWS S3 stack (`LDBENCH_STACK=external`), and with `cluster.type: command`. Existing clusters
+  (`cluster.type: external`) and `cluster.type: kubernetes` are refused.
+- `--storage-delay` (`storage_delay: <name>`) stays local-only: it requires the local storage and a `docker` or
+  `process` cluster on this machine.
+
+In the Docker runtime ldbench reads HAProxy's counters through a socket in a mounted folder; Docker Desktop for macOS
+may not support that (not tested).
 
 ### Count the requests of every query
 
@@ -395,6 +403,57 @@ always `null`: a proxy sees that a request comes again, not why.
 The byte ranges are compared with the real layout of each Parquet file, which ldbench reads directly from the storage
 after the pass. If that fails (`unreadable_footers`), only reads of the end of the file are told apart and the rest is
 `data`.
+
+#### Counting on real S3 (`LDBENCH_STACK=external`) and `cluster.type: command`
+
+When the stack is external or the cluster type is `command`, ldbench starts its own pure-stdlib re-signing counting
+proxy (`src/ldbench/s3proxy.py`) instead of HAProxy. The timed runs still talk directly to S3 and never go through the
+proxy; only the untimed counting pass points engines at the proxy, using plain HTTP, path-style addressing, and dummy
+keys that are discarded as soon as the counting pass ends.
+
+**Why re-signing instead of host-header passthrough:** Trino, DuckDB, and DataFusion each ship a different S3 client.
+With host-header passthrough, every engine would have to sign for the real S3 hostname while connecting to the proxy's
+IP over TLS (requiring custom DNS/SNI tricks or TLS MITM). Re-signing works uniformly across all three engines without
+TLS MITM, keeps real AWS credentials off the counting-pass engine config, and lets the proxy enforce a strict
+read-only single-bucket/single-prefix policy before forwarding over TLS to S3.
+
+**Configuration:**
+
+- `storage_requests: {warmup: 1}` in a run config sets a smaller warmup count for the counting pass alone (by default
+  it repeats the run's own `warmup`, which can take longer than the timed part when `warmup` is 15 or 20).
+- `LDBENCH_STORAGE_PROXY_BIND`: private-network `IP[:port]` the proxy listens on for engines (required for
+  `cluster.type: command`, e.g. `10.0.1.5:18334`; on this machine defaults to `127.0.0.1:0`, or the `ldbench` Docker
+  bridge gateway for containerized Trino). Wildcard (`0.0.0.0`, `::`) and public IPs are refused unless
+  `LDBENCH_STORAGE_PROXY_ALLOW_WILDCARD=1` is explicitly set (for example inside a container on a private network).
+- `LDBENCH_STORAGE_PROXY_ENDPOINT`: optional URL advertised to engines if they reach the proxy under another private
+  address than `LDBENCH_STORAGE_PROXY_BIND`.
+- `LDBENCH_STORAGE_PROXY_PREFIX`: optional prefix inside `LDBENCH_WAREHOUSE_BUCKET` to restrict reads to.
+
+**Security and failure model:**
+
+- **Private network + configured storage only:** the data port binds only to a private/loopback address and forwards
+  only to the configured S3 endpoint (or AWS S3 in `LDBENCH_S3_REGION` over TLS).
+- **Read-only, one bucket, one prefix:** only `GET` and `HEAD` are allowed; writes (`PUT`, `POST`, `DELETE`) and
+  requests outside the configured bucket or prefix are refused (`403`). When restricted to a prefix (e.g. `ns/`),
+  `HEAD /<bucket>/ns` (without trailing slash) is knowingly allowed because some S3 clients probe the folder path
+  itself, while `GET /<bucket>/ns` and bucket listings outside that prefix are refused.
+- **Strict path and body checks:** paths are decoded once, validated, and re-encoded per AWS SigV4 rules. `.` and `..`
+  (including double-encoded `%252e%252e`), control characters, backslashes, double leading slashes, repeated query
+  parameters, auth query parameters, and requests with a body (`Content-Length > 0` or `Transfer-Encoding`) are
+  refused. Every refusal closes the TCP connection immediately so an unread body cannot smuggle a second request.
+- **Credentials:** the proxy uses `LDBENCH_S3_ACCESS_KEY`/`LDBENCH_S3_SECRET_KEY` (and optional
+  `LDBENCH_S3_SESSION_TOKEN`) when set, or resolves the AWS credential chain (environment, shared credentials file,
+  container metadata, EC2 IMDSv2) and renews temporary keys 5 minutes before expiry. Keys, tokens, signatures, and
+  raw exception text are never logged.
+- **Loopback control port & fail-closed counts:** counts, idle wait, and drain run on a second port bound strictly to
+  `127.0.0.1`. A per-process identity token detects restarts. Any refused request, proxy restart, upstream/credential
+  error, counter mismatch, or query with 0 counted reads fails that query's count (never returning a lower count) while
+  the rest of the run continues.
+
+**What was tested vs not tested on AWS:** all unit tests (official AWS SigV4 test vectors, strict refusal checks,
+credential renewal, failure modes, signature-verifying stand-in store, and timed-run isolation) and live 3-engine
+TPC-H SF1 counting runs (Trino, DuckDB, DataFusion against a stand-in external stack) were run locally. Live runs
+against real AWS S3 and EC2 IAM roles have not been executed on AWS yet.
 
 ### Simulate a slower object store
 
