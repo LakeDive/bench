@@ -45,7 +45,7 @@ class Session:
 
 class Worker:
     def __init__(self, sessions):
-        self.secret = "secret"
+        self.secrets = {"secret"}
 
     def start(self, m):
         if m.get("catalog"):

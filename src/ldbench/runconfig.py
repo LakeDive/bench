@@ -37,6 +37,7 @@ Each target x variant pair is one "configuration" in the results.
 from __future__ import annotations
 
 import difflib
+import inspect
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -238,6 +239,12 @@ def check_cluster(engine, cluster: dict | None) -> None:
         raise ValueError(f"the engine {engine.name} does not support a {kind} cluster (cluster.type: {kind})")
 
 
+def check_stack(engine, cluster: dict | None = None) -> None:
+    """The engine's own check, when it has one. An older plugin's does not ask for the cluster."""
+    if hook := getattr(engine, "check_stack", None):
+        hook(*([cluster] if inspect.signature(hook).parameters else []))
+
+
 def _storage_delay(d: dict, capabilities: dict[str, frozenset[str]]) -> str | None:
     """The run's storage delay profile, after checking that the storage proxy can sit where it is needed."""
     delay = d.get("storage_delay") or None
@@ -321,8 +328,8 @@ def from_dict(d: dict) -> RunConfig:
         if getattr(get_engine(t.engine), "single_node", False) and (t.cluster or d.get("cluster") or {}).get("workers"):
             raise ValueError(f"{t.engine} runs on a single node; target {t.name} cannot have workers")
     if "kubernetes" not in [(c or {}).get("type") for c in (d.get("cluster"), *(t.cluster for t in targets))]:
-        for name in capabilities:   # else the stack is the one in the namespace, which start() finds later
-            getattr(get_engine(name), "check_stack", lambda: None)()
+        for t in targets:   # else the stack is the one in the namespace, which start() finds later
+            check_stack(get_engine(t.engine), t.cluster or d.get("cluster"))
     if d.get("load"):
         need("concurrent_sessions", "load tests run", engines)
     if d.get("replay"):

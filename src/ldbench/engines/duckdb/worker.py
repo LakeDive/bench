@@ -50,7 +50,8 @@ class Worker:
         self.sessions = sessions
         self.db = None
         self.metrics: dict = {}
-        self.secret: str | None = None
+        self.secrets: set[str] = set()
+        self.storage: dict = {}
 
     def start(self, m: dict) -> dict:
         import duckdb
@@ -91,18 +92,27 @@ class Worker:
         self.db.execute("SET lock_configuration = true")   # e.g. http_proxy
         return info
 
-    def _attach(self, uri: str, s3_endpoint: str, access_key: str, secret_key: str, region: str,
-                path_style: bool) -> None:
-        self.secret = secret_key
+    def keys(self, m: dict) -> None:
+        """A statement that runs takes the new ones for the files that it opens from now on."""
+        self._use_keys(self.db.cursor(), **m, **self.storage, replace=True)
+
+    def _use_keys(self, con, access_key: str, secret_key: str, s3_endpoint: str, region: str, path_style: bool,
+                  session_token: str = "", replace: bool = False, **_) -> None:
+        self.secrets |= {x for x in (secret_key, session_token, session_token and access_key) if x}
         scheme, _, host = s3_endpoint.rpartition("://")
         endpoint = f"ENDPOINT {quote(host)}, " if host else ""   # without one: AWS S3 in that region
-        self.db.execute("SET enable_server_cert_verification = true")   # off by default
+        token = f"SESSION_TOKEN {quote(session_token)}, " if session_token else ""
         try:
-            self.db.execute(f"CREATE SECRET ldbench (TYPE s3, KEY_ID {quote(access_key)}, SECRET {quote(secret_key)}, "
-                            f"REGION {quote(region)}, {endpoint}URL_STYLE {quote('path' if path_style else 'vhost')}, "
-                            f"USE_SSL {str(scheme != 'http').lower()})")
+            con.execute(f"CREATE {'OR REPLACE ' if replace else ''}SECRET ldbench (TYPE s3, KEY_ID {quote(access_key)}, "
+                        f"SECRET {quote(secret_key)}, {token}REGION {quote(region)}, {endpoint}"
+                        f"URL_STYLE {quote('path' if path_style else 'vhost')}, USE_SSL {str(scheme != 'http').lower()})")
         except Exception:  # noqa: BLE001 - DuckDB's errors quote the statement
             raise RuntimeError("DuckDB did not accept the storage credentials") from None
+
+    def _attach(self, uri: str, **storage) -> None:
+        self.storage = {k: storage[k] for k in ("s3_endpoint", "region", "path_style")}
+        self.db.execute("SET enable_server_cert_verification = true")   # off by default
+        self._use_keys(self.db, **storage)
         self.db.execute(f"ATTACH '' AS iceberg (TYPE iceberg, ENDPOINT {quote(uri)}, AUTHORIZATION_TYPE 'none', "
                         "ACCESS_DELEGATION_MODE 'none', READ_ONLY)")
 
@@ -155,8 +165,9 @@ class Session:
         cpu, started = time.process_time(), time.perf_counter()
         try:
             cur = self.con.execute(m["sql"])
-            rows = cur.fetchall() if m["fetch"] else None
-            count = len(rows) if m["fetch"] else self._count(cur)
+            stream = m.get("stream")
+            rows = cur.fetchall() if m["fetch"] and not stream else None
+            count = self._send(cur, stream, m["fetch"]) if stream else len(rows) if m["fetch"] else self._count(cur)
         except Exception as e:
             if type(e).__name__ == "OutOfMemoryException" and not self._still(alone):
                 e.error_kind = "rejected"   # the others have the memory
@@ -182,6 +193,22 @@ class Session:
             if count < FIRST_ROWS:
                 return count
         return count + sum(batch.num_rows for batch in cur.to_arrow_reader(BATCH_ROWS))
+
+    def _send(self, cur, stream, values: bool) -> int:
+        """Like fetchall() and _count(), but the rows go to a client on another machine."""
+        kinds, count = [c[1] for c in cur.description or []], 0
+        if values or self.metrics is METRICS_2:
+            while rows := cur.fetchmany(FIRST_ROWS):
+                stream.values(rows, kinds)
+                count += len(rows)
+                if not values:
+                    break
+        if not values and (count == FIRST_ROWS or self.metrics is METRICS_1):
+            for batch in cur.to_arrow_reader(BATCH_ROWS):
+                stream.arrow(batch)
+                count += batch.num_rows
+        stream.end()
+        return count
 
     def _stats(self) -> dict:
         """What DuckDB reports for the last statement; a metric it does not report is left out, never 0."""

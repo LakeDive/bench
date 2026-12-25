@@ -4,17 +4,20 @@ An engine that is a library shares its memory and its crashes with whoever loads
 (_worker.py and the engine's own worker.py) that gets the CPUs and the memory of `resources`, and the times are measured
 there. All sessions of a configuration are in one process. When it ends (too much memory, a crash), the statements that
 run at that moment fail, and the next statement starts a new one.
+
+On a command cluster that process is on a server of its own (_remote.py). Everything here works the same there, except
+where the rows go and where the time is measured.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import decimal
-import fcntl
 import hashlib
 import itertools
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -24,23 +27,24 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 import requests
 from packaging.tags import sys_tags
 from packaging.utils import parse_wheel_filename
 
 from .. import stack
 from ..util import home, log, read_json, write_json
+from . import _child
 from .base import ResolvedTarget, StatementResult, build_hashes
 
 PYPI = "https://pypi.org"
-MEMORY_CHECK_S = 0.01
 SPILL_SHARE = 10           # default limit of the spill files: this many times the memory ...
 DISK_SHARE = 0.9           # ... or this share of the free disk, whichever is less
 CANCEL_GRACE_S = 20        # a cancelled statement that still runs after this ends with its process
-WORKER = Path(__file__).with_name("_worker.py")
 SIZE = re.compile(r"\d+(\.\d+)?\s?([KMGT]i?B|B)", re.IGNORECASE)
 RELEASE = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
 
@@ -161,10 +165,14 @@ def checked_settings(engine: str, known: dict[str, Any], config: dict[str, Any])
 
 def check_start(engine: str, overrides: dict, cluster: dict | None = None,
                 catalogs: tuple[str, ...] = ("iceberg",), access_control: dict | None = None) -> None:
-    """Refuses what no engine in a process of the harness's machine has."""
+    """Refuses what no engine that is a library has."""
     cluster = cluster or {}
-    if cluster.get("type", "docker") not in ("docker", "process") or int(cluster.get("workers") or 0):
-        raise ValueError(f"{engine} runs on this machine as a single node: no workers, no command or external cluster")
+    if cluster.get("type", "docker") not in ("docker", "process", "command"):
+        raise ValueError(f"{engine} runs as a single node on this machine or on a command cluster, not on a cluster of "
+                         f"the type {cluster['type']}")
+    if int(cluster.get("workers") or 0):
+        raise ValueError(f"{engine} runs on this machine as a single node, or on one server of a command cluster: it "
+                         "cannot share a query between servers, so `workers` must be 0")
     if access_control or set(catalogs) != {"iceberg"}:
         raise ValueError(f"{engine} has no access control and only the iceberg catalog")
     wrong = sorted(k for k, v in overrides.items() if v and k != "config")
@@ -174,17 +182,19 @@ def check_start(engine: str, overrides: dict, cluster: dict | None = None,
         raise ValueError(f"{engine} needs Linux here, for the limits of its process")
 
 
-def storage(engine: str) -> dict[str, Any]:
-    """The catalog and the storage as this machine reaches them, with the engines' keys. The stack is read now: a
-    Kubernetes cluster section chooses it during the run."""
-    s = stack.STACK
+def storage(engine: str, cluster: dict | None = None) -> dict[str, Any]:
+    """The catalog and the storage as this machine reaches them, or the server of a command `cluster`, with the engines'
+    keys. The stack is read now: a Kubernetes cluster section chooses it during the run. A server without keys gets those
+    of its role itself (_service.py)."""
+    s, remote = stack.STACK, (cluster or {}).get("type") == "command"
     access, secret = ((s.access_key, s.secret_key) if s.engine_access_key is None else
                       (s.engine_access_key, s.engine_secret_key))
-    if not access:
+    if not access and not remote:
         raise ValueError(f"{engine} cannot use the AWS credential chain here: give engines a key pair of their own "
                          "(LDBENCH_S3_ENGINE_ACCESS_KEY, LDBENCH_S3_ENGINE_SECRET_KEY)")
-    return {"uri": s.catalog_uri_host, "s3_endpoint": s.s3_endpoint_host, "access_key": access, "secret_key": secret,
-            "region": s.region, "path_style": s.path_style}
+    return {"uri": s.catalog_uri_internal if remote else s.catalog_uri_host,
+            "s3_endpoint": s.s3_endpoint_internal if remote else s.s3_endpoint_host,
+            "access_key": access, "secret_key": secret, "region": s.region, "path_style": s.path_style}
 
 
 # ---------------------------------------------------------------- limits
@@ -196,11 +206,13 @@ def memory_bytes(size: Any) -> int:
     return value
 
 
-def cpu_ids(count: Any, engine: str) -> list[int]:
-    available = sorted(os.sched_getaffinity(0))
+def cpu_ids(count: Any, engine: str, server: list[int] | None = None) -> list[int]:
+    """`server`: the CPUs of another machine."""
+    available = sorted(os.sched_getaffinity(0)) if server is None else server
     n = float(count)
     if not n.is_integer() or not 1 <= n <= len(available):
-        raise ValueError(f"{engine} runs on whole CPUs of this machine, 1 to {len(available)}, not {count}")
+        raise ValueError(f"{engine} runs on whole CPUs of {'this machine' if server is None else 'its server'}, 1 to "
+                         f"{len(available)}, not {count}")
     return available[-int(n):]
 
 
@@ -209,43 +221,46 @@ def machine_memory() -> int:
 
 
 def spill_limit(memory: int | None) -> int:
-    return min(SPILL_SHARE * (memory or machine_memory()), int(shutil.disk_usage(home()).free * DISK_SHARE))
+    return _spill_limit(memory or machine_memory(), shutil.disk_usage(home()).free)
 
 
-def _memory_in_use(pid: int) -> int:
+def _spill_limit(memory: int, free_disk: int) -> int:
+    return min(SPILL_SHARE * memory, int(free_disk * DISK_SHARE))
+
+
+class Here:
+    """The place of an engine that runs on this machine. An engine asks it for the limits; the other one is
+    _remote.Server."""
+
+    server = None
+
+    def cpu_ids(self, count: Any, engine: str) -> list[int]:
+        return cpu_ids(count, engine)
+
+    def machine_memory(self) -> int:
+        return machine_memory()
+
+    def spill_limit(self, memory: int | None) -> int:
+        return spill_limit(memory)
+
+
+@contextmanager
+def place(engine: str, name: str, target: ResolvedTarget, worker: Path, build: Path, workdir: Path,
+          cluster: dict | None, resources: dict, label: str):
+    """Where the engine runs: Here, or on the server that the scripts of a command cluster deploy now. When the engine
+    does not start there, the deployment is not used again."""
+    if (cluster or {}).get("type") != "command":
+        yield Here()
+        return
+    from ._remote import Server
+
+    server = Server(engine, name, target, worker, build, workdir, cluster, resources, label)
     try:
-        with open(f"/proc/{pid}/status") as f:
-            return 1024 * sum(int(line.split()[1]) for line in f if line.startswith(("RssAnon:", "RssShmem:")))
-    except (OSError, ValueError):
-        return 0   # it just ended
-
-
-def _new_spill_directory(root: Path) -> tuple[Path, int]:
-    """A directory for the temporary files of one process and a file descriptor that locks it. The process
-    inherits the lock, so the directory is locked for as long as the process lives, even if ldbench is gone. Those
-    without a lock are left from a run that was killed, and are removed here."""
-    root.mkdir(parents=True, exist_ok=True)
-    guard = os.open(root, os.O_RDONLY)
-    try:
-        fcntl.flock(guard, fcntl.LOCK_EX)   # nobody removes the new directory before it is locked
-        for old in root.glob("spill-*"):
-            try:
-                fd = os.open(old, os.O_RDONLY)
-            except FileNotFoundError:
-                continue   # another ldbench just removed its own
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                shutil.rmtree(old, ignore_errors=True)
-            except BlockingIOError:
-                pass   # its process runs
-            finally:
-                os.close(fd)
-        path = Path(tempfile.mkdtemp(prefix="spill-", dir=root))
-        lock = os.open(path, os.O_RDONLY)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        return path, lock
-    finally:
-        os.close(guard)
+        server.prepare()
+        yield server
+    except BaseException:
+        server.close()
+        raise
 
 
 # ---------------------------------------------------------------- the process
@@ -255,6 +270,15 @@ class ProcessEnded(RuntimeError):
     error_kind: str | None = None
 
 
+class Answer(Future):
+    """The answer to come. `rows`: the lines that come before it, from another machine; None after the last one."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: queue.SimpleQueue = queue.SimpleQueue()
+        self.add_done_callback(lambda _: self.rows.put(None))
+
+
 class Process:
     """The engine `name` in a process of its own: `worker` with the packages of `site`. Any thread may ask; the
     answers to several come in any order."""
@@ -262,17 +286,19 @@ class Process:
     def __init__(self, name: str, worker: Path, site: Path, workdir: Path, memory: int | None = None,
                  spill_lock: int | None = None, on_end: Callable[[Process, str], None] = lambda process, why: None):
         """`on_end` is told why the process ended, before the statements that it ended fail; not after stop()."""
-        self.name, self.on_end = name, on_end
-        # nothing of the harness's environment that the engine could use: no credentials, proxies or home directory
-        env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ") if k in os.environ}
         with open(workdir / f"{name.lower()}.log", "ab") as err:
-            self.proc = subprocess.Popen([sys.executable, "-I", "-S", str(WORKER), str(site), str(worker)],
-                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, cwd=workdir,
-                                         env={**env, "HOME": str(workdir)}, start_new_session=True,
-                                         pass_fds=[] if spill_lock is None else [spill_lock])
+            self.proc = _child.start(site, worker, workdir, err, spill_lock)
+        self._begin(name, self.proc.stdin, self.proc.stdout, on_end)
+        if memory:
+            threading.Thread(target=_child.watch_memory, args=(self.proc, memory, self.kill), daemon=True).start()
+
+    def _begin(self, name: str, requests, answers, on_end: Callable[[Process, str], None]) -> None:
+        """`requests`, `answers`: files to and from the worker."""
+        self.name, self.on_end = name, on_end
+        self._requests, self._answers = requests, answers
         self.ended = False
         self._ids = itertools.count(1)
-        self._waiting: dict[int, tuple[Future, int | None]] = {}   # request -> (its answer, its session)
+        self._waiting: dict[int, tuple[Answer, int | None]] = {}   # request -> (its answer, its session)
         self._cancelled: set[int] = set()
         self._lock = threading.Lock()        # of the four above
         self._send_lock = threading.Lock()
@@ -281,34 +307,31 @@ class Process:
         self._stopped = False
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
-        if memory:
-            threading.Thread(target=self._watch_memory, args=(memory,), daemon=True).start()
 
-    def _watch_memory(self, limit: int) -> None:
-        """The memory limit of the process, like that of a container: what it really uses, without the pages of files
-        that the system can drop. (RLIMIT_DATA and RLIMIT_AS count reserved memory, which is about twice as much.)"""
-        while self.proc.poll() is None:
-            used = _memory_in_use(self.proc.pid)
-            if used > limit:
-                self.kill(f"it used {used / 2**20:.0f} MiB, the limit is {limit / 2**20:.0f} MiB")
-                return
-            time.sleep(MEMORY_CHECK_S)
+    def _end(self) -> str:
+        """Ends the process, if it still runs; how it ended."""
+        self.proc.kill()
+        return _child.exit_text(self.proc.wait())
 
     def _read(self) -> None:
-        for line in self.proc.stdout:
+        for line in self._answers:
             if not line.endswith(b"\n"):
                 break
             answer = json.loads(line)
+            if "ended" in answer:   # the last line of _service.py
+                self._why = self._why or answer["ended"]
+                break
             if why := answer.get("end"):   # the worker cannot go on, and all who wait hear it below
                 self.kill(why, self._waiting[answer["id"]][1])
+                continue
+            if "ok" not in answer:
+                self._read_rows(answer, len(line))
                 continue
             with self._lock:
                 future, _ = self._waiting.pop(answer.pop("id"))
             future.set_result(answer)
-        self.proc.kill()
-        code = self.proc.wait()
-        text = f"the {self.name} process ended: " + (
-            self._why or (f"signal {-code}" if code < 0 else f"exit code {code}"))
+        how = self._end()
+        text = f"the {self.name} process ended: {self._why or how}"
         if not self._stopped:
             self.on_end(self, text)
         with self._lock:
@@ -322,17 +345,30 @@ class Process:
                 e.error_kind = "engine_restarted"
             future.set_exception(e)
 
+    def _read_rows(self, part: dict, size: int) -> None:
+        """_worker.Rows.put: rows that come before the answer."""
+        if n := part.get("bytes"):
+            part["data"] = self._answers.read(n)
+        part["size"] = size + len(part.get("data", b""))
+        with self._lock:
+            answer, _ = self._waiting.get(part["id"], (None, None))
+        if answer and part["size"] == size + (n or 0):   # else the process ended in the middle
+            answer.rows.put(part)
+
+    def has_read(self, session: int, part: dict) -> None:
+        self._write({"op": "read", "id": part["id"], "session": session, "bytes": part["size"]})
+
     def _write(self, message: dict) -> None:
         try:
             with self._send_lock:
-                self.proc.stdin.write(json.dumps(message).encode() + b"\n")
-                self.proc.stdin.flush()
+                self._requests.write(json.dumps(message).encode() + b"\n")
+                self._requests.flush()
         except (OSError, ValueError):   # it ended, and _read() tells those who wait
             pass
 
-    def send(self, op: str, session: int | None = None, **message) -> Future:
+    def send(self, op: str, session: int | None = None, **message) -> Answer:
         """The answer to come, for result()."""
-        future: Future = Future()
+        future = Answer()
         with self._lock:
             if self.ended:
                 e = ProcessEnded(f"the {self.name} process ended")
@@ -370,13 +406,16 @@ class Process:
         """`session`: the one that is the reason, if that is known. Statements of others fail as `engine_restarted`."""
         if self._why is None:
             self._fault, self._why = session, why
+        self._kill()
+
+    def _kill(self) -> None:
         self.proc.kill()
 
     def stop(self) -> None:
         self._stopped = True
         self.kill("it was stopped")   # nothing to save: the tables are read-only and the rest is in memory
         self._reader.join()
-        for pipe in (self.proc.stdin, self.proc.stdout):
+        for pipe in (self._requests, self._answers):
             try:
                 pipe.close()
             except OSError:
@@ -429,7 +468,7 @@ class ProcessSession:
         if self.closed:
             raise RuntimeError(f"the {self.running.name} session is closed")
 
-    def send(self, process: Process, op: str, key: int | None, **message) -> Future:
+    def send(self, process: Process, op: str, key: int | None, **message) -> Answer:
         """Nothing is sent after a cancel or a close, and they see what was sent before."""
         with self._lock:
             self.check()
@@ -437,21 +476,54 @@ class ProcessSession:
                 self.known_to = process
             return process.send(op, key, **message)
 
-    def _ask(self, op: str, **message) -> dict:
+    @contextmanager
+    def _statement(self):
         with self._lock:
             self._busy, self.cancelled = True, False
         try:
-            return result(self.send(self.running.ready(self), op, self.key, **message))
+            yield
         finally:
             with self._lock:
                 self._busy = False
 
+    def _ask(self, op: str, **message) -> dict:
+        with self._statement():
+            return result(self.send(self.running.ready(self), op, self.key, **message))
+
     def execute(self, sql: str, fetch: bool = True) -> StatementResult:
         """`wall_ms` is measured in the engine's process, from the call until all rows are Python values, or with
-        `fetch=False` are counted; the way of the rows from there to the harness is not part of it."""
+        `fetch=False` are counted; the way of the rows from there to the harness is not part of it. From a server of
+        its own it is: see _execute_there()."""
+        if self.running.place.server:
+            return self._execute_there(sql, fetch)
         r = self._ask("execute", sql=sql, fetch=fetch)
         rows = [tuple(map(_decode, row)) for row in r["rows"] or []] if fetch else None
         return StatementResult(rows, r["columns"], None, r["wall_ms"], r["stats"], r["row_count"])
+
+    def _execute_there(self, sql: str, fetch: bool) -> StatementResult:
+        """`wall_ms` is measured here, from sending the statement until the last row is read, as for an engine that is a
+        server. So the rows come here also with `fetch=False`: as Arrow batches, which are counted and dropped."""
+        rows, count, wall_ms = [] if fetch else None, 0, None
+        with self._statement():
+            process = self.running.ready(self)
+            started = time.perf_counter()
+            answer = self.send(process, "execute", self.key, sql=sql, fetch=fetch, stream=True)
+            try:
+                while (part := answer.rows.get()) is not None:
+                    if "arrow" in part:
+                        count += sum(batch.num_rows for batch in pa.ipc.open_stream(part["data"]))
+                    elif "rows" in part:
+                        count += len(part["rows"])
+                        if fetch:
+                            rows += [tuple(map(_decode, row)) for row in part["rows"]]
+                    else:
+                        wall_ms = (time.perf_counter() - started) * 1000
+                    process.has_read(self.key, part)
+            except BaseException:   # nobody reads the rest
+                process.cancel(self.key)
+                raise
+            r = result(answer)
+        return StatementResult(rows, r["columns"], None, wall_ms, r["stats"], count)
 
     def explain(self, sql: str) -> str:
         return self._ask("explain", sql=sql)["text"]
@@ -481,8 +553,9 @@ class RunningProcess:
     session_class = ProcessSession
 
     def __init__(self, target: ResolvedTarget, name: str, worker: Path, site: Path, workdir: Path, request: dict,
-                 resources: dict, memory: int | None):
+                 resources: dict, memory: int | None, place: Here | None = None):
         """`request`: what the worker's start() gets, also after a restart."""
+        self.place = place or Here()
         self.target, self.name, self.worker, self.site = target, name, worker, site
         self.workdir, self.request, self.memory = workdir, request, memory
         self.process: Process | None = None
@@ -501,6 +574,7 @@ class RunningProcess:
             self.effective_config: dict[str, Any] = {
                 **self.describe(info), "client": "in-process", "resources": resources,
                 "cluster": {"type": "process", "workers": 0, "nodes": 1},
+                **(self.place.server.describe() if self.place.server else {}),
                 "restarts": self._restarts,   # why the process was started again; the caches are cold after that
             }
         except BaseException:
@@ -513,15 +587,20 @@ class RunningProcess:
 
     def _start(self, session: ProcessSession | None = None) -> dict:
         """`session`: the one whose cancel ends the start."""
-        self.spill, lock = _new_spill_directory(home() / self.name.lower())
-        try:
-            self.process = Process(self.name, self.worker, self.site, self.workdir, self.memory, lock, self._ended)
-        finally:
-            os.close(lock)   # the process has its own copy
+        message = dict(self.request)
+        if server := self.place.server:
+            self.process = server.process(self._ended)
+            message = server.message(message, self.memory)
+        else:
+            self.spill, lock = _child.new_spill_directory(home() / self.name.lower())
+            message["temp_directory"] = str(self.spill)
+            try:
+                self.process = Process(self.name, self.worker, self.site, self.workdir, self.memory, lock, self._ended)
+            finally:
+                os.close(lock)   # the process has its own copy
         try:
             if self.stopped:
                 raise RuntimeError(f"{self.name} was stopped")
-            message = {**self.request, "temp_directory": str(self.spill)}
             info = result(session.send(self.process, "start", None, **message) if session else
                           self.process.send("start", **message))
         except BaseException:
@@ -622,3 +701,5 @@ class RunningProcess:
                 if self._changed.wait_for(lambda: not self._starter, 0.1):
                     break
         self._end()
+        if self.place.server:
+            self.place.server.release()

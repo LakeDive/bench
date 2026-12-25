@@ -51,7 +51,7 @@ def check(benchmark: str, target_spec: str, engine_name: str = "trino", sf: str 
     if not trino:
         need("explain", "check-sql plans queries", {target_spec: engine_name})
         runconfig.check_access_control([mode], [engine_name])
-        getattr(engine, "check_stack", lambda: None)()
+        runconfig.check_stack(engine)
     stack.ensure_up()
     target = engine.resolve(target_spec)
     schema = f"{bench.name}_empty"

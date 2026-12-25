@@ -122,7 +122,8 @@ class RunningEngine(Protocol):
     # Stored in result.json and published, like the text of every exception and plan: no secrets. The core masks only
     # the key of the storage (stack.mask_secrets). The report compares `settings` ({name: value}) between
     # configurations; `client` says how the harness reaches the engine when that is not HTTP ("in-process":
-    # in its own process or a child of it), because wall time includes fetching the result.
+    # in its own process or a child of it; "network": the service of _service.py), because wall time includes fetching
+    # the result. Wall times of the same engine reached in two ways are not compared.
     # `restarts`: a list of texts, one for each time the engine ended and was started again between start() and stop()
     # (a crash, too much memory); the engine adds to it, and the reports show it.
     # `notes`: a list of texts, what a reader must know to compare this engine; the reports show them.
@@ -210,8 +211,9 @@ class Engine(Protocol):
     #   timeout_settings(timeout) -> dict | None         session properties that limit a query to `timeout` ("10m").
     #                                                    Without it the core cancels the query itself.
     #   single_node: bool                                True: a run config with workers is refused before it starts
-    #   check_stack() -> None                            ValueError when the engine cannot read `ldbench.stack.STACK`,
-    #                                                    e.g. without keys for it; called before a run starts
+    #   check_stack(cluster) -> None                     ValueError when the engine cannot read `ldbench.stack.STACK`
+    #                                                    on that cluster (a section or None), e.g. without keys for it;
+    #                                                    called before a run starts
     #   prepare_tables(schemas) -> None                  for an engine that has to know the tables before it starts:
     #                                                    called once per run, before anything starts, with the schemas
     #                                                    of the run, which are built. ValueError refuses the run
