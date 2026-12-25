@@ -119,7 +119,7 @@ def validate(req: Request) -> Request:
     if req.replay_table in ("_No response_",):
         req.replay_table = None
     req.benchmark = BENCHMARK_LABELS.get((req.benchmark or "").strip().lower().split(" ")[0], req.benchmark)
-    if req.benchmark not in benchmarks.available():
+    if req.benchmark not in benchmarks.builtin():
         errs.append(f"unknown benchmark `{req.benchmark}`")
     try:
         prof = profiles.cluster(req.profile)
@@ -197,7 +197,7 @@ def validate(req: Request) -> Request:
     if isinstance(req.layouts, str):
         req.layouts = [x for x in re.split(r"[,\s]+", req.layouts) if x]
     req.layouts = list(dict.fromkeys(req.layouts or []))
-    if req.benchmark in benchmarks.available():
+    if req.benchmark in benchmarks.builtin():
         bench = benchmarks.load(req.benchmark)
         req.layouts = req.layouts or [bench.default_layout]
         unknown = [x for x in req.layouts if x not in bench.layouts]
@@ -537,7 +537,7 @@ def describe(req: Request, starts: str | None = None) -> str:
         lines.append(f"| {role} | `{shown}`{f' (`{label}`)' if label else ''} |")
     if not req.replay_table:
         lines.append(f"| benchmark | {req.benchmark} SF{req.scale_factor} |")
-    if not req.errors and req.benchmark in benchmarks.available() and not req.replay_table:
+    if not req.errors and req.benchmark in benchmarks.builtin() and not req.replay_table:
         bench = benchmarks.load(req.benchmark)
         shown = [f"`{x}`" + ("" if bench.layouts[x].validated else " (ldbench layout)")
                  for x in req.layouts if x in bench.layouts]

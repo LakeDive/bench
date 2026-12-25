@@ -319,7 +319,7 @@ def _same(a: Path, b: Path) -> bool:
 def add_run(run_dir: Path, folder: Path) -> None:
     """Add a run to a results folder. A run that is there already is never replaced."""
     with tempfile.TemporaryDirectory(prefix="lakedive-run-") as tmp:
-        ready, _ = publish_run(run_dir, Path(tmp), unlisted=False)
+        ready, _ = publish_run(run_dir, Path(tmp), unlisted=False, private=True)
         dest = folder / "runs" / run_dir.name
         if dest.exists():
             if not _same(ready, dest):
@@ -339,7 +339,7 @@ def check_shown(runs: Sequence[Path], tmp: Path) -> None:
     """Stop when the site cannot show one of the runs: it would be in the results for good, and in everybody's way."""
     for run in runs:
         trial = tmp / "trial" / run.name
-        publish_run(run, trial / "results", unlisted=False)
+        publish_run(run, trial / "results", unlisted=False, private=True)
         try:
             site.build_data(trial / "results", trial / "site", links=False)
             problem = "" if private_site.served_runs(trial / "site") == {f"runs/{run.name}"} else "its result.json cannot be read"
@@ -377,7 +377,8 @@ class Results:
                 add_run(run, folder)
             else:
                 push_results(run, self.at.url, unlisted=False, replace=False, env=dict(self.git),
-                             login=dict(self.login), before_push=lambda clone: check_remote(clone, self.at, self.git))
+                             login=dict(self.login), before_push=lambda clone: check_remote(clone, self.at, self.git),
+                             private=True)
         self.added = {r.name for r in runs} - known
         for run in sorted(self.added):
             log.info("%s run %s", "dry run: would add" if self.dry_run else "added", run)

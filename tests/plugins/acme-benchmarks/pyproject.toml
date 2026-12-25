@@ -1,0 +1,18 @@
+# A package outside ldbench that brings a benchmark; tests/test_benchmark_plugins.py builds and installs it.
+[project]
+name = "acme-benchmarks"
+version = "0.1.0"
+description = "An example benchmark plugin for the tests of ldbench"
+requires-python = ">=3.11"
+
+[project.entry-points."ldbench.benchmarks"]
+acme-dash = "acme_benchmarks:DASH_DIR"
+# what a careless or hostile package could also announce
+ssb = "acme_benchmarks:DASH_DIR"
+acme-alias = "acme_benchmarks:DASH_DIR"
+acme-broken = "acme_benchmarks.missing:DASH_DIR"
+"../acme-dash" = "acme_benchmarks:DASH_DIR"
+
+[build-system]
+requires = ["uv_build>=0.7"]
+build-backend = "uv_build"

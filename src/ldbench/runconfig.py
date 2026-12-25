@@ -179,8 +179,8 @@ def access_settings(bench: benchmarks.Benchmark, mode: str | None, engine: str =
     prof = profiles.access_control(mode)
     prof = dict(profiles.access_control((prof.get("per_engine") or {}).get(engine, mode)))
     ours = bench.access_control.get(prof["family"]) or {}
-    prof["policy"] = str(bench.dir / ours["policy"]) if ours.get("policy") else None
-    prof["rules"] = yaml.safe_load((bench.dir / ours["rules"]).read_text()) if ours.get("rules") else None
+    prof["policy"] = str(bench.resolve_file(ours["policy"], f"access_control.{prof['family']}.policy")) if ours.get("policy") else None
+    prof["rules"] = yaml.safe_load(bench.resolve_file(ours["rules"], f"access_control.{prof['family']}.rules").read_text()) if ours.get("rules") else None
     return prof
 
 

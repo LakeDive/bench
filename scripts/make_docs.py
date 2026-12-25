@@ -140,11 +140,11 @@ def main() -> None:
              "`src/ldbench/tags.py`, plus a few the SQL does not show). Select them with `queries: tag:<name>`",
              "(comma separated: any of them) in a run, request or `ldbench queries`; the `by-tag` workflow runs the",
              "queries with the tags from every benchmark.", "",
-             "| tag | meaning | " + " | ".join(benchmarks.available()) + " |",
-             "|---|---|" + "---|" * len(benchmarks.available())]
+             "| tag | meaning | " + " | ".join(benchmarks.builtin()) + " |",
+             "|---|---|" + "---|" * len(benchmarks.builtin())]
     for tag, meaning in tags.TAGS.items():
         lines.append(f"| `{tag}` | {meaning} | "
-                     + " | ".join(str(len(tags.tagged(n, tag))) for n in benchmarks.available()) + " |")
+                     + " | ".join(str(len(tags.tagged(n, tag))) for n in benchmarks.builtin()) + " |")
     lines.append("")
     for name in ("tpch", "tpcds", "clickbench", "ssb", "hierarchy", "logistics"):
         b = benchmarks.load(name)

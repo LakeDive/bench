@@ -333,7 +333,7 @@ def publish(artifact: Path, run_id: str) -> Path:
     check_run(run_dir)
     server, repo = this_repository(os.environ)
     os.environ.update(git_env(server, os.environ.pop("GITHUB_TOKEN", None)))
-    push_results(run_dir, f"{server}/{repo}.git", unlisted=False, replace=False)
+    push_results(run_dir, f"{server}/{repo}.git", unlisted=False, replace=False, private=True)
     return run_dir
 
 

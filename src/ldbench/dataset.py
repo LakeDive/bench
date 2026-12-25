@@ -298,11 +298,12 @@ def _table_props(tl: benchmarks.TableLayout) -> list[str]:
 def _raw_prefix(benchmark: str, sf: str, keep: bool):
     """Where the raw files go in the storage. The loader reads and ldbench deletes them by directory, so on a shared
     stack every build has one of its own, gone at the end: another build may load the same benchmark at the same time."""
-    prefix = f"{stack.STACK.raw_bucket}/{benchmark}/sf{benchmarks.format_sf(sf)}"
+    ds_name = benchmarks.load(benchmark).dataset_name
+    prefix = f"{stack.STACK.raw_bucket}/{ds_name}/sf{benchmarks.format_sf(sf)}"
     if not stack.STACK.shared:
         # An interrupted build's files are reused, but only by the same generator definition; _build() deletes them
-        definition = json.dumps(benchmarks.load(benchmark).generator, sort_keys=True, default=str)
-        with _raw_data_lock(home() / "data" / benchmark / f"sf{benchmarks.format_sf(sf)}.build"):   # one load at a time
+        definition = json.dumps(benchmarks.load(ds_name).generator, sort_keys=True, default=str)
+        with _raw_data_lock(home() / "data" / ds_name / f"sf{benchmarks.format_sf(sf)}.build"):   # one load at a time
             yield f"{prefix}/{hashlib.sha256(definition.encode()).hexdigest()[:12]}"
         return
     prefix += f"-{uuid.uuid4().hex[:12]}"
@@ -329,14 +330,15 @@ def _check_no_tables(q, ds: DatasetId, bench: benchmarks.Benchmark) -> None:
 
 
 def _dataset(benchmark: str, sf: str, layout: str | None, loader: str = DEFAULT_LOADER, tag_writer: bool = False):
-    """(benchmark, layout, loader if it is part of the id, id) of a dataset."""
+    """(dataset benchmark, layout, loader if it is part of the id, id) of a dataset."""
     bench = benchmarks.load(benchmark)
+    ds_bench = benchmarks.load(bench.dataset_name)
     sf = benchmarks.format_sf(sf)
     if sf not in bench.scale_factors():
         raise ValueError(f"{benchmark} has canonical queries for scale factors {bench.scale_factors()}, not {sf}")
     lay = bench.layout(layout)
     target = get_engine("trino").resolve(loader) if tag_writer else None
-    return bench, lay, target, DatasetId(bench.name, sf, lay.name, writer_tag(target) if target else "")
+    return ds_bench, lay, target, DatasetId(ds_bench.name, sf, lay.name, writer_tag(target) if target else "")
 
 
 def _rebuilding(ds: DatasetId) -> Path:
@@ -428,8 +430,8 @@ def _build(raw_prefix: str, benchmark: str, sf: str, layout: str | None = None, 
     log.info("raw data uploaded to s3://%s", raw_prefix)
     staging_ddl = staging_select = None
     if bench.staging:
-        staging_ddl = (bench.dir / bench.staging["ddl"]).read_text()
-        staging_select = (bench.dir / bench.staging["select"]).read_text()
+        staging_ddl = bench.resolve_file(bench.staging["ddl"], "staging.ddl").read_text()
+        staging_select = bench.resolve_file(bench.staging["select"], "staging.select").read_text()
 
     target = target or engine.resolve(loader)
     # Partitioned and sorted writes keep many writers open; give the loader query enough memory.

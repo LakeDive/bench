@@ -10,7 +10,8 @@ from ldbench.util import read_json, result_file, write_json_gz
 def _run(tmp_path, name="20261214T074403Z-a2a959", plan="Fragment 0\n" * 1000):
     run_dir = tmp_path / "results" / name
     run_dir.mkdir(parents=True)
-    r = {"run_id": name, "queries": [{"query": "q01", "config_id": "c1", "plan": {"text": plan}}]}
+    r = {"run_id": name, "benchmark": {"name": "tpch"},
+         "queries": [{"query": "q01", "config_id": "c1", "plan": {"text": plan}}]}
     (run_dir / "result.json").write_text(json.dumps(r, indent=2))
     (run_dir / "summary.md").write_text("summary\n")
     return run_dir, r

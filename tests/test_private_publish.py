@@ -225,7 +225,7 @@ def world(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(pp, "address", lambda s: w.url)
     monkeypatch.setattr(pp, "CLOUDFLARE_API", f"{api_url}/cloudflare/")
     monkeypatch.setattr(pp, "terminal", lambda: w.terminal)
-    monkeypatch.setattr(site_data, "_build_meta", lambda out: {})   # slow, and the same for every site
+    monkeypatch.setattr(site_data, "_build_meta", lambda out, runs=None: {})   # slow, and the same for every site
     for name, value in (("SETTLE_S", 0), ("RETRY_S", 0.01), ("CHECK_S", 0.1)):
         monkeypatch.setattr(pp, name, value)
     # the command changes its environment: give it a small one, and put the old one back after the test

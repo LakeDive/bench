@@ -469,6 +469,30 @@ docs/                     the docs (also rendered at bench.lakedive.org/docs), b
    `ldbench check-sql -b <b> -t <version> --engine <name>` plans every query on empty tables, which Trino creates, and
    shows the queries that still need an override.
 
+## Adding a private benchmark package
+
+You can run your own private queries (on your own tables or on the tables of a built-in benchmark) without modifying
+this repository. Package a benchmark directory with the same layout (`benchmark.yaml`, `queries/`, optional
+`descriptions.yaml`, `schema.yaml`, `overrides/<engine>/`) and announce it through the `ldbench.benchmarks` entry-point
+group:
+
+```toml
+[project.entry-points."ldbench.benchmarks"]
+mydashboards = "my_package.ldbench_benchmarks:BENCHMARK_DIR"
+```
+
+- **Reuse existing tables:** set `dataset: ssb` (or another benchmark name) in `benchmark.yaml` to reuse that
+  benchmark's tables, schema, layouts, scale factors and built dataset without generating or loading anything twice.
+- **Check installation:** `ldbench benchmarks list` shows every built-in benchmark and installed plugin (broken plugins
+  are listed with their error and do not hide the others; built-in names cannot be replaced).
+- **Privacy boundaries:** hosted requests (`request.py`), `ldbench gate --confirm` and public publishing
+  (`ldbench publish`) only allow built-in benchmarks. Use `ldbench publish-private-site` to publish private benchmark
+  runs; `result.json` records the benchmark's title, disclaimer and query descriptions so reports and the private site
+  build even on machines where the plugin package is not installed.
+
+See [docs/how-to.md](docs/how-to.md#private-benchmark-packages) and the example package in
+[`tests/plugins/acme-benchmarks/`](tests/plugins/acme-benchmarks/).
+
 After changing benchmark definitions, regenerate `docs/benchmarks.md` with
 `uv run python scripts/make_docs.py` (and `scripts/make_generated_schemas.py` after changing a data generator).
 [AGENTS.md](AGENTS.md) describes the conventions for working on this repository.

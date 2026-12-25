@@ -574,7 +574,7 @@ OF_TRINO = {"colab prepare", "dataset build", "discover", "external", "images li
             "replay plan", "replay run", "request by-tag", "request from-inputs", "request from-issue",
             "request from-json", "request prepare", "request run", "request sweep", "sweep",
             "targets releases"}   # AGENTS.md says why
-WITHOUT_ENGINES = {"chart", "compose", "dataset list", "gitlab-issue poll", "init-onprem", "layouts",
+WITHOUT_ENGINES = {"benchmarks list", "chart", "compose", "dataset list", "gitlab-issue poll", "init-onprem", "layouts",
                    "private-cloud", "private-request", "private-site", "profiles check", "profiles list",
                    "progress comment", "progress end", "progress fetch", "progress register",
                    "publish-github", "publish-private-site", "request cleanup", "serve", "setup", "stack down", "stack export",

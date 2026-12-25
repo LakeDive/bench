@@ -114,6 +114,23 @@ def dataset_list() -> None:
                    f"{size:.0f} MB loader=Trino {m['loader']['version']} built {m['built_at']}")
 
 
+@main.group("benchmarks")
+def benchmarks_cmd() -> None:
+    """Built-in benchmarks and benchmark plugins installed next to ldbench."""
+
+
+@benchmarks_cmd.command("list")
+def benchmarks_list() -> None:
+    """Every benchmark, where it comes from, its dataset and queries (loads the installed plugins)."""
+    for b in benchmarks.listing():
+        detail = b["error"] or (
+            f"{b['queries']} queries, scale factors {', '.join(b['scale_factors'])}"
+            + (f", dataset {b['dataset']}" if b.get("dataset") else "")
+            + f"  ({b['title']})"
+        )
+        click.echo(f"{b['name']:15s} {b['origin']:30s} {detail}")
+
+
 @main.command("layouts")
 @click.option("--benchmark", "-b", default=None)
 def layouts(benchmark) -> None:
@@ -1611,7 +1628,10 @@ def publish(run_dir: Path, results_repo: Path, unlisted: bool, token_out: Path |
     """Copy a run (result.json, summary.md, load-test files, profiles) into a results repository checkout."""
     from .publishing import publish_run
 
-    dest, token = publish_run(run_dir, results_repo, unlisted)
+    try:
+        dest, token = publish_run(run_dir, results_repo, unlisted)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
     if token_out and token:
         token_out.write_text(token)
     click.echo(f"published {run_dir.name} to {dest}{' (unlisted)' if unlisted else ''}")
@@ -1787,7 +1807,7 @@ def request_by_tag(targets, tags, profile, preset, access_control, sf, publish) 
     names = [t.strip() for t in tags.split(",") if t.strip()]
     selection = ",".join(f"tag:{t}" for t in names)
     out, lines = [], []
-    for name in benchmarks.available():
+    for name in benchmarks.builtin():
         req = rq.validate(rq.Request(targets=list(targets), benchmark=name, scale_factor=sf, profile=profile,
                                      preset=preset, queries=selection, access_control=access_control,
                                      publish=publish,

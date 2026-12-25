@@ -327,12 +327,13 @@ def fmt_ratio(r: dict | None) -> str:
     return s
 
 
-def disclaimer(benchmark: str) -> str:
-    """The results notice a benchmark's definition asks for (benchmark.yaml `disclaimer`)."""
+def disclaimer(benchmark: str, recorded: str | None = None) -> str:
+    """The results notice a benchmark's definition asks for (benchmark.yaml `disclaimer`), or the copy recorded in
+    result.json when the benchmark came from a plugin that is not installed here."""
     try:
         text = benchmarks.load(benchmark).disclaimer
     except ValueError:
-        text = ""
+        text = recorded or ""
     return text or "Results are derived from TPC benchmarks and are not comparable to published TPC results."
 
 
@@ -488,7 +489,7 @@ def markdown(result: dict, a: dict) -> str:
             lines.append(f"| `{row['key']}` | " + " | ".join(
                 html.escape(row["values"].get(c["id"]) or "–") for c in a["configs"]) + " |")
         lines += ["", "</details>", ""]
-    lines.append(f"_{disclaimer(b['name'])}_")
+    lines.append(f"_{disclaimer(b['name'], b.get('disclaimer'))}_")
     return "\n".join(lines) + "\n"
 
 
@@ -575,7 +576,7 @@ def payload(result: dict, a: dict) -> dict:
     try:
         descriptions = benchmarks.load(result["benchmark"]["name"]).descriptions()
     except ValueError:
-        descriptions = {}
+        descriptions = dict((result.get("benchmark") or {}).get("descriptions") or {})
     for row in a["queries"]:
         qid = row["query"]
         cells = {}

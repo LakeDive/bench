@@ -31,7 +31,7 @@ def _running(engine, target, bench: benchmarks.Benchmark, mode: str | None = Non
 
 def _create_tables(s, bench: benchmarks.Benchmark, schema: str) -> None:
     s.execute(f"CREATE SCHEMA IF NOT EXISTS iceberg.{schema}")
-    for table, cols in yaml.safe_load((bench.dir / "schema.yaml").read_text())["tables"].items():
+    for table, cols in yaml.safe_load(bench.schema_path().read_text())["tables"].items():
         s.execute(f"CREATE TABLE IF NOT EXISTS iceberg.{schema}.{table} ("
                   + ", ".join(f"{c} {t}" for c, t in cols) + ")")
     empty = bench.generator.get("empty_tables")
@@ -54,7 +54,7 @@ def check(benchmark: str, target_spec: str, engine_name: str = "trino", sf: str 
         runconfig.check_stack(engine)
     stack.ensure_up()
     target = engine.resolve(target_spec)
-    schema = f"{bench.name}_empty"
+    schema = f"{bench.dataset_name}_empty"
     props = dict(bench.engine_overrides(engine_name).get("session") or {})
     if not trino:
         loader = get_engine("trino")

@@ -1338,3 +1338,58 @@ writes `http://<address>:<port>` to `$LDBENCH_CONFIG_DIR/coordinator-url`. As on
 of `lineitem` at scale factor 1 (6 million rows) are 1.0 GB as Arrow data, 169 bytes per row, for both engines, and its
 first column alone is 48 MB. Over 10 Gbit/s the 1.0 GB takes at least 0.8 seconds, whatever the engine does. Most queries of
 the benchmarks return few rows, so look at the number of rows before you compare a query that returns many.
+
+## Private benchmark packages
+
+To run your own private queries with ldbench and publish them to your private site without changing this repository,
+put the benchmark directory in a Python package and announce it under the `ldbench.benchmarks` entry-point group:
+
+```toml
+[project.entry-points."ldbench.benchmarks"]
+mydashboards = "my_package.ldbench_benchmarks:BENCHMARK_DIR"
+```
+
+`BENCHMARK_DIR` is a `pathlib.Path` (or string, or zero-argument callable returning one) pointing to a directory with
+the same layout as `src/ldbench/benchmarks/<name>/`:
+
+- `benchmark.yaml` (`name` must match the entry-point name)
+- `queries/any/<id>.sql` (or `queries/sf<N>/<id>.sql`)
+- optional `descriptions.yaml`, `schema.yaml`, `overrides/<engine>/`
+
+### Reusing an existing dataset
+
+If your queries read the tables of a built-in benchmark (for example SSB or TPC-H), set `dataset:` in `benchmark.yaml`:
+
+```yaml
+name: mydashboards
+title: My SSB Dashboards
+dataset: ssb
+disclaimer: "Private dashboard queries on SSB tables."
+queries: [d01, d02]
+```
+
+Setting `dataset: ssb` inherits `tables`, `scale_factors`, `layouts`, `default_layout`, `generator` and `schema.yaml`
+from `ssb`. `ldbench run`, `ldbench load`, `ldbench dataset build` and `ldbench check-sql` reuse the existing `ssb`
+Iceberg schema and dataset manifest without generating or loading anything twice.
+
+### Checking, running and publishing
+
+```bash
+uv pip install ./my-benchmarks
+uv run ldbench benchmarks list
+uv run ldbench check-sql -b mydashboards -t 484
+uv run ldbench compare latest --engine duckdb -b mydashboards --sf 1 --warmup 0 -n 1
+uv run ldbench load 484 -b mydashboards --sf 1 --users 1,4 --duration 30s
+uv run ldbench publish-private-site results/<run_id> --results-repo <private-repo-or-dir>
+```
+
+- **Isolation and failures:** a plugin cannot take the name of a built-in benchmark. A broken plugin (import error,
+  invalid YAML, unknown or cyclic `dataset:`) is shown with its error in `ldbench benchmarks list` and does not stop
+  other benchmarks from working.
+- **Never public or from requests:** hosted requests (`request.py`), `ldbench gate --confirm`, `ldbench publish`
+  (public results branch) and `scripts/make_docs.py` allow built-in benchmarks only.
+- **Site builds without the package installed:** runs of a plugin benchmark record their title, disclaimer, table names,
+  query descriptions and tags in `result.json`, so reports and `ldbench publish-private-site` / `ldbench data build`
+  show them even on a machine where the plugin package is not installed.
+
+See [`tests/plugins/acme-benchmarks/`](../tests/plugins/acme-benchmarks/) for a complete working example.

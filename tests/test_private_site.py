@@ -415,19 +415,19 @@ def test_the_loser_of_two_publishers_of_one_id_does_not_report_success(tmp_path,
     def run(cmd, **kwargs):
         if "push" in cmd and not raced:
             raced.append(True)
-            publishing.push_results(theirs, url, False, replace=False)
+            publishing.push_results(theirs, url, False, replace=False, private=True)
         return real_run(cmd, **kwargs)
 
     monkeypatch.setattr(publishing, "run", run)
     monkeypatch.setattr(publishing.time, "sleep", lambda s: None)
     with pytest.raises(RuntimeError, match="failed to push"):
-        publishing.push_results(ours, url, False, replace=False)
+        publishing.push_results(ours, url, False, replace=False, private=True)
     stored = subprocess.run(["git", "-C", str(remote), "show", f"results:runs/{RUN}/result.json.gz"], check=True, capture_output=True)
     assert json.loads(gzip.decompress(stored.stdout))["queries"] == ["theirs"]
     raced.clear()   # another id at the same moment: both get in
     other = _run(tmp_path / "other", "20261203-101500-abc123")
     theirs = _run(tmp_path / "third", "20261204-101500-abc123")
-    publishing.push_results(other, url, False, replace=False)
+    publishing.push_results(other, url, False, replace=False, private=True)
     assert {p.split("/")[1] for p in _published(remote)} >= {"20261203-101500-abc123", "20261204-101500-abc123"}
 
 
