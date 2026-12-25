@@ -16,6 +16,7 @@ from . import (
     __version__,
     benchmarks,
     command_cluster,
+    cpumeter,
     dataset,
     machine,
     progress,
@@ -230,6 +231,7 @@ class Configuration:
         self.props = props
         self.access_mode = access_mode
         self.record = record
+        self.cpu_meter: cpumeter.CpuMeter | None = None
         self.storage_proxy = None   # storageproxy.Proxy while one runs
         self.clock = timeuse.Clock()   # the run's, when it records its time_use
         self.telemetry: list[dict] = []
@@ -341,6 +343,9 @@ def open_configuration(config_id: str, t: TargetSpec, v: Variant, target: Resolv
         if bench.overrides and not bench.engine_overrides(t.engine):
             record["benchmark_settings_not_applied"] = bench.overrides
         conf = Configuration(config_id, engine, running, schema, props, access_mode, record, limit_s=limit_s)
+        meter, meter_meta = cpumeter.from_engine(running)
+        conf.cpu_meter = meter
+        record["cpu_meter"] = meter_meta
         if cluster_profile is not None:
             from . import clusterprofile
 
@@ -385,19 +390,34 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
     for i in range(warmup + repetitions):
         warm = i < warmup
         opa_before = conf.opa_request_count()
+        cpu_before = conf.cpu_meter.sample() if conf.cpu_meter else None
+        engine_cpu: dict[str, Any] | None = None
         try:
             wall, stats, result_sets, ids = _execute_query(session, q, conf.clock,
                                                            "warmup" if warm else "measured")
             opa_after = conf.opa_request_count() if opa_before is not None else None
             if opa_after is not None:  # policy queries this query sent to OPA
                 stats["opa_requests"] = opa_after - opa_before
+            if cpu_before is not None and conf.cpu_meter is not None:
+                cpu_after = conf.cpu_meter.sample()
+                diff = conf.cpu_meter.diff(cpu_before, cpu_after)
+                if diff["ok"]:
+                    stats["engine_cpu_ms"] = diff["engine_cpu_ms"]
+                    engine_cpu = {"ms": diff["engine_cpu_ms"], "by_role": diff["by_role"],
+                                  "targets": diff["targets"]}
+                else:
+                    engine_cpu = {"invalid": True, "reason": diff["reason"]}
+                    log.warning("%s %s engine CPU invalid: %s", conf.id, q.id, diff["reason"])
         except Exception as e:  # noqa: BLE001
             rec.status, rec.error = "error", mask_secrets(str(e))[:2000]
             rec.executions.append({"round": rnd, "rep": i, "warmup": warm, "ok": False})
             log.warning("%s %s failed: %s", conf.id, q.id, rec.error[:300])
             return
-        rec.executions.append({"round": rnd, "rep": i, "warmup": warm, "ok": True,
-                               "wall_ms": round(wall, 3), "query_ids": ids, "stats": stats})
+        exec_rec: dict[str, Any] = {"round": rnd, "rep": i, "warmup": warm, "ok": True,
+                                    "wall_ms": round(wall, 3), "query_ids": ids, "stats": stats}
+        if engine_cpu is not None:
+            exec_rec["engine_cpu"] = engine_cpu
+        rec.executions.append(exec_rec)
         if rec.validation is None:
             with conf.clock.part("results"):
                 _check_result(bench, q, rec, sf, result_sets)

@@ -51,6 +51,8 @@ src/ldbench/
   runner.py              open_configuration() (one fresh cluster per configuration, sessions per user, telemetry,
                          cluster profile; shared by every run kind), measure_query(), plan capture, result.json
   timeuse.py             `time_use` in result.json: clocks that give every moment of a run to one part
+  cpumeter.py            external cgroup v2 CPU meter (`engine_cpu_ms`, idle CPU rate, per-role breakdown, fail-closed
+                         identity/limit/OOM checks); `engines/_cpumeter.py` is the stdlib-only parser + read-only server
   profiling.py           optional profile pass (async-profiler, JMX, query profiles)
   telemetry.py           background sampler (jmx catalog, system.runtime.queries) -> telemetry[] in result.json
   clusterprofile.py      what a cluster shows about itself (+ what the user provides), diffs between runs

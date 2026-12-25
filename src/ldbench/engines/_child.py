@@ -20,15 +20,44 @@ from pathlib import Path
 MEMORY_CHECK_S = 0.01
 WORKER = Path(__file__).with_name("_worker.py")
 NONCE = PROOF = 32   # bytes
+_SYSTEMD_SCOPE: bool | None = None
+
+
+def _can_systemd_scope() -> bool:
+    """Whether `systemd-run --user --scope` works here (puts the engine in its own cgroup v2)."""
+    global _SYSTEMD_SCOPE
+    if os.environ.get("LDBENCH_NO_SYSTEMD_SCOPE", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if _SYSTEMD_SCOPE is None:
+        if not shutil.which("systemd-run") or not Path("/sys/fs/cgroup/cgroup.controllers").exists():
+            _SYSTEMD_SCOPE = False
+        else:
+            try:
+                r = subprocess.run(["systemd-run", "--user", "--scope", "-q", "--", "true"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+                _SYSTEMD_SCOPE = r.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                _SYSTEMD_SCOPE = False
+    return _SYSTEMD_SCOPE
 
 
 def start(site: Path, worker: Path, workdir: Path, stderr, spill_lock: int | None = None) -> subprocess.Popen:
     """_worker.py with the engine's `worker` and the packages of `site`."""
     # nothing of this environment that the engine could use: no credentials, proxies or home directory
-    env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ") if k in os.environ}
-    return subprocess.Popen([sys.executable, "-I", "-S", str(WORKER), str(site), str(worker)], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=stderr, cwd=workdir, env={**env, "HOME": str(workdir)},
-                            start_new_session=True, pass_fds=[] if spill_lock is None else [spill_lock])
+    worker_env = {**{k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TZ") if k in os.environ},
+                  "HOME": str(workdir)}
+    cmd = [sys.executable, "-I", "-S", str(WORKER), str(site), str(worker)]
+    proc_env = worker_env
+    if _can_systemd_scope():
+        env_bin = shutil.which("env") or "/usr/bin/env"
+        # Pass env via Popen(env=...) and unset only the systemd bus vars so no env values ever appear in argv
+        proc_env = {**worker_env,
+                    **{k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}}
+        cmd = ["systemd-run", "--user", "--scope", "-q", "--", env_bin,
+               "-u", "XDG_RUNTIME_DIR", "-u", "DBUS_SESSION_BUS_ADDRESS", "--", *cmd]
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, cwd=workdir,
+                            env=proc_env, start_new_session=True,
+                            pass_fds=[] if spill_lock is None else [spill_lock])
 
 
 def _memory_in_use(pid: int) -> int:

@@ -556,6 +556,18 @@ def summarize_level(events: list[dict], level: dict, samples: list[dict] | None 
             out[k] = level[k]
     if samples:
         out["cluster"] = telemetry.window(samples, measured_from, level["end"])
+    if ec := level.get("engine_cpu"):
+        if ec.get("ok"):
+            out["engine_cpu_ms_total"] = round(ec["engine_cpu_ms"], 1)
+            # engine_cpu_ms spans the full level window [start, end] including ramp and drain,
+            # so divide by all finished ok queries in that same window (not only post-ramp).
+            all_ok_count = sum(1 for e in ev if e.get("status") == "ok")
+            if all_ok_count:
+                out["engine_cpu_ms_per_query"] = round(ec["engine_cpu_ms"] / all_ok_count, 3)
+            if ec.get("by_role"):
+                out["engine_cpu_by_role"] = ec["by_role"]
+        else:
+            out["engine_cpu_invalid"] = ec.get("reason") or "invalid"
     return {k: v for k, v in out.items() if v is not None}
 
 
@@ -786,11 +798,18 @@ def run_load(cfg_dict: dict, output: Path, began: float | None = None) -> Path:
                                 live_stats.level(name, 0, index=li + 1, levels=len(spec.users), users=users,
                                                  round=rnd + 1, expected_s=spec.ramp + spec.duration)
                                 restarts, first = len(conf.restarts()), len(driver.events)
+                                cpu_before = conf.cpu_meter.sample() if conf.cpu_meter else None
                                 with clock.part("ramp"):
                                     level = driver.run_closed(streams, name, spec.duration, spec.ramp,
                                                               spec.think_time, spec.drain_timeout)
                                     clock.switch("measured", spec.ramp)
                                     clock.switch("drain", spec.duration)
+                                if cpu_before is not None and conf.cpu_meter is not None:
+                                    cpu_after = conf.cpu_meter.sample()
+                                    level["engine_cpu"] = conf.cpu_meter.diff(cpu_before, cpu_after)
+                                    if not level["engine_cpu"]["ok"]:
+                                        log.warning("  level %s engine CPU invalid: %s", name,
+                                                    level["engine_cpu"]["reason"])
                                 level["round"] = rnd
                                 restarted = _restarts(conf, restarts, driver.events[first:])
                                 why = [disturbed, level.get("disturbed")]

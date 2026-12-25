@@ -163,17 +163,40 @@ def _sum(values: list[float | None]) -> float | None:
     return None if values and all(v is None for v in values) else sum(v or 0 for v in values)
 
 
+def _sum_complete(values: list[float | None]) -> float | None:
+    """None when there are no values or any query is missing/invalid — never turns missing into 0."""
+    return sum(values) if values and all(v is not None for v in values) else None
+
+
+def _role_medians(q: dict | None) -> dict[str, float]:
+    """Median per-role engine CPU (ms) across measured ok executions of one query."""
+    if not q:
+        return {}
+    by_role: dict[str, list[float]] = {}
+    for e in q.get("executions") or []:
+        if e.get("warmup") or not e.get("ok"):
+            continue
+        ec = e.get("engine_cpu") or {}
+        if ec.get("invalid"):
+            continue
+        for role, ms in (ec.get("by_role") or {}).items():
+            if isinstance(ms, (int, float)):
+                by_role.setdefault(role, []).append(float(ms))
+    return {role: statistics.median(vals) for role, vals in by_role.items() if vals}
+
+
 def analyze(result: dict, baseline: str | None = None) -> dict:
     configs = [c for c in result["configurations"] if "start_error" not in c]
     failed_configs = [c for c in result["configurations"] if "start_error" in c]
     if not configs:
         return {"configs": [], "failed_configs": failed_configs, "baseline": None, "queries": [], "totals": {},
-                "changes": [], "cpu_changes": [], "input_changes": [], "common_queries": 0, "config_diff": []}
+                "changes": [], "cpu_changes": [], "engine_cpu_changes": [], "input_changes": [],
+                "common_queries": 0, "config_diff": []}
     base = baseline or configs[0]["id"]
     engines = {c["id"]: c.get("engine") or "trino" for c in configs}
     by = {(q["config_id"], q["query"]): q for q in result["queries"]}
     qids = list(dict.fromkeys(q["query"] for q in result["queries"]))
-    rows, changes, cpu_changes, input_changes = [], [], [], []
+    rows, changes, cpu_changes, engine_cpu_changes, input_changes = [], [], [], [], []
     all_ok = []
     for qid in qids:
         cells = {}
@@ -189,6 +212,8 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
                 "median_ms": _median(q, "wall_ms"),
                 "cv": (q["summary"].get("wall_ms") or {}).get("cv"),
                 "cpu_ms": _median(q, "total_cpu_ms"),
+                "engine_cpu_ms": _median(q, "engine_cpu_ms"),
+                "engine_cpu_by_role": _role_medians(q),
                 "input_bytes": _median(q, "physical_input_bytes"),
                 "input_rows": _median(q, "physical_input_positions"),
                 "peak_mem": _median(q, "peak_user_memory_reservation_bytes"),
@@ -199,6 +224,8 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
             if c["id"] != base and bq and q["status"] == "ok" and bq["status"] == "ok":
                 cell["ratio"] = stats.ratio_ci(_measured(bq, "wall_ms"), _measured(q, "wall_ms"))
                 cell["cpu_ratio"] = stats.ratio_ci(_measured(bq, "total_cpu_ms"), _measured(q, "total_cpu_ms"))
+                cell["engine_cpu_ratio"] = stats.ratio_ci(_measured(bq, "engine_cpu_ms"),
+                                                          _measured(q, "engine_cpu_ms"))
                 bi, hi = _median(bq, "physical_input_bytes"), cell["input_bytes"]
                 cell["input_ratio"] = (hi / bi) if bi and hi is not None else None
                 bp = query_plan_hash(bq)
@@ -214,6 +241,10 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
                 if r and r["significant"] and abs(r["ratio"] - 1) >= SIGNIFICANT_CHANGE:
                     cpu_changes.append({"query": qid, "config": c["id"], "ratio": r["ratio"], "low": r["low"],
                                         "high": r["high"], "plan_changed": cell["plan_changed"]})
+                r = cell["engine_cpu_ratio"]
+                if r and r["significant"] and abs(r["ratio"] - 1) >= SIGNIFICANT_CHANGE:
+                    engine_cpu_changes.append({"query": qid, "config": c["id"], "ratio": r["ratio"], "low": r["low"],
+                                               "high": r["high"], "plan_changed": cell["plan_changed"]})
                 # bytes read from storage do not depend on timing noise: a change means pruning or pushdown changed
                 if cell["input_ratio"] is not None and abs(cell["input_ratio"] - 1) >= INPUT_CHANGE:
                     input_changes.append({"query": qid, "config": c["id"], "ratio": cell["input_ratio"],
@@ -237,14 +268,36 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
                   if r["query"] in all_ok and r["cells"][cid] and r["cells"][cid].get("ratio")]
         cpu_ratios = [r["cells"][cid]["cpu_ratio"]["ratio"] for r in rows
                       if r["query"] in all_ok and r["cells"][cid] and r["cells"][cid].get("cpu_ratio")]
+        engine_cpu_ratios = [r["cells"][cid]["engine_cpu_ratio"]["ratio"] for r in rows
+                             if r["query"] in all_ok and r["cells"][cid] and r["cells"][cid].get("engine_cpu_ratio")]
+        ecpu_vals = [r["cells"][cid]["engine_cpu_ms"] for r in rows if r["query"] in all_ok]
+        total_ecpu = _sum_complete(ecpu_vals)
+        role_totals: dict[str, float] = {}
+        if total_ecpu is not None:
+            for r in rows:
+                if r["query"] in all_ok and r["cells"][cid]:
+                    for role, ms in (r["cells"][cid].get("engine_cpu_by_role") or {}).items():
+                        role_totals[role] = role_totals.get(role, 0.0) + ms
+        invalid_reasons: list[str] = []
+        for q in result["queries"]:
+            if q.get("config_id") != cid:
+                continue
+            for ex in q.get("executions") or []:
+                if not ex.get("warmup") and ex.get("ok") and (ex.get("engine_cpu") or {}).get("invalid"):
+                    invalid_reasons.append(str((ex.get("engine_cpu") or {}).get("reason") or "invalid"))
         statuses = [r["cells"][cid]["status"] for r in rows if r["cells"][cid]]
         validations = [r["cells"][cid]["validation"] for r in rows if r["cells"][cid]]
         totals[cid] = {
             "total_ms": sum(m for m in medians if m is not None),
             "total_cpu_ms": _sum([r["cells"][cid]["cpu_ms"] for r in rows if r["query"] in all_ok]),
+            "total_engine_cpu_ms": total_ecpu,
+            "engine_cpu_by_role": {k: round(v, 3) for k, v in role_totals.items()} if role_totals else None,
+            "engine_cpu_invalid_count": len(invalid_reasons),
+            "engine_cpu_invalid_reasons": list(dict.fromkeys(invalid_reasons))[:5],
             "total_input_bytes": _sum([r["cells"][cid]["input_bytes"] for r in rows if r["query"] in all_ok]),
             "geomean_ratio": stats.geomean(ratios) if cid != base else 1.0,
             "cpu_geomean_ratio": stats.geomean(cpu_ratios) if cid != base else 1.0,
+            "engine_cpu_geomean_ratio": stats.geomean(engine_cpu_ratios) if cid != base else 1.0,
             "ok": statuses.count("ok"), "error": statuses.count("error"),
             "wrong_result": statuses.count("wrong_result"),
             "validated": validations.count("match"),
@@ -253,9 +306,11 @@ def analyze(result: dict, baseline: str | None = None) -> dict:
         }
     changes.sort(key=lambda x: x["ratio"])
     cpu_changes.sort(key=lambda x: x["ratio"])
+    engine_cpu_changes.sort(key=lambda x: x["ratio"])
     input_changes.sort(key=lambda x: x["ratio"])
     return {"configs": configs, "failed_configs": failed_configs, "baseline": base, "queries": rows,
-            "totals": totals, "changes": changes, "cpu_changes": cpu_changes, "input_changes": input_changes,
+            "totals": totals, "changes": changes, "cpu_changes": cpu_changes,
+            "engine_cpu_changes": engine_cpu_changes, "input_changes": input_changes,
             "common_queries": len(all_ok),
             "config_diff": config_diff(configs)}
 
@@ -347,6 +402,37 @@ def _machines(result: dict) -> str:
     return "; ".join(dict.fromkeys(str(m.get("display")) for m in machines))
 
 
+def _engine_cpu_notes(configs: list[dict], totals: dict[str, dict]) -> list[str]:
+    """Summarize what cgroup v2 CPU measurement counted, per-role breakdown, and idle CPU rate
+    (shown beside the query CPU, never subtracted), or why it was not measured."""
+    lines: list[str] = []
+    for c in configs:
+        cm = c.get("cpu_meter")
+        t = totals.get(c["id"], {})
+        if not cm:
+            if t.get("total_engine_cpu_ms") is not None:
+                continue
+            continue
+        if not cm.get("measured"):
+            why = cm.get("reason") or "not available"
+            lines.append(f"- **{c['id']}** Engine CPU: not measured ({why})")
+            continue
+        targets = cm.get("targets") or []
+        counted = ", ".join(f"{x['name']} ({x['role']}{', pod' if x.get('pod') else ''})" for x in targets)
+        parts = [f"counted: {counted}" if counted else "counted: engine cgroup"]
+        if roles := t.get("engine_cpu_by_role"):
+            parts.append("by role: " + ", ".join(f"{r} {fmt_ms(ms)}" for r, ms in sorted(roles.items())))
+        if cm.get("idle_cpu_ms_per_s") is not None:
+            parts.append(f"idle: {cm['idle_cpu_ms_per_s']:.1f} ms/s (not subtracted)")
+        if t.get("engine_cpu_invalid_count"):
+            reasons = "; ".join(t.get("engine_cpu_invalid_reasons") or ["invalid"])
+            parts.append(f"{t['engine_cpu_invalid_count']} invalid execution(s): {reasons}")
+        lines.append(f"- **{c['id']}** Engine CPU: " + "; ".join(parts))
+    if not lines:
+        return []
+    return ["**External CPU measurement (`engine_cpu_ms`):**", "", *lines, ""]
+
+
 def _no_plans(result: dict) -> str | None:
     without = result.get("runs_without_plans")
     if without or (without is None and not _captured_plans(result)):
@@ -382,20 +468,29 @@ def markdown(result: dict, a: dict) -> str:
     if note := _no_plans(result):
         lines += [note, ""]
     lines += [("| configuration | target | total (common queries) | vs baseline (geomean) | CPU "
-               "| CPU vs baseline (geomean) | ok | errors | wrong results | validated |"),
-              "|---|---|---|---|---|---|---|---|---|---|"]
+               "| CPU vs baseline (geomean) | Engine CPU (cgroup) | Engine CPU vs baseline | ok | errors | "
+               "wrong results | validated |"),
+              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
 
     def rel(c, g):
         return "baseline" if c["id"] == a["baseline"] else (f"{(g - 1) * 100:+.1f}%" if g else "–")
 
+    def fmt_ecpu(v):
+        return "not measured" if v is None else fmt_ms(v)
+
     for c in a["configs"]:
         t = a["totals"][c["id"]]
+        ecpu_rel = rel(c, t.get("engine_cpu_geomean_ratio")) if t.get("total_engine_cpu_ms") is not None else "–"
         lines.append(f"| {_label(c)} | `{c['target_spec']}` | {fmt_ms(t['total_ms'])} | {rel(c, t['geomean_ratio'])} | "
-                     f"{fmt_ms(t['total_cpu_ms'])} | {rel(c, t.get('cpu_geomean_ratio'))} | {t['ok']} | {t['error']} | "
+                     f"{fmt_ms(t['total_cpu_ms'])} | {rel(c, t.get('cpu_geomean_ratio'))} | "
+                     f"{fmt_ecpu(t.get('total_engine_cpu_ms'))} | {ecpu_rel} | {t['ok']} | {t['error']} | "
                      f"{t['wrong_result']} | {t['validated']} |")
     for c in a["failed_configs"]:
-        lines.append(f"| {c['id']} | – | failed to start | | | | | | | |")
+        lines.append(f"| {c['id']} | – | failed to start | | | | | | | | | |")
     lines.append("")
+    ecpu_notes = _engine_cpu_notes(a["configs"], a["totals"])
+    if ecpu_notes:
+        lines += ecpu_notes
     for c in a["configs"]:
         if c.get("overrides_not_applied"):
             lines += [(f"> **{c['id']}** runs on an existing cluster that keeps its own settings; not applied: "
@@ -438,6 +533,16 @@ def markdown(result: dict, a: dict) -> str:
         if len(a["cpu_changes"]) > MAX_LISTED:
             lines.append(f"\n{len(a['cpu_changes'])} significant CPU time changes in total; the {MAX_LISTED} largest "
                          "are listed.")
+        lines.append("")
+    if a.get("engine_cpu_changes"):
+        lines += [f"**Significant Engine CPU (cgroup) changes** (≥{SIGNIFICANT_CHANGE:.0%}, 95% CI excludes no change):", "",
+                  "| query | configuration | Engine CPU change [95% CI] | plan changed |", "|---|---|---|---|"]
+        shown = sorted(a["engine_cpu_changes"], key=lambda c: -abs(c["ratio"] - 1))[:MAX_LISTED]
+        for ch in sorted(shown, key=lambda c: c["ratio"]):
+            lines.append(f"| {ch['query']} | {ch['config']} | {fmt_ratio(ch)} | {plan_changed(ch)} |")
+        if len(a["engine_cpu_changes"]) > MAX_LISTED:
+            lines.append(f"\n{len(a['engine_cpu_changes'])} significant Engine CPU changes in total; the {MAX_LISTED} "
+                         "largest are listed.")
         lines.append("")
     if a.get("input_changes"):
         lines += [f"**Bytes read from storage changed** (≥{INPUT_CHANGE:.0%}; pruning or pushdown changed):", "",
@@ -531,6 +636,7 @@ def html_report(result: dict, a: dict, root: str | None = None, repo: str | None
 METRICS = [
     ("wall_ms", "Wall time", "time"),
     ("total_cpu_ms", "CPU time", "time"),
+    ("engine_cpu_ms", "Engine CPU (cgroup)", "time"),
     ("total_scheduled_ms", "Scheduled time", "time"),
     ("elapsed_ms", "Elapsed (engine)", "time"),
     ("planning_ms", "Planning time", "time"),
@@ -562,7 +668,7 @@ METRICS = [
     ("dynamic_filters", "Dynamic filters", "count"),
     ("opa_requests", "OPA requests", "count"),
 ]
-BOOTSTRAP_METRICS = {"wall_ms", "total_cpu_ms", "total_scheduled_ms", "elapsed_ms"}
+BOOTSTRAP_METRICS = {"wall_ms", "total_cpu_ms", "engine_cpu_ms", "total_scheduled_ms", "elapsed_ms"}
 
 
 def payload(result: dict, a: dict) -> dict:
@@ -645,7 +751,8 @@ def payload(result: dict, a: dict) -> dict:
                      "spec": c.get("target_spec"), "image": c.get("image"),
                      "commit": (c.get("source") or {}).get("commit"),
                      "pr": (c.get("source") or {}).get("pull_request"),
-                     "variant_description": c.get("variant_description")} for c in configs],
+                     "variant_description": c.get("variant_description"),
+                     "cpu_meter": c.get("cpu_meter")} for c in configs],
         "failed_configs": [{"id": c["id"], "error": c.get("start_error")} for c in a["failed_configs"]],
         "metrics": metrics,
         "queries": queries,

@@ -114,21 +114,23 @@ def test_fewer_than_three_samples_cannot_tell(n):
 
 def test_metric_nobody_reports_is_listed_and_a_limit_for_it_cannot_be_judged():
     r = result(query("base/default"), query("change/default"))
-    assert (judge(r)["exit_code"], judge(r)["not_checked"]) == (0, ["requests"])
+    assert (judge(r)["exit_code"], judge(r)["not_checked"]) == (0, ["engine_cpu", "requests"])
     assert "storage requests" in gate.text(judge(r))
+    assert "engine CPU time" in gate.text(judge(r))
     assert judge(r, required=["requests"])["exit_code"] == 2
+    assert judge(r, required=["engine_cpu"])["exit_code"] == 2
 
 
 def test_requests_counted_in_a_pass_of_their_own_are_not_called_missing():
     r = result(query("base/default"), query("change/default"))
-    assert "do not report it: storage requests" in gate.text(judge(r))
+    assert "do not report it: engine CPU time, storage requests" in gate.text(judge(r))
     for nothing in (None, [], {"configurations": []}, {"configurations": {"base/default": {"error": "no start"}}},
                     *({"configurations": {"base/default": {"queries": q}}} for q in ({"q01": {"error": "boom"}}, {"q01": None}, ["q01"]))):
-        assert "do not report it: storage requests" in gate.text(judge({**r, "storage_requests": nothing}))
+        assert "do not report it: engine CPU time, storage requests" in gate.text(judge({**r, "storage_requests": nothing}))
     requests = {"storage": {"source": "proxy", "requests": []}}
     g = judge({**r, "storage_requests": {"configurations": {"base/default": {"queries": {"q01": requests}}}}})
-    assert (g["exit_code"], g["not_checked"], g["storage_requests_counted"]) == (0, ["requests"], True)
-    assert "do not report it" not in gate.text(g) and "counted them in one execution per query" in gate.text(g)
+    assert (g["exit_code"], g["not_checked"], g["storage_requests_counted"]) == (0, ["engine_cpu", "requests"], True)
+    assert "do not report it: engine CPU time." in gate.text(g) and "counted them in one execution per query" in gate.text(g)
     g = judge({**r, "storage_requests": {"configurations": {"base/default": {"queries": {"q01": requests}}}}}, required=["requests"])
     assert g["exit_code"] == 2 and "a limit is set" in gate.text(g) and "one execution per query" in g["findings"][-1]["reason"]
 

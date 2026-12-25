@@ -39,6 +39,7 @@ export const METRIC_CATALOG: MetricDef[] = [
   // Core
   { key: 'wall', summaryKeys: ['wall_ms'], label: 'Wall time', short: 'Wall', kind: 'time', group: 'Core', bootstrap: true },
   { key: 'cpu', summaryKeys: ['total_cpu_ms'], label: 'CPU time', short: 'CPU', kind: 'time', group: 'Core', bootstrap: true },
+  { key: 'engine_cpu', summaryKeys: ['engine_cpu_ms'], label: 'Engine CPU (cgroup)', short: 'Engine CPU', kind: 'time', group: 'Core', bootstrap: true },
   { key: 'input', summaryKeys: ['physical_input_bytes'], label: 'Input bytes', short: 'Input', kind: 'bytes', group: 'Core' },
   {
     key: 'mem',

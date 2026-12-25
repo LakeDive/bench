@@ -33,6 +33,7 @@
     <div class="chips" id="metricChips">
       <button class="chip on" data-m="wall_ms">Wall time</button>
       <button class="chip" data-m="total_cpu_ms">CPU time</button>
+      <button class="chip" data-m="engine_cpu_ms">Engine CPU</button>
       <button class="chip" data-m="physical_input_bytes">Input bytes</button>
       <button class="chip" data-m="peak_memory_bytes">Peak memory</button>
     </div>
@@ -123,12 +124,14 @@ async function render() {
     const qa = mA[q], qb = mB[q];
     const aw = med(qa, 'wall_ms'), bw = med(qb, 'wall_ms');
     const ac = med(qa, 'total_cpu_ms'), bc = med(qb, 'total_cpu_ms');
+    const aec = med(qa, 'engine_cpu_ms'), bec = med(qb, 'engine_cpu_ms');
     const ai = med(qa, 'physical_input_bytes'), bi = med(qb, 'physical_input_bytes');
     const am = med(qa, 'peak_memory_bytes'), bm = med(qb, 'peak_memory_bytes');
     const planDiff = qa?.plan_hash && qb?.plan_hash && qa.plan_hash !== qb.plan_hash;
     return {
       query: q, a_wall: aw, b_wall: bw, wall_ratio: ratio(aw, bw),
       a_cpu: ac, b_cpu: bc, cpu_ratio: ratio(ac, bc),
+      a_ecpu: aec, b_ecpu: bec, ecpu_ratio: ratio(aec, bec),
       a_in: ai, b_in: bi, in_ratio: ratio(ai, bi),
       a_mem: am, b_mem: bm, mem_ratio: ratio(am, bm),
       plan_changed: !!planDiff,
@@ -144,10 +147,13 @@ async function render() {
     <div class="l">${label}</div>
     <div class="tiny muted" style="margin-top:4px">A: ${fmt(aVal, kind)} · B: ${fmt(bVal, kind)}</div>
   </div>`;
+  const sumAll = (k) => (okBoth.length && okBoth.every(r => r[k] != null)) ? okBoth.reduce((acc, r) => acc + r[k], 0) : null;
+  const aEcpu = sumAll('a_ecpu'), bEcpu = sumAll('b_ecpu');
   document.getElementById('kpis').innerHTML = [
     `<div class="card stat"><div class="v">${geomean ? delta(geomean, true) : '–'}</div><div class="l">Geomean Wall Speedup</div><div class="tiny muted" style="margin-top:4px">${okBoth.length} common queries</div></div>`,
     kpi('Total Wall Time', sum('a_wall'), sum('b_wall'), 'time', ratio(sum('a_wall'), sum('b_wall'))),
     kpi('Total CPU Time', sum('a_cpu'), sum('b_cpu'), 'time', ratio(sum('a_cpu'), sum('b_cpu'))),
+    `<div class="card stat"><div class="v">${(aEcpu != null && bEcpu != null && ratio(aEcpu, bEcpu)) ? delta(ratio(aEcpu, bEcpu), true) : '–'}</div><div class="l">Engine CPU (cgroup)</div><div class="tiny muted" style="margin-top:4px">A: ${aEcpu != null ? fmt(aEcpu, 'time') : 'not measured'} · B: ${bEcpu != null ? fmt(bEcpu, 'time') : 'not measured'}</div></div>`,
     kpi('Physical Input Bytes', sum('a_in'), sum('b_in'), 'bytes', ratio(sum('a_in'), sum('b_in'))),
   ].join('');
 
@@ -156,7 +162,7 @@ async function render() {
 }
 
 function drawChart() {
-  const keyMap = {wall_ms: ['a_wall', 'b_wall', 'time'], total_cpu_ms: ['a_cpu', 'b_cpu', 'time'], physical_input_bytes: ['a_in', 'b_in', 'bytes'], peak_memory_bytes: ['a_mem', 'b_mem', 'bytes']};
+  const keyMap = {wall_ms: ['a_wall', 'b_wall', 'time'], total_cpu_ms: ['a_cpu', 'b_cpu', 'time'], engine_cpu_ms: ['a_ecpu', 'b_ecpu', 'time'], physical_input_bytes: ['a_in', 'b_in', 'bytes'], peak_memory_bytes: ['a_mem', 'b_mem', 'bytes']};
   const [ka, kb, kind] = keyMap[metric];
   const shown = lastRows.filter(r => r[ka] != null || r[kb] != null).slice(0, 40);
   BL.chart(document.getElementById('cmpChart'), {

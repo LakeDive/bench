@@ -121,9 +121,11 @@ const featureLabel = c => ((D.manifest || {}).targets || []).find(e => e.name &&
 document.getElementById('configs').innerHTML = D.configs.map(c => {
   const t = D.totals[c.id];
   const gh = c.commit && (c.spec || '').match(/github[:.]/) ? ` · <code>${esc(c.commit.slice(0, 10))}</code>` : '';
+  const ecpu = t.metrics.engine_cpu_ms != null ? fmt(t.metrics.engine_cpu_ms, 'time') : 'not measured';
+  const idle = c.cpu_meter?.idle_cpu_ms_per_s != null ? ` · idle ${c.cpu_meter.idle_cpu_ms_per_s.toFixed(1)} ms/s` : '';
   return `<div class="card"><h3><span class="dot" style="background:${color[c.id]}"></span>${esc(label(c))} ${c.id === D.baseline ? '<span class="pill info">baseline</span>' : ''}</h3>
     <div class="stat"><div class="v">${fmt(t.metrics.wall_ms, 'time')}</div><div class="l">total wall time</div></div>
-    <div class="small" style="margin-top:6px">CPU ${fmt(t.metrics.total_cpu_ms, 'time')} · input ${fmt(t.metrics.physical_input_bytes, 'bytes')}</div>
+    <div class="small" style="margin-top:6px">CPU ${fmt(t.metrics.total_cpu_ms, 'time')} · Engine CPU ${ecpu}${idle} · input ${fmt(t.metrics.physical_input_bytes, 'bytes')}</div>
     <div class="small" style="margin:6px 0"><span class="pill ok">${t.ok} ok</span> ${t.error ? `<span class="pill err">${t.error} errors</span>` : ''} ${t.wrong_result ? `<span class="pill err">${t.wrong_result} wrong</span>` : ''} <span class="pill">${t.validated} validated</span></div>
     <div class="tiny muted">target <code>${esc(c.spec)}</code>${gh}${c.pr ? ` · PR ${esc(c.pr)}` : ''}${featureLabel(c) ? ` · <b>${esc(featureLabel(c))}</b>` : ''}</div>
     ${c.variant !== 'default' ? `<div class="tiny">variant <b>${esc(c.variant)}</b> ${esc(c.variant_description || '')}</div>` : ''}</div>`;
@@ -194,7 +196,7 @@ refSel.onchange = () => { state.ref = refSel.value; fillCmp(); header(); drawTot
 const val = (q, cid, k) => q.cells[cid]?.values?.[k]?.median;
 // Ratios against the chosen reference, computed here so any two configurations can be compared:
 // median ratio with a 95% percentile-bootstrap interval for the timing metrics.
-const BOOT = new Set(['wall_ms', 'total_cpu_ms', 'total_scheduled_ms', 'elapsed_ms']);
+const BOOT = new Set(['wall_ms', 'total_cpu_ms', 'engine_cpu_ms', 'total_scheduled_ms', 'elapsed_ms']);
 const med = a => { const s = [...a].sort((x, y) => x - y), n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : null; };
 const _rc = {};
 function ratio(q, cid, k) {

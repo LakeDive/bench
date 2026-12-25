@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 import requests
 import trino
 
-from ... import command_cluster, images, kube, login, procs
+from ... import command_cluster, cpumeter, images, kube, login, procs
 from ...masking import mask_command, mask_manifests, mask_properties, mask_text
 from ...stack import NETWORK
 from ...util import StopWaiting, home, log, mirrored, run, runtime, wait_until
@@ -432,6 +432,73 @@ class RunningTrino:
         self.opa_metrics_url: str | None = None  # OPA's Prometheus endpoint on the host, set with access control
         self.processes: list[str] = []   # process runtime: names of procs.start() processes, stopped with the cluster
         self.on_stop: list[Callable[[], None]] = []   # e.g. a Kubernetes release to uninstall, a teardown script
+        self.remote_meters: list[dict[str, Any]] = []   # command cluster: parsed from $LDBENCH_CONFIG_DIR/cpu-meters
+        self.kube_cluster: Any = None                   # kubernetes cluster: kube.Kube handle
+        self.cpu_meter_reason: str | None = None
+
+    def cpu_targets(self) -> list[dict[str, Any]]:
+        """Declare Trino's containers, processes, Kubernetes pods, or command-cluster CPU meters."""
+        if self.containers:
+            out: list[dict[str, Any]] = [{"name": self.containers[0], "role": "coordinator",
+                                          "docker": self.containers[0]}]
+            out.extend({"name": c, "role": "worker", "docker": c} for c in self.containers[1:])
+            out.extend({"name": c, "role": "sidecar", "docker": c} for c in self.side_containers)
+            return out
+        if self.processes:
+            return [{"name": p, "role": "sidecar" if p == OPA_CONTAINER else "coordinator",
+                     "pid": lambda p=p: procs.pid_of(p)} for p in self.processes]
+        if self.remote_meters:
+            return list(self.remote_meters)
+        if self.kube_cluster is not None:
+            return self._kube_cpu_targets()
+        return []
+
+    def _kube_cpu_targets(self) -> list[dict[str, Any]]:
+        k = self.kube_cluster
+        out: list[dict[str, Any]] = []
+        try:
+            raw = k.kubectl(["get", "pods", "-l", f"app.kubernetes.io/instance={k.release}",
+                             "-o", "json"], check=True)
+            for item in (json.loads(raw).get("items") or []):
+                name = (item.get("metadata") or {}).get("name")
+                comp = ((item.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/component", "engine")
+                role = "coordinator" if comp == "coordinator" else "worker" if comp == "worker" else comp
+                if not name:
+                    continue
+                containers = [c.get("name") for c in ((item.get("spec") or {}).get("containers") or []) if c.get("name")]
+                if len(containers) <= 1:
+                    t: dict[str, Any] = {"name": name, "role": role, "pod": name, "kube": k}
+                    if containers:
+                        t["container"] = containers[0]
+                    out.append(t)
+                else:
+                    primary = next((c for c in containers if "trino" in c or c == comp), containers[0])
+                    for cname in containers:
+                        crole = role if cname == primary else "sidecar"
+                        out.append({"name": f"{name}/{cname}", "role": crole, "pod": name,
+                                    "container": cname, "kube": k})
+            if self.opa_metrics_url:
+                opa_raw = k.kubectl(["get", "pods", "-l", "app=ldbench-opa", "-o", "json"], check=False)
+                if opa_raw:
+                    for item in (json.loads(opa_raw).get("items") or []):
+                        name = (item.get("metadata") or {}).get("name")
+                        if not name:
+                            continue
+                        containers = [c.get("name") for c in ((item.get("spec") or {}).get("containers") or [])
+                                      if c.get("name")]
+                        if len(containers) <= 1:
+                            t = {"name": name, "role": "sidecar", "pod": name, "kube": k}
+                            if containers:
+                                t["container"] = containers[0]
+                            out.append(t)
+                        else:
+                            for cname in containers:
+                                out.append({"name": f"{name}/{cname}", "role": "sidecar", "pod": name,
+                                            "container": cname, "kube": k})
+        except Exception as e:  # noqa: BLE001
+            self.cpu_meter_reason = f"cannot list Kubernetes pods for CPU meter: {e}"
+            return []
+        return out
 
     def opa_request_count(self) -> int | None:
         """Policy queries OPA has answered so far (its v1/data requests), None without OPA or when unreadable.
@@ -725,8 +792,11 @@ class TrinoEngine:
             if target.version not in ("unknown", "external", info["version"]):
                 raise RuntimeError(f"external cluster runs Trino {info['version']}, target is {target.version}")
             shown = {k: v for k, v in cluster.items() if k not in ("password", "verify")}
-            return RunningTrino(target, {"cluster": {**shown, **info}, "resources": "managed externally"},
-                                workdir, base_url, [], access=access, catalog=str(cluster.get("catalog") or "iceberg"))
+            running = RunningTrino(target, {"cluster": {**shown, **info}, "resources": "managed externally"},
+                                   workdir, base_url, [], access=access,
+                                   catalog=str(cluster.get("catalog") or "iceberg"))
+            running.cpu_meter_reason = "external cluster has no cgroup v2 access"
+            return running
 
         config_props, catalog_props, applied, image_jvm = self._render(
             target, overrides, catalogs, workdir, workers, process=ctype == "process",
@@ -812,9 +882,13 @@ class TrinoEngine:
             env = {"LDBENCH_ENGINE": self.name, "LDBENCH_IMAGE": target.image, "LDBENCH_LABEL": label,
                    "LDBENCH_VERSION": target.version, "LDBENCH_CONFIG_DIR": str(workdir),
                    **command_cluster.sizes(cluster, resources)}
-            for f in ("deployment.yaml", "coordinator-url"):   # written by the deploy script
+            for f in ("deployment.yaml", "coordinator-url", "cpu-meters"):   # written by the deploy script
                 (workdir / f).unlink(missing_ok=True)
-            deployed = command_cluster.start(cluster, env, label)
+            meter_token = cpumeter.render_meter_bundle(workdir)
+            try:
+                deployed = command_cluster.start(cluster, env, label)
+            finally:
+                cpumeter.cleanup_meter_secret(workdir)
             on_stop.append(deployed.release)
         elif ctype == "kubernetes":
             k = kube.get(cluster)
@@ -924,6 +998,13 @@ class TrinoEngine:
             running.side_containers = [OPA_CONTAINER]
         if access_props:
             running.opa_metrics_url = opa_metrics_url
+        if ctype == "command":
+            meters_path = workdir / "cpu-meters"
+            running.remote_meters = cpumeter.parse_meter_file(meters_path, meter_token)
+            if not running.remote_meters:
+                running.cpu_meter_reason = "command cluster did not write $LDBENCH_CONFIG_DIR/cpu-meters"
+        if ctype == "kubernetes" and k is not None:
+            running.kube_cluster = k
         return running
 
 

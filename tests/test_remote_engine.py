@@ -208,7 +208,7 @@ def service(tmp_path):
         folder = tmp_path / f"service-{len(procs)}"
         folder.mkdir()
         source = Path(_child.__file__).parent
-        for name in ("_service.py", "_child.py", "_worker.py"):
+        for name in ("_service.py", "_child.py", "_cpumeter.py", "_worker.py"):
             (folder / name).write_bytes((source / name).read_bytes())
         (folder / "worker.py").write_text(ENGINE)
         token = secrets.token_bytes(32)

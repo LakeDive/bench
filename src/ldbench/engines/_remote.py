@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 from .. import command_cluster
 from ..masking import mask_command, mask_manifests
 from ..util import home, log, wait_until
-from . import _child, _process
+from . import _child, _cpumeter, _process
 from .base import ResolvedTarget
 
 CONNECT_S = 10
@@ -89,7 +89,8 @@ class Server:
         folder = self.workdir / "service"
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True, mode=0o700)
-        for file in (Path(__file__).with_name("_service.py"), Path(_child.__file__), _child.WORKER, self.worker):
+        for file in (Path(__file__).with_name("_service.py"), Path(_child.__file__), Path(_cpumeter.__file__),
+                     _child.WORKER, self.worker):
             shutil.copyfile(file, folder / file.name)
         with open(os.open(folder / "service.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
             json.dump(settings, f)
@@ -171,6 +172,18 @@ class Server:
     def process(self, on_end: Callable) -> RemoteProcess:
         conn, lines, _ = self.connect()
         return RemoteProcess(self.name, conn, lines, on_end)
+
+    def cpu_sample(self) -> dict[str, Any]:
+        """Read-only cgroup v2 CPU sample from `_service.py` on a short separate connection."""
+        conn, lines, _ = self.connect()
+        with conn, lines:
+            conn.settimeout(5.0)
+            conn.sendall(b'{"op": "cpu", "id": 0}\n')
+            line = lines.readline(65536)
+            if not line:
+                return {"ok": False, "role": "engine", "name": self.name.lower(),
+                        "error": "remote service closed without answering cpu sample"}
+            return json.loads(line)
 
     @staticmethod
     def message(request: dict, memory: int | None) -> dict:

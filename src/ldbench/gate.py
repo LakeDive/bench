@@ -60,6 +60,7 @@ class Check:
 CHECKS = (
     Check("wall", "wall time", "wall_ms", "time", 0.20, 100),
     Check("cpu", "CPU time", "total_cpu_ms", "time", 0.20, 100),
+    Check("engine_cpu", "engine CPU time", "engine_cpu_ms", "time", 0.20, 100),
     # measured runs do not count storage requests (profile mode and --storage-requests do, in a pass of their own with
     # one execution per query): listed as not checked until an engine reports them in its statistics
     Check("requests", "storage requests", "storage_requests", "count", 0.10, 10),
