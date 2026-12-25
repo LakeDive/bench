@@ -14,6 +14,7 @@ web/bench/public/data/
 web/bench/public/runs/
 web/bench/public/u/
 mcp/node_modules/
+src/ldbench/templates/private-site/wrangler/node_modules/
 .claude/
 /cook/
 /cook-archive/
