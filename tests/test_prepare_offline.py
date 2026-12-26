@@ -6,6 +6,7 @@ import base64
 import gzip
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -18,6 +19,7 @@ from click.testing import CliRunner
 from ldbench import dataset, images, prepare, runconfig, stack, util
 from ldbench.cli import main
 from ldbench.engines import _process, datafusion, duckdb
+from ldbench.engines.trino import profiler as trino_profiler
 from ldbench.engines.trino import target as trino_target
 
 
@@ -213,7 +215,7 @@ def test_pyarrow_is_fetched_once_for_duckdb_and_datafusion(monkeypatch, tmp_path
 def test_prepare_from_dir_installs_without_network(monkeypatch, tmp_path):
     monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "home"))
     local_dir = tmp_path / "local-pkgs"
-    local_dir.mkdir()
+    local_dir.mkdir(parents=True, exist_ok=True)
     for pkg, ver in [
         ("duckdb", "2.0.1"),
         ("datafusion", "56.0.0"),
@@ -276,7 +278,7 @@ def _prepare_fake_local_env(monkeypatch, tmp_path) -> tuple[Path, Path]:
     """Prepare DuckDB 2.0.1, DataFusion 56.0.0, Trino 484 in tmp_path/home via --from-dir."""
     monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "home"))
     local_dir = tmp_path / "local-pkgs"
-    local_dir.mkdir()
+    local_dir.mkdir(parents=True, exist_ok=True)
     for pkg, ver in [
         ("duckdb", "2.0.1"),
         ("datafusion", "56.0.0"),
@@ -407,3 +409,73 @@ def test_process_runtime_images_pull_offline_uses_cached_tag_and_refuses_missing
         assert img.digest == "sha256:abc123" and img.env == {"A": "1"}
         with pytest.raises(util.OfflineError, match="trinodb/trino:485"):
             images.pull("trinodb/trino:485")
+
+
+def test_verify_build_rejects_deleted_site_symlinked_site_and_symlinked_cached_wheel(monkeypatch, tmp_path):
+    # 1. deleted site/
+    _prepare_fake_local_env(monkeypatch, tmp_path / "case1")
+    site1 = datafusion._build_dir("56.0.0") / "site"
+    shutil.rmtree(site1)
+    with pytest.raises(ValueError, match="missing site directory"):
+        _process.verify_build(datafusion._build_dir("56.0.0"))
+
+    # 2. symlinked site/
+    _prepare_fake_local_env(monkeypatch, tmp_path / "case2")
+    site2 = datafusion._build_dir("56.0.0") / "site"
+    alt = tmp_path / "case2" / "alt-site"
+    shutil.move(str(site2), str(alt))
+    site2.symlink_to(alt)
+    with pytest.raises(ValueError, match="symlink"):
+        _process.verify_build(datafusion._build_dir("56.0.0"))
+
+    # 3. symlinked cached wheel
+    _prepare_fake_local_env(monkeypatch, tmp_path / "case3")
+    whl = next(_process.packages_dir().glob("pyarrow-*.whl"))
+    real_whl = tmp_path / "case3" / "real.whl"
+    shutil.move(str(whl), str(real_whl))
+    whl.symlink_to(real_whl)
+    with pytest.raises(ValueError, match="symlink"):
+        _process.verify_build(datafusion._build_dir("56.0.0"))
+
+
+def test_from_dir_extension_url_does_not_leak_local_host_path(monkeypatch, tmp_path):
+    _, local_dir = _prepare_fake_local_env(monkeypatch, tmp_path)
+    build = json.loads((duckdb._build_dir("2.0.1") / "build.json").read_text())
+    for ext in duckdb.EXTENSIONS:
+        url = build["extensions"][ext]["url"]
+        assert url == f"local:{ext}.duckdb_extension.gz"
+        assert str(local_dir) not in url and not url.startswith("/")
+
+
+def test_offline_guards_async_profiler_mvnd_and_pull_cached(monkeypatch, tmp_path):
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(trino_target, "_image_exists_locally", lambda img: True)
+    cfg = runconfig.from_dict({
+        "name": "prof-offline",
+        "benchmark": "tpch",
+        "scale_factor": 1,
+        "layout": "unpartitioned",
+        "profile_mode": True,
+        "targets": [{"name": "trino-484", "engine": "trino", "source": "484"}],
+    })
+    with util.offline_mode(True):
+        with pytest.raises(util.OfflineError, match="async-profiler"):
+            prepare.preflight_offline(cfg)
+        with pytest.raises(util.OfflineError, match="async-profiler"):
+            trino_profiler._async_profiler()
+        assert trino_target._mvnd() is None
+        monkeypatch.setenv("LDBENCH_IMAGE_CACHE", "ghcr.io/example/trino")
+        assert trino_target._pull_cached("a" * 40, "ldbench/trino:test") is False
+
+
+def test_supporting_images_skips_haproxy_for_command_cluster():
+    cfg = runconfig.from_dict({
+        "name": "cmd-cluster",
+        "benchmark": "tpch",
+        "scale_factor": 1,
+        "layout": "unpartitioned",
+        "storage_requests": True,
+        "cluster": {"type": "command", "deploy": "deploy.sh", "restart": "restart.sh", "teardown": "teardown.sh"},
+        "targets": [{"name": "trino-484", "engine": "trino", "source": "484"}],
+    })
+    assert all(name != "storage-proxy" for name, _, _ in prepare._supporting_images(cfg))

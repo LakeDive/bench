@@ -44,6 +44,11 @@ from ..util import OfflineError, home, is_offline, log, read_json, sha256_file, 
 from . import _child
 from .base import ResolvedTarget, StatementResult, build_hashes
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 PYPI = "https://pypi.org"
 SPILL_SHARE = 10           # default limit of the spill files: this many times the memory ...
 DISK_SHARE = 0.9           # ... or this share of the free disk, whichever is less
@@ -117,9 +122,26 @@ def find_wheel(directory: Path, package: str, version: str) -> Path | None:
     return next((wheels[tag] for tag in sys_tags() if tag in wheels), None)
 
 
+@contextmanager
+def _package_cache_lock(cache_dir: Path, *, create: bool = True):
+    """Process- and thread-safe advisory lock around the shared package cache and hashes.json."""
+    with _cache_lock:
+        if fcntl is None or (not create and not cache_dir.is_dir()):
+            yield
+            return
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = cache_dir / ".hashes.lock"
+        with open(lock_path, "a+") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+
+
 def _cache_hashes(cache_dir: Path) -> dict[str, str]:
     p = cache_dir / "hashes.json"
-    if not p.is_file():
+    if p.is_symlink() or not p.is_file():
         return {}
     return read_json(p)
 
@@ -128,12 +150,22 @@ def _record_cache_hash(cache_dir: Path, name: str, sha256: str) -> None:
     hashes = _cache_hashes(cache_dir)
     if hashes.get(name) != sha256:
         hashes[name] = sha256
-        write_json(cache_dir / "hashes.json", hashes)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        dest = cache_dir / "hashes.json"
+        tmp = cache_dir / f".hashes.json.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_text(json.dumps(hashes, indent=2, sort_keys=True) + "\n")
+            tmp.replace(dest)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 def _store_bytes(cache_dir: Path, name: str, data: bytes, sha256: str) -> Path:
     cache_dir.mkdir(parents=True, exist_ok=True)
     dest = cache_dir / name
+    if dest.is_symlink():
+        raise ValueError(f"cached file {dest} is a symlink")
     tmp = cache_dir / f".{name}.{os.getpid()}-{threading.get_ident()}.tmp"
     try:
         tmp.write_bytes(data)
@@ -148,16 +180,19 @@ def _store_bytes(cache_dir: Path, name: str, data: bytes, sha256: str) -> Path:
 def cache_file(name: str, data: bytes, sha256: str | None = None) -> Path:
     """Store `data` in the shared package cache under `name` and record its SHA-256."""
     digest = sha256 or hashlib.sha256(data).hexdigest()
-    with _cache_lock:
-        return _store_bytes(packages_dir(), name, data, digest)
+    cache_dir = packages_dir()
+    with _package_cache_lock(cache_dir):
+        return _store_bytes(cache_dir, name, data, digest)
 
 
 def cached_file(name: str) -> tuple[Path, str] | None:
     """Return `(path, sha256)` if `name` is in the shared package cache with a valid recorded hash, else None.
-    Raises ValueError if the cached file was modified."""
-    with _cache_lock:
-        cache_dir = packages_dir()
+    Raises ValueError if the cached file was modified or is a symlink."""
+    cache_dir = packages_dir()
+    with _package_cache_lock(cache_dir, create=False):
         path = cache_dir / name
+        if path.is_symlink():
+            raise ValueError(f"cached file {path} is a symlink")
         if not path.is_file():
             return None
         hashes = _cache_hashes(cache_dir)
@@ -181,23 +216,30 @@ def ensure_wheel(package: str, version: str, recorded: dict[str, str] | None = N
                  from_dir: Path | None = None) -> tuple[Path, str]:
     """Return `(wheel_path, sha256)` from `from_dir`, the shared package cache, or PyPI (storing it in the shared
     cache so other engines reuse it without downloading again)."""
-    with _cache_lock:
-        cache_dir = packages_dir()
+    cache_dir = packages_dir()
+    with _package_cache_lock(cache_dir):
         if from_dir is not None:
             found = find_wheel(from_dir, package, version)
             if not found:
                 raise ValueError(f"missing wheel for {package}=={version} in {from_dir}")
-            sha256 = sha256_file(found)
+            if found.is_symlink():
+                raise ValueError(f"wheel {found} is a symlink")
+            data = found.read_bytes()
+            sha256 = hashlib.sha256(data).hexdigest()
             check_hash(found.name, sha256, recorded)
             dest = cache_dir / found.name
+            if dest.is_symlink():
+                raise ValueError(f"cached file {dest} is a symlink")
             if not (dest.is_file() and sha256_file(dest) == sha256):
-                _store_bytes(cache_dir, found.name, found.read_bytes(), sha256)
+                _store_bytes(cache_dir, found.name, data, sha256)
             else:
                 _record_cache_hash(cache_dir, found.name, sha256)
             return dest, sha256
 
         cached = find_wheel(cache_dir, package, version)
         if cached is not None:
+            if cached.is_symlink():
+                raise ValueError(f"cached file {cached} is a symlink")
             hashes = _cache_hashes(cache_dir)
             if cached.name in hashes:
                 actual = sha256_file(cached)
@@ -267,26 +309,44 @@ def _record_hashes(site: Path) -> dict[str, str]:
     return {str(p.relative_to(site)): sha256_file(p) for p in sorted(site.glob("*.dist-info/RECORD"))}
 
 
-def _verify_site_records(site: Path, expected_records: dict[str, str] | None = None) -> None:
-    if not site.is_dir() or site.is_symlink():
+def _verify_site_records(site: Path, expected_records: dict[str, str] | None = None, *,
+                         required: bool = False) -> None:
+    if site.is_symlink():
+        raise ValueError(f"site directory {site} is a symlink")
+    if not site.is_dir():
+        if expected_records or required:
+            raise ValueError(f"missing site directory {site}")
         return
+    site_resolved = site.resolve()
     if expected_records:
         for rel, expected in expected_records.items():
             rec = site / rel
+            if rec.is_symlink():
+                raise ValueError(f"file {rec} is a symlink")
             if not rec.is_file():
                 raise ValueError(f"missing file {rec}")
+            if not rec.resolve().is_relative_to(site_resolved):
+                raise ValueError(f"file {rec} escapes {site}")
             actual = sha256_file(rec)
             if actual != expected:
                 raise ValueError(f"file {rec} has changed (expected sha256 {expected[:12]}, got {actual[:12]})")
     for rec in sorted(site.glob("*.dist-info/RECORD")):
+        if rec.is_symlink():
+            raise ValueError(f"file {rec} is a symlink")
+        if not rec.resolve().is_relative_to(site_resolved):
+            raise ValueError(f"file {rec} escapes {site}")
         with open(rec, newline="", encoding="utf-8") as f:
             for row in csv.reader(f):
                 if not row or len(row) < 2 or not row[1].startswith("sha256="):
                     continue
                 relpath, hash_spec = row[0], row[1]
                 file_path = site / relpath
+                if file_path.is_symlink():
+                    raise ValueError(f"file {file_path} is a symlink")
                 if not file_path.is_file():
                     raise ValueError(f"missing file {file_path}")
+                if not file_path.resolve().is_relative_to(site_resolved):
+                    raise ValueError(f"file {file_path} escapes {site}")
                 with open(file_path, "rb") as fh:
                     digest = hashlib.file_digest(fh, "sha256").digest()
                 actual_b64 = base64.urlsafe_b64encode(digest).decode().rstrip("=")
@@ -298,6 +358,8 @@ def verify_build(target: Path, recorded: dict[str, str] | None = None) -> dict:
     """Verify an installed build directory: build.json, recorded hashes, extensions, installed site files, and any
     matching cached wheels. Raises ValueError or OfflineError naming any missing or changed file."""
     meta = target / "build.json"
+    if meta.is_symlink():
+        raise ValueError(f"file {meta} is a symlink")
     if not meta.is_file():
         err = f"{target.parent.name} {target.name} is not prepared (missing {meta}); run `ldbench prepare` first"
         raise OfflineError(err) if is_offline() else ValueError(err)
@@ -307,6 +369,8 @@ def verify_build(target: Path, recorded: dict[str, str] | None = None) -> dict:
                          "measured")
     for ext_name, ext_info in (build.get("extensions") or {}).items():
         ext_file = target / f"{ext_name}.duckdb_extension"
+        if ext_file.is_symlink():
+            raise ValueError(f"file {ext_file} is a symlink")
         if not ext_file.is_file():
             raise ValueError(f"missing file {ext_file}")
         expected = ext_info.get("sha256")
@@ -314,10 +378,12 @@ def verify_build(target: Path, recorded: dict[str, str] | None = None) -> dict:
             actual = sha256_file(ext_file)
             if actual != expected:
                 raise ValueError(f"file {ext_file} has changed (expected sha256 {expected[:12]}, got {actual[:12]})")
-    _verify_site_records(target / "site", build.get("record_hashes"))
+    _verify_site_records(target / "site", build.get("record_hashes"), required=bool(build.get("wheels")))
     cache_dir = packages_dir()
     for wheel_name, expected in (build.get("wheels") or {}).items():
         cached = cache_dir / wheel_name
+        if cached.is_symlink():
+            raise ValueError(f"cached file {cached} is a symlink")
         if cached.is_file():
             actual = sha256_file(cached)
             if actual != expected:

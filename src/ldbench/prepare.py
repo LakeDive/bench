@@ -28,6 +28,7 @@ from . import benchmarks, dataset, images, stack, storageproxy
 from .engines import _process, datafusion, duckdb
 from .engines import get as get_engine
 from .engines.trino import OPA_IMAGE
+from .engines.trino import profiler as trino_profiler
 from .engines.trino import target as trino_target
 from .runconfig import RunConfig
 from .util import OfflineError, is_offline, log, run, runtime
@@ -106,7 +107,8 @@ def _supporting_images(cfg: RunConfig) -> list[tuple[str, str, str]]:
         out.append(("iceberg-rest", stack.REST_CATALOG_IMAGE, "stack"))
     if any(cfg.access_modes()) and any(t.engine == "trino" for t in cfg.targets):
         out.append(("opa", OPA_IMAGE, "access-control"))
-    if (cfg.storage_requests or cfg.storage_delay) and not (cfg.storage_requests and stack.EXTERNAL and not cfg.storage_delay):
+    if (ctype != "command" and (cfg.storage_requests or cfg.storage_delay)
+            and not (cfg.storage_requests and stack.EXTERNAL and not cfg.storage_delay)):
         out.append(("storage-proxy", storageproxy.IMAGE, "storage-proxy"))
     return out
 
@@ -176,6 +178,13 @@ def list_artifacts(cfg: RunConfig, *, from_dir: Path | None = None,
         tag = ref.rsplit(":", 1)[-1] if ":" in ref.rsplit("/", 1)[-1] else "latest"
         add("image", name, tag, _local_image_size(ref), ref, used_by)
 
+    if (cfg.profile_mode and (cfg.cluster or {}).get("type", "docker") == "docker"
+            and any(t.engine == "trino" for t in cfg.targets)):
+        url = trino_profiler.async_profiler_url()
+        asprof = trino_profiler.async_profiler_path() / "bin" / "asprof"
+        size = asprof.stat().st_size if asprof.is_file() else _remote_content_length(url)
+        add("tool", "async-profiler", trino_profiler.ASYNC_PROFILER_VERSION, size, url, "profile-mode")
+
     if include_tools and (cfg.cluster or {}).get("type", "docker") != "external":
         bench = benchmarks.load(cfg.benchmark)
         ds_bench = benchmarks.load(bench.dataset_name)
@@ -229,6 +238,10 @@ def prepare_run(cfg: RunConfig, *, from_dir: Path | None = None,
             prepared_images.append(ref)
 
     prepared_tools: list[str] = []
+    if (cfg.profile_mode and (cfg.cluster or {}).get("type", "docker") == "docker"
+            and any(t.engine == "trino" for t in cfg.targets)):
+        trino_profiler._async_profiler()
+        prepared_tools.append(f"async-profiler=={trino_profiler.ASYNC_PROFILER_VERSION}")
     if include_tools and (cfg.cluster or {}).get("type", "docker") != "external":
         bench = benchmarks.load(cfg.benchmark)
         ds_bench = benchmarks.load(bench.dataset_name)
@@ -293,6 +306,13 @@ def preflight_offline(cfg: RunConfig, *, build_dataset: bool = False) -> None:
 
     for _, ref, _ in _supporting_images(cfg):
         _check_local_image(ref)
+
+    if (cfg.profile_mode and (cfg.cluster or {}).get("type", "docker") == "docker"
+            and any(t.engine == "trino" for t in cfg.targets)):
+        asprof = trino_profiler.async_profiler_path() / "bin" / "asprof"
+        if asprof.is_symlink() or not asprof.is_file():
+            raise OfflineError(f"async-profiler is not cached locally (missing {asprof}); "
+                               "run `ldbench prepare` first")
 
     if build_dataset and (cfg.cluster or {}).get("type", "docker") != "external":
         bench = benchmarks.load(cfg.benchmark)

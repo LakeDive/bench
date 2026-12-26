@@ -119,7 +119,7 @@ def _install(version: str, recorded: dict[str, str] | None = None, from_dir: Pat
                                      f"in {from_dir}")
                 raw = found.read_bytes()
                 data = gzip.decompress(raw) if found.suffix == ".gz" else raw
-                source = str(found)
+                source = f"local:{found.name}"
             else:
                 cached = _process.cached_file(cache_name)
                 if cached is not None:

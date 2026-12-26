@@ -620,7 +620,7 @@ def run_cmd(config, output, queries, match, warmup, repetitions, rounds, reverse
             offline) -> None:
     """Run a benchmark described by a YAML run config (see configs/)."""
     d = _apply(_read_config(config), queries, warmup, repetitions, rounds, match, reverse_rounds)
-    _execute(d, output, build_dataset, offline=offline)
+    _execute(d, output, build_dataset, **({"offline": True} if offline else {}))
 
 
 def _compare_dict(targets, benchmark, sf, layout, memory, cpus, variants, name, kind, workers=0,
@@ -714,7 +714,7 @@ def compare_cmd(targets, kind, no_plans, plans_timing, output, queries, match, w
     if plans_timing:
         d["plans_timing"] = plans_timing
     _execute(_apply(d, queries, warmup, repetitions, rounds, match, reverse_rounds), output, build_dataset,
-             offline=offline)
+             **({"offline": True} if offline else {}))
 
 
 for _opt in reversed([_engine_option, *_compare_options, *_storage_options]):
@@ -742,7 +742,7 @@ def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rou
         t["name"] = f"trino-{v}"
     _apply_compare_options(d, kw)
     _execute(_apply(d, queries, warmup, repetitions, rounds, match, reverse_rounds), output, build_dataset,
-             offline=offline)
+             **({"offline": True} if offline else {}))
 
 
 for _opt in reversed(_compare_options + _storage_options):
@@ -841,7 +841,8 @@ def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, quer
             weights[sel.strip()] = float(w)
     d["load"] = {"users": users, "duration": duration, "ramp": ramp, "think_time": think_time, "mix": weights,
                  "seed": seed, "warmup": warmup}
-    _execute(_apply(d, queries, None, None, rounds, match, reverse_rounds), output, build_dataset, offline=offline)
+    _execute(_apply(d, queries, None, None, rounds, match, reverse_rounds), output, build_dataset,
+             **({"offline": True} if offline else {}))
 
 
 for _opt in reversed([_engine_option, *_compare_options]):

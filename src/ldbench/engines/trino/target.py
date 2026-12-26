@@ -116,7 +116,9 @@ def image_trino_version(image: str) -> str | None:
     label = (out.stdout or "").strip()
     if out.returncode == 0 and label and label != "<no value>":
         return label
-    out = run(["docker", "run", "--rm", "--entrypoint", "ls", image, "/usr/lib/trino/lib"], capture=True, check=False)
+    pull_flag = ["--pull=never"] if is_offline() else []
+    out = run(["docker", "run", "--rm", *pull_flag, "--entrypoint", "ls", image, "/usr/lib/trino/lib"],
+              capture=True, check=False)
     m = re.search(r"^(?:io\.trino_)?trino-(?:server-)?main-(.+)\.jar$", out.stdout or "", re.MULTILINE)
     return m.group(1) if m else None
 
@@ -286,6 +288,8 @@ def _mvnd() -> Path | None:
     home_dir = root / name
     if (home_dir / "bin" / "mvnd").exists():
         return home_dir
+    if is_offline():
+        return None
     try:
         root.mkdir(parents=True, exist_ok=True)
         archive = root / f"{name}.tar.gz"
@@ -383,6 +387,8 @@ def _registry_login(ref: str) -> None:
 
 
 def _pull_cached(commit: str, tag: str) -> bool:
+    if is_offline():
+        return False
     ref = _cache_ref(commit)
     if not ref:
         return False
