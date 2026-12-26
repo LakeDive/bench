@@ -311,10 +311,13 @@ def _record_hashes(site: Path) -> dict[str, str]:
 
 def _verify_site_records(site: Path, expected_records: dict[str, str] | None = None, *,
                          required: bool = False) -> None:
+    strict = bool(expected_records) or required
     if site.is_symlink():
-        raise ValueError(f"site directory {site} is a symlink")
+        if strict:
+            raise ValueError(f"site directory {site} is a symlink")
+        return
     if not site.is_dir():
-        if expected_records or required:
+        if strict:
             raise ValueError(f"missing site directory {site}")
         return
     site_resolved = site.resolve()
@@ -378,7 +381,8 @@ def verify_build(target: Path, recorded: dict[str, str] | None = None) -> dict:
             actual = sha256_file(ext_file)
             if actual != expected:
                 raise ValueError(f"file {ext_file} has changed (expected sha256 {expected[:12]}, got {actual[:12]})")
-    _verify_site_records(target / "site", build.get("record_hashes"), required=bool(build.get("wheels")))
+    _verify_site_records(target / "site", build.get("record_hashes"),
+                         required=is_offline() and bool(build.get("wheels")))
     cache_dir = packages_dir()
     for wheel_name, expected in (build.get("wheels") or {}).items():
         cached = cache_dir / wheel_name
