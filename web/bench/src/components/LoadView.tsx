@@ -2,7 +2,7 @@ import { ReactNode, useMemo, useState } from 'react';
 import { Bar, BarChart, CartesianGrid, LabelList, Legend, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { AlertTriangle, ArrowDown, ArrowUp, Download } from 'lucide-react';
 import { ConfigDiffRow, DrillGroup, ExperienceDim, ExperienceRow, Pcts, DrillQuery, LevelQueries, LoadAnalysis, LoadEntry, LoadLevel, Latency, PhaseName, TableRead } from '../types';
-import { attributeRows, betweenNote, cacheKnown, catalogCacheLabel, change, COMPARE_METRICS, datasetStateNote, DEFAULT_MAX_FAILURE_SHARE, engineLabel, failureIncomparable, formatPartial, formatRefusals, highlights, isTrino, notComparable, pathNum, sortedByCpu, Unit } from '../loadCompare';
+import { attributeRows, betweenNote, cacheKnown, catalogCacheLabel, change, COMPARE_METRICS, datasetStateNote, DEFAULT_MAX_FAILURE_SHARE, distinctUsersRow, engineLabel, failureIncomparable, formatPartial, formatRefusals, highlights, isTrino, notComparable, pathNum, sortedByCpu, Unit } from '../loadCompare';
 import { DatasetPanel } from './RunMetaPanels';
 import { fmtBytes, fmtTime } from '../utils';
 import { ChartTheme, useChartTheme } from '../ui/chartTheme';
@@ -21,6 +21,7 @@ interface Entry extends LoadEntry {
   basePath: string;
   /** position among the runs, so a run keeps its color in every chart; -1 is the original window */
   color: number;
+  distinct_users?: string | number | null;
 }
 
 /** A run's color: the original window is neutral (and dashed in line charts); runs never take green or red, which
@@ -119,6 +120,7 @@ function entriesOf(sources: LoadSource[], peers: LoadSource[] = sources): Entry[
       ...e,
       basePath: s.basePath,
       key: `${e.run_id}/${e.config_id}`,
+      distinct_users: s.analysis.load?.distinct_users,
       // next to the original window, a lone run goes by its attributes, the name the compare page gives it too,
       // and by "replay" when it has none or they are too long for a sentence; never by its configuration id
       label: orig && !multi && s.analysis.entries.length === 1
@@ -466,9 +468,11 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
   const runs = entries.filter((e) => !e.original);
   // other engines report less: what no run reports is left out instead of listed as missing
   const quiet = !runs.some(isTrino);
-  const maxFailureShare = Math.min(
-    ...sources.map((s) => (typeof s.analysis.load?.max_failure_share === 'number' ? s.analysis.load.max_failure_share : DEFAULT_MAX_FAILURE_SHARE)),
-  );
+  const maxFailureShare: number | null = isReplay
+    ? null
+    : Math.min(
+        ...sources.map((s) => (typeof s.analysis.load?.max_failure_share === 'number' ? s.analysis.load.max_failure_share : DEFAULT_MAX_FAILURE_SHARE)),
+      );
   const between = entries.some((e) => at(e)?.summary?.between_ms !== undefined);
   const hasFailures = entries.some((e) => formatRefusals(at(e)?.summary) !== null);
   const levelRows = entries.map((e) => {
@@ -501,9 +505,13 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
       pct(cl.peak_heap_frac),
       fmtTime(cl.gc_ms),
       fmtBytes(cl.spilled_bytes),
-      <span title={readPartial ? `covers ${readPartial} executions` : undefined}>
-        {fmtBytes(s?.input_bytes_total)}{readPartial && <span className="text-[11px] text-muted"> ({readPartial})</span>}
-      </span>,
+      readPartial
+        ? (
+          <span title={`covers ${readPartial} executions`}>
+            {fmtBytes(s?.input_bytes_total)}<span className="text-[11px] text-muted"> ({readPartial})</span>
+          </span>
+        )
+        : fmtBytes(s?.input_bytes_total),
       (() => {
         const h = s?.cache_hit_ratio ?? (typeof cl.cache_hit_ratio === 'number' ? cl.cache_hit_ratio : null);
         if (h !== null) return pct(h);
@@ -592,7 +600,7 @@ export function LoadView({ sources, peers }: { sources: LoadSource[]; /** every 
       )}
       {level && <VerdictCard entries={entries} level={level} diff={diff} lenders={lenders} maxFailureShare={maxFailureShare} />}
 
-      <RunsCard entries={entries} isReplay={isReplay} workloadKeys={peers && peers.length > 1 ? differingKeys(peers.flatMap((x) => x.analysis.entries)) : []} loadMeta={sources[0]?.analysis.load} />
+      <RunsCard entries={entries} isReplay={isReplay} workloadKeys={peers && peers.length > 1 ? differingKeys(peers.flatMap((x) => x.analysis.entries)) : []} />
 
       {isReplay && runs.some((e) => at(e)?.compare) && (
         <Card title="Query by query against the original" hint="each replayed query next to its own execution in the audit table">
@@ -1096,7 +1104,7 @@ function ProfileDiffCard({ diff, runs }: { diff: ConfigDiffRow[]; runs: Entry[] 
 }
 
 /** A metric of a level against the same level of another run: values only when they cannot be compared. */
-function against(base: LoadLevel | undefined, other: LoadLevel | undefined, path: string, better: 'higher' | 'lower' | null, maxFailureShare = DEFAULT_MAX_FAILURE_SHARE) {
+function against(base: LoadLevel | undefined, other: LoadLevel | undefined, path: string, better: 'higher' | 'lower' | null, maxFailureShare: number | null = DEFAULT_MAX_FAILURE_SHARE) {
   const [b, o] = [pathNum(base, path), pathNum(other, path)];
   return notComparable(base, other, maxFailureShare) ? { baseline: b, value: o } : change(b, o, better);
 }
@@ -1222,7 +1230,7 @@ function causes(entries: Entry[], others: Entry[], level: string, diff: ConfigDi
   return out;
 }
 
-function VerdictCard({ entries, level, diff, lenders, maxFailureShare }: { entries: Entry[]; level: string; diff: ConfigDiffRow[]; lenders: Entry[]; maxFailureShare: number }) {
+function VerdictCard({ entries, level, diff, lenders, maxFailureShare }: { entries: Entry[]; level: string; diff: ConfigDiffRow[]; lenders: Entry[]; maxFailureShare: number | null }) {
   const chart = useChartTheme();
   const at = (e: Entry) => e.levels.find((l) => l.name === level);
   const base = entries[0];
@@ -1440,15 +1448,15 @@ function levelText(l?: LoadLevel): string {
 }
 
 /** Every run: when, the replayed window and speeds, its notes, and its key=value attributes lined up by key. */
-function RunsCard({ entries, isReplay, workloadKeys = [], loadMeta }: { entries: Entry[]; isReplay: boolean; workloadKeys?: string[]; loadMeta?: LoadAnalysis['load'] }) {
+function RunsCard({ entries, isReplay, workloadKeys = [] }: { entries: Entry[]; isReplay: boolean; workloadKeys?: string[] }) {
   // the original window has no attributes: what differs is decided among the runs themselves, or among every run
   // of the workload when the page shows one
   const runsOnly = entries.filter((e) => !e.original);
   const differ = new Set([...attributeRows(runsOnly.length > 1 ? runsOnly : runsOnly.length ? [] : entries).filter((a) => a.differs).map((a) => a.key), ...(runsOnly.length === 1 ? workloadKeys : [])]);
   const attrs = attributeRows(entries).map((a) => ({ ...a, differs: differ.has(a.key) }));
   const multi = entries.length > 1;
-  const distinctUsers = loadMeta?.distinct_users;
-  if (!multi && !attrs.length && !isReplay && distinctUsers === undefined) return null;
+  const distinctRow = distinctUsersRow(entries);
+  if (!multi && !attrs.length && !isReplay && !distinctRow) return null;
   const windowOf = (e: Entry) => {
     const w = e.replay_window || {};
     return w.from ? `${when(w.from)} to ${when(w.to).slice(11)}` : '–';
@@ -1457,18 +1465,19 @@ function RunsCard({ entries, isReplay, workloadKeys = [], loadMeta }: { entries:
   // what tells the runs apart first, then what they share (in muted text)
   const shared = (label: string, vals: string[]) => {
     const same = multi && vals.every((v) => v === vals[0]);
-    return { same, row: [label, ...vals.map((v) => <span className={same ? 'text-fg-2' : 'text-fg'}>{v}</span>)] as ReactNode[] };
+    return { same, row: [label, ...vals.map((v) => <span className={v === 'not reported' ? 'text-muted' : same ? 'text-fg-2' : 'text-fg'}>{v}</span>)] as ReactNode[] };
   };
-  const distinctLabel = distinctUsers === undefined
-    ? null
-    : distinctUsers === 'per-user'
-      ? 'one user name per virtual user'
-      : distinctUsers === 'one'
-        ? 'single user name'
-        : `${distinctUsers} distinct user names`;
   const facts = [
     ...(isReplay ? [shared('replayed window', entries.map(windowOf)), shared('speed', entries.map(speeds))] : []),
-    ...(distinctLabel ? [shared('session users', entries.map(() => distinctLabel))] : []),
+    ...(distinctRow ? [{
+      same: distinctRow.same,
+      row: [
+        <span className={!distinctRow.same && multi ? 'text-warn font-semibold' : 'text-fg-2'}>session users</span>,
+        ...distinctRow.values.map((v) => (
+          <span className={v === 'not reported' || v === 'n/a' ? 'text-muted' : !distinctRow.same && multi ? 'font-semibold text-fg' : 'text-fg-2'}>{v}</span>
+        )),
+      ] as ReactNode[],
+    }] : []),
   ];
   const attrRow = (a: (typeof attrs)[number]) => [
       <code className={`font-mono ${a.differs ? 'text-fg font-semibold' : 'text-fg-2'}`}>{a.key}</code>,
@@ -1512,7 +1521,7 @@ function RunsCard({ entries, isReplay, workloadKeys = [], loadMeta }: { entries:
 }
 
 /** What changed against the first run at one level: the largest changes, then every metric. */
-function ChangesCard({ entries: all0, level, maxFailureShare }: { entries: Entry[]; level: string; maxFailureShare: number }) {
+function ChangesCard({ entries: all0, level, maxFailureShare }: { entries: Entry[]; level: string; maxFailureShare: number | null }) {
   const [all, setAll] = useState(false);
   const [baseKey, setBase] = useState(all0[0].key);
   const baseEntry = all0.find((e) => e.key === baseKey) || all0[0];
@@ -1634,7 +1643,7 @@ const SHOW_NAMES = 10;
  * of them; and the whole latency distribution. Runs of one replay window ran the same queries at the same times,
  * so a setting change (resource groups, memory, CPU, workers, a new version) shows up as who got faster and who
  * slower. */
-function ExperienceCard({ entries, level, span, isReplay, maxFailureShare }: { entries: Entry[]; level: string; span: number; isReplay: boolean; maxFailureShare: number }) {
+function ExperienceCard({ entries, level, span, isReplay, maxFailureShare }: { entries: Entry[]; level: string; span: number; isReplay: boolean; maxFailureShare: number | null }) {
   const chart = useChartTheme();
   const exp = (e: Entry) => e.levels.find((l) => l.name === level)?.experience;
   const shown = entries.filter((e) => exp(e));

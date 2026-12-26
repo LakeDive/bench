@@ -47,8 +47,9 @@ _PARTIAL_LABELS = {
 
 
 def _max_failure_share(results: list[dict]) -> float:
-    vals = [float(ld["max_failure_share"]) for r in results
-            if isinstance((ld := r.get("load") or {}).get("max_failure_share"), (int, float))]
+    vals = [float(v) for r in results
+            if isinstance((v := (r.get("load") or {}).get("max_failure_share")), (int, float))
+            and not isinstance(v, bool)]
     return min(vals) if vals else DEFAULT_MAX_FAILURE_SHARE
 
 
@@ -68,8 +69,10 @@ def failure_stats(s: dict | None) -> tuple[int, int, int, int, float, float, flo
             refused / executions, failed / executions, not_ok / executions)
 
 
-def failure_incomparable(s: dict | None, threshold: float = DEFAULT_MAX_FAILURE_SHARE) -> str | None:
+def failure_incomparable(s: dict | None, threshold: float | None = DEFAULT_MAX_FAILURE_SHARE) -> str | None:
     """Why a level's latency is not comparable because too many statements were refused or failed."""
+    if threshold is None:
+        return None
     executions, _ok, refused, failed, r_share, f_share, not_ok_share = failure_stats(s)
     if executions <= 0 or not_ok_share <= threshold:
         return None
@@ -195,7 +198,8 @@ def level_rows(es: list[dict]) -> list[dict]:
     return rows
 
 
-def verdict(s: dict, compare: dict | None = None, max_failure_share: float = DEFAULT_MAX_FAILURE_SHARE) -> list[str]:
+def verdict(s: dict, compare: dict | None = None,
+            max_failure_share: float | None = DEFAULT_MAX_FAILURE_SHARE) -> list[str]:
     """Why a level did or did not hold: the rules of docs/how-to.md (load and replay)."""
     notes = [f"not comparable: {s['disturbed']}"] if s.get("disturbed") else []
     if not compare and (why := failure_incomparable(s, max_failure_share)):
@@ -591,7 +595,8 @@ def analysis(results: list[dict]) -> dict:
     the cluster profile (also flattened, for diffs) and downsampled timelines. Raw events are in events.csv."""
     es = entries(results)
     r0 = results[0]
-    max_fail = _max_failure_share(results)
+    is_replay = (r0.get("run_config") or {}).get("kind") == "replay"
+    max_fail = None if is_replay else _max_failure_share(results)
     out_entries = []
     for e in es:
         tl = timeline(e)["levels"]
@@ -646,7 +651,7 @@ def analysis(results: list[dict]) -> dict:
 def _compare_original(es: list[dict]) -> dict | None:
     windows = {json.dumps(e.get("replay_window"), sort_keys=True) for e in es}
     orig = original_entry(es[0]) if es and len(windows) == 1 else None
-    return compare_entries([orig, *es]) if orig else None
+    return compare_entries([orig, *es], max_failure_share=None) if orig else None
 
 
 # What the comparison of runs looks at, per level: (name, path in the level, unit, which way is better).
@@ -756,7 +761,7 @@ def _change(base: float | None, other: float | None, better: str | None) -> dict
 
 
 def not_comparable(base: dict | None, other: dict | None,
-                   max_failure_share: float = DEFAULT_MAX_FAILURE_SHARE) -> str | None:
+                   max_failure_share: float | None = DEFAULT_MAX_FAILURE_SHARE) -> str | None:
     """Why the numbers of a level say nothing about the engines: the summaries of a level in two runs."""
     why: list[str] = []
     for s in (base, other):
@@ -780,7 +785,7 @@ def between_note(engines: list[tuple[str, str | None, dict | None]]) -> str | No
 
 
 def compare_entries(es: list[dict], min_change: float = 0.1,
-                    max_failure_share: float = DEFAULT_MAX_FAILURE_SHARE) -> dict:
+                    max_failure_share: float | None = DEFAULT_MAX_FAILURE_SHARE) -> dict:
     """Every run (and configuration) against the first, level by level: each metric of COMPARE_METRICS with the
     values, the change and whether it is better; every resource group; the attributes and profile fields that
     differ; and the highlights (changes of at least `min_change`, largest first) that tell what happened. A level that
@@ -1117,8 +1122,8 @@ def _load_fairness_warnings(results: list[dict], es: list[dict]) -> list[dict]:
 def markdown(results: list[dict]) -> str:
     es = entries(results)
     r0 = results[0]
-    max_fail = _max_failure_share(results)
     kind = (r0.get("run_config") or {}).get("kind")
+    max_fail = None if kind == "replay" else _max_failure_share(results)
     lines = [f"## ldbench {kind}: {' + '.join(r['name'] for r in results)}", ""]
     if kind == "load":
         b, ld = r0["benchmark"], r0.get("load") or {}

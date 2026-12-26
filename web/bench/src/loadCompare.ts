@@ -107,8 +107,10 @@ export function failureStats(s?: LoadLevelStats | null): FailureStats {
   };
 }
 
-/** Why a level's latency is not comparable because too many statements were refused or failed. */
-export function failureIncomparable(s?: LoadLevelStats | null, maxFailureShare = DEFAULT_MAX_FAILURE_SHARE): string | null {
+/** Why a level's latency is not comparable because too many statements were refused or failed.
+ * Passing null disables the check (used for replays where original failures are expected). */
+export function failureIncomparable(s?: LoadLevelStats | null, maxFailureShare: number | null = DEFAULT_MAX_FAILURE_SHARE): string | null {
+  if (maxFailureShare === null) return null;
   const f = failureStats(s);
   if (f.executions <= 0 || f.notOkShare <= maxFailureShare) return null;
   const limitPct = `${+(maxFailureShare * 100).toFixed(2)}%`;
@@ -152,7 +154,7 @@ export function catalogCacheLabel(e: Pick<LoadEntry, 'cluster_profile' | 'cluste
 
 /** Why a level of two runs cannot be compared, e.g. the engine restarted or too many statements were refused/failed
  * (not_comparable in loadreport.py). */
-export function notComparable(a?: LoadLevel, b?: LoadLevel, maxFailureShare = DEFAULT_MAX_FAILURE_SHARE): string | null {
+export function notComparable(a?: LoadLevel, b?: LoadLevel, maxFailureShare: number | null = DEFAULT_MAX_FAILURE_SHARE): string | null {
   const why: string[] = [];
   for (const l of [a, b]) {
     if (l?.summary?.disturbed) why.push(l.summary.disturbed);
@@ -183,7 +185,7 @@ export interface Highlight {
 }
 
 /** The largest changes of every run against the first at one level (|change| >= minChange, metrics with a direction). */
-export function highlights(entries: Array<LoadEntry & { label: string }>, level: string, minChange = 0.1, limit = 12, maxFailureShare = DEFAULT_MAX_FAILURE_SHARE): Highlight[] {
+export function highlights(entries: Array<LoadEntry & { label: string }>, level: string, minChange = 0.1, limit = 12, maxFailureShare: number | null = DEFAULT_MAX_FAILURE_SHARE): Highlight[] {
   const at = (e: LoadEntry): LoadLevel | undefined => e.levels.find((l) => l.name === level);
   const base = entries[0] && at(entries[0]);
   if (!base) return [];
@@ -210,6 +212,25 @@ export function attributeRows(entries: Array<LoadEntry & { label: string }>): Ar
       return { key, values, differs: new Set(values).size > 1 };
     })
     .sort((a, b) => Number(b.differs) - Number(a.differs) || a.key.localeCompare(b.key));
+}
+
+/** Human label for a load run's distinct_users setting, or "not reported" when absent. */
+export function formatDistinctUsers(v?: string | number | null): string {
+  if (v === undefined || v === null) return 'not reported';
+  if (v === 'per-user') return 'one user name per virtual user';
+  if (v === 'one') return 'single user name';
+  return `${v} distinct user names`;
+}
+
+/** Per-entry "session users" row for RunsCard, or null when no run reports distinct_users. */
+export function distinctUsersRow(
+  entries: Array<{ original?: boolean; distinct_users?: string | number | null }>,
+): { same: boolean; values: string[] } | null {
+  const runsOnly = entries.filter((e) => !e.original);
+  if (!runsOnly.some((e) => e.distinct_users !== undefined && e.distinct_users !== null)) return null;
+  const values = entries.map((e) => (e.original ? 'n/a' : formatDistinctUsers(e.distinct_users)));
+  const runVals = runsOnly.map((e) => formatDistinctUsers(e.distinct_users));
+  return { same: runsOnly.length > 1 && runVals.every((v) => v === runVals[0]), values };
 }
 
 function datasetMapOf(s: { datasets?: Record<string, DatasetInfo> | null; dataset?: DatasetInfo | null; benchmark?: { layout?: string } | null }): Record<string, DatasetInfo> | null {

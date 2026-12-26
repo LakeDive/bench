@@ -100,6 +100,7 @@ class Driver:
         self._cancelled: set = set()       # sessions that cancel_all() cancelled in this level
         self._sessions: list = []          # every session of the current level, closed when the level ends
         self._stop = threading.Event()     # set after the drain timeout: jobs that have not started are skipped
+        self._early_stop = threading.Event()   # set by stop_early: users stop starting new jobs, in-flight finish
         self._in_flight = 0
         self._started = 0                  # executions so far, to see whether one ran alone
         self._in_process = (conf.running.effective_config or {}).get("client") == "in-process"
@@ -146,6 +147,7 @@ class Driver:
             except Exception as e:  # noqa: BLE001
                 log.debug("session close: %s", e)
         self._stop.clear()
+        self._early_stop.clear()
 
     def _outcome(self, e: Exception, session, alone: bool, restarts: int) -> str:
         """The status of a failed execution. `alone`: no other one ran at the same time; `restarts`: how often the
@@ -260,7 +262,7 @@ class Driver:
                         f"stopped early: {self._level_not_ok} of {self._level_total} statements {what} "
                         f"({share_pct:.1f}%, limit {share_limit * 100:.0f}%)"
                     )
-                    self._stop.set()
+                    self._early_stop.set()
         if me.late:
             if session is not None:
                 try:
@@ -378,27 +380,28 @@ class Driver:
             self._level_not_ok = 0
             self._level_refused = 0
             self._stopped_early = None
+        self._early_stop.clear()
         t0 = time.time()
         end = t0 + ramp + duration
         n = len(streams)
 
         def user(i: int, stream: list[Job]) -> None:
-            if ramp and n and self._stop.wait(ramp * i / n):
+            if ramp and n and self._early_stop.wait(ramp * i / n):
                 return
             k = 0
-            while time.time() < end and stream and not self._stop.is_set():
+            while time.time() < end and stream and not self._early_stop.is_set() and not self._stop.is_set():
                 self.execute(stream[k % len(stream)], level, vu=i)
                 k += 1
-                if think_time and self._stop.wait(think_time):
+                if think_time and self._early_stop.wait(think_time):
                     break
 
         threads = [threading.Thread(target=user, args=(i, s), name=f"ldbench-user-{i}", daemon=True)
                    for i, s in enumerate(streams)]
         for t in threads:
             t.start()
-        while time.time() < end and any(t.is_alive() for t in threads) and not self._stop.is_set():
-            self._stop.wait(min(0.2, max(0.0, end - time.time())))
-        drain_deadline = (time.time() if self._stop.is_set() else end) + drain_timeout
+        while time.time() < end and any(t.is_alive() for t in threads) and not self._early_stop.is_set():
+            self._early_stop.wait(min(0.2, max(0.0, end - time.time())))
+        drain_deadline = (time.time() if self._early_stop.is_set() else end) + drain_timeout
         for t in threads:
             t.join(timeout=max(0.0, drain_deadline - time.time()))
         if any(t.is_alive() for t in threads):
@@ -559,9 +562,9 @@ def summarize_level(events: list[dict], level: dict, samples: list[dict] | None 
     ev = [e for e in events if e.get("level") == level["name"]]
     measured_from = level.get("measure_start", level["start"])
     measured = [e for e in ev if e["start"] >= measured_from]
-    # If stop_early triggered during the ramp before measure_start, count all events of the level so the summary
-    # reflects the refusals/failures that ended it.
-    if not measured and level.get("stopped_early"):
+    # If stop_early triggered and ramp events contributed to the level's execution count, summarize over all events
+    # of the level from level["start"] so summary counts, refusal share, QPS span and stopped_early always agree.
+    if level.get("stopped_early") and len(measured) < len(ev):
         measured_from = level["start"]
         measured = ev
     ok = [e for e in measured if e.get("status") == "ok"]
@@ -710,15 +713,18 @@ class LoadSpec:
         if not users or any(u < 1 for u in users) or max(users) > 1000:
             raise ValueError("load.users must be between 1 and 1000")
         distinct = parse_distinct_users(d.get("distinct_users"))
-        max_fail = float(d.get("max_failure_share", DEFAULT_MAX_FAILURE_SHARE))
-        if not 0.0 <= max_fail <= 1.0:
-            raise ValueError("load.max_failure_share must be between 0 and 1")
+        raw_max_fail = d.get("max_failure_share")
+        max_fail = DEFAULT_MAX_FAILURE_SHARE if raw_max_fail is None else float(raw_max_fail)
+        if isinstance(raw_max_fail, bool) or not 0.0 <= max_fail <= 1.0:
+            raise ValueError("load.max_failure_share must be a number between 0 and 1")
         stop_early = bool(d.get("stop_early", False))
-        stop_share = float(d.get("stop_early_share", DEFAULT_STOP_EARLY_SHARE))
-        if not 0.0 < stop_share <= 1.0:
-            raise ValueError("load.stop_early_share must be > 0 and <= 1")
-        stop_min = int(d.get("stop_early_min_executions", DEFAULT_STOP_EARLY_MIN_EXECUTIONS))
-        if stop_min < 1:
+        raw_stop_share = d.get("stop_early_share")
+        stop_share = DEFAULT_STOP_EARLY_SHARE if raw_stop_share is None else float(raw_stop_share)
+        if isinstance(raw_stop_share, bool) or not 0.0 < stop_share <= 1.0:
+            raise ValueError("load.stop_early_share must be a number > 0 and <= 1")
+        raw_stop_min = d.get("stop_early_min_executions")
+        stop_min = DEFAULT_STOP_EARLY_MIN_EXECUTIONS if raw_stop_min is None else int(raw_stop_min)
+        if isinstance(raw_stop_min, bool) or stop_min < 1:
             raise ValueError("load.stop_early_min_executions must be at least 1")
         return cls(users=sorted(set(users)), duration=telemetry.seconds(d.get("duration", "2m")),
                    ramp=telemetry.seconds(d.get("ramp", "10s")), think_time=telemetry.seconds(d.get("think_time", 0)),

@@ -906,3 +906,49 @@ def test_load_records_dataset_snapshots_and_flags_different_table_states(run, tm
     assert loadreport.dataset_state_diff([old, {**old, "run_id": "20261220T000001Z-dddddd"}]) is None
     mixed = loadreport.dataset_state_diff([res1, old])
     assert mixed and "not reported" in mixed and old["run_id"] in mixed
+
+
+def test_stop_early_just_after_measure_start_counts_ramp_refusals():
+    # 19 statements refused during ramp (t < measure_start) + 1 ok at measure_start + 0.01s triggers stop_early.
+    # The summary must include the ramp events so counts, refusal share and not_comparable agree with stopped_early.
+    level = {
+        "name": "u4", "users": 4, "start": 100.0, "measure_start": 110.0, "end": 110.2,
+        "duration_s": 60.0,
+        "stopped_early": "stopped early: 19 of 20 statements refused (95.0%, limit 90%)",
+    }
+    evs = [
+        {"level": "u4", "key": "q01", "group": "q01", "status": "rejected", "wall_ms": 5.0,
+         "start": 100.0 + i * 0.5, "end": 100.0 + i * 0.5 + 0.005}
+        for i in range(19)
+    ] + [
+        {"level": "u4", "key": "q01", "group": "q01", "status": "ok", "wall_ms": 20.0,
+         "start": 110.01, "end": 110.03},
+    ]
+    s = load.summarize_level(evs, level)
+    assert s["executions"] == 20
+    assert s["ok"] == 1
+    assert s["refused"] == 19
+    assert s["refused_share"] == 0.95
+    assert s["success_rate"] == 0.05
+    assert s["span_s"] == 10.2
+    assert loadreport.failure_incomparable(s) is not None
+    notes = loadreport.verdict(s)
+    assert any("not comparable" in n and "19 of 20 refused" in n for n in notes)
+
+
+def test_replay_does_not_apply_synthetic_failure_incomparable_and_spec_rejects_bools():
+    # Replay runs expect original failures and do not mark levels not comparable via failure_incomparable.
+    high_fail = {"executions": 20, "ok": 10, "status": {"ok": 10, "error": 10}}
+    assert loadreport.failure_incomparable(high_fail, threshold=None) is None
+    assert loadreport.not_comparable(high_fail, high_fail, max_failure_share=None) is None
+
+    # bool values are rejected in LoadSpec and ignored in _max_failure_share; None falls back to defaults.
+    for key in ("max_failure_share", "stop_early_share", "stop_early_min_executions"):
+        with pytest.raises(ValueError, match=key):
+            load.LoadSpec.from_dict({**SPEC, key: True})
+    spec_none = load.LoadSpec.from_dict({**SPEC, "max_failure_share": None, "stop_early_share": None,
+                                         "stop_early_min_executions": None})
+    assert spec_none.max_failure_share == load.DEFAULT_MAX_FAILURE_SHARE
+    assert spec_none.stop_early_share == load.DEFAULT_STOP_EARLY_SHARE
+    assert spec_none.stop_early_min_executions == load.DEFAULT_STOP_EARLY_MIN_EXECUTIONS
+    assert loadreport._max_failure_share([{"load": {"max_failure_share": True}}, {"load": {"max_failure_share": None}}]) == loadreport.DEFAULT_MAX_FAILURE_SHARE

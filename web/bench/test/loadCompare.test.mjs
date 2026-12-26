@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  betweenNote, cacheKnown, catalogCacheLabel, change, datasetStateNote, engineLabel, failureIncomparable,
-  failureStats, formatPartial, formatRefusals, highlights, isTrino, notComparable, sortedByCpu,
+  betweenNote, cacheKnown, catalogCacheLabel, change, datasetStateNote, distinctUsersRow, engineLabel,
+  failureIncomparable, failureStats, formatPartial, formatRefusals, highlights, isTrino, notComparable, sortedByCpu,
 } from '../src/loadCompare.ts';
 
 const level = (name, summary) => ({ name, start: 0, end: 1, summary: { level: name, wall_ms: { p95: 100 / summary.qps }, ...summary } });
@@ -91,4 +91,26 @@ test('datasetStateNote flags differing Iceberg snapshots and missing old results
   assert.equal(datasetStateNote([{ label: 'a' }, { label: 'b' }]), null);
   assert.match(datasetStateNote([{ label: 'a', datasets: ds1 }, { label: 'b', datasets: ds2 }]) || '', /different table states: lineitem \(a=101, b=102\)/);
   assert.match(datasetStateNote([{ label: 'a', datasets: ds1 }, { label: 'old' }]) || '', /not reported for old/);
+});
+
+test('distinctUsersRow maps each run independently and shows "not reported" when absent on one side', () => {
+  assert.equal(distinctUsersRow([{ distinct_users: undefined }, { distinct_users: undefined }]), null);
+  assert.deepEqual(distinctUsersRow([{ distinct_users: 'one' }, { distinct_users: 'per-user' }]), {
+    same: false,
+    values: ['single user name', 'one user name per virtual user'],
+  });
+  assert.deepEqual(distinctUsersRow([{ distinct_users: undefined }, { distinct_users: 'per-user' }]), {
+    same: false,
+    values: ['not reported', 'one user name per virtual user'],
+  });
+  assert.deepEqual(distinctUsersRow([{ distinct_users: 'per-user' }, { distinct_users: 'per-user' }]), {
+    same: true,
+    values: ['one user name per virtual user', 'one user name per virtual user'],
+  });
+});
+
+test('failureIncomparable and notComparable are disabled when maxFailureShare is null (replays)', () => {
+  const highFail = { executions: 20, ok: 5, status: { ok: 5, rejected: 15 }, qps: 1, wall_ms: { p95: 10 } };
+  assert.equal(failureIncomparable(highFail, null), null);
+  assert.equal(notComparable(level('u1', highFail), level('u1', highFail), null), null);
 });
