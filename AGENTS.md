@@ -51,6 +51,8 @@ src/ldbench/
   cli.py                 click commands (ldbench ...)
   request.py             request model + validation (issue form, workflow form, JSON)
   runconfig.py           run config model: targets, variants, overrides, access control, query selection
+  prepare.py             `ldbench prepare` (--list, --from-dir), shared package cache ($LDBENCH_HOME/cache/packages/),
+                         and offline pre-flight verification (`--offline` / `LDBENCH_OFFLINE=1`) before any engine starts
   runner.py              open_configuration() (one fresh cluster per configuration, sessions per user, telemetry,
                          cluster profile; shared by every run kind), measure_query(), plan capture, result.json
   timeuse.py             `time_use` in result.json: clocks that give every moment of a run to one part
@@ -315,7 +317,7 @@ before any of the files runs (`recorded` in `_process.py`).
 | runs of the same work side by side | site: Runs of this workload; `ldbench report --workload <id> [--label L]`; MCP `compare_configs` |
 | a Kubernetes namespace someone granted | `deploy/kubernetes/access/grant.sh` (admin), a profile with `cluster.type: kubernetes` or `--cluster deploy/kubernetes/cluster.yaml`; docs/how-to.md "Running on Kubernetes" |
 | servers that your own scripts start | a profile with `cluster.type: command`; docs/how-to.md "Servers that your own scripts start" |
-| on-prem / air-gapped | `ldbench images mirror`, `LDBENCH_IMAGE_REGISTRY`, `ldbench init-onprem --kubernetes-namespace`; docs/install.md |
+| on-prem / air-gapped | `ldbench images mirror`, `LDBENCH_IMAGE_REGISTRY`, `ldbench init-onprem --kubernetes-namespace`, `ldbench prepare CONFIG.yaml [--list \| --from-dir DIR]` then `run`/`compare`/`load` with `--offline` (`LDBENCH_OFFLINE=1`); docs/install.md, docs/how-to.md |
 | raw data for your own analysis | `load.json` and `*.csv` next to `result.json` (`ldbench runs export`); MCP `get_run_summary` |
 
 Reading results: on shared runners trust CPU time, input bytes, plan changes and the CPU-change list more than

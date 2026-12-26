@@ -19,7 +19,7 @@ import trino
 from ... import command_cluster, cpumeter, images, kube, login, procs
 from ...masking import mask_command, mask_manifests, mask_properties, mask_text
 from ...stack import NETWORK
-from ...util import StopWaiting, home, log, mirrored, run, runtime, wait_until
+from ...util import StopWaiting, home, is_offline, log, mirrored, run, runtime, wait_until
 from ..base import ResolvedTarget, StatementResult
 from . import config as cfg
 from . import plans
@@ -641,9 +641,10 @@ class TrinoEngine:
             image_cfg = img.read("/etc/trino/config.properties") or ""
             image_jvm = img.read("/etc/trino/jvm.config") or ""
         else:
-            image_cfg = run(["docker", "run", "--rm", "--entrypoint", "cat", target.image,
+            pull_flag = ["--pull=never"] if is_offline() else []
+            image_cfg = run(["docker", "run", "--rm", *pull_flag, "--entrypoint", "cat", target.image,
                              "/etc/trino/config.properties"], capture=True).stdout
-            image_jvm = run(["docker", "run", "--rm", "--entrypoint", "cat", target.image,
+            image_jvm = run(["docker", "run", "--rm", *pull_flag, "--entrypoint", "cat", target.image,
                              "/etc/trino/jvm.config"], capture=True, check=False).stdout or ""
         base_cfg = cfg.parse_properties(image_cfg)
         if workers > 0:
@@ -740,9 +741,11 @@ class TrinoEngine:
         policy_dir.mkdir(parents=True)
         shutil.copy(access.get("policy") or DEFAULT_POLICY, policy_dir / "policy.rego")
         run(["docker", "rm", "-f", OPA_CONTAINER], capture=True, check=False)
-        run(["docker", "run", "-d", "--name", OPA_CONTAINER, "--hostname", OPA_CONTAINER, "--network", NETWORK,
-             "-p", "127.0.0.1::8181", "-v", f"{policy_dir}:/policy:ro", OPA_IMAGE, "run", "--server", "--addr=0.0.0.0:8181",
-             "--log-level=error", "/policy/policy.rego"], capture=True)
+        tgt.ensure_image(OPA_IMAGE)
+        pull_flag = ["--pull=never"] if is_offline() else []
+        run(["docker", "run", "-d", *pull_flag, "--name", OPA_CONTAINER, "--hostname", OPA_CONTAINER,
+             "--network", NETWORK, "-p", "127.0.0.1::8181", "-v", f"{policy_dir}:/policy:ro", OPA_IMAGE,
+             "run", "--server", "--addr=0.0.0.0:8181", "--log-level=error", "/policy/policy.rego"], capture=True)
 
         def opa_ready() -> bool:
             r = run(["docker", "exec", OPA_CONTAINER, "/opa", "eval", "-f", "raw", "1"], capture=True, check=False)
@@ -861,7 +864,8 @@ class TrinoEngine:
                 limits += ["--cpus", str(resources["cpus"])]
             for i, n in enumerate(names):
                 conf = "config.properties" if i == 0 else "worker-config.properties"
-                cmd = ["docker", "run", "-d", "--name", n, "--hostname", n, "--network", NETWORK, *limits,
+                pull_flag = ["--pull=never"] if is_offline() else []
+                cmd = ["docker", "run", "-d", *pull_flag, "--name", n, "--hostname", n, "--network", NETWORK, *limits,
                        "-v", f"{workdir / 'catalog'}:/etc/trino/catalog:ro",
                        "-v", f"{workdir / conf}:/etc/trino/config.properties:ro"]
                 if (workdir / "jvm.config").exists():

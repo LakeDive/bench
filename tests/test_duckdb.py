@@ -97,8 +97,9 @@ class Response:
 
 
 @pytest.fixture
-def pypi(monkeypatch):
+def pypi(monkeypatch, tmp_path):
     """PyPI with one package `thing` 1.2, and what was asked for."""
+    monkeypatch.setenv("LDBENCH_HOME", str(tmp_path / "home"))
     tag = str(next(_process.sys_tags()))
     content = b"a wheel"
     names = ["thing-1.2-cp27-none-win32.whl", f"thing-1.2-{tag}.whl", "thing-1.2-py2-none-any.whl"]

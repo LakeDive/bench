@@ -391,14 +391,15 @@ ldbench queries -b tpcds|all [-q quick|tag:window] [-t TAG] [-m REGEX] [--show] 
 ldbench tags                                      # query tags and their counts per benchmark
 ldbench check-sql -b tpcds -t latest [--engine NAME] [--access-control opa]   # plan all queries on empty tables
 ldbench targets resolve SPEC... | targets releases --every 10
-ldbench run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2]
+ldbench prepare CONFIG.yaml [--list] [--from-dir DIR] [--no-tools] [--offline]   # prepare engines, images & tools
+ldbench run CONFIG.yaml [-q all|quick|tag:X|q01,q06] [-m REGEX] [-n 5] [--rounds 2] [--offline]
 ldbench compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m REGEX]
                   [--variants FILE] [--access-control opa|opa-batched] [--workers N | --cluster FILE]
-                  [--storage-requests] [--storage-delay s3-standard] [--engine NAME] [--no-plans]
+                  [--storage-requests] [--storage-delay s3-standard] [--engine NAME] [--no-plans] [--offline]
 ldbench sweep --every 10 [--from 405] [--to latest]
 ldbench jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
 ldbench load TARGET... [-b tpcds] [--users 1,4,16] [--duration 3m] [--mix 'tag:x=80,tag:y=20'] [--variants FILE]
-                  [--engine NAME]
+                  [--engine NAME] [--offline]
 ldbench replay plan|run --profile P --table T --from F --to T [--filter 'users=x; !sources=y'] [--speed 1,2]
 ldbench runs annotate RUN [--label L] [--notes TEXT] | runs export RUN... [--workload ID --out DIR]
 ldbench report RESULT.json [OTHER.json ...] [--markdown summary.md] | report --workload ID [--label L]
@@ -428,6 +429,7 @@ src/ldbench/
   engines/duckdb/         DuckDB releases in a process of their own (worker.py)
   engines/datafusion/     DataFusion releases, on the Parquet files of the tables (worker.py)
   profiles/               cluster profiles, presets, variants, access control (reviewed choices for requests)
+  prepare.py              prepare engines/images/tools ahead of time (--list, --from-dir) and offline pre-flight checks
   stack.py dataset.py     shared storage and catalog, dataset build
   storageproxy.py         optional S3 proxy: requests per query, simulated latency
   hiergen.py loggen.py    generated data of the hierarchy and logistics benchmarks (numpy, seeded)

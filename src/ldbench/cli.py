@@ -28,7 +28,9 @@ from . import (
     runconfig,
     site,
     stack,
+    util,
 )
+from . import prepare as prepare_mod
 from .engines import get as get_engine
 from .engines.base import PULLED_SPEC
 from .engines.trino import target as trino_target
@@ -88,7 +90,9 @@ def dataset_cmd() -> None:
 @click.option("--keep-raw", is_flag=True, help="Keep the generated Parquet files.")
 @click.option("--cluster", "cluster_file", type=click.Path(exists=True), default=None,
               help="YAML with a cluster section of type command: the loader runs there (default: docker here).")
-def dataset_build(benchmark, sf, layout, loader, loader_memory, force, keep_raw, cluster_file) -> None:
+@click.option("--offline", is_flag=True,
+              help="Forbid downloads (or set LDBENCH_OFFLINE=1); stop if a required image or tool is missing.")
+def dataset_build(benchmark, sf, layout, loader, loader_memory, force, keep_raw, cluster_file, offline) -> None:
     cluster = None
     if cluster_file:
         cluster = yaml.safe_load(Path(cluster_file).read_text())
@@ -99,16 +103,17 @@ def dataset_build(benchmark, sf, layout, loader, loader_memory, force, keep_raw,
         dataset.check_loader_memory({"memory": loader_memory}, cluster)
     except ValueError as e:
         raise click.ClickException(str(e)) from e
-    if cluster and cluster["type"] == "kubernetes":
-        from . import kube
+    with util.offline_mode(True if offline else util.is_offline()):
+        if cluster and cluster["type"] == "kubernetes":
+            from . import kube
 
-        kube.prepare(cluster)
-    with command_cluster.guard([cluster]):
-        try:
-            m = dataset.build(benchmark, sf, layout, loader=loader, force=force, keep_raw=keep_raw,
-                              resources={"memory": loader_memory}, cluster=cluster)
-        except ValueError as e:
-            raise click.ClickException(str(e)) from e
+            kube.prepare(cluster)
+        with command_cluster.guard([cluster]):
+            try:
+                m = dataset.build(benchmark, sf, layout, loader=loader, force=force, keep_raw=keep_raw,
+                                  resources={"memory": loader_memory}, cluster=cluster)
+            except (ValueError, util.OfflineError) as e:
+                raise click.ClickException(str(e)) from e
     if command_cluster.failed():
         raise TeardownFailed(f"{m['id']} is built")
     click.echo(f"{m['id']}: {sum(t['rows'] for t in m['tables'].values()):,} rows")
@@ -442,9 +447,10 @@ def _read_config(file: Path) -> dict:
     return d
 
 
-def _execute(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
+def _execute(cfg_dict: dict, output: Path, build_dataset: bool, offline: bool = False) -> Path:
     """Run a run config (benchmark, load or replay, on any cluster type); returns its result.json."""
-    path = _run(cfg_dict, output, build_dataset)
+    with util.offline_mode(True if offline else util.is_offline()):
+        path = _run(cfg_dict, output, build_dataset)
     if command_cluster.failed():
         raise TeardownFailed(f"the results are in {path.parent}", path.parent)
     return path
@@ -465,10 +471,12 @@ def _run(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
         sections = [cfg.cluster or {"type": "docker"}, *(t.cluster for t in cfg.targets if t.cluster)]
         for cl in sections:
             command_cluster.check(cl)
+        if util.is_offline() and not is_replay:
+            prepare_mod.preflight_offline(cfg, build_dataset=build_dataset)
         if is_replay:
             with command_cluster.guard(sections):
                 return _replay(cfg_dict, output)
-    except ValueError as e:   # a config problem (run config, load, replay): a message, not a traceback
+    except (ValueError, util.OfflineError) as e:   # a config or offline problem: a message, not a traceback
         raise click.ClickException(str(e)) from e
     kinds = {cl.get("type", "docker") for cl in sections}
     if "kubernetes" in kinds:   # its stack must be known before datasets are looked up
@@ -477,7 +485,10 @@ def _run(cfg_dict: dict, output: Path, build_dataset: bool) -> Path:
                                        f"{', '.join(sorted(kinds - {'kubernetes'}))} clusters: they share one stack")
         _prepare_kubernetes(sections)
     with command_cluster.guard(sections):
-        return _measure(cfg, cfg_dict, output, build_dataset)
+        try:
+            return _measure(cfg, cfg_dict, output, build_dataset)
+        except (ValueError, util.OfflineError) as e:
+            raise click.ClickException(str(e)) from e
 
 
 def _prepare_kubernetes(sections: list[dict]) -> None:
@@ -556,6 +567,9 @@ _run_options = [
     click.option("--reverse-rounds", is_flag=True, default=None,
                  help="Reverse the configuration order in every second round (A, B then B, A)."),
     click.option("--build-dataset", is_flag=True, help="Build the dataset first if it is missing."),
+    click.option("--offline", is_flag=True,
+                 help="Forbid downloads (or set LDBENCH_OFFLINE=1); stop before starting any engine if anything "
+                      "is missing or has a changed hash."),
 ]
 
 
@@ -573,13 +587,40 @@ def _apply(d: dict, queries, warmup, repetitions, rounds, match=None, reverse_ro
     return d
 
 
+@main.command("prepare")
+@click.argument("config", type=click.Path(exists=True, path_type=Path))
+@click.option("--list", "list_only", is_flag=True,
+              help="Show every package, extension, image and tool needed (version, size, source) without downloading "
+                   "or building.")
+@click.option("--from-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None,
+              help="Install packages, extensions and tools strictly from this local folder without touching PyPI.")
+@click.option("--no-tools", is_flag=True, help="Skip benchmark generator tools (e.g. tpcgen-cli).")
+@click.option("--offline", is_flag=True, help="Forbid network downloads while preparing or listing.")
+def prepare_cmd(config, list_only, from_dir, no_tools, offline) -> None:
+    """Prepare a run config's engines, packages, images and generator tools ahead of time."""
+    d = _read_config(config)
+    with util.offline_mode(True if offline else util.is_offline()):
+        try:
+            cfg = runconfig.from_dict(d)
+            if list_only:
+                click.echo(prepare_mod.format_table(
+                    prepare_mod.list_artifacts(cfg, from_dir=from_dir, include_tools=not no_tools)))
+                return
+            summary = prepare_mod.prepare_run(cfg, from_dir=from_dir, include_tools=not no_tools)
+        except (ValueError, util.OfflineError) as e:
+            raise click.ClickException(str(e)) from e
+    click.echo(f"prepared {len(summary['targets'])} target(s), {len(summary['images'])} image(s), "
+               f"{len(summary['tools'])} tool(s) (package cache: {summary['packages_dir']})")
+
+
 @main.command("run")
 @click.argument("config", type=click.Path(exists=True, path_type=Path))
 @run_options
-def run_cmd(config, output, queries, match, warmup, repetitions, rounds, reverse_rounds, build_dataset) -> None:
+def run_cmd(config, output, queries, match, warmup, repetitions, rounds, reverse_rounds, build_dataset,
+            offline) -> None:
     """Run a benchmark described by a YAML run config (see configs/)."""
     d = _apply(_read_config(config), queries, warmup, repetitions, rounds, match, reverse_rounds)
-    _execute(d, output, build_dataset)
+    _execute(d, output, build_dataset, offline=offline)
 
 
 def _compare_dict(targets, benchmark, sf, layout, memory, cpus, variants, name, kind, workers=0,
@@ -662,7 +703,7 @@ def _apply_compare_options(d: dict, kw: dict) -> dict:
               help="When to capture query plans: after the last timed execution (default) or before the first.")
 @run_options
 def compare_cmd(targets, kind, no_plans, plans_timing, output, queries, match, warmup, repetitions, rounds,
-                reverse_rounds, build_dataset, **kw) -> None:
+                reverse_rounds, build_dataset, offline, **kw) -> None:
     """Compare targets, e.g. `ldbench compare 483 github:me/trino@my-branch`. The first is the baseline."""
     d = _compare_dict(targets, kw["benchmark"], kw["sf"], kw["layout"], kw["memory"], kw["cpus"],
                       kw["variants"], kw["name"] or " vs ".join(targets), kind, kw["workers"], kw["cluster_file"],
@@ -672,7 +713,8 @@ def compare_cmd(targets, kind, no_plans, plans_timing, output, queries, match, w
         d["capture_plans"] = False
     if plans_timing:
         d["plans_timing"] = plans_timing
-    _execute(_apply(d, queries, warmup, repetitions, rounds, match, reverse_rounds), output, build_dataset)
+    _execute(_apply(d, queries, warmup, repetitions, rounds, match, reverse_rounds), output, build_dataset,
+             offline=offline)
 
 
 for _opt in reversed([_engine_option, *_compare_options, *_storage_options]):
@@ -685,9 +727,13 @@ for _opt in reversed([_engine_option, *_compare_options, *_storage_options]):
 @click.option("--to", default="latest", show_default=True, help="Newest version.")
 @run_options
 def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rounds, reverse_rounds, build_dataset,
-              **kw) -> None:
+              offline, **kw) -> None:
     """Run many releases (newest, newest-10, ...) in ONE run on one machine so they are comparable."""
-    versions = sweep_versions(every, from_, to)
+    with util.offline_mode(True if offline else util.is_offline()):
+        try:
+            versions = sweep_versions(every, from_, to)
+        except (ValueError, util.OfflineError) as e:
+            raise click.ClickException(str(e)) from e
     click.echo(f"sweeping Trino releases: {' '.join(map(str, versions))}")
     d = _compare_dict([str(v) for v in sorted(versions)], kw["benchmark"], kw["sf"], kw["layout"], kw["memory"],
                       kw["cpus"], kw["variants"], kw["name"] or f"Trino releases every {every}: "
@@ -695,7 +741,8 @@ def sweep_cmd(every, from_, to, output, queries, match, warmup, repetitions, rou
     for t, v in zip(d["targets"], sorted(versions)):
         t["name"] = f"trino-{v}"
     _apply_compare_options(d, kw)
-    _execute(_apply(d, queries, warmup, repetitions, rounds, match, reverse_rounds), output, build_dataset)
+    _execute(_apply(d, queries, warmup, repetitions, rounds, match, reverse_rounds), output, build_dataset,
+             offline=offline)
 
 
 for _opt in reversed(_compare_options + _storage_options):
@@ -769,9 +816,12 @@ def _attr_labels(attrs) -> list[str]:
               help="Reverse the configuration order in every second round (A, B then B, A).")
 @click.option("--timeout", default="10m", show_default=True, help="Per-query limit.")
 @click.option("--build-dataset", is_flag=True, help="Build the dataset first if it is missing.")
+@click.option("--offline", is_flag=True,
+              help="Forbid downloads (or set LDBENCH_OFFLINE=1); stop before starting any engine if anything "
+                   "is missing or has a changed hash.")
 @annotation_options
 def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, queries, match, warmup, rounds,
-             reverse_rounds, timeout, build_dataset, **kw) -> None:
+             reverse_rounds, timeout, build_dataset, offline, **kw) -> None:
     """Concurrent users running benchmark queries, one level of users after the other, on a fresh cluster per
     target x variant, e.g. `ldbench load 484 -b tpcds --users 1,4,16 --duration 5m`. The engine needs the capability
     concurrent_sessions (`ldbench engines list`)."""
@@ -791,7 +841,7 @@ def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, quer
             weights[sel.strip()] = float(w)
     d["load"] = {"users": users, "duration": duration, "ramp": ramp, "think_time": think_time, "mix": weights,
                  "seed": seed, "warmup": warmup}
-    _execute(_apply(d, queries, None, None, rounds, match, reverse_rounds), output, build_dataset)
+    _execute(_apply(d, queries, None, None, rounds, match, reverse_rounds), output, build_dataset, offline=offline)
 
 
 for _opt in reversed([_engine_option, *_compare_options]):

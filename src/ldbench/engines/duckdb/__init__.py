@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import platform as _platform
 import re
 import sys
 import tempfile
@@ -63,21 +64,72 @@ def _build_dir(version: str) -> Path:
     return home() / "duckdb" / f"{version}-{sys.implementation.cache_tag}-{LAYOUT}"
 
 
-def _install(version: str, recorded: dict[str, str] | None = None) -> dict:
+def packages_for(version: str) -> dict[str, str]:
+    """Exact Python packages required to run DuckDB `version`."""
+    return {"duckdb": version, "pyarrow": PYARROW, **({"pytz": PYTZ} if version.startswith("1.") else {})}
+
+
+def extension_platform() -> str:
+    """DuckDB's extension repository platform name for this host."""
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(
+        _platform.machine().lower(), _platform.machine().lower())
+    if sys.platform == "darwin":
+        return f"osx_{arch}"
+    if sys.platform == "win32":
+        return f"windows_{arch}"
+    return f"linux_{arch}"
+
+
+def _extension_cache_name(version: str, plat: str, name: str) -> str:
+    return f"duckdb-v{version}-{plat}-{name}.duckdb_extension.gz"
+
+
+def _find_extension_in_dir(from_dir: Path, version: str, plat: str, name: str) -> Path | None:
+    for cand in (
+        from_dir / _extension_cache_name(version, plat, name),
+        from_dir / f"v{version}" / plat / f"{name}.duckdb_extension.gz",
+        from_dir / f"{name}.duckdb_extension.gz",
+        from_dir / f"{name}.duckdb_extension",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _install(version: str, recorded: dict[str, str] | None = None, from_dir: Path | None = None) -> dict:
     """The installed build. An extension can be published again under the same address, so what is recorded is what the
     directory holds."""
     def fill(tmp: Path) -> dict:
-        wheels = _process.install_wheels(tmp / "site", {
-            "duckdb": version, "pyarrow": PYARROW, **({"pytz": PYTZ} if version.startswith("1.") else {})},
-            recorded)
+        pkgs = packages_for(version)
+        if from_dir is not None:
+            wheels = _process.install_wheels(tmp / "site", pkgs, recorded, from_dir=from_dir)
+        else:
+            wheels = _process.install_wheels(tmp / "site", pkgs, recorded)
         probe = _ask_once(tmp, [])
         if probe["version"] != version:
             raise RuntimeError(f"the package duckdb {version} contains DuckDB {probe['version']}")
         extensions = {}
         for name in EXTENSIONS:
             url = f"{EXTENSION_REPOSITORY}/v{version}/{probe['platform']}/{name}.duckdb_extension.gz"
-            data = gzip.decompress(_process.fetch(url, timeout=300).content)
-            extensions[name] = {"url": url, "sha256": hashlib.sha256(data).hexdigest()}
+            cache_name = _extension_cache_name(version, probe["platform"], name)
+            if from_dir is not None:
+                found = _find_extension_in_dir(from_dir, version, probe["platform"], name)
+                if not found:
+                    raise ValueError(f"missing DuckDB extension {name} for v{version} ({probe['platform']}) "
+                                     f"in {from_dir}")
+                raw = found.read_bytes()
+                data = gzip.decompress(raw) if found.suffix == ".gz" else raw
+                source = str(found)
+            else:
+                cached = _process.cached_file(cache_name)
+                if cached is not None:
+                    data = gzip.decompress(cached[0].read_bytes())
+                else:
+                    raw = _process.fetch(url, timeout=300).content
+                    data = gzip.decompress(raw)
+                    _process.cache_file(cache_name, raw)
+                source = url
+            extensions[name] = {"url": source, "sha256": hashlib.sha256(data).hexdigest()}
             _process.check_hash(name, extensions[name]["sha256"], recorded)
             (tmp / f"{name}.duckdb_extension").write_bytes(data)
         for name, commit in _ask_once(tmp, _extension_files(tmp))["extensions"].items():
@@ -86,7 +138,7 @@ def _install(version: str, recorded: dict[str, str] | None = None) -> dict:
                 "python": sys.implementation.cache_tag, "platform": probe["platform"],
                 "wheels": wheels, "extensions": extensions}
 
-    return _process.install_build(_build_dir(version), fill, recorded)
+    return _process.install_build(_build_dir(version), fill, recorded, allow_offline_build=from_dir is not None)
 
 
 def _extension_files(build: Path) -> list[str]:
@@ -127,12 +179,14 @@ class DuckDBEngine:
     def check_stack(self, cluster: dict | None = None) -> None:
         _process.storage("DuckDB", cluster)
 
-    def resolve(self, spec: str, recorded: dict[str, str] | None = None) -> ResolvedTarget:
+    def resolve(self, spec: str, recorded: dict[str, str] | None = None,
+                from_dir: Path | None = None) -> ResolvedTarget:
         version = str(spec).strip()
         if version == "latest":
             with self._lock:
                 version = self._latest = self._latest or _process.latest_release("duckdb")
-        build = _install(_checked_version(version), recorded)
+        ver = _checked_version(version)
+        build = _install(ver, recorded, from_dir=from_dir) if from_dir is not None else _install(ver, recorded)
         return ResolvedTarget(self.name, spec, None, version, None, build)
 
     def check_config(self, overrides: dict[str, Any]) -> dict[str, str]:

@@ -11,6 +11,8 @@ where the rows go and where the time is measured.
 
 from __future__ import annotations
 
+import base64
+import csv
 import datetime as dt
 import decimal
 import hashlib
@@ -34,10 +36,11 @@ from typing import Any
 import pyarrow as pa
 import requests
 from packaging.tags import sys_tags
-from packaging.utils import parse_wheel_filename
+from packaging.utils import canonicalize_name, parse_wheel_filename
+from packaging.version import Version
 
 from .. import stack
-from ..util import home, log, read_json, write_json
+from ..util import OfflineError, home, is_offline, log, read_json, sha256_file, write_json
 from . import _child
 from .base import ResolvedTarget, StatementResult, build_hashes
 
@@ -49,11 +52,19 @@ SIZE = re.compile(r"\d+(\.\d+)?\s?([KMGT]i?B|B)", re.IGNORECASE)
 RELEASE = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}")
 
 _install_lock = threading.Lock()
+_cache_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------- packages
+def packages_dir() -> Path:
+    """Shared cache of downloaded wheels and engine extensions under $LDBENCH_HOME."""
+    return home() / "cache" / "packages"
+
+
 def fetch(url: str, timeout: float) -> requests.Response:
     """GET, up to three times when the connection breaks. An answer that is an error is not asked for again."""
+    if is_offline():
+        raise OfflineError(f"offline mode forbids downloading {url}")
     for wait in (2, 10, None):
         try:
             r = requests.get(url, timeout=timeout)
@@ -72,6 +83,8 @@ def _pypi(path: str) -> dict:
 
 
 def latest_release(package: str) -> str:
+    if is_offline():
+        raise OfflineError(f"offline mode requires an exact {package} version instead of 'latest'")
     return _pypi(package)["info"]["version"]
 
 
@@ -85,6 +98,78 @@ def _wheel(package: str, version: str) -> dict:
     return found
 
 
+def find_wheel(directory: Path, package: str, version: str) -> Path | None:
+    """Best-matching wheel for `package==version` in `directory` for this Python and machine, or None."""
+    if not directory.is_dir():
+        return None
+    want_name = canonicalize_name(package)
+    want_ver = Version(version)
+    wheels: dict[Any, Path] = {}
+    for path in sorted(directory.glob("*.whl")):
+        try:
+            dist, ver, _, tags = parse_wheel_filename(path.name)
+        except ValueError as e:
+            log.debug("ignoring %s: %s", path.name, e)
+            continue
+        if dist == want_name and ver == want_ver:
+            for tag in tags:
+                wheels.setdefault(tag, path)
+    return next((wheels[tag] for tag in sys_tags() if tag in wheels), None)
+
+
+def _cache_hashes(cache_dir: Path) -> dict[str, str]:
+    p = cache_dir / "hashes.json"
+    if not p.is_file():
+        return {}
+    return read_json(p)
+
+
+def _record_cache_hash(cache_dir: Path, name: str, sha256: str) -> None:
+    hashes = _cache_hashes(cache_dir)
+    if hashes.get(name) != sha256:
+        hashes[name] = sha256
+        write_json(cache_dir / "hashes.json", hashes)
+
+
+def _store_bytes(cache_dir: Path, name: str, data: bytes, sha256: str) -> Path:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dest = cache_dir / name
+    tmp = cache_dir / f".{name}.{os.getpid()}-{threading.get_ident()}.tmp"
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    _record_cache_hash(cache_dir, name, sha256)
+    return dest
+
+
+def cache_file(name: str, data: bytes, sha256: str | None = None) -> Path:
+    """Store `data` in the shared package cache under `name` and record its SHA-256."""
+    digest = sha256 or hashlib.sha256(data).hexdigest()
+    with _cache_lock:
+        return _store_bytes(packages_dir(), name, data, digest)
+
+
+def cached_file(name: str) -> tuple[Path, str] | None:
+    """Return `(path, sha256)` if `name` is in the shared package cache with a valid recorded hash, else None.
+    Raises ValueError if the cached file was modified."""
+    with _cache_lock:
+        cache_dir = packages_dir()
+        path = cache_dir / name
+        if not path.is_file():
+            return None
+        hashes = _cache_hashes(cache_dir)
+        expected = hashes.get(name)
+        if not expected:
+            return None
+        actual = sha256_file(path)
+        if actual != expected:
+            raise ValueError(f"cached file {path} has changed (expected sha256 {expected[:12]}, got {actual[:12]})")
+        return path, actual
+
+
 def check_hash(name: str, sha256: str, recorded: dict[str, str] | None) -> None:
     """Before a file is used. `recorded`: build_hashes() of the measured build, None for any build."""
     if recorded is not None and recorded.get(name) != sha256:
@@ -92,40 +177,174 @@ def check_hash(name: str, sha256: str, recorded: dict[str, str] | None) -> None:
                          f"the result does not have the hash of {name}")
 
 
+def ensure_wheel(package: str, version: str, recorded: dict[str, str] | None = None,
+                 from_dir: Path | None = None) -> tuple[Path, str]:
+    """Return `(wheel_path, sha256)` from `from_dir`, the shared package cache, or PyPI (storing it in the shared
+    cache so other engines reuse it without downloading again)."""
+    with _cache_lock:
+        cache_dir = packages_dir()
+        if from_dir is not None:
+            found = find_wheel(from_dir, package, version)
+            if not found:
+                raise ValueError(f"missing wheel for {package}=={version} in {from_dir}")
+            sha256 = sha256_file(found)
+            check_hash(found.name, sha256, recorded)
+            dest = cache_dir / found.name
+            if not (dest.is_file() and sha256_file(dest) == sha256):
+                _store_bytes(cache_dir, found.name, found.read_bytes(), sha256)
+            else:
+                _record_cache_hash(cache_dir, found.name, sha256)
+            return dest, sha256
+
+        cached = find_wheel(cache_dir, package, version)
+        if cached is not None:
+            hashes = _cache_hashes(cache_dir)
+            if cached.name in hashes:
+                actual = sha256_file(cached)
+                if actual != hashes[cached.name]:
+                    raise ValueError(f"cached file {cached} has changed "
+                                     f"(expected sha256 {hashes[cached.name][:12]}, got {actual[:12]})")
+                check_hash(cached.name, actual, recorded)
+                return cached, actual
+
+        if is_offline():
+            raise OfflineError(f"package {package}=={version} is not cached in {cache_dir}; "
+                               "run `ldbench prepare` first")
+
+        wheel = _wheel(package, version)
+        r = fetch(wheel["url"], timeout=300)
+        sha256 = hashlib.sha256(r.content).hexdigest()
+        if sha256 != wheel["digests"]["sha256"]:
+            raise ValueError(f"{wheel['filename']} is not the file that PyPI announces")
+        check_hash(wheel["filename"], sha256, recorded)
+        dest = _store_bytes(cache_dir, wheel["filename"], r.content, sha256)
+        return dest, sha256
+
+
+def wheel_info(package: str, version: str, from_dir: Path | None = None) -> dict[str, Any]:
+    """Metadata of the wheel needed for `package==version` (name, version, filename, size, source) without downloading."""
+    if from_dir is not None:
+        found = find_wheel(from_dir, package, version)
+        if found:
+            return {"name": package, "version": version, "filename": found.name,
+                    "size": found.stat().st_size, "source": str(found)}
+        return {"name": package, "version": version, "filename": None,
+                "size": None, "source": f"missing in {from_dir}"}
+    if is_offline():
+        cached = find_wheel(packages_dir(), package, version)
+        if cached:
+            return {"name": package, "version": version, "filename": cached.name,
+                    "size": cached.stat().st_size, "source": str(cached)}
+        return {"name": package, "version": version, "filename": None,
+                "size": None, "source": "missing (offline)"}
+    wheel = _wheel(package, version)
+    return {"name": package, "version": version, "filename": wheel["filename"],
+            "size": wheel.get("size"), "source": wheel["url"]}
+
+
 def install_wheels(site: Path, packages: dict[str, str],
-                   recorded: dict[str, str] | None = None) -> dict[str, str]:
-    """Installs exactly these versions into `site`: wheels from PyPI, whatever index the environment configures, and
-    nothing they depend on. Returns {file name: SHA-256}."""
-    hashes = {}
-    with tempfile.TemporaryDirectory(dir=site.parent) as d:
-        for package, version in packages.items():
-            wheel = _wheel(package, version)
-            r = fetch(wheel["url"], timeout=300)
-            sha256 = hashlib.sha256(r.content).hexdigest()
-            if sha256 != wheel["digests"]["sha256"]:
-                raise ValueError(f"{wheel['filename']} is not the file that PyPI announces")
-            check_hash(wheel["filename"], sha256, recorded)
-            Path(d, wheel["filename"]).write_bytes(r.content)
-            hashes[wheel["filename"]] = sha256
-        p = subprocess.run(["uv", "pip", "install", "--no-config", "--no-index", "--no-deps", "--python", sys.executable,
-                            "--target", str(site), *(str(Path(d, name)) for name in hashes)],
-                           check=False, capture_output=True, text=True)
+                   recorded: dict[str, str] | None = None,
+                   from_dir: Path | None = None) -> dict[str, str]:
+    """Installs exactly these versions into `site`: wheels from `from_dir`, the shared package cache, or PyPI,
+    whatever index the environment configures, and nothing they depend on. Returns {file name: SHA-256}."""
+    hashes: dict[str, str] = {}
+    paths: list[Path] = []
+    for package, version in packages.items():
+        path, sha256 = ensure_wheel(package, version, recorded, from_dir=from_dir)
+        hashes[path.name] = sha256
+        paths.append(path)
+    p = subprocess.run(["uv", "pip", "install", "--no-config", "--no-index", "--no-deps", "--python", sys.executable,
+                        "--target", str(site), *(str(path) for path in paths)],
+                       check=False, capture_output=True, text=True)
     if p.returncode:
         raise ValueError(f"cannot install {', '.join(hashes)}: {p.stderr.strip()[-1000:]}")
     return hashes
 
 
-def install_build(target: Path, fill: Callable[[Path], dict], recorded: dict[str, str] | None = None) -> dict:
+def _record_hashes(site: Path) -> dict[str, str]:
+    if not site.is_dir() or site.is_symlink():
+        return {}
+    return {str(p.relative_to(site)): sha256_file(p) for p in sorted(site.glob("*.dist-info/RECORD"))}
+
+
+def _verify_site_records(site: Path, expected_records: dict[str, str] | None = None) -> None:
+    if not site.is_dir() or site.is_symlink():
+        return
+    if expected_records:
+        for rel, expected in expected_records.items():
+            rec = site / rel
+            if not rec.is_file():
+                raise ValueError(f"missing file {rec}")
+            actual = sha256_file(rec)
+            if actual != expected:
+                raise ValueError(f"file {rec} has changed (expected sha256 {expected[:12]}, got {actual[:12]})")
+    for rec in sorted(site.glob("*.dist-info/RECORD")):
+        with open(rec, newline="", encoding="utf-8") as f:
+            for row in csv.reader(f):
+                if not row or len(row) < 2 or not row[1].startswith("sha256="):
+                    continue
+                relpath, hash_spec = row[0], row[1]
+                file_path = site / relpath
+                if not file_path.is_file():
+                    raise ValueError(f"missing file {file_path}")
+                with open(file_path, "rb") as fh:
+                    digest = hashlib.file_digest(fh, "sha256").digest()
+                actual_b64 = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+                if actual_b64 != hash_spec[len("sha256="):]:
+                    raise ValueError(f"file {file_path} has changed (hash mismatch)")
+
+
+def verify_build(target: Path, recorded: dict[str, str] | None = None) -> dict:
+    """Verify an installed build directory: build.json, recorded hashes, extensions, installed site files, and any
+    matching cached wheels. Raises ValueError or OfflineError naming any missing or changed file."""
+    meta = target / "build.json"
+    if not meta.is_file():
+        err = f"{target.parent.name} {target.name} is not prepared (missing {meta}); run `ldbench prepare` first"
+        raise OfflineError(err) if is_offline() else ValueError(err)
+    build = read_json(meta)
+    if recorded is not None and build_hashes(build) != recorded:
+        raise ValueError(f"{target.parent.name} {target.name} on this machine is not the build that was "
+                         "measured")
+    for ext_name, ext_info in (build.get("extensions") or {}).items():
+        ext_file = target / f"{ext_name}.duckdb_extension"
+        if not ext_file.is_file():
+            raise ValueError(f"missing file {ext_file}")
+        expected = ext_info.get("sha256")
+        if expected:
+            actual = sha256_file(ext_file)
+            if actual != expected:
+                raise ValueError(f"file {ext_file} has changed (expected sha256 {expected[:12]}, got {actual[:12]})")
+    _verify_site_records(target / "site", build.get("record_hashes"))
+    cache_dir = packages_dir()
+    for wheel_name, expected in (build.get("wheels") or {}).items():
+        cached = cache_dir / wheel_name
+        if cached.is_file():
+            actual = sha256_file(cached)
+            if actual != expected:
+                raise ValueError(f"cached file {cached} has changed "
+                                 f"(expected sha256 {expected[:12]}, got {actual[:12]})")
+    return build
+
+
+def install_build(target: Path, fill: Callable[[Path], dict], recorded: dict[str, str] | None = None, *,
+                  allow_offline_build: bool = False) -> dict:
     """The build in the directory `target`: its build.json, which says what was installed from where, with hashes. When
     there is none, `fill` installs it into another directory and returns what build.json says. A build without
     exactly the `recorded` hashes is refused."""
     with _install_lock:
         if not (target / "build.json").exists():
+            if is_offline() and not allow_offline_build:
+                raise OfflineError(f"{target.parent.name} {target.name} is not prepared "
+                                   f"(missing {target / 'build.json'}); run `ldbench prepare` first")
             log.info("installing %s %s", target.parent.name, target.name)
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = Path(tempfile.mkdtemp(prefix="install-", dir=target.parent))
             try:
-                write_json(tmp / "build.json", fill(tmp))
+                info = fill(tmp)
+                rec_hashes = _record_hashes(tmp / "site")
+                if rec_hashes:
+                    info = {**info, "record_hashes": rec_hashes}
+                write_json(tmp / "build.json", info)
                 try:
                     tmp.rename(target)
                 except OSError:   # another ldbench installed it meanwhile
@@ -133,11 +352,7 @@ def install_build(target: Path, fill: Callable[[Path], dict], recorded: dict[str
                         raise
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
-        build = read_json(target / "build.json")
-    if recorded is not None and build_hashes(build) != recorded:
-        raise ValueError(f"{target.parent.name} {target.name} on this machine is not the build that was "
-                         "measured")
-    return build
+        return verify_build(target, recorded)
 
 
 # ---------------------------------------------------------------- what a run config and the stack may ask for
