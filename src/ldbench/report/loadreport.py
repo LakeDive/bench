@@ -28,8 +28,78 @@ from . import (
 )
 
 MAX_GROUPS = 15
+DEFAULT_MAX_FAILURE_SHARE = 0.05
 # others by their name; web/bench/src/loadCompare.ts has the same
 ENGINE_LABELS = {"trino": "Trino", "duckdb": "DuckDB", "datafusion": "DataFusion"}
+
+
+_PARTIAL_LABELS = {
+    "cpu_ms_total": "CPU",
+    "input_bytes_total": "data read",
+    "input_rows_total": "rows read",
+    "cache_bytes_total": "cache read",
+    "storage_bytes_total": "storage read",
+    "spilled_bytes_total": "spilled",
+    "net_bytes_total": "network bytes",
+    "out_bytes_total": "output bytes",
+    "read_ms_total": "read time",
+}
+
+
+def _max_failure_share(results: list[dict]) -> float:
+    vals = [float(ld["max_failure_share"]) for r in results
+            if isinstance((ld := r.get("load") or {}).get("max_failure_share"), (int, float))]
+    return min(vals) if vals else DEFAULT_MAX_FAILURE_SHARE
+
+
+def failure_stats(s: dict | None) -> tuple[int, int, int, int, float, float, float]:
+    """(executions, ok, refused, failed, refused_share, failed_share, not_ok_share) of a level summary."""
+    if not s:
+        return 0, 0, 0, 0, 0.0, 0.0, 0.0
+    executions = int(s.get("executions") or 0)
+    ok = int(s["ok"]) if s.get("ok") is not None else executions
+    st = s.get("status") or {}
+    refused = int(s["refused"]) if s.get("refused") is not None else int(st.get("rejected") or 0)
+    not_ok = max(0, executions - ok)
+    failed = int(s["failed"]) if s.get("failed") is not None else max(0, not_ok - refused)
+    if executions <= 0:
+        return 0, 0, 0, 0, 0.0, 0.0, 0.0
+    return (executions, ok, refused, failed,
+            refused / executions, failed / executions, not_ok / executions)
+
+
+def failure_incomparable(s: dict | None, threshold: float = DEFAULT_MAX_FAILURE_SHARE) -> str | None:
+    """Why a level's latency is not comparable because too many statements were refused or failed."""
+    executions, _ok, refused, failed, r_share, f_share, not_ok_share = failure_stats(s)
+    if executions <= 0 or not_ok_share <= threshold:
+        return None
+    limit_pct = f"{threshold * 100:g}%"
+    if refused and failed:
+        return (f"{refused} of {executions} refused ({r_share * 100:.1f}%) and "
+                f"{failed} failed ({f_share * 100:.1f}%) — exceeds {limit_pct} limit")
+    if refused:
+        return f"{refused} of {executions} refused ({r_share * 100:.1f}%) — exceeds {limit_pct} limit"
+    return f"{failed} of {executions} failed ({f_share * 100:.1f}%) — exceeds {limit_pct} limit"
+
+
+def format_refusals(s: dict | None) -> str:
+    """Refused and failed counts with shares for a level summary cell."""
+    executions, _ok, refused, failed, r_share, f_share, _ = failure_stats(s)
+    if executions <= 0 or (refused == 0 and failed == 0):
+        return "0"
+    parts = []
+    if refused:
+        parts.append(f"{refused} refused ({r_share * 100:.1f}%)")
+    if failed:
+        parts.append(f"{failed} failed ({f_share * 100:.1f}%)")
+    return ", ".join(parts)
+
+
+def format_partial(d: dict | None, key: str) -> str:
+    pt = ((d or {}).get("partial_totals") or {}).get(key)
+    if not pt:
+        return ""
+    return f" ({pt['covered']}/{pt['total']})"
 
 
 def is_load(result: dict) -> bool:
@@ -125,9 +195,16 @@ def level_rows(es: list[dict]) -> list[dict]:
     return rows
 
 
-def verdict(s: dict, compare: dict | None = None) -> list[str]:
+def verdict(s: dict, compare: dict | None = None, max_failure_share: float = DEFAULT_MAX_FAILURE_SHARE) -> list[str]:
     """Why a level did or did not hold: the rules of docs/how-to.md (load and replay)."""
     notes = [f"not comparable: {s['disturbed']}"] if s.get("disturbed") else []
+    if not compare and (why := failure_incomparable(s, max_failure_share)):
+        notes.append(f"not comparable: {why}")
+    if s.get("stopped_early"):
+        msg = s["stopped_early"]
+        if s.get("skipped_users"):
+            msg += f"; skipped higher user levels: {', '.join(str(u) for u in s['skipped_users'])}"
+        notes.append(msg)
     if compare:   # replay: queries that failed originally are expected to fail again
         if compare.get("newly_failed"):
             notes.append(f"{compare['newly_failed']} queries failed that succeeded originally")
@@ -143,6 +220,10 @@ def verdict(s: dict, compare: dict | None = None) -> list[str]:
     if st.get("not_started") or st.get("cancelled"):
         notes.append(f"{st.get('not_started', 0)} never started and {st.get('cancelled', 0)} were cancelled at the "
                      "drain timeout (the cluster or the harness, see lag and max_in_flight, could not keep up)")
+    if pt := s.get("partial_totals"):
+        parts = [f"{_PARTIAL_LABELS.get(k, k)} covers {v['covered']}/{v['total']} executions"
+                 for k, v in pt.items()]
+        notes.append("partial totals: " + ", ".join(parts))
     lag = (s.get("lag_ms") or {}).get("p95")
     if lag is not None and lag > 1000:
         notes.append(f"harness start lag p95 {fmt_ms(lag)}: the load generator was the limit, not the cluster")
@@ -510,6 +591,7 @@ def analysis(results: list[dict]) -> dict:
     the cluster profile (also flattened, for diffs) and downsampled timelines. Raw events are in events.csv."""
     es = entries(results)
     r0 = results[0]
+    max_fail = _max_failure_share(results)
     out_entries = []
     for e in es:
         tl = timeline(e)["levels"]
@@ -522,7 +604,7 @@ def analysis(results: list[dict]) -> dict:
                               if e.get("source") else None),
             "levels": [{**lv, "summary": next((s for s in e["summary"] if s["level"] == lv["name"]), None),
                         "verdict": verdict(next((s for s in e["summary"] if s["level"] == lv["name"]), {}) or {},
-                                           (e.get("compare") or {}).get(lv["name"])),
+                                           (e.get("compare") or {}).get(lv["name"]), max_failure_share=max_fail),
                         "resource_groups": resource_groups(e, lv),
                         "compare": (e.get("compare") or {}).get(lv["name"]),
                         "timeline": {"telemetry": _downsample(tl[lv["name"]]["telemetry"]),
@@ -545,12 +627,16 @@ def analysis(results: list[dict]) -> dict:
         templates.update(e["templates"])
     return {"schema": "ldbench-load/1", "kind": (r0.get("run_config") or {}).get("kind"),
             "workload_id": r0.get("workload_id"), "runs": [r["run_id"] for r in results],
-            "names": [r.get("name") for r in results], "benchmark": r0.get("benchmark"), "load": r0.get("load"),
+            "names": [r.get("name") for r in results], "benchmark": r0.get("benchmark"),
+            **({"dataset": r0["dataset"]} if r0.get("dataset") else {}),
+            **({"datasets": r0["datasets"]} if r0.get("datasets") else {}),
+            "load": r0.get("load"),
             "replay": r0.get("replay"), "machine": r0.get("machine"), "entries": out_entries,
             **({"time_use": r0["time_use"]} if len(results) == 1 and r0.get("time_use") else {}),
+            **({"dataset_diff": ds_diff} if (ds_diff := dataset_state_diff(results)) else {}),
             "profile_diff": profile_diff(es), "sql_templates": templates,
             "attributes_diff": attributes.diff({e["label"]: e.get("attributes") or {} for e in es}),
-            "compare": compare_entries(out_entries) if len(out_entries) > 1 else None,
+            "compare": compare_entries(out_entries, max_failure_share=max_fail) if len(out_entries) > 1 else None,
             # replays of one window: every run against the window as it originally ran
             "compare_original": _compare_original(out_entries),
             "files": {"events": "events.csv", "telemetry": "telemetry.csv", "resource_groups": "resource_groups.csv",
@@ -669,9 +755,17 @@ def _change(base: float | None, other: float | None, better: str | None) -> dict
     return out
 
 
-def not_comparable(base: dict | None, other: dict | None) -> str | None:
+def not_comparable(base: dict | None, other: dict | None,
+                   max_failure_share: float = DEFAULT_MAX_FAILURE_SHARE) -> str | None:
     """Why the numbers of a level say nothing about the engines: the summaries of a level in two runs."""
-    why = [s["disturbed"] for s in (base, other) if s and s.get("disturbed")]
+    why: list[str] = []
+    for s in (base, other):
+        if not s:
+            continue
+        if s.get("disturbed"):
+            why.append(s["disturbed"])
+        if fail_why := failure_incomparable(s, max_failure_share):
+            why.append(fail_why)
     return "; ".join(dict.fromkeys(why)) or None
 
 
@@ -685,11 +779,13 @@ def between_note(engines: list[tuple[str, str | None, dict | None]]) -> str | No
             + ", ".join(f"{label} {ms:g} ms" for label, ms in known) + "), wall times do not")
 
 
-def compare_entries(es: list[dict], min_change: float = 0.1) -> dict:
+def compare_entries(es: list[dict], min_change: float = 0.1,
+                    max_failure_share: float = DEFAULT_MAX_FAILURE_SHARE) -> dict:
     """Every run (and configuration) against the first, level by level: each metric of COMPARE_METRICS with the
     values, the change and whether it is better; every resource group; the attributes and profile fields that
     differ; and the highlights (changes of at least `min_change`, largest first) that tell what happened. A level that
-    a restart of the engine or a query that did not stop disturbed says `not_comparable` and has values only."""
+    a restart of the engine, a query that did not stop, or too many refusals/failures disturbed says `not_comparable`
+    and has values only."""
     base = es[0]
     out = {"baseline": base["label"], "others": []}
     for e in es[1:]:
@@ -699,7 +795,7 @@ def compare_entries(es: list[dict], min_change: float = 0.1) -> dict:
             if b is None:
                 continue
             metrics = {}
-            why = not_comparable(b.get("summary"), lv.get("summary"))
+            why = not_comparable(b.get("summary"), lv.get("summary"), max_failure_share=max_failure_share)
             change = (lambda *_: {}) if why else _change
             for name, path, unit, better in COMPARE_METRICS:
                 bv, ov = _get(b, path), _get(lv, path)
@@ -862,6 +958,7 @@ def resource_groups(e: dict, level: dict) -> list[dict]:
         hard = lim.get("hardConcurrencyLimit")
         gev = [ev for ev in evs if ev.get("resource_group") == g]
         ok = [ev for ev in gev if ev.get("status") == "ok"]
+        cpu_vals = [ev["cpu_ms"] for ev in ok if isinstance(ev.get("cpu_ms"), (int, float))]
         row = {"group": g, "limits": lim, "samples": len(running),
                "peak_running": max(running, default=None), "mean_running": stats.mean_or_none(running),
                "peak_queued": max(queued, default=None), "mean_queued": stats.mean_or_none(queued),
@@ -872,7 +969,9 @@ def resource_groups(e: dict, level: dict) -> list[dict]:
                "rejected": sum(1 for ev in gev if ev.get("status") == "rejected"),
                "queued_ms": stats.latency([ev["queued_ms"] for ev in ok if isinstance(ev.get("queued_ms"), (int, float))]),
                "wall_ms": stats.latency([ev["wall_ms"] for ev in ok]),
-               "cpu_ms": round(sum(ev.get("cpu_ms") or 0 for ev in ok), 1) if "cpu_ms" in has else None}
+               "cpu_ms": round(sum(cpu_vals), 1) if "cpu_ms" in has else None}
+        if "cpu_ms" in has and 0 < len(cpu_vals) < len(gev):
+            row["partial_totals"] = {"cpu_ms": {"covered": len(cpu_vals), "total": len(gev)}}
         moved = [ev for ev in gev if ev.get("orig_resource_group") and ev["orig_resource_group"] != g]
         if moved:
             row["from_other_group"] = len(moved)
@@ -944,13 +1043,66 @@ def _cpu_meter_line(cm: dict | None) -> str | None:
     return f"Engine CPU counted: {counted or 'engine cgroup'}{idle}"
 
 
+def _dataset_map(r: dict) -> dict[str, dict] | None:
+    """Layout -> dataset summary dict of a run, or None when not reported (older load results)."""
+    dss = r.get("datasets")
+    if isinstance(dss, dict) and dss:
+        return {k: v for k, v in dss.items() if isinstance(v, dict)}
+    ds = r.get("dataset")
+    if isinstance(ds, dict) and ds:
+        lay = (ds.get("layout") or {}).get("name") or (r.get("benchmark") or {}).get("layout") or "default"
+        return {lay: ds}
+    return None
+
+
+def dataset_state_diff(results: list[dict]) -> str | None:
+    """Clear note when compared load runs read different table states (Iceberg snapshots or dataset ids)."""
+    if len(results) < 2:
+        return None
+    maps = [(r.get("run_id") or f"run-{i + 1}", _dataset_map(r)) for i, r in enumerate(results)]
+    present = [(rid, m) for rid, m in maps if m is not None]
+    if not present:
+        return None
+    missing = [rid for rid, m in maps if m is None]
+    if missing:
+        return ("table state is not reported for "
+                + ", ".join(f"`{rid}`" for rid in missing)
+                + "; cannot confirm the runs read the same Iceberg snapshots")
+    layouts = sorted({lay for _, m in present for lay in m})
+    diffs: list[str] = []
+    for lay in layouts:
+        ds_ids = {rid: (m.get(lay) or {}).get("id") for rid, m in present}
+        tables = sorted({t for _, m in present for t in ((m.get(lay) or {}).get("tables") or {})})
+        table_diffs: list[str] = []
+        for t in tables:
+            snaps = {rid: ((m.get(lay) or {}).get("tables") or {}).get(t, {}).get("snapshot_id")
+                     for rid, m in present}
+            if len({str(v) for v in snaps.values()}) > 1:
+                parts = ", ".join(f"`{rid}`={v if v is not None else 'none'}" for rid, v in snaps.items())
+                table_diffs.append(f"`{t}` ({parts})")
+        if table_diffs:
+            shown = ", ".join(table_diffs[:5])
+            more = f" and {len(table_diffs) - 5} more" if len(table_diffs) > 5 else ""
+            prefix = f"layout `{lay}`: " if len(layouts) > 1 else ""
+            diffs.append(f"{prefix}{shown}{more}")
+        elif len({str(v) for v in ds_ids.values()}) > 1:
+            parts = ", ".join(f"`{rid}`={v or 'missing'}" for rid, v in ds_ids.items())
+            diffs.append(f"layout `{lay}` ({parts})")
+    if not diffs:
+        return None
+    return "runs read different table states: " + "; ".join(diffs)
+
+
 def _load_fairness_warnings(results: list[dict], es: list[dict]) -> list[dict]:
     """Unequal limits (CPU, memory, servers, table data) plus unequal load settings across runs/configurations."""
     cfgs = [{**e["config"], "id": e["label"]} for e in es if e.get("config")]
     warnings = fairness_warnings(results[0], cfgs) if len(cfgs) >= 2 else []
     if len(results) >= 2:
+        if ds_diff := dataset_state_diff(results):
+            warnings.append({"dimension": "table state", "detail": ds_diff,
+                             "values": {r["run_id"]: str(_dataset_map(r) or "not reported") for r in results}})
         by_run = {r["run_id"]: r.get("load") or {} for r in results}
-        keys = ("users", "duration", "ramp", "think_time", "seed", "mix", "warmup")
+        keys = ("users", "duration", "ramp", "think_time", "seed", "mix", "warmup", "distinct_users")
         diffs = []
         for k in keys:
             vals = {rid: ld.get(k) for rid, ld in by_run.items()}
@@ -965,6 +1117,7 @@ def _load_fairness_warnings(results: list[dict], es: list[dict]) -> list[dict]:
 def markdown(results: list[dict]) -> str:
     es = entries(results)
     r0 = results[0]
+    max_fail = _max_failure_share(results)
     kind = (r0.get("run_config") or {}).get("kind")
     lines = [f"## ldbench {kind}: {' + '.join(r['name'] for r in results)}", ""]
     if kind == "load":
@@ -972,9 +1125,22 @@ def markdown(results: list[dict]) -> str:
         rounds_n = (r0.get("settings") or {}).get("rounds", 1)
         rev = " (opposite order)" if (r0.get("settings") or {}).get("reverse_rounds") else ""
         rounds_txt = f", {rounds_n} round(s){rev}" if (rounds_n and rounds_n > 1) or rev else ""
+        extra_parts = []
+        if "distinct_users" in ld:
+            du = ld["distinct_users"]
+            if du == "per-user":
+                extra_parts.append("one user name per virtual user")
+            elif du == "one":
+                extra_parts.append("single user name")
+            else:
+                extra_parts.append(f"{du} distinct user names")
+        if ld.get("stop_early"):
+            se_share = ld.get("stop_early_share", 0.9)
+            extra_parts.append(f"stop early at ≥{se_share * 100:g}% refused/failed")
+        extra_txt = (", " + ", ".join(extra_parts)) if extra_parts else ""
         lines.append(f"{b['title']} SF{b['scale_factor']}, layout `{b['layout']}`: users {ld.get('users')}, "
                      f"{ld.get('duration', 0):.0f} s per level after a {ld.get('ramp', 0):.0f} s ramp, "
-                     f"think time {ld.get('think_time', 0):.0f} s, seed {ld.get('seed')}{rounds_txt}.")
+                     f"think time {ld.get('think_time', 0):.0f} s, seed {ld.get('seed')}{rounds_txt}{extra_txt}.")
     else:
         rp = r0.get("replay") or {}
         lines.append(f"Replay of `{rp.get('table')}` from {rp.get('from')} to {rp.get('to')} "
@@ -1011,11 +1177,13 @@ def markdown(results: list[dict]) -> str:
     lines.append("")
     for row in level_rows(es):
         between = any(s and s.get("between_ms") is not None for s in row["cells"].values())   # not in older results
+        has_failures = any(s and (failure_stats(s)[2] > 0 or failure_stats(s)[3] > 0) for s in row["cells"].values())
         ecpu = any(s and (s.get("engine_cpu_ms_total") is not None or s.get("engine_cpu_invalid"))
                    for s in row["cells"].values())   # not in older results
-        cols = 13 + int(between) + 2 * int(ecpu)
+        cols = 13 + int(has_failures) + int(between) + 2 * int(ecpu)
         lines += [f"### {row['title']} (`{row['level']}`)", "",
-                  ("| run | executions | ok | QPS | " + ("between queries | " if between else "")
+                  ("| run | executions | ok | " + ("refused / failed | " if has_failures else "") + "QPS | "
+                   + ("between queries | " if between else "")
                    + "p50 | p95 [95% CI] | p99 | queued p95 | lag p95 | peak running "
                   "/ queued | peak CPU | peak heap | GC | spill |"
                    + (" Engine CPU | Engine CPU / query |" if ecpu else "")),
@@ -1038,9 +1206,19 @@ def markdown(results: list[dict]) -> str:
                     ecpu_tot = "not measured"
                     ecpu_pq = "not measured"
                 ecpu_cols = f" {ecpu_tot} | {ecpu_pq} |"
+            flags = []
+            if s.get("disturbed"):
+                flags.append("disturbed")
+            elif failure_incomparable(s, max_fail):
+                flags.append("not comparable")
+            if s.get("stopped_early"):
+                flags.append("stopped early")
+            flag_txt = f" ({', '.join(flags)})" if flags else ""
             lines.append(
-                f"| {_md(e['label'])}{' (disturbed)' if s.get('disturbed') else ''} | {s['executions']} | "
-                f"{_pct(s.get('success_rate'))} | {s['qps']:.2f} | "
+                f"| {_md(e['label'])}{flag_txt} | {s['executions']} | "
+                f"{_pct(s.get('success_rate'))} | "
+                f"{format_refusals(s) + ' | ' if has_failures else ''}"
+                f"{s['qps']:.2f} | "
                 f"{fmt_ms(s.get('between_ms')) + share + ' | ' if between else ''}"
                 f"{_ci(s.get('wall_ms'), 50)} | {_ci(s.get('wall_ms'), 95)} | "
                 f"{fmt_ms((s.get('wall_ms') or {}).get('p99'))} | {fmt_ms((s.get('queued_ms') or {}).get('p95'))} | "
@@ -1051,7 +1229,7 @@ def markdown(results: list[dict]) -> str:
         lines.append("")
         for e in es:
             s = row["cells"].get(e["label"])
-            notes = verdict(s, (e.get("compare") or {}).get(row["level"])) if s else []
+            notes = verdict(s, (e.get("compare") or {}).get(row["level"]), max_failure_share=max_fail) if s else []
             if notes:
                 lines.append(f"- {_md(e['label'])}: " + "; ".join(notes))
         note = between_note([(_md(e["label"]), e["engine"], row["cells"].get(e["label"])) for e in es])
@@ -1072,7 +1250,8 @@ def markdown(results: list[dict]) -> str:
                     f"{_n(g.get('peak_running'))} / {_f(g.get('mean_running'))} | {_pct(g.get('time_at_limit'))} | "
                     f"{_n(g.get('peak_queued'))} / {_f(g.get('mean_queued'))} | {_pct(g.get('time_with_queue'))} | "
                     f"{g['queries']}{moved} | {g.get('rejected', 0)} | {fmt_ms(q.get('p50'))} / {fmt_ms(q.get('p95'))} | "
-                    f"{fmt_ms((g.get('wall_ms') or {}).get('p95'))} | {fmt_ms(g.get('cpu_ms'))} |")
+                    f"{fmt_ms((g.get('wall_ms') or {}).get('p95'))} | "
+                    f"{fmt_ms(g.get('cpu_ms'))}{format_partial(g, 'cpu_ms')} |")
             lines.append("")
     if any(e.get("compare") for e in es):
         lines += ["### Compared with the original executions", "",
@@ -1103,10 +1282,20 @@ def markdown(results: list[dict]) -> str:
                     cells.append("–")
                     continue
                 orig = f", orig {c['orig_cpu_share'] * 100:.0f}%" if c.get("orig_cpu_share") is not None else ""
-                cost = (f"CPU {fmt_ms(c['cpu_ms'])} ({c['cpu_share'] * 100:.0f}%{orig})" if cpu and "cpu_ms" in c else
+                cpu_pt = format_partial(c, "cpu_ms")
+                cost = (f"CPU {fmt_ms(c['cpu_ms'])}{cpu_pt} ({c['cpu_share'] * 100:.0f}%{orig})" if cpu and "cpu_ms" in c else
                         f"wall {fmt_ms(c['wall_ms_total'])}")
-                cells.append(f"{c['count']}x, {cost}, "
-                             f"p95 {fmt_ms(c.get('wall_ms_p95'))}" + (f", {c['errors']} err" if c["errors"] else ""))
+                err_txt = ""
+                if c["errors"]:
+                    rej = c.get("rejected") or 0
+                    other_err = max(0, c["errors"] - rej)
+                    err_parts = []
+                    if rej:
+                        err_parts.append(f"{rej}/{c['count']} refused ({rej / c['count'] * 100:.0f}%)")
+                    if other_err:
+                        err_parts.append(f"{other_err}/{c['count']} err ({other_err / c['count'] * 100:.0f}%)")
+                    err_txt = ", " + ", ".join(err_parts)
+                cells.append(f"{c['count']}x, {cost}, p95 {fmt_ms(c.get('wall_ms_p95'))}{err_txt}")
             tpl = (g.get("template") or "")[:160]
             lines.append(f"| `{g['group']}` | " + " | ".join(cells) + f" | {('`' + _md(tpl) + '`') if tpl else ''} |")
         lines.append("")

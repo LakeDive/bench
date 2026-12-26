@@ -134,7 +134,8 @@ class RunningEngine(Protocol):
     def session(self, schema: str | None, session_properties: dict[str, Any],
                 user: str | None = None) -> EngineSession:
         """A session whose unqualified table names are those of `schema` in the run's catalog (`iceberg` on the
-        shared stack). `user`: run as this user; only set with access control.
+        shared stack). `user`: run as this user; set with access control or when a load test uses distinct user names
+        (`load.distinct_users`).
 
         With "concurrent_sessions", sessions are opened and used in several threads at the same time, and:
         * their statements run at the same time, not one after the other;

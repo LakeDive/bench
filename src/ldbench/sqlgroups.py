@@ -80,16 +80,20 @@ def aggregate(events: list[dict], key: str = "group", templates: dict[str, str] 
     for e in events:
         if e.get("status") == "skipped":
             continue
-        g = groups.setdefault(e.get(key) or "?", {"group": e.get(key) or "?", "count": 0, "errors": 0, "walls": [],
+        g = groups.setdefault(e.get(key) or "?", {"group": e.get(key) or "?", "count": 0, "errors": 0, "rejected": 0,
+                                                   "walls": [], "_counts": {},
                                                    "orig_wall_ms": 0.0, "orig_cpu_ms": 0.0, "orig_count": 0})
         g["count"] += 1
         if e.get("status") != "ok":
             g["errors"] += 1
+            if e.get("status") == "rejected":
+                g["rejected"] += 1
         if isinstance(e.get("wall_ms"), (int, float)):
             g["walls"].append(e["wall_ms"])
         for f in ("cpu_ms", "input_bytes", "spilled", "queued_ms"):
             if isinstance(e.get(f), (int, float)):
                 g[f] = g.get(f, 0.0) + e[f]
+                g["_counts"][f] = g["_counts"].get(f, 0) + 1
         if isinstance(e.get("peak_mem"), (int, float)):
             g["peak_mem"] = max(g.get("peak_mem", 0.0), e["peak_mem"])
         if isinstance(e.get("orig_wall_ms"), (int, float)):
@@ -101,6 +105,12 @@ def aggregate(events: list[dict], key: str = "group", templates: dict[str, str] 
     total_orig_cpu = sum(g["orig_cpu_ms"] for g in groups.values()) or 1.0
     out = []
     for g in groups.values():
+        counts = g.pop("_counts")
+        if not g["rejected"]:
+            g.pop("rejected")
+        partial = {f: {"covered": c, "total": g["count"]} for f, c in counts.items() if 0 < c < g["count"]}
+        if partial:
+            g["partial_totals"] = partial
         walls = sorted(g.pop("walls"))
         g["wall_ms_total"] = round(sum(walls), 1)
         g["wall_ms_p50"] = stats.percentile(walls, 50)

@@ -724,3 +724,185 @@ def test_every_session_of_an_engine_without_a_timeout_setting_has_the_time_limit
     events = res["load_results"]["acme/default"]["events"]
     assert {e["status"] for e in events} == {"timeout"} and {e["vu"] for e in events} == {0, 1}
     assert res["load_results"]["acme/default"]["warmup_errors"] == {"q06": "cancelled: the query ran longer than 0.1 s"}
+
+
+# ---------------------------------------------------------------- refusals, stop-early, distinct users, partial totals
+def test_refused_and_failed_statements_show_beside_latency_and_mark_not_comparable(run, monkeypatch):
+    count = 0
+
+    def answer(self, sql):
+        nonlocal count
+        count += 1
+        # Warmup (3 queries) succeeds; under load, refuse 4 of every 5 statements (80% refused).
+        if count > 3 and count % 5 != 0:
+            err = RuntimeError("concurrency limit reached")
+            err.error_kind = "rejected"
+            raise err
+        return [("a", 1)], ["name", "value"]
+
+    monkeypatch.setattr(run.acme.Running, "answer", answer)
+    res = run(_config("trino", "acme", load={**SPEC, "users": [1], "duration": "250ms"}))
+    acme_s = res["load_results"]["acme/default"]["summary"][0]
+    assert acme_s["refused"] > 0 and acme_s["refused_share"] > 0.5
+    md = loadreport.markdown([res])
+    assert "| refused / failed |" in md
+    assert "refused (" in md
+    assert "| acme/default (not comparable) |" in md
+    assert "not comparable:" in md and "exceeds 5% limit" in md
+
+    data = loadreport.analysis([res])
+    compared_lv = data["compare"]["others"][0]["levels"][0]
+    assert "not_comparable" in compared_lv and "refused" in compared_lv["not_comparable"]
+    assert data["compare"]["others"][0]["highlights"] == []
+
+    # Raising max_failure_share above the observed refusal rate makes it comparable again.
+    res_high = {**res, "load": {**res["load"], "max_failure_share": 0.95}}
+    assert "not_comparable" not in loadreport.analysis([res_high])["compare"]["others"][0]["levels"][0]
+
+
+def test_stop_early_is_off_by_default_and_skips_higher_levels_when_enabled(run, monkeypatch):
+    def always_refuse(self, sql):
+        err = RuntimeError("queue full")
+        err.error_kind = "rejected"
+        raise err
+
+    monkeypatch.setattr(run.acme.Running, "answer", always_refuse)
+
+    # Off by default: runs every user level even with 100% refusals.
+    res_default = run(_config("acme", load={**SPEC, "users": [1, 2, 4], "duration": "120ms", "warmup": 0}))
+    assert [lv["name"] for lv in res_default["load_results"]["acme/default"]["levels"]] == ["u1", "u2", "u4"]
+    assert all("stopped_early" not in lv for lv in res_default["load_results"]["acme/default"]["levels"])
+
+    # Enabled: stops level u1 early and skips u2 and u4.
+    res_early = run(_config("acme", load={**SPEC, "users": [1, 2, 4], "duration": "10s", "warmup": 0,
+                                          "stop_early": True, "stop_early_share": 0.9,
+                                          "stop_early_min_executions": 5}))
+    lr = res_early["load_results"]["acme/default"]
+    assert [lv["name"] for lv in lr["levels"]] == ["u1"]
+    assert "stopped early:" in lr["levels"][0]["stopped_early"]
+    assert lr["levels"][0]["skipped_users"] == [2, 4]
+    assert lr["summary"][0]["stopped_early"] == lr["levels"][0]["stopped_early"]
+    assert lr["summary"][0]["skipped_users"] == [2, 4]
+    md = loadreport.markdown([res_early])
+    assert "stopped early" in md and "skipped higher user levels: 2, 4" in md
+    site_lv = site._load_summary(res_early)["load"]["levels"][0]
+    assert site_lv["stopped_early"] == lr["levels"][0]["stopped_early"]
+    assert site_lv["skipped_users"] == [2, 4]
+
+
+def test_distinct_users_per_virtual_user_and_fixed_count(run):
+    # Default "one": Trino receives user=None and workload_id stays identical.
+    res_one = run(_config("trino", "acme", load={**SPEC, "users": [3], "duration": "200ms"}))
+    assert res_one["load"]["distinct_users"] == "one"
+    trino_users_one = {args[2] for args, _kw in run.started[0].calls}
+    assert trino_users_one == {None}
+
+    # "per-user": each virtual user opens a session as ldbench_u1, ldbench_u2, ldbench_u3.
+    res_per = run(_config("trino", "acme", load={**SPEC, "users": [3], "duration": "200ms",
+                                                 "distinct_users": "per-user"}))
+    assert res_per["load"]["distinct_users"] == "per-user"
+    assert res_per["workload_id"] != res_one["workload_id"]
+    # started[2] is Trino for res_per (0=trino, 1=acme for res_one)
+    trino_users_per = {args[2] for args, _kw in run.started[2].calls if args[2] is not None}
+    assert trino_users_per == {"ldbench_u1", "ldbench_u2", "ldbench_u3"}
+    for cid in ("trino/default", "acme/default"):
+        ev_users = {e.get("user") for e in res_per["load_results"][cid]["events"]}
+        assert ev_users == {"ldbench_u1", "ldbench_u2", "ldbench_u3"}
+    md = loadreport.markdown([res_per])
+    assert "one user name per virtual user" in md
+
+    # Fixed count N=2 with 3 virtual users: round-robin ldbench_u1, ldbench_u2.
+    res_n = run(_config("trino", load={**SPEC, "users": [3], "duration": "200ms", "distinct_users": 2}))
+    assert res_n["load"]["distinct_users"] == 2
+    ev_users_n = {e.get("user") for e in res_n["load_results"]["trino/default"]["events"]}
+    assert ev_users_n == {"ldbench_u1", "ldbench_u2"}
+    assert "2 distinct user names" in loadreport.markdown([res_n])
+
+    # Invalid distinct_users values fail cleanly.
+    for bad in (0, -1, "bogus", True):
+        with pytest.raises(ValueError, match="distinct_users"):
+            load.LoadSpec.from_dict({**SPEC, "distinct_users": bad})
+
+
+def test_partial_totals_report_how_many_executions_they_cover():
+    level = {"name": "u1", "users": 1, "start": 0.0, "end": 2.0, "duration_s": 2.0}
+    evs = [
+        _event(cpu_ms=100.0, input_bytes=1000),
+        _event(cpu_ms=200.0, input_bytes=2000),
+        _event(),   # missing cpu_ms and input_bytes
+    ]
+    s = load.summarize_level(evs, level)
+    assert s["cpu_ms_total"] == 300.0
+    assert s["input_bytes_total"] == 3000
+    assert s["partial_totals"]["cpu_ms_total"] == {"covered": 2, "total": 3}
+    assert s["partial_totals"]["input_bytes_total"] == {"covered": 2, "total": 3}
+    notes = loadreport.verdict(s)
+    assert any("partial totals:" in n and "CPU covers 2/3 executions" in n and "data read covers 2/3 executions" in n
+               for n in notes)
+    (g,) = sqlgroups.aggregate(evs)
+    assert g["partial_totals"]["cpu_ms"] == {"covered": 2, "total": 3}
+    assert g["partial_totals"]["input_bytes"] == {"covered": 2, "total": 3}
+
+    # When every execution reports the stat, partial_totals is omitted.
+    full = load.summarize_level([_event(cpu_ms=10.0), _event(cpu_ms=20.0)], level)
+    assert "partial_totals" not in full
+
+
+def test_load_cli_new_options_pass_through(monkeypatch):
+    seen = []
+    monkeypatch.setattr("ldbench.cli._execute", lambda d, *a: seen.append(d))
+    res = CliRunner().invoke(main, [
+        "load", "484", "--distinct-users", "per-user", "--max-failure-share", "0.1",
+        "--stop-early", "--stop-early-share", "0.85",
+    ])
+    assert res.exit_code == 0, res.output
+    ld = seen[-1]["load"]
+    assert ld["distinct_users"] == "per-user"
+    assert ld["max_failure_share"] == 0.1
+    assert ld["stop_early"] is True
+    assert ld["stop_early_share"] == 0.85
+
+
+def test_load_records_dataset_snapshots_and_flags_different_table_states(run, tmp_path):
+    layout = benchmarks.load("tpch").default_layout
+    schema = f"tpch_sf1_{layout}".replace("-", "_")
+    manifest_file = tmp_path / "home" / "state" / "datasets" / f"{schema}.json"
+    manifest_file.write_text(json.dumps({
+        "id": schema, "schema": schema, "layout": {"name": layout},
+        "tables": {
+            "lineitem": {"rows": 6001215, "data_files": 4, "data_bytes": 1000, "snapshot_id": 111111},
+            "orders": {"rows": 1500000, "data_files": 2, "data_bytes": 500, "snapshot_id": 222222},
+        },
+        "generator": {}, "loader": {"version": "484"},
+    }))
+
+    res1 = run(_config("trino", load={**SPEC, "users": [1], "duration": "200ms", "warmup": 0}))
+    assert res1["datasets"][layout]["tables"]["lineitem"]["snapshot_id"] == 111111
+    assert res1["datasets"][layout]["tables"]["orders"]["snapshot_id"] == 222222
+    assert res1["dataset"]["tables"]["lineitem"]["snapshot_id"] == 111111
+    an1 = loadreport.analysis([res1])
+    assert an1["datasets"][layout]["tables"]["lineitem"]["snapshot_id"] == 111111
+
+    # Same table state -> no table-state warning.
+    res_same = {**res1, "run_id": "20261226T000001Z-aaaaaa"}
+    assert loadreport.dataset_state_diff([res1, res_same]) is None
+    assert "different table states" not in loadreport.markdown([res1, res_same])
+
+    # Different snapshot id on lineitem -> clear warning in markdown and load.json.
+    res2 = json.loads(json.dumps(res1))
+    res2["run_id"] = "20261226T000002Z-bbbbbb"
+    res2["datasets"][layout]["tables"]["lineitem"]["snapshot_id"] = 999999
+    res2["dataset"]["tables"]["lineitem"]["snapshot_id"] = 999999
+    diff = loadreport.dataset_state_diff([res1, res2])
+    assert diff and "lineitem" in diff and "111111" in diff and "999999" in diff
+    md = loadreport.markdown([res1, res2])
+    assert "table state" in md and "111111" in md and "999999" in md
+    assert loadreport.analysis([res1, res2])["dataset_diff"] == diff
+
+    # Old result without datasets still opens cleanly; comparing with a new result notes it is not reported.
+    old = {k: v for k, v in res1.items() if k not in ("dataset", "datasets")}
+    old["run_id"] = "20261220T000000Z-cccccc"
+    assert "datasets" not in loadreport.analysis([old])
+    assert loadreport.dataset_state_diff([old, {**old, "run_id": "20261220T000001Z-dddddd"}]) is None
+    mixed = loadreport.dataset_state_diff([res1, old])
+    assert mixed and "not reported" in mixed and old["run_id"] in mixed

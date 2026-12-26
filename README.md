@@ -398,7 +398,7 @@ ldbench compare BASE HEAD... [-b tpcds] [--sf 10] [--layout L] [-q quick] [-m RE
 ldbench sweep --every 10 [--from 405] [--to latest]
 ldbench jmh BASE HEAD -m MODULE -b REGEX [-p name=v1,v2] [--warmup 5] [-i 8] [--rounds 2]
 ldbench load TARGET... [-b tpcds] [--users 1,4,16] [--duration 3m] [--mix 'tag:x=80,tag:y=20'] [--variants FILE]
-                  [--engine NAME]
+                  [--distinct-users one|per-user|N] [--max-failure-share 0.05] [--stop-early] [--engine NAME]
 ldbench replay plan|run --profile P --table T --from F --to T [--filter 'users=x; !sources=y'] [--speed 1,2]
 ldbench runs annotate RUN [--label L] [--notes TEXT] | runs export RUN... [--workload ID --out DIR]
 ldbench report RESULT.json [OTHER.json ...] [--markdown summary.md] | report --workload ID [--label L]

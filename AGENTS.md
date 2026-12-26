@@ -433,6 +433,17 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   how ids and query orders are made: published runs would no longer match new ones.
 - **Outcome of a query under load.** `load._outcome` decides, never the engine's name: the time limit, then a cancel
   by the driver, then a restart while another query ran, then the `error_kind` that the engine set, else `error`.
+- **Refusals, stop-early, distinct users and partial totals under load.** `summary.md`, `load.json` and `LoadView.tsx`
+  show refused and failed counts and shares beside latency and mark levels whose refused/failed share exceeds
+  `load.max_failure_share` (default `0.05`) as not comparable. `load.stop_early` (off by default) ends a level and skips
+  higher user levels when refusals/failures reach `stop_early_share` (default `0.9` after `stop_early_min_executions` =
+  20). `load.distinct_users` (`"one"`, `"per-user"`, or `N`) sets virtual user login names (`ldbench_u1`, ...) across
+  all engines (Trino connects as that user; library engines in `_process.py` accept `user` and open an isolated session
+  per virtual user). `LoadView.tsx` shows `"no cache"` only when `cluster_profile.discovered.caches_detected` was
+  inspected, else `"not reported"`. `partial_totals` records `{covered, total}` whenever a level or SQL-group total
+  covers only part of the executions. Load tests also record `dataset` and `datasets` (with each table's `snapshot_id`,
+  matching `runner.py` including on external stacks), shown in `DatasetPanel` (`"not reported"` for older results) and
+  flagged by `loadreport.dataset_state_diff` / `datasetStateNote` when compared runs read different table states.
 - **Trino Helm chart and ldbench's files.** The chart mounts a ConfigMap on `/etc/trino`; subPath mounts of single
   files over it fail in runc ("not a directory"). `kube.trino_values` moves the chart's files to `/etc/trino-chart`
   and mounts a full `/etc/trino` (the image's files + ldbench's rendered ones) from a Secret. Each `secretMounts` entry

@@ -31,7 +31,7 @@ import traceback
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_for
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,9 @@ MAX_EVENTS = 500_000
 WARMUP = "warmup"           # level name of events that are not kept
 CANCEL_FOR_S = 60           # how long a level waits for the queries that it cancelled
 CANCEL_AGAIN_S = 5
+DEFAULT_MAX_FAILURE_SHARE = 0.05
+DEFAULT_STOP_EARLY_SHARE = 0.9
+DEFAULT_STOP_EARLY_MIN_EXECUTIONS = 20
 
 
 @dataclass
@@ -100,6 +103,12 @@ class Driver:
         self._in_flight = 0
         self._started = 0                  # executions so far, to see whether one ran alone
         self._in_process = (conf.running.effective_config or {}).get("client") == "in-process"
+        self._stop_early_cfg: tuple[bool, float, int] = (False, DEFAULT_STOP_EARLY_SHARE,
+                                                         DEFAULT_STOP_EARLY_MIN_EXECUTIONS)
+        self._level_total = 0
+        self._level_not_ok = 0
+        self._level_refused = 0
+        self._stopped_early: str | None = None
         if conf.sampler is not None:
             conf.sampler.in_flight = self.in_flight
 
@@ -237,6 +246,21 @@ class Driver:
             self._running.discard(me)
             if not me.late and len(self.events) < MAX_EVENTS:
                 self.events.append(ev)
+            if not me.late and level != WARMUP and self._stop_early_cfg[0] and self._stopped_early is None:
+                self._level_total += 1
+                if ev.get("status") != "ok":
+                    self._level_not_ok += 1
+                    if ev.get("status") == "rejected":
+                        self._level_refused += 1
+                _, share_limit, min_exec = self._stop_early_cfg
+                if self._level_total >= min_exec and (self._level_not_ok / self._level_total) >= share_limit:
+                    share_pct = (self._level_not_ok / self._level_total) * 100
+                    what = "refused" if self._level_refused == self._level_not_ok else "refused or failed"
+                    self._stopped_early = (
+                        f"stopped early: {self._level_not_ok} of {self._level_total} statements {what} "
+                        f"({share_pct:.1f}%, limit {share_limit * 100:.0f}%)"
+                    )
+                    self._stop.set()
         if me.late:
             if session is not None:
                 try:
@@ -340,29 +364,43 @@ class Driver:
 
     # ------------------------------------------------------------ closed loop (load)
     def run_closed(self, streams: list[list[Job]], level: str, duration: float, ramp: float = 0.0,
-                   think_time: float = 0.0, drain_timeout: float = 600.0) -> dict:
+                   think_time: float = 0.0, drain_timeout: float = 600.0, *,
+                   stop_early: bool = False, stop_early_share: float = DEFAULT_STOP_EARLY_SHARE,
+                   stop_early_min_executions: int = DEFAULT_STOP_EARLY_MIN_EXECUTIONS) -> dict:
         """One thread per stream (virtual user); each starts its next job until `duration` has passed. A query that
-        does not end when it is cancelled is given up; the level, and each one that it still runs into, is disturbed."""
+        does not end when it is cancelled is given up; the level, and each one that it still runs into, is disturbed.
+        With `stop_early`, the level ends early once at least `stop_early_min_executions` statements finish and their
+        refused/failed share reaches `stop_early_share`."""
         late = self._late()
+        with self._lock:
+            self._stop_early_cfg = (stop_early, stop_early_share, stop_early_min_executions)
+            self._level_total = 0
+            self._level_not_ok = 0
+            self._level_refused = 0
+            self._stopped_early = None
         t0 = time.time()
         end = t0 + ramp + duration
         n = len(streams)
 
         def user(i: int, stream: list[Job]) -> None:
-            time.sleep(ramp * i / n if n else 0)
+            if ramp and n and self._stop.wait(ramp * i / n):
+                return
             k = 0
             while time.time() < end and stream and not self._stop.is_set():
                 self.execute(stream[k % len(stream)], level, vu=i)
                 k += 1
-                if think_time:
-                    time.sleep(think_time)
+                if think_time and self._stop.wait(think_time):
+                    break
 
         threads = [threading.Thread(target=user, args=(i, s), name=f"ldbench-user-{i}", daemon=True)
                    for i, s in enumerate(streams)]
         for t in threads:
             t.start()
+        while time.time() < end and any(t.is_alive() for t in threads) and not self._stop.is_set():
+            self._stop.wait(min(0.2, max(0.0, end - time.time())))
+        drain_deadline = (time.time() if self._stop.is_set() else end) + drain_timeout
         for t in threads:
-            t.join(timeout=max(0.0, end + drain_timeout - time.time()))
+            t.join(timeout=max(0.0, drain_deadline - time.time()))
         if any(t.is_alive() for t in threads):
             log.warning("level %s: queries still running after the drain timeout: cancelling", level)
             self._stop.set()
@@ -375,9 +413,15 @@ class Driver:
             self._cancel_running(lambda: any(t.is_alive() for t in threads), wait)
             self._give_up()
             late |= self._late()
+        stopped_early = self._stopped_early
+        with self._lock:
+            self._stop_early_cfg = (False, DEFAULT_STOP_EARLY_SHARE, DEFAULT_STOP_EARLY_MIN_EXECUTIONS)
         self._end_level()
         out = {"name": level, "users": n, "start": round(t0, 3), "measure_start": round(t0 + ramp, 3),
                "end": round(time.time(), 3), "duration_s": duration, "ramp_s": ramp, "think_time_s": think_time}
+        if stopped_early:
+            out["stopped_early"] = stopped_early
+            log.warning("level %s: %s", level, stopped_early)
         if late:
             out["disturbed"] = ("1 query still ran after it was cancelled" if len(late) == 1 else
                                 f"{len(late)} queries still ran after they were cancelled")
@@ -515,17 +559,31 @@ def summarize_level(events: list[dict], level: dict, samples: list[dict] | None 
     ev = [e for e in events if e.get("level") == level["name"]]
     measured_from = level.get("measure_start", level["start"])
     measured = [e for e in ev if e["start"] >= measured_from]
+    # If stop_early triggered during the ramp before measure_start, count all events of the level so the summary
+    # reflects the refusals/failures that ended it.
+    if not measured and level.get("stopped_early"):
+        measured_from = level["start"]
+        measured = ev
     ok = [e for e in measured if e.get("status") == "ok"]
-    # closed loop: the level's duration; open loop (replay): from the first start to the last end
+    # closed loop: the level's duration (or actual elapsed time if stopped early); open loop (replay): first to last
     if "users" in level:
-        span = max(1e-9, level.get("duration_s") or (level["end"] - measured_from))
+        if level.get("stopped_early"):
+            span = max(1e-9, level["end"] - measured_from)
+        else:
+            span = max(1e-9, level.get("duration_s") or (level["end"] - measured_from))
     else:
         span = max(1e-9, max((e["end"] for e in measured), default=0) - min((e["start"] for e in measured), default=0))
     by_status: dict[str, int] = {}
     for e in measured:
         by_status[e.get("status", "?")] = by_status.get(e.get("status", "?"), 0) + 1
+    refused = by_status.get("rejected", 0)
+    not_ok = len(measured) - len(ok)
+    failed = max(0, not_ok - refused)
     cpu = [e["cpu_ms"] for e in ok if isinstance(e.get("cpu_ms"), (int, float))]
-    out = {
+    partial: dict[str, dict[str, int]] = {}
+    if 0 < len(cpu) < len(measured):
+        partial["cpu_ms_total"] = {"covered": len(cpu), "total": len(measured)}
+    out: dict[str, Any] = {
         "level": level["name"], "executions": len(measured), "ok": len(ok), "status": by_status,
         "success_rate": round(len(ok) / len(measured), 4) if measured else None,
         "qps": round(len(ok) / span, 4), "wall_ms": stats.latency([e["wall_ms"] for e in ok]),
@@ -535,23 +593,37 @@ def summarize_level(events: list[dict], level: dict, samples: list[dict] | None 
         "started_qps": round(len([e for e in measured if e.get("status") != "not_started"]) / span, 4),
         "span_s": round(span, 1), **between_queries(measured, level.get("think_time_s") or 0.0),
     }
+    if refused > 0 and measured:
+        out["refused"] = refused
+        out["refused_share"] = round(refused / len(measured), 4)
+    if failed > 0 and measured:
+        out["failed"] = failed
+        out["failed_share"] = round(failed / len(measured), 4)
     # data read by the queries (every finished one): input, and the bytes Iceberg scans read from the file system
     # cache and from storage (Trino versions that report them)
     for k in ("input_bytes", "input_rows", "cache_bytes", "storage_bytes", "spilled"):
         vals = [e[k] for e in measured if isinstance(e.get(k), (int, float))]
         if vals:
-            out[f"{k}_total" if k != "spilled" else "spilled_bytes_total"] = round(sum(vals))
+            tkey = f"{k}_total" if k != "spilled" else "spilled_bytes_total"
+            out[tkey] = round(sum(vals))
+            if len(vals) < len(measured):
+                partial[tkey] = {"covered": len(vals), "total": len(measured)}
     hit = telemetry.cache_hit_ratio(out.get("cache_bytes_total"), out.get("storage_bytes_total"))
     if hit is not None:
         out["cache_hit_ratio"] = hit
     for k in ("net_bytes", "out_bytes", "read_ms"):
         vals = [e[k] for e in measured if isinstance(e.get(k), (int, float))]
         if vals:
-            out[f"{k}_total"] = round(sum(vals))
+            tkey = f"{k}_total"
+            out[tkey] = round(sum(vals))
+            if len(vals) < len(measured):
+                partial[tkey] = {"covered": len(vals), "total": len(measured)}
+    if partial:
+        out["partial_totals"] = partial
     out["phases"] = phases(ok) or None
     out["tables"] = table_breakdown(measured) or None
     out["original"] = original_summary(measured, level) or None
-    for k in ("users", "speed", "multiplier", "disturbed"):
+    for k in ("users", "speed", "multiplier", "disturbed", "stopped_early", "skipped_users"):
         if k in level:
             out[k] = level[k]
     if samples:
@@ -576,6 +648,40 @@ def workload_id(kind: str, spec: dict) -> str:
     return f"{kind}-{stable_hash(spec, 12)}"
 
 
+def parse_distinct_users(value: Any) -> str | int:
+    """How many distinct user names a load test's virtual users open sessions as:
+    `"one"` (default: single shared login), `"per-user"` (one per virtual user), or an integer `N > 1`."""
+    if isinstance(value, bool):
+        raise ValueError("load.distinct_users must be 'one', 'per-user', or a positive integer")  # noqa: TRY004
+    if value is None or value == "" or value == 1:
+        return "one"
+    if isinstance(value, int):
+        if value < 1 or value > 1000:
+            raise ValueError("load.distinct_users must be between 1 and 1000")
+        return "one" if value == 1 else value
+    text = str(value).strip().lower()
+    if text in ("one", "single", "shared", "1"):
+        return "one"
+    if text in ("per-user", "per_user", "each"):
+        return "per-user"
+    try:
+        n = int(text)
+    except ValueError as e:
+        raise ValueError(f"load.distinct_users must be 'one', 'per-user', or a positive integer, not {value!r}") from e
+    if n < 1 or n > 1000:
+        raise ValueError("load.distinct_users must be between 1 and 1000")
+    return "one" if n == 1 else n
+
+
+def virtual_user_name(vu: int, distinct_users: str | int) -> str | None:
+    """The login name of virtual user `vu` (0-indexed), or None for the default shared login."""
+    if distinct_users == "one":
+        return None
+    if distinct_users == "per-user":
+        return f"ldbench_u{vu + 1}"
+    return f"ldbench_u{(vu % int(distinct_users)) + 1}"
+
+
 # ---------------------------------------------------------------- load mode
 @dataclass
 class LoadSpec:
@@ -588,6 +694,11 @@ class LoadSpec:
     warmup: int
     drain_timeout: float
     max_in_flight: int
+    distinct_users: str | int = "one"
+    max_failure_share: float = DEFAULT_MAX_FAILURE_SHARE
+    stop_early: bool = False
+    stop_early_share: float = DEFAULT_STOP_EARLY_SHARE
+    stop_early_min_executions: int = DEFAULT_STOP_EARLY_MIN_EXECUTIONS
 
     @classmethod
     def from_dict(cls, d: dict) -> LoadSpec:
@@ -598,11 +709,24 @@ class LoadSpec:
         users = [int(x) for x in (users if isinstance(users, list) else str(users).split(","))]
         if not users or any(u < 1 for u in users) or max(users) > 1000:
             raise ValueError("load.users must be between 1 and 1000")
+        distinct = parse_distinct_users(d.get("distinct_users"))
+        max_fail = float(d.get("max_failure_share", DEFAULT_MAX_FAILURE_SHARE))
+        if not 0.0 <= max_fail <= 1.0:
+            raise ValueError("load.max_failure_share must be between 0 and 1")
+        stop_early = bool(d.get("stop_early", False))
+        stop_share = float(d.get("stop_early_share", DEFAULT_STOP_EARLY_SHARE))
+        if not 0.0 < stop_share <= 1.0:
+            raise ValueError("load.stop_early_share must be > 0 and <= 1")
+        stop_min = int(d.get("stop_early_min_executions", DEFAULT_STOP_EARLY_MIN_EXECUTIONS))
+        if stop_min < 1:
+            raise ValueError("load.stop_early_min_executions must be at least 1")
         return cls(users=sorted(set(users)), duration=telemetry.seconds(d.get("duration", "2m")),
                    ramp=telemetry.seconds(d.get("ramp", "10s")), think_time=telemetry.seconds(d.get("think_time", 0)),
                    mix={str(k): float(v) for k, v in (d.get("mix") or {}).items()}, seed=int(d.get("seed", 1)),
                    warmup=int(d.get("warmup", 1)), drain_timeout=telemetry.seconds(d.get("drain_timeout", "10m")),
-                   max_in_flight=int(d.get("max_in_flight", 256)))
+                   max_in_flight=int(d.get("max_in_flight", 256)), distinct_users=distinct,
+                   max_failure_share=max_fail, stop_early=stop_early, stop_early_share=stop_share,
+                   stop_early_min_executions=stop_min)
 
 
 def _load_jobs(bench: benchmarks.Benchmark, sf: str, qids: list[str], engine: str,
@@ -750,10 +874,13 @@ def run_load(cfg_dict: dict, output: Path, began: float | None = None) -> Path:
     started = time.time()
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started)) + "-" + stable_hash(cfg.raw, 6)
     tele = runner._telemetry_setting(cfg.raw.get("telemetry", True)) or {"interval": "5s"}
+    wid_extra = dict(also_in_id)
+    if spec.distinct_users != "one":
+        wid_extra["distinct_users"] = spec.distinct_users
     wid = workload_id("load", {"benchmark": bench.name, "sf": cfg.scale_factor, "layouts": cfg.layouts,
                                "queries": cfg.queries, "mix": spec.mix, "users": spec.users,
                                "duration": spec.duration, "ramp": spec.ramp, "think": spec.think_time,
-                               "seed": spec.seed, **also_in_id})
+                               "seed": spec.seed, **wid_extra})
     configurations: dict[str, dict] = {}
     per_config: dict[str, dict] = {}
     multi_layout = len(cfg.layouts) > 1
@@ -803,14 +930,22 @@ def run_load(cfg_dict: dict, output: Path, began: float | None = None) -> Path:
                             for li, users in enumerate(spec.users):
                                 name = f"r{rnd}-u{users}" if cfg.rounds > 1 else f"u{users}"
                                 streams = user_streams(jobs, users, spec.seed, spec.mix, bench.name, bench.subsets)
+                                if spec.distinct_users != "one":
+                                    streams = [
+                                        [replace(j, user=virtual_user_name(vu, spec.distinct_users))
+                                         if j.user is None else j for j in s]
+                                        for vu, s in enumerate(streams)
+                                    ]
                                 log.info("  level %s: %d users", name, users)
                                 live_stats.level(name, 0, index=li + 1, levels=len(spec.users), users=users,
                                                  round=rnd + 1, expected_s=spec.ramp + spec.duration)
                                 restarts, first = len(conf.restarts()), len(driver.events)
                                 cpu_before = conf.cpu_meter.sample() if conf.cpu_meter else None
                                 with clock.part("ramp"):
-                                    level = driver.run_closed(streams, name, spec.duration, spec.ramp,
-                                                              spec.think_time, spec.drain_timeout)
+                                    level = driver.run_closed(
+                                        streams, name, spec.duration, spec.ramp, spec.think_time, spec.drain_timeout,
+                                        stop_early=spec.stop_early, stop_early_share=spec.stop_early_share,
+                                        stop_early_min_executions=spec.stop_early_min_executions)
                                     clock.switch("measured", spec.ramp)
                                     clock.switch("drain", spec.duration)
                                 if cpu_before is not None and conf.cpu_meter is not None:
@@ -827,6 +962,15 @@ def run_load(cfg_dict: dict, output: Path, began: float | None = None) -> Path:
                                 if disturbed := "; ".join(x for x in why if x):
                                     level["disturbed"] = mask_text(mask_secrets(disturbed))[:1000]
                                     log.warning("  level %s: %s", name, level["disturbed"])
+                                if level.get("stopped_early"):
+                                    skipped = spec.users[li + 1:]
+                                    if skipped:
+                                        level["skipped_users"] = skipped
+                                        log.warning("  level %s: skipping higher user levels %s", name, skipped)
+                                    out["levels"].append(level)
+                                    prog.advance(levels_left)
+                                    levels_left = 0
+                                    break
                                 out["levels"].append(level)
                                 levels_left -= 1
                                 prog.advance(1)
@@ -864,6 +1008,9 @@ def run_load(cfg_dict: dict, output: Path, began: float | None = None) -> Path:
         "harness": runner._harness_info(),
         "machine": runner.describe_machine(cfg, next(iter(configurations.values()), None)),
         "benchmark": benchmarks.result_metadata(bench, cfg.scale_factor, cfg.layouts, cfg.queries),
+        **({"dataset": runner._dataset_summary(manifests[cfg.layouts[0]]),
+            "datasets": {lay: runner._dataset_summary(m) for lay, m in manifests.items()}}
+           if manifests and cfg.layouts and cfg.layouts[0] in manifests else {}),
         "settings": {"warmup": spec.warmup, "repetitions": 0, "rounds": cfg.rounds,
                      "reverse_rounds": cfg.reverse_rounds, "timeout": cfg.timeout,
                      "resources": cfg.resources, "cluster": mask_tree(cfg.cluster), "queries": cfg.queries},
