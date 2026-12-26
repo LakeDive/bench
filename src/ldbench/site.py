@@ -1100,7 +1100,9 @@ def _load_summary(r: dict) -> dict:
                            "queued_p95_ms": (sm.get("queued_ms") or {}).get("p95"),
                            "peak_running": cl.get("peak_running"), "peak_queued": cl.get("peak_queued"),
                            "peak_cpu": cl.get("peak_cpu_load"),
-                           **{k: sm[k] for k in ("between_ms", "between_share", "disturbed") if k in sm}})
+                           **{k: sm[k] for k in ("between_ms", "between_share", "disturbed", "refused",
+                                                 "refused_share", "failed", "failed_share", "stopped_early",
+                                                 "skipped_users") if k in sm}})
     groups = {g["group"] for res in (r.get("load_results") or {}).values() for g in res.get("groups") or []}
     failed = sum(c["failed"] for c in configs)
     rp = r.get("replay") or {}

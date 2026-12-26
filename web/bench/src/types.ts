@@ -69,6 +69,12 @@ export interface LoadLevelSummary {
   executions?: number | null;
   qps?: number | null;
   success_rate?: number | null;
+  refused?: number | null;
+  refused_share?: number | null;
+  failed?: number | null;
+  failed_share?: number | null;
+  stopped_early?: string | null;
+  skipped_users?: number[] | null;
   p50_ms?: number | null;
   p95_ms?: number | null;
   queued_p95_ms?: number | null;
@@ -266,6 +272,7 @@ export interface DatasetTableInfo {
   rows?: number;
   data_files?: number;
   data_bytes?: number;
+  snapshot_id?: number | string | null;
 }
 
 export interface DatasetInfo {
@@ -386,12 +393,24 @@ export interface Latency {
   p95_ci?: [number, number];
 }
 
+export interface PartialTotal {
+  covered: number;
+  total: number;
+}
+
 export interface LoadLevelStats {
   level: string;
   executions: number;
   ok: number;
   status: Record<string, number>;
   success_rate?: number;
+  refused?: number;
+  refused_share?: number;
+  failed?: number;
+  failed_share?: number;
+  stopped_early?: string;
+  skipped_users?: number[];
+  partial_totals?: Record<string, PartialTotal>;
   qps: number;
   wall_ms?: Latency;
   queued_ms?: Latency;
@@ -481,6 +500,7 @@ export interface ResourceGroupRow {
   queued_ms?: Latency;
   wall_ms?: Latency;
   cpu_ms?: number;
+  partial_totals?: Record<string, PartialTotal>;
   from_other_group?: number;
 }
 
@@ -650,6 +670,8 @@ export interface LoadLevel {
   users?: number;
   speed?: number;
   multiplier?: number;
+  stopped_early?: string;
+  skipped_users?: number[];
   summary?: LoadLevelStats | null;
   verdict?: string[];
   resource_groups?: ResourceGroupRow[];
@@ -676,6 +698,8 @@ export interface SqlGroupRow {
   group: string;
   count: number;
   errors: number;
+  rejected?: number;
+  partial_totals?: Record<string, PartialTotal>;
   cpu_ms?: number;
   cpu_share?: number;
   wall_ms_total?: number;
@@ -732,7 +756,22 @@ export interface LoadAnalysis {
   runs: string[];
   names: string[];
   benchmark?: { name?: string; title?: string; scale_factor?: string; layout?: string } | null;
-  load?: { users?: number[]; duration?: number; ramp?: number; think_time?: number; seed?: number; mix?: Record<string, number>; left_out?: LeftOut[] } | null;
+  dataset?: DatasetInfo | null;
+  datasets?: Record<string, DatasetInfo> | null;
+  dataset_diff?: string | null;
+  load?: {
+    users?: number[];
+    duration?: number;
+    ramp?: number;
+    think_time?: number;
+    seed?: number;
+    mix?: Record<string, number>;
+    distinct_users?: string | number;
+    max_failure_share?: number;
+    stop_early?: boolean;
+    stop_early_share?: number;
+    left_out?: LeftOut[];
+  } | null;
   replay?: { table?: string; from?: string; to?: string; selected?: number; window_queries?: number; identity?: string; source_from?: string; client_tags_from?: string; speeds?: number[]; multipliers?: number[]; removed_by_filters?: Record<string, number> } | null;
   machine?: { display?: string } | null;
   entries: LoadEntry[];

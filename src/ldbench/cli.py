@@ -811,6 +811,14 @@ def _attr_labels(attrs) -> list[str]:
 @click.option("--queries", "-q", default=None, help="Selection: all, a subset (quick), tag:x, ids.")
 @click.option("--match", "-m", default=None, help="Only queries whose canonical SQL matches this regex.")
 @click.option("--warmup", type=int, default=1, show_default=True, help="Sequential passes before the levels.")
+@click.option("--distinct-users", default="one", show_default=True,
+              help="User names for virtual users: 'one' (shared login), 'per-user' (one per virtual user), or a count N.")
+@click.option("--max-failure-share", type=float, default=0.05, show_default=True,
+              help="Refused/failed share above which a level's latency is marked not comparable.")
+@click.option("--stop-early", is_flag=True, default=False,
+              help="Stop a level and skip higher user levels when nearly every statement is refused or fails.")
+@click.option("--stop-early-share", type=float, default=0.9, show_default=True,
+              help="Refused/failed share that triggers --stop-early.")
 @click.option("--rounds", type=int, default=None, help="Repeat everything, alternating configurations.")
 @click.option("--reverse-rounds", is_flag=True, default=None,
               help="Reverse the configuration order in every second round (A, B then B, A).")
@@ -820,7 +828,8 @@ def _attr_labels(attrs) -> list[str]:
               help="Forbid downloads (or set LDBENCH_OFFLINE=1); stop before starting any engine if anything "
                    "is missing or has a changed hash.")
 @annotation_options
-def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, queries, match, warmup, rounds,
+def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, queries, match, warmup,
+             distinct_users, max_failure_share, stop_early, stop_early_share, rounds,
              reverse_rounds, timeout, build_dataset, offline, **kw) -> None:
     """Concurrent users running benchmark queries, one level of users after the other, on a fresh cluster per
     target x variant, e.g. `ldbench load 484 -b tpcds --users 1,4,16 --duration 5m`. The engine needs the capability
@@ -840,7 +849,9 @@ def load_cmd(targets, users, duration, ramp, think_time, mix, seed, output, quer
             sel, _, w = part.rpartition("=")
             weights[sel.strip()] = float(w)
     d["load"] = {"users": users, "duration": duration, "ramp": ramp, "think_time": think_time, "mix": weights,
-                 "seed": seed, "warmup": warmup}
+                 "seed": seed, "warmup": warmup, "distinct_users": distinct_users,
+                 "max_failure_share": max_failure_share, "stop_early": stop_early,
+                 "stop_early_share": stop_early_share}
     _execute(_apply(d, queries, None, None, rounds, match, reverse_rounds), output, build_dataset,
              **({"offline": True} if offline else {}))
 

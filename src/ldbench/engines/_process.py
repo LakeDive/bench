@@ -983,8 +983,9 @@ class RunningProcess:
     def session(self, schema: str | None, session_properties: dict[str, Any], user: str | None = None) -> ProcessSession:
         if self.stopped:
             raise RuntimeError(f"{self.name} was stopped")
-        if session_properties or user:
-            raise ValueError(f"{self.name} has no session properties and no users; its settings go under `config`")
+        if session_properties:
+            raise ValueError(f"{self.name} has no session properties; its settings go under `config`")
+        # Library engines have no per-user accounts; each virtual user still gets its own isolated session.
         return self.session_class(self, next(self._keys), schema)
 
     def cpu_targets(self) -> list[dict[str, Any]]:
