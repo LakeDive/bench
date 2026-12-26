@@ -1549,3 +1549,45 @@ uv run ldbench publish-private-site results/<run_id> --results-repo <private-rep
   show them even on a machine where the plugin package is not installed.
 
 See [`tests/plugins/acme-benchmarks/`](../tests/plugins/acme-benchmarks/) for a complete working example.
+
+## Preparing engines and running without downloads
+
+On servers without internet access, or when every downloaded artifact must be reviewed first, prepare a run config in a separate step and then run with `--offline` (or `LDBENCH_OFFLINE=1`).
+
+### 1. Inspect what a run needs (`--list`)
+
+```bash
+uv run ldbench prepare run.yaml --list
+```
+
+`--list` prints every package, DuckDB extension, container image and benchmark generator tool (`tpcgen-cli`) that `run.yaml` requires — with its version, size and source URL or image reference — without downloading or building anything. Shared packages (such as `pyarrow`, needed by both DuckDB and DataFusion) appear once with every engine that uses them.
+
+### 2. Download, verify and build ahead of time
+
+```bash
+uv run ldbench prepare run.yaml
+```
+
+This downloads Python wheels and DuckDB extensions into the shared cache under `$LDBENCH_HOME/cache/packages/` (so `pyarrow` is downloaded once and reused by both DuckDB and DataFusion), checks SHA-256 hashes, builds the engine environments under `$LDBENCH_HOME/<engine>/`, pulls the required container images (Trino, stack, OPA and storage proxy if configured), and prepares any PyPI dataset generator tool (`tpcgen-cli`) under `$LDBENCH_HOME/tools/`. Pass `--no-tools` when the dataset is already built.
+
+### 3. Install from a local folder (`--from-dir`)
+
+When packages and DuckDB extensions have been approved and placed in a local folder:
+
+```bash
+uv run ldbench prepare run.yaml --from-dir /path/to/packages --offline
+```
+
+`--from-dir` reads wheels (`.whl`) and DuckDB extensions (`.duckdb_extension.gz` or `.duckdb_extension`) strictly from that folder without contacting PyPI or the internet, copies them into the shared cache with recorded SHA-256 hashes, and builds the engine environments. A missing package or extension stops immediately and names what is missing.
+
+### 4. Run without downloads (`--offline` / `LDBENCH_OFFLINE=1`)
+
+```bash
+uv run ldbench run run.yaml --offline
+uv run ldbench compare 484 2.0.1 --offline ...
+uv run ldbench load 484 -b tpch --users 1,4 --duration 1m --offline
+```
+
+Setting `--offline` or `LDBENCH_OFFLINE=1` forbids all downloads (PyPI, DuckDB extensions, `tpcgen-cli`, Trino release tag lookups, GitHub/git fetches, and Docker/process-runtime image pulls). Before the first engine starts, ldbench checks that every required image, engine build, extension, installed file (against its `RECORD` SHA-256 hashes) and cached wheel is present and unchanged. If anything is missing or has a changed hash, the command stops immediately and names the missing or changed file or image.
+
+Offline runs require exact versions (such as `484`, `2.0.1`, `56.0.0`), not `latest` or pull-request specs. Only network traffic to the storage stack and the run's own servers is allowed.

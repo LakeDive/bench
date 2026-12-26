@@ -33,7 +33,7 @@ from pathlib import Path
 import requests
 
 from ... import images
-from ...util import home, log, mirrored, run, runtime
+from ...util import OfflineError, home, is_offline, log, mirrored, run, runtime
 from ..base import ResolvedTarget
 
 OFFICIAL_IMAGE = os.environ.get("LDBENCH_TRINO_IMAGE_REPO") or mirrored("trinodb/trino")
@@ -49,6 +49,9 @@ def release_tags() -> list[int]:
     """Release numbers that exist as tags of OFFICIAL_IMAGE: from Docker Hub's API for trinodb/trino there, from the
     registry's own tag list for anything else (a mirror in a private registry, which has only the releases copied
     into it)."""
+    if is_offline():
+        raise OfflineError("offline mode forbids fetching Trino release tags; use an exact release version "
+                           "instead of 'latest'")
     registry, repo, _ = images.split_ref(OFFICIAL_IMAGE)
     if registry != "docker.io":
         return sorted({int(t) for t in images.list_tags(OFFICIAL_IMAGE) if t.isdigit()})
@@ -75,7 +78,7 @@ def _process() -> bool:
 
 def _image_exists_locally(image: str) -> bool:
     if _process():
-        return False   # tags of local builds exist only in docker
+        return images.is_cached(image)
     return run(["docker", "image", "inspect", image], check=False, capture=True).returncode == 0
 
 
@@ -84,6 +87,8 @@ def ensure_image(image: str) -> None:
         images.pull(image)
         return
     if not _image_exists_locally(image):
+        if is_offline():
+            raise OfflineError(f"Docker image {image} is not available locally; run `ldbench prepare` first")
         log.info("pulling %s", image)
         run(["docker", "pull", "-q", image], capture=True)
 
@@ -111,7 +116,9 @@ def image_trino_version(image: str) -> str | None:
     label = (out.stdout or "").strip()
     if out.returncode == 0 and label and label != "<no value>":
         return label
-    out = run(["docker", "run", "--rm", "--entrypoint", "ls", image, "/usr/lib/trino/lib"], capture=True, check=False)
+    pull_flag = ["--pull=never"] if is_offline() else []
+    out = run(["docker", "run", "--rm", *pull_flag, "--entrypoint", "ls", image, "/usr/lib/trino/lib"],
+              capture=True, check=False)
     m = re.search(r"^(?:io\.trino_)?trino-(?:server-)?main-(.+)\.jar$", out.stdout or "", re.MULTILINE)
     return m.group(1) if m else None
 
@@ -141,6 +148,8 @@ def _parse_git(spec: str) -> tuple[str, str, str | None] | None:
 
 
 def _github_get(path: str) -> dict:
+    if is_offline():
+        raise OfflineError(f"offline mode forbids querying GitHub API ({path})")
     headers = {"Accept": "application/vnd.github+json"}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token:
@@ -279,6 +288,8 @@ def _mvnd() -> Path | None:
     home_dir = root / name
     if (home_dir / "bin" / "mvnd").exists():
         return home_dir
+    if is_offline():
+        return None
     try:
         root.mkdir(parents=True, exist_ok=True)
         archive = root / f"{name}.tar.gz"
@@ -305,6 +316,8 @@ def _from_tarball(location: str, spec: str, base_image: str | None = None) -> Re
     local = work / "trino-server.tar.gz"
     if re.match(r"^https?://", location):
         if not local.exists():
+            if is_offline():
+                raise OfflineError(f"offline mode forbids downloading {location}")
             log.info("downloading %s", location)
             urllib.request.urlretrieve(location, local)
     else:
@@ -374,6 +387,8 @@ def _registry_login(ref: str) -> None:
 
 
 def _pull_cached(commit: str, tag: str) -> bool:
+    if is_offline():
+        return False
     ref = _cache_ref(commit)
     if not ref:
         return False
@@ -448,6 +463,10 @@ def source_of(spec: str) -> dict:
 
 
 def _commit_of(url: str, ref: str) -> str:
+    if is_offline():
+        if re.fullmatch(r"[0-9a-f]{7,40}", ref):
+            return ref
+        raise OfflineError(f"offline mode forbids querying git remote {url} for ref {ref!r}")
     out = run(["git", "ls-remote", "--", url, ref, f"refs/heads/{ref}", f"refs/tags/{ref}"], capture=True)
     lines = [ln.split() for ln in out.stdout.splitlines() if ln.strip()]
     if lines:
@@ -461,6 +480,8 @@ def checkout(url: str, commit: str) -> Path:
     """Shallow checkout of a commit in the source cache (shared by image builds and JMH builds)."""
     src = _cache() / "src" / commit[:12]
     if not (src / "pom.xml").exists():
+        if is_offline():
+            raise OfflineError(f"offline mode forbids fetching git source {url}@{commit}")
         src.mkdir(parents=True, exist_ok=True)
         run(["git", "init", "-q", str(src)])
         run(["git", "-C", str(src), "fetch", "-q", "--depth", "1", url, commit])

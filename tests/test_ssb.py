@@ -76,6 +76,8 @@ def tpcgen(monkeypatch):
         calls.append(cmd)
         tpch(Path(cmd[cmd.index("-o") + 1]))
 
+    monkeypatch.setattr(dataset, "ensure_tool",
+                        lambda tool, version, from_dir=None: Path("/fake/site/bin") / tool)
     monkeypatch.setattr(dataset, "run", run)
     return calls
 

@@ -31,7 +31,7 @@ from pathlib import Path
 
 import requests
 
-from .util import home, log, sha256_text
+from .util import OfflineError, home, is_offline, log, sha256_text
 
 _INDEX_TYPES = ("application/vnd.oci.image.index.v1+json",
                 "application/vnd.docker.distribution.manifest.list.v2+json")
@@ -191,6 +191,8 @@ class _Registry:
 
 def list_tags(ref: str) -> list[str]:
     """Tags of an image repository from the registry itself (v2 tags/list, all pages)."""
+    if is_offline():
+        raise OfflineError(f"offline mode forbids listing tags of {ref}")
     registry, repo, _ = split_ref(ref)
     reg = _Registry("registry-1.docker.io" if registry == "docker.io" else registry, repo)
     tags: list[str] = []
@@ -283,11 +285,30 @@ def _pull_from(host: str, repo: str, ref: str) -> tuple[str, dict, _Registry, di
     return digest, manifest, reg, reg.get(f"blobs/{manifest['config']['digest']}").json()
 
 
+def is_cached(ref: str) -> bool:
+    """True if `ref` is unpacked and complete in the local process-runtime image cache."""
+    known = _refs().get(ref)
+    if not known:
+        return False
+    cache = home() / "images" / known
+    return (cache / "complete").is_file() and (cache / "config.json").is_file() and (cache / "rootfs").is_dir()
+
+
 def pull(ref: str) -> Image:
     """The unpacked image for a reference, pulled once per process and cached on disk by digest."""
     with _lock:
         if ref in _pulled:
             return _pulled[ref]
+        if is_offline():
+            known = _refs().get(ref)
+            cache = (home() / "images" / known) if known else None
+            if not cache or not (cache / "complete").is_file() or not (cache / "config.json").is_file():
+                raise OfflineError(f"image {ref} is not cached locally for the process runtime; "
+                                   "run `ldbench prepare` first")
+            img = Image(ref, known.replace("-", ":", 1), cache / "rootfs",
+                        json.loads((cache / "config.json").read_text()))
+            _pulled[ref] = img
+            return img
         registry, repo, tag = _split(ref)
         sources = [("registry-1.docker.io" if registry == "docker.io" else registry, repo)]
         mirror = os.environ.get("LDBENCH_REGISTRY_MIRROR", "").strip()

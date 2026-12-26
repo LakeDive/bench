@@ -154,9 +154,18 @@ def _build_dir(version: str) -> Path:
     return home() / "datafusion" / f"{version}-{sys.implementation.cache_tag}-{LAYOUT}"
 
 
-def _install(version: str, recorded: dict[str, str] | None = None) -> dict:
+def packages_for(version: str) -> dict[str, str]:
+    """Exact Python packages required to run DataFusion `version`."""
+    return {"datafusion": version, **PACKAGES}
+
+
+def _install(version: str, recorded: dict[str, str] | None = None, from_dir: Path | None = None) -> dict:
     def fill(tmp: Path) -> dict:
-        wheels = _process.install_wheels(tmp / "site", {"datafusion": version, **PACKAGES}, recorded)
+        pkgs = packages_for(version)
+        if from_dir is not None:
+            wheels = _process.install_wheels(tmp / "site", pkgs, recorded, from_dir=from_dir)
+        else:
+            wheels = _process.install_wheels(tmp / "site", pkgs, recorded)
         with tempfile.TemporaryDirectory(dir=tmp) as d:
             p = Process("DataFusion", WORKER, tmp / "site", Path(d))
             try:
@@ -168,7 +177,7 @@ def _install(version: str, recorded: dict[str, str] | None = None) -> dict:
         return {"kind": "pypi", "package": f"datafusion=={version}", "python": sys.implementation.cache_tag,
                 "wheels": wheels}
 
-    return _process.install_build(_build_dir(version), fill, recorded)
+    return _process.install_build(_build_dir(version), fill, recorded, allow_offline_build=from_dir is not None)
 
 
 # ---------------------------------------------------------------- tables
@@ -338,12 +347,14 @@ class DataFusionEngine:
                              "(LDBENCH_S3_PATH_STYLE=true)")
         return {**s, "bucket": stack.STACK.warehouse_bucket}
 
-    def resolve(self, spec: str, recorded: dict[str, str] | None = None) -> ResolvedTarget:
+    def resolve(self, spec: str, recorded: dict[str, str] | None = None,
+                from_dir: Path | None = None) -> ResolvedTarget:
         version = str(spec).strip()
         if version == "latest":
             with self._lock:
                 version = self._latest = self._latest or _process.latest_release("datafusion")
-        build = _install(_checked_version(version), recorded)
+        ver = _checked_version(version)
+        build = _install(ver, recorded, from_dir=from_dir) if from_dir is not None else _install(ver, recorded)
         return ResolvedTarget(self.name, spec, None, version, None, build)
 
     def prepare_tables(self, schemas: list[str]) -> None:

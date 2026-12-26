@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 import requests
 import yaml
 
-from .util import home, log, mirrored, run, runtime, wait_until
+from .util import OfflineError, home, is_offline, log, mirrored, run, runtime, wait_until
 
 NETWORK = "ldbench"
 PROJECT = "ldbench"
@@ -516,8 +516,12 @@ def up() -> None:
     elif runtime() == "process":
         _up_process()
     else:
+        if is_offline():
+            for img in (SEAWEEDFS_IMAGE, REST_CATALOG_IMAGE):
+                if run(["docker", "image", "inspect", img], check=False, capture=True).returncode != 0:
+                    raise OfflineError(f"Docker image {img} is not available locally; run `ldbench prepare` first")
         write_compose()
-        _compose("up", "-d", "--wait", "--quiet-pull")
+        _compose("up", "-d", "--wait", *(["--pull", "never"] if is_offline() else ["--quiet-pull"]))
     wait_until(lambda: requests.get(f"{STACK.catalog_uri_host}/v1/config", timeout=5).ok, 120,
                what="Iceberg REST catalog")
 

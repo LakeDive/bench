@@ -4,7 +4,10 @@ else."""
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hmac
 import os
 import platform
@@ -87,6 +90,8 @@ def new_spill_directory(root: Path) -> tuple[Path, int]:
     """A directory for the temporary files of one process and a file descriptor that locks it. The process
     inherits the lock, so the directory is locked for as long as the process lives, even if ldbench is gone. Those
     without a lock are left from a run that was killed, and are removed here."""
+    if fcntl is None:
+        raise RuntimeError("fcntl is required for local engine processes")
     root.mkdir(parents=True, exist_ok=True)
     guard = os.open(root, os.O_RDONLY)
     try:

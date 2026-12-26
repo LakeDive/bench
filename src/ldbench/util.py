@@ -11,6 +11,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,37 @@ def wait_until(fn: Callable[[], bool], timeout: float, interval: float = 1.0, wh
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+class OfflineError(RuntimeError):
+    """Raised when an operation needs a download or network lookup while offline mode is active."""
+
+
+_offline_override: bool | None = None
+
+
+def is_offline() -> bool:
+    """True when --offline or LDBENCH_OFFLINE=1 forbids downloads and remote lookups."""
+    if _offline_override is not None:
+        return _offline_override
+    return os.environ.get("LDBENCH_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+
+
+@contextmanager
+def offline_mode(enabled: bool = True):
+    """Enable or disable offline mode for the duration of the block."""
+    global _offline_override
+    prev = _offline_override
+    _offline_override = enabled
+    try:
+        yield
+    finally:
+        _offline_override = prev
 
 
 def stable_hash(obj: Any, length: int = 12) -> str:

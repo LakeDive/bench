@@ -851,8 +851,8 @@ def test_check_sql_refuses_access_control_an_engine_does_not_have(two_engines, a
 
 
 # every command that runs an engine or reads a result; the others know requests, images, the stack or Trino
-EVERY_COMMAND = {"engines list", "engines check", "targets resolve", "queries", "check-sql", "run", "compare",
-                 "load", "gate", "report", "runs annotate", "runs export", "publish", "data build",
+EVERY_COMMAND = {"engines list", "engines check", "targets resolve", "queries", "check-sql", "prepare", "run",
+                 "compare", "load", "gate", "report", "runs annotate", "runs export", "publish", "data build",
                  "site build"}
 OF_TRINO = {"colab prepare", "dataset build", "discover", "external", "images list", "images mirror", "jmh",
             "jmh-request from-inputs", "jmh-request from-issue", "jmh-request from-json", "jmh-request run",
@@ -903,6 +903,7 @@ def test_a_plugin_goes_through_every_command_and_report(two_engines, acme, monke
     config = _cfg(profile_mode=True, telemetry=True, repetitions=3, queries="q01,q06,q15", targets=[
         {"name": "base", **other}, {"name": "acme", "source": "latest", "engine": "acme"}])
     (tmp_path / "run.yaml").write_text(json.dumps(config))
+    assert "acme" in ldbench("prepare", "run.yaml", "--list", "--no-tools")
     ldbench("run", "run.yaml", "-o", "run")
     run = the_run("run")
     queries = json.loads((run / "result.json").read_text())["queries"]

@@ -33,7 +33,7 @@ from .runconfig import RunConfig, TargetSpec, Variant, access_family, access_set
 from .stack import mask_secrets
 from .stats import summarize
 from .telemetry import HarnessSampler, seconds
-from .util import PACKAGE_DIR, log, run, sha256_text, stable_hash, write_json
+from .util import PACKAGE_DIR, is_offline, log, run, sha256_text, stable_hash, write_json
 
 RESULTS_SCHEMA_VERSION = 1
 RESULT_ROWS_KEPT = 1000
@@ -521,6 +521,10 @@ def prepare(cfg: RunConfig) -> tuple[benchmarks.Benchmark, dict[str, ResolvedTar
     bench = benchmarks.load(cfg.benchmark)
     if (cfg.cluster or {}).get("type") == "external":
         return bench, *_external_datasets(cfg, bench)
+    if is_offline():
+        from . import prepare as prepare_mod
+
+        prepare_mod.preflight_offline(cfg)
     resolved: dict[str, ResolvedTarget] = {}
     for t in cfg.targets:
         log.info("resolving target %s = %s", t.name, t.source)

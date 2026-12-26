@@ -31,7 +31,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from . import benchmarks, command_cluster, images, procs, profiles, s3proxy, stack
-from .util import StopWaiting, home, log, mirrored, run, runtime, wait_until
+from .util import OfflineError, StopWaiting, home, is_offline, log, mirrored, run, runtime, wait_until
 
 TAG = "haproxy:3.2.29-alpine"
 # a private registry has the tag only: `ldbench images mirror` pushes the image of one platform, which has another digest
@@ -169,11 +169,14 @@ def _start(storage: str | None, count: bool, delay: dict | None, seed: int, cont
         log_file = workdir / "requests.log"
         log_file.write_text("")
         run(["docker", "rm", "-f", NAME], capture=True, check=False)
+        if is_offline() and run(["docker", "image", "inspect", IMAGE], check=False, capture=True).returncode != 0:
+            raise OfflineError(f"Docker image {IMAGE} is not available locally; run `ldbench prepare` first")
+        pull_flag = ["--pull=never"] if is_offline() else []
         port_args = ["-p", "127.0.0.1::8333"] if host_engine else []
-        run(["docker", "run", "-d", "--name", NAME, "--hostname", NAME, "--network", stack.NETWORK, *port_args,
-             "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{workdir}:/proxy", "-v", f"{control_dir}:/control",
-             "--entrypoint", "sh", IMAGE, "-c", "exec haproxy -f /proxy/haproxy.cfg >> /proxy/requests.log"],
-            capture=True)
+        run(["docker", "run", "-d", *pull_flag, "--name", NAME, "--hostname", NAME, "--network", stack.NETWORK,
+             *port_args, "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{workdir}:/proxy",
+             "-v", f"{control_dir}:/control", "--entrypoint", "sh", IMAGE, "-c",
+             "exec haproxy -f /proxy/haproxy.cfg >> /proxy/requests.log"], capture=True)
         proxy = Proxy(f"http://{NAME}:8333", log_file, control)
         if host_engine:
             mapped = run(["docker", "port", NAME, "8333/tcp"], capture=True, check=False).stdout or ""

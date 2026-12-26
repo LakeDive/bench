@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ...stack import mask_secrets
-from ...util import home, log, run
+from ...util import OfflineError, home, is_offline, log, run
 
 ASYNC_PROFILER_VERSION = os.environ.get("LDBENCH_ASYNC_PROFILER_VERSION", "4.6")
 REMOTE_DIR = "/tmp/ldbench-async-profiler"
@@ -138,22 +138,37 @@ class JmxCounters:
 
 
 # ---------------------------------------------------------------- async-profiler
-def _async_profiler() -> Path:
-    """Download (once) the async-profiler release for this architecture."""
+def async_profiler_path() -> Path:
+    """Local cache directory of the async-profiler release for this architecture."""
     arch = {"x86_64": "x64", "aarch64": "arm64", "arm64": "arm64"}[os.uname().machine]
     name = f"async-profiler-{ASYNC_PROFILER_VERSION}-linux-{arch}"
-    root = home() / "cache" / "async-profiler"
-    if not (root / name / "bin" / "asprof").exists():
+    return home() / "cache" / "async-profiler" / name
+
+
+def async_profiler_url() -> str:
+    name = async_profiler_path().name
+    return (f"https://github.com/async-profiler/async-profiler/releases/download/"
+            f"v{ASYNC_PROFILER_VERSION}/{name}.tar.gz")
+
+
+def _async_profiler() -> Path:
+    """Download (once) the async-profiler release for this architecture."""
+    dest = async_profiler_path()
+    root = dest.parent
+    asprof = dest / "bin" / "asprof"
+    if not asprof.exists():
+        if is_offline():
+            raise OfflineError(f"async-profiler is not cached locally (missing {asprof}); "
+                               "run `ldbench prepare` first")
         root.mkdir(parents=True, exist_ok=True)
-        archive = root / f"{name}.tar.gz"
-        url = (f"https://github.com/async-profiler/async-profiler/releases/download/"
-               f"v{ASYNC_PROFILER_VERSION}/{name}.tar.gz")
+        archive = root / f"{dest.name}.tar.gz"
+        url = async_profiler_url()
         log.info("downloading %s", url)
         urllib.request.urlretrieve(url, archive)
         with tarfile.open(archive) as tar:
             tar.extractall(root, filter="data")
         archive.unlink()
-    return root / name
+    return dest
 
 
 class AsyncProfiler:

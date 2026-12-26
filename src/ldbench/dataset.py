@@ -15,6 +15,7 @@ import importlib
 import json
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -29,8 +30,9 @@ import requests
 from pyarrow import fs as pafs
 
 from . import benchmarks, hiergen, ssbgen, stack
+from .engines import _process
 from .engines import get as get_engine
-from .util import home, log, read_json, run, write_json
+from .util import OfflineError, home, is_offline, log, read_json, run, write_json
 
 DEFAULT_LOADER = "484"
 LOADER_CONFIG = {"query.max-memory-per-node": "5GB", "query.max-memory": "5GB"}
@@ -262,6 +264,30 @@ def generate(bench: benchmarks.Benchmark, sf: str, out: Path) -> Path:
     return out
 
 
+def tool_dir(tool: str, version: str) -> Path:
+    """Installed directory of a PyPI generator tool (e.g. tpcgen-cli) under $LDBENCH_HOME/tools."""
+    return home() / "tools" / tool / f"{version}-{sys.implementation.cache_tag}-1"
+
+
+def ensure_tool(tool: str, version: str, from_dir: Path | None = None) -> Path:
+    """Install (or verify an existing install of) a PyPI generator tool and return its executable path."""
+    target = tool_dir(tool, version)
+
+    def fill(tmp: Path) -> dict:
+        if from_dir is not None:
+            wheels = _process.install_wheels(tmp / "site", {tool: version}, from_dir=from_dir)
+        else:
+            wheels = _process.install_wheels(tmp / "site", {tool: version})
+        return {"kind": "pypi", "package": f"{tool}=={version}", "python": sys.implementation.cache_tag,
+                "wheels": wheels}
+
+    _process.install_build(target, fill, allow_offline_build=from_dir is not None)
+    exe = target / "site" / "bin" / tool
+    if not exe.is_file():
+        raise ValueError(f"missing tool executable {exe}")
+    return exe
+
+
 def _generate(bench: benchmarks.Benchmark, sf: str, out: Path, g: dict) -> None:
     if g["tool"] == "download":
         tdir = out / g["table"]
@@ -270,6 +296,8 @@ def _generate(bench: benchmarks.Benchmark, sf: str, out: Path, g: dict) -> None:
         log.info("downloading %d %s file(s)", n, bench.name)
         for i in range(n):
             url = g["url"].format(i=i)
+            if is_offline():
+                raise OfflineError(f"offline mode forbids downloading {url}")
             target = tdir / url.rsplit("/", 1)[-1]
             with requests.get(url, stream=True, timeout=600) as r:
                 r.raise_for_status()
@@ -290,8 +318,9 @@ def _generate(bench: benchmarks.Benchmark, sf: str, out: Path, g: dict) -> None:
     base = g.get("base", bench.name)
     base_tables = g.get("base_tables") or list(bench.tables)
     log.info("generating %s SF%s with %s %s", base, sf, tool, version)
-    run(["uvx", "--from", f"{tool}=={version}", tool, base, "parquet", "-s", sf,
-         "-o", str(out), "--tables", ",".join(base_tables)])
+    exe = ensure_tool(tool, version)
+    run([str(exe), base, "parquet", "-s", sf, "-o", str(out), "--tables", ",".join(base_tables)],
+        env={"PYTHONPATH": str(exe.parents[1])})
     for table in base_tables:  # one directory per table, like the downloaded datasets
         (out / table).mkdir(exist_ok=True)
         (out / f"{table}.parquet").rename(out / table / f"{table}.parquet")
