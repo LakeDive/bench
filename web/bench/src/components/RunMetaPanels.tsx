@@ -220,7 +220,15 @@ export function TimeUsePanel({ result }: { result: RawResult }) {
   );
 }
 
-export function DatasetPanel({ result }: { result: RawResult }) {
+export function DatasetPanel({
+  result,
+  showWhenEmpty = false,
+  title = 'Datasets and Iceberg layout',
+}: {
+  result: { datasets?: Record<string, DatasetInfo> | null; dataset?: DatasetInfo | null; benchmark?: { layout?: string } | null };
+  showWhenEmpty?: boolean;
+  title?: string;
+}) {
   const dsMap: Record<string, DatasetInfo> =
     result.datasets && Object.keys(result.datasets).length > 0
       ? result.datasets
@@ -228,13 +236,27 @@ export function DatasetPanel({ result }: { result: RawResult }) {
         ? { [result.dataset.layout?.name || result.benchmark?.layout || 'default']: result.dataset }
         : {};
   const entries = Object.entries(dsMap);
-  if (!entries.length) return null;
+  if (!entries.length) {
+    if (!showWhenEmpty) return null;
+    return (
+      <details className="ld-card p-4">
+        <summary className="cursor-pointer select-none flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-semibold text-fg">
+          <Database className="w-4 h-4 text-accent-text shrink-0" aria-hidden />
+          {title}
+          <span className="text-xs font-normal text-muted">not reported</span>
+        </summary>
+        <p className="mt-2 text-xs text-muted">
+          Table state and Iceberg snapshot IDs were not reported for this run.
+        </p>
+      </details>
+    );
+  }
 
   return (
     <details className="ld-card p-4">
       <summary className="cursor-pointer select-none flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-semibold text-fg">
         <Database className="w-4 h-4 text-accent-text shrink-0" aria-hidden />
-        Datasets and Iceberg layout
+        {title}
         <span className="text-xs font-medium text-muted tabular-nums">{entries.length}</span>
         <span className="text-xs font-normal text-muted">Shared snapshot read by every configuration</span>
       </summary>
@@ -261,7 +283,9 @@ export function DatasetPanel({ result }: { result: RawResult }) {
                   {ds.built_at ? ` · ${ds.built_at.slice(0, 10)}` : ''}
                 </div>
               )}
-              {tables.length > 0 && (
+              {tables.length > 0 && (() => {
+                const hasSnapshots = tables.some(([, t]) => t.snapshot_id != null);
+                return (
                 <div className="overflow-x-auto rounded-lg border border-line bg-surface">
                   <table className="w-full text-left text-xs">
                     <thead className={tableHeadClass}>
@@ -270,6 +294,9 @@ export function DatasetPanel({ result }: { result: RawResult }) {
                         <th scope="col" className="px-3 h-8 font-medium text-muted text-right">Rows</th>
                         <th scope="col" className="px-3 h-8 font-medium text-muted text-right">Files</th>
                         <th scope="col" className="px-3 h-8 font-medium text-muted text-right">Size</th>
+                        {hasSnapshots && (
+                          <th scope="col" className="px-3 h-8 font-medium text-muted text-left">Snapshot</th>
+                        )}
                         <th scope="col" className="px-3 h-8 font-medium text-muted text-left">Layout</th>
                       </tr>
                     </thead>
@@ -291,6 +318,11 @@ export function DatasetPanel({ result }: { result: RawResult }) {
                               {t.data_files != null ? t.data_files.toLocaleString() : '–'}
                             </td>
                             <td className="px-3 py-1.5 text-right text-fg-2 whitespace-nowrap">{fmtBytes(t.data_bytes)}</td>
+                            {hasSnapshots && (
+                              <td className="px-3 py-1.5 font-mono text-[11px] text-muted whitespace-nowrap">
+                                {t.snapshot_id != null ? String(t.snapshot_id) : '–'}
+                              </td>
+                            )}
                             <td className="px-3 py-1.5 text-muted min-w-[10rem]">{layoutText}</td>
                           </tr>
                         );
@@ -298,7 +330,8 @@ export function DatasetPanel({ result }: { result: RawResult }) {
                     </tbody>
                   </table>
                 </div>
-              )}
+                );
+              })()}
             </div>
           );
         })}

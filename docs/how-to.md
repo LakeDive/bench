@@ -617,6 +617,29 @@ because concurrent users would create the same view. The report lists every quer
 (`load.left_out` in `result.json`). Requests are rejected when the load test would not fit in a
 job (about 300 minutes for targets x variants x layouts x rounds); the request comment shows the estimate.
 
+- **Refused and failed statements beside latency.** Both `summary.md` and the web load page show refused and failed
+  statement counts and shares beside latency percentiles. When the refused/failed share exceeds
+  `--max-failure-share` (`load.max_failure_share`, default `0.05` = 5%), the level's latency is marked **not
+  comparable** so an engine that refuses most statements cannot look fast.
+- **Stop early (off by default).** Pass `--stop-early` (`load.stop_early: true`) to end a user level and skip higher
+  user levels once at least `stop_early_min_executions` (default 20) statements finish and their refused/failed share
+  reaches `--stop-early-share` (default `0.9`). Both `result.json` and the report record why it stopped early and
+  which higher user levels were skipped.
+- **Distinct user names.** By default all virtual users share one login (`--distinct-users one`). Pass
+  `--distinct-users per-user` (one user name per virtual user: `ldbench_u1`, `ldbench_u2`, ...) or `--distinct-users N`
+  (a fixed pool of `N` user names assigned round-robin) to test engines with per-user concurrency or resource-group
+  limits. Trino opens each session with that user name; library engines without user accounts (DuckDB, DataFusion)
+  open an isolated session per virtual user. The chosen mode is recorded in `load.distinct_users` and shown in the
+  report.
+- **Cache status and partial totals.** The web load page shows `"no cache"` only when ldbench actually inspected the
+  engine's cache state; engines whose caches cannot be read show `"not reported"`. When a per-execution total (such as
+  CPU time or data read) covers only part of the executions in a level or SQL group, the report shows how many
+  executions it covers (`covered/total`).
+- **Table state and Iceberg snapshots.** Load tests record the same `datasets` summary (including each table's Iceberg
+  `snapshot_id`) as normal runs, including on external stacks. The web load page shows it in the **Datasets and Iceberg
+  layout** panel (or `"not reported"` for older results), and comparing two load tests with different table states
+  displays a warning naming the differing snapshots.
+
 On a profile of an existing cluster (`cluster.type: external`, e.g. on-prem) the target is `external` (the version
 the cluster runs) and the benchmark tables live in `cluster.catalog`.`cluster.schema` there (loaded once if
 missing). An existing cluster keeps its own settings: only session properties apply, and settings the benchmark
