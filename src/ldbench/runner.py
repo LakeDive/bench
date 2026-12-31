@@ -450,6 +450,8 @@ def measure_query(conf: Configuration, bench: benchmarks.Benchmark, q: benchmark
             opa_after = conf.opa_request_count() if opa_before is not None else None
             if opa_after is not None:  # policy queries this query sent to OPA
                 stats["opa_requests"] = opa_after - opa_before
+                if (memory := conf.running.opa_memory_bytes() if hasattr(conf.running, "opa_memory_bytes") else None):
+                    stats["opa_memory_bytes"] = memory
             if cpu_before is not None and conf.cpu_meter is not None:
                 cpu_after = conf.cpu_meter.sample()
                 diff = conf.cpu_meter.diff(cpu_before, cpu_after)
@@ -596,7 +598,7 @@ def describe_machine(cfg: RunConfig, record: dict | None = None) -> dict:
     return machine.describe(storage=storage_settings(cfg), topology={
         "profile": cfg.raw.get("profile"),
         "cluster": mask_tree({k: v for k, v in cfg.cluster.items()
-                              if k not in (*command_cluster.SETTINGS, "url", "password")}),
+                              if k not in (*command_cluster.SETTINGS, "url", "opa_url", "password")}),
         "resources": cfg.resources, **({"stack": stack.describe()} if stack.STACK.shared else {})})
 
 
@@ -617,16 +619,7 @@ def proxy_settings(cfg: RunConfig, rnd: int = 0) -> dict | None:
 def _planned_queries(cfg: RunConfig, bench: benchmarks.Benchmark, t: TargetSpec, v: Variant) -> list[str]:
     """The queries a configuration measures (those that need access control it lacks are left out)."""
     family = access_family(cfg.access_of(v))
-    out = []
-    for qid in cfg.queries:
-        try:
-            q = bench.query(qid, cfg.scale_factor, t.engine)
-        except Exception:  # noqa: BLE001 - counted; the measurement loop reports the problem
-            out.append(qid)
-            continue
-        if not q.requires or q.requires == family:
-            out.append(qid)
-    return out
+    return [qid for qid in cfg.queries if (bench.user_queries.get(qid) or {}).get("requires") in (None, family)]
 
 
 def run_benchmark(cfg: RunConfig, output_dir: Path, began: float | None = None) -> Path:
@@ -690,6 +683,9 @@ def run_benchmark(cfg: RunConfig, output_dir: Path, began: float | None = None) 
             configurations[config_id] = conf.record
             try:
                 for qid in cfg.queries:
+                    needs = (bench.user_queries.get(qid) or {}).get("requires")
+                    if needs and needs != access_family(mode):
+                        continue  # needs access control this configuration does not have
                     try:
                         q = bench.query(qid, cfg.scale_factor, t.engine)
                     except benchmarks.TranslationError as e:
@@ -698,8 +694,6 @@ def run_benchmark(cfg: RunConfig, output_dir: Path, began: float | None = None) 
                         left -= 1
                         prog.advance(1)
                         continue
-                    if q.requires and q.requires != access_family(mode):
-                        continue  # needs access control this configuration does not have
                     rec = records.setdefault((config_id, qid), QueryRecord(config_id, qid, q.sql, q.override,
                                                                            q.translated,
                                                                            keep_rows=several_engines))

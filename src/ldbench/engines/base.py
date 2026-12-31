@@ -166,6 +166,9 @@ class RunningEngine(Protocol):
     #                                                    stack) for the hottest frames
     #   opa_request_count() -> int | None                (access_control) requests the policy server answered so
     #                                                    far; the core reads it before and after every query
+    #   opa_memory_bytes() -> int | None                 (access_control) its memory, read after every query. Both are
+    #                                                    those of opa.Server, whose cpu_targets() belong to the
+    #                                                    engine's too
     #   cpu_targets() -> list[dict]                      (optional) control groups, processes, Docker containers,
     #                                                    Kubernetes pods or remote CPU meters to measure with cgroup
     #                                                    v2 (`engine_cpu_ms`), e.g. [{"name": ..., "role": ...,
@@ -203,7 +206,10 @@ class Engine(Protocol):
           column_masks  name -> {column: {kind: "null" | hash | keep_suffix, keep}}
           users         user -> {row_filter, column_masks}: names of the two above. All other users see everything
         Raise ValueError for a rule the engine cannot express, never run without it. If only some rules can be
-        expressed, sessions of the other users must fail. The user comes with RunningEngine.session().
+        expressed, name their kinds in `access_rules` (below), and sessions of the other users must fail. The user comes
+        with RunningEngine.session().
+        An engine that asks an OPA server instead has a profile of its own with `engines: [<name>]`, like
+        profiles/access/opa.yaml, and starts the server with ldbench.opa, on every type of cluster.
 
         With "command": call command_cluster.start(cluster, env, label) and, from stop(), release() of the
         deployment it returns. `env` is what the profile's scripts get: LDBENCH_ENGINE (the engine's name, so
@@ -211,11 +217,18 @@ class Engine(Protocol):
         LDBENCH_VERSION, LDBENCH_LABEL, LDBENCH_CONFIG_DIR and command_cluster.sizes(cluster, resources).
         Configurations with the same cluster section and resources share a deployment if it has a `restart`,
         also when their engines differ. When the engine does not get ready, call close() instead: the servers
-        are then not used again."""
+        are then not used again. Access rules work as on any other cluster: write what your engine needs for them into
+        LDBENCH_CONFIG_DIR before command_cluster.start(), with the rest of its configuration."""
 
     # Optional, looked up when they are needed:
     #   timeout_settings(timeout) -> dict | None         session properties that limit a query to `timeout` ("10m").
     #                                                    Without it the core cancels the query itself.
+    #   access_rules: frozenset[str]                     ("access_control") the kinds of rules the engine enforces, when
+    #                                                    it is not all of them: filter:column, filter:lookup,
+    #                                                    filter:user-lookup (with `user_column`), mask:null,
+    #                                                    mask:hash, mask:keep_suffix. Queries of users with another
+    #                                                    kind are recorded as not supported, with the kind, and the
+    #                                                    others run
     #   single_node: bool                                True: a run config with workers is refused before it starts
     #   check_stack(cluster) -> None                     ValueError when the engine cannot read `ldbench.stack.STACK`
     #                                                    on that cluster (a section or None), e.g. without keys for it;

@@ -214,7 +214,8 @@ it allows:
 
 ldbench starts an OPA server (`openpolicyagent/opa`, pinned) next to the coordinator with the benchmark's
 policy (`benchmarks/<name>/opa/*.rego`) or a permissive default that only allows; Trino only gets
-`access-control.properties` when access control is on. Queries can run as a policy **user**, which picks the row
+`access-control.properties` when access control is on. On servers that your own scripts start, they
+[start OPA too](docs/how-to.md#opa-on-your-own-servers). Queries can run as a policy **user**, which picks the row
 filters and masks; queries that need access control (`requires: opa`) are skipped by configurations without it,
 all other queries run in both modes. The `access-control` variants run the same targets without access control,
 with `opa` and with `opa-batched` in one run, so the difference is the cost of the checks. The OPA container

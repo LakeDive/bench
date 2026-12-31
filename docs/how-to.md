@@ -543,7 +543,8 @@ return the same answer: they compare three ways to write one rule.
 
 The profile `rules` runs every engine with the same rules: Trino with `opa-batched`, any other engine with its own
 access control, configured from `benchmarks/logistics/rules.yaml`. The engine needs the capability `access_control`
-(a plugin; DuckDB and DataFusion have none). The subset `portable` leaves out the queries whose filters look the same
+(a plugin; DuckDB and DataFusion have none). It can say which kinds of rules it enforces (`access_rules` in
+`engines/base.py`); a query that needs another kind is then listed as not supported, with the kind. The subset `portable` leaves out the queries whose filters look the same
 for every user (`EXISTS` / `IN` on `access_manifest`), which not every engine can express:
 
 ```yaml
@@ -1137,6 +1138,7 @@ cluster:
 | `LDBENCH_CONFIG_DIR` | folder with the rendered `config.properties`, `worker-config.properties`, `jvm.config` and `catalog/` |
 | `LDBENCH_ENGINE` | the engine's name: `trino`, `duckdb`, `datafusion` or that of a plugin |
 | `LDBENCH_IMAGE`, `LDBENCH_VERSION`, `LDBENCH_LABEL` | the engine's image, its version, the configuration |
+| `LDBENCH_OPA_IMAGE` | the image of the OPA to start, see [below](#opa-on-your-own-servers); empty: start none |
 | `LDBENCH_PYTHON` | only for DuckDB and DataFusion: the version of Python that their server needs |
 | `LDBENCH_WORKERS`, `LDBENCH_MEMORY`, `LDBENCH_CPUS` | size of the cluster and of each server |
 
@@ -1202,7 +1204,43 @@ for s in $servers; do start_engine "$s" "$config"; config=worker-config.properti
 
 `deploy.sh` needs the same `case`: any of the engines can be the first one on new servers.
 
-[`deploy/aws-ec2-k3s/`](../deploy/aws-ec2-k3s/README.md) is an example for AWS. It has not been run on AWS yet.
+[`deploy/aws-ec2-k3s/`](../deploy/aws-ec2-k3s/README.md) is an example for AWS. It has not been run on AWS yet, and it
+starts no OPA.
+
+### OPA on your own servers
+
+For Trino with [access control](#benchmarking-access-control-opa), the scripts start OPA on the coordinator's server.
+Say so in the profile with the address at which the coordinator finds it:
+
+```yaml
+cluster:
+  type: command
+  opa_url: http://127.0.0.1:8181
+```
+
+Then add OPA to the `deploy` and `restart` scripts, here for the server `$1` with the private address `$PRIVATE_ADDRESS`:
+
+```bash
+ssh "$1" "docker rm -f opa"                    # the one of the configuration before, always
+if [ -n "$LDBENCH_OPA_IMAGE" ]; then
+  # the coordinator mounts it as /etc/trino/access-control.properties, the workers do not need it
+  scp "$LDBENCH_CONFIG_DIR/access-control.properties" "$1:engine-config/"
+  scp -r "$LDBENCH_CONFIG_DIR/opa" "$1:engine-config/"
+  # policy queries only from this server; the second address only has /health and /metrics, for ldbench
+  ssh "$1" "docker run -d --name opa --network host -v \$PWD/engine-config/opa:/policy:ro $LDBENCH_OPA_IMAGE \
+    run --server --addr=127.0.0.1:8181 --diagnostic-addr=$PRIVATE_ADDRESS:8282 --log-level=error /policy/policy.rego"
+  echo "http://$PRIVATE_ADDRESS:8282/metrics" >"$LDBENCH_CONFIG_DIR/opa-metrics-url"
+fi
+```
+
+- **Checks.** ldbench does not measure when it cannot read these metrics, when Trino answers a first query without asking
+  OPA, or when the old OPA still runs after a restart to a configuration without access control.
+- **CPU.** With CPU meters, give OPA one of its own: `_cpumeter.py ... --match 'opa run'` and a line
+  `sidecar opa <address>:<port>` in `cpu-meters`. Without that line no `engine_cpu_ms` is reported, because it would miss
+  OPA. OPA's requests and memory (`opa_requests`, `opa_memory_bytes`) come from its metrics.
+- **Teardown** removes OPA with the servers. ldbench has no step of its own for it.
+- **Engines that enforce the rules themselves** (profile `rules`) need none of this: they write their rules to
+  `$LDBENCH_CONFIG_DIR` with the rest of their configuration, and `LDBENCH_OPA_IMAGE` is empty.
 
 ## Running on Google Colab
 

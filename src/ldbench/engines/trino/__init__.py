@@ -16,21 +16,18 @@ from urllib.parse import urlparse
 import requests
 import trino
 
-from ... import command_cluster, cpumeter, images, kube, login, procs
+from ... import command_cluster, cpumeter, images, kube, login, opa, procs
 from ...masking import mask_command, mask_manifests, mask_properties, mask_text
 from ...stack import NETWORK
-from ...util import StopWaiting, home, is_offline, log, mirrored, run, runtime, wait_until
+from ...util import StopWaiting, home, is_offline, log, run, runtime, wait_until
 from ..base import ResolvedTarget, StatementResult
 from . import config as cfg
 from . import plans
 from . import target as tgt
 
 HOST_PORT = 18080
-OPA_PROCESS_PORT = 18182   # OPA of the process runtime (18181 is the catalog)
 CONTAINER = "ldbench-trino"
 USER = "ldbench"
-OPA_CONTAINER = "ldbench-opa"
-OPA_IMAGE = os.environ.get("LDBENCH_OPA_IMAGE") or mirrored("openpolicyagent/opa:1.5.1")
 DEFAULT_POLICY = Path(__file__).resolve().parent / "opa" / "default.rego"
 
 _DURATION_UNITS = {"ns": 1e-6, "us": 1e-3, "ms": 1.0, "s": 1e3, "m": 6e4, "h": 3.6e6, "d": 8.64e7}
@@ -428,8 +425,7 @@ class RunningTrino:
         self.containers = containers
         self.access = access or Access()   # login of the harness (external clusters: from the cluster section)
         self.catalog = catalog             # default catalog of sessions
-        self.side_containers: list[str] = []   # e.g. the OPA server, removed with the cluster
-        self.opa_metrics_url: str | None = None  # OPA's Prometheus endpoint on the host, set with access control
+        self.opa: opa.Server | None = None   # with access control; stopped by `on_stop`
         self.processes: list[str] = []   # process runtime: names of procs.start() processes, stopped with the cluster
         self.on_stop: list[Callable[[], None]] = []   # e.g. a Kubernetes release to uninstall, a teardown script
         self.remote_meters: list[dict[str, Any]] = []   # command cluster: parsed from $LDBENCH_CONFIG_DIR/cpu-meters
@@ -442,11 +438,10 @@ class RunningTrino:
             out: list[dict[str, Any]] = [{"name": self.containers[0], "role": "coordinator",
                                           "docker": self.containers[0]}]
             out.extend({"name": c, "role": "worker", "docker": c} for c in self.containers[1:])
-            out.extend({"name": c, "role": "sidecar", "docker": c} for c in self.side_containers)
-            return out
+            return out + (self.opa.cpu_targets() if self.opa else [])
         if self.processes:
-            return [{"name": p, "role": "sidecar" if p == OPA_CONTAINER else "coordinator",
-                     "pid": lambda p=p: procs.pid_of(p)} for p in self.processes]
+            return [{"name": p, "role": "coordinator", "pid": lambda p=p: procs.pid_of(p)}
+                    for p in self.processes] + (self.opa.cpu_targets() if self.opa else [])
         if self.remote_meters:
             return list(self.remote_meters)
         if self.kube_cluster is not None:
@@ -477,7 +472,7 @@ class RunningTrino:
                         crole = role if cname == primary else "sidecar"
                         out.append({"name": f"{name}/{cname}", "role": crole, "pod": name,
                                     "container": cname, "kube": k})
-            if self.opa_metrics_url:
+            if self.opa:
                 opa_raw = k.kubectl(["get", "pods", "-l", "app=ldbench-opa", "-o", "json"], check=False)
                 if opa_raw:
                     for item in (json.loads(opa_raw).get("items") or []):
@@ -501,15 +496,10 @@ class RunningTrino:
         return out
 
     def opa_request_count(self) -> int | None:
-        """Policy queries OPA has answered so far (its v1/data requests), None without OPA or when unreadable.
-        The runner reads it before and after a query; the difference is the query's `opa_requests`."""
-        if not self.opa_metrics_url:
-            return None
-        try:
-            text = requests.get(self.opa_metrics_url, timeout=10).text
-        except requests.RequestException:
-            return None
-        return opa_requests_in(text)
+        return self.opa.request_count() if self.opa else None
+
+    def opa_memory_bytes(self) -> int | None:
+        return self.opa.memory_bytes() if self.opa else None
 
     def session(self, schema: str | None, session_properties: dict[str, Any], user: str | None = None,
                 identity: Identity | None = None, impersonate: bool = False, query_info: bool = True) -> TrinoSession:
@@ -547,7 +537,7 @@ class RunningTrino:
         return profile_cluster(self.containers, queries, sessions, dest)
 
     def stop(self) -> None:
-        for c in self.containers + self.side_containers:
+        for c in self.containers:
             (self.workdir / f"{c}.log").write_text(run(["docker", "logs", c], capture=True, check=False).stdout or "")
             run(["docker", "rm", "-f", c], capture=True, check=False)
         for name in self.processes:
@@ -560,16 +550,6 @@ class RunningTrino:
             except Exception as e:  # noqa: BLE001 - stopping goes on with the rest
                 log.warning("cluster teardown: %s", e)
         self.on_stop = []
-
-
-def opa_requests_in(metrics: str) -> int | None:
-    """Sum of OPA's `http_request_duration_seconds_count` over the policy data API (all status codes)."""
-    total, found = 0, False
-    for line in metrics.splitlines():
-        if line.startswith("http_request_duration_seconds_count{") and 'handler="v1/data"' in line:
-            total += int(float(line.rsplit(" ", 1)[1]))
-            found = True
-    return total if found else None
 
 
 def _worker_config(coordinator_cfg: dict[str, str]) -> dict[str, str]:
@@ -668,27 +648,6 @@ class TrinoEngine:
             image_jvm = jvm
         return config_props, catalog_props, applied, image_jvm
 
-    def _start_opa_process(self, access: dict, workdir: Path) -> tuple[str, str | None]:
-        """OPA of the process runtime: the binary of OPA_IMAGE on a loopback port."""
-        policy_dir = workdir / "opa"
-        shutil.rmtree(policy_dir, ignore_errors=True)
-        policy_dir.mkdir(parents=True)
-        shutil.copy(access.get("policy") or DEFAULT_POLICY, policy_dir / "policy.rego")
-        opa = images.pull(OPA_IMAGE)
-        url = f"http://127.0.0.1:{OPA_PROCESS_PORT}"
-        procs.start(OPA_CONTAINER, [str(opa.path("/opa")), "run", "--server", f"--addr=127.0.0.1:{OPA_PROCESS_PORT}",
-                                    "--log-level=error", str(policy_dir / "policy.rego")], cwd=policy_dir)
-
-        def opa_ready() -> bool:
-            if not procs.running(OPA_CONTAINER):
-                raise StopWaiting("OPA exited:\n" + procs.tail(OPA_CONTAINER))
-            return requests.get(f"{url}/health", timeout=2).ok
-
-        wait_until(opa_ready, 60, interval=1, what="OPA server")
-        log.info("access control %s: OPA %s with %s", access["name"], OPA_IMAGE,
-                 Path(access.get("policy") or DEFAULT_POLICY).name)
-        return url, f"{url}/metrics"
-
     def _start_process(self, target: ResolvedTarget, workdir: Path, resources: dict[str, Any],
                        access: bool) -> list[str]:
         """Trino of the process runtime: the image's launcher and JDK, run on this host with the rendered
@@ -732,35 +691,6 @@ class TrinoEngine:
         procs.start(CONTAINER, [str(img.path(f"{trino_home}/bin/launcher")), "run", f"--etc-dir={etc}",
                                 f"--data-dir={workdir / 'data'}"], env=env, cwd=workdir)
         return extra
-
-    def _start_opa(self, access: dict, workdir: Path) -> tuple[str, str | None]:
-        """Start the OPA server with the policy; returns its URL inside the docker network and the URL of its
-        metrics endpoint on the host (published on a free loopback port; None if the port cannot be found)."""
-        policy_dir = workdir / "opa"
-        shutil.rmtree(policy_dir, ignore_errors=True)
-        policy_dir.mkdir(parents=True)
-        shutil.copy(access.get("policy") or DEFAULT_POLICY, policy_dir / "policy.rego")
-        run(["docker", "rm", "-f", OPA_CONTAINER], capture=True, check=False)
-        tgt.ensure_image(OPA_IMAGE)
-        pull_flag = ["--pull=never"] if is_offline() else []
-        run(["docker", "run", "-d", *pull_flag, "--name", OPA_CONTAINER, "--hostname", OPA_CONTAINER,
-             "--network", NETWORK, "-p", "127.0.0.1::8181", "-v", f"{policy_dir}:/policy:ro", OPA_IMAGE,
-             "run", "--server", "--addr=0.0.0.0:8181", "--log-level=error", "/policy/policy.rego"], capture=True)
-
-        def opa_ready() -> bool:
-            r = run(["docker", "exec", OPA_CONTAINER, "/opa", "eval", "-f", "raw", "1"], capture=True, check=False)
-            if run(["docker", "inspect", "-f", "{{.State.Running}}", OPA_CONTAINER], capture=True,
-                   check=False).stdout.strip() == "false":
-                raise RuntimeError("OPA exited:\n" + (run(["docker", "logs", OPA_CONTAINER], capture=True,
-                                                            check=False).stdout or ""))
-            return r.returncode == 0
-
-        wait_until(opa_ready, 60, interval=1, what="OPA server")
-        log.info("access control %s: OPA %s with %s", access["name"], OPA_IMAGE,
-                 Path(access.get("policy") or DEFAULT_POLICY).name)
-        port = run(["docker", "port", OPA_CONTAINER, "8181/tcp"], capture=True, check=False).stdout or ""
-        m = re.search(r"127\.0\.0\.1:(\d+)", port)
-        return f"http://{OPA_CONTAINER}:8181", (f"http://127.0.0.1:{m.group(1)}/metrics" if m else None)
 
     def start(self, target: ResolvedTarget, overrides: dict[str, Any], resources: dict[str, Any], *,
               cluster: dict[str, Any] | None = None, catalogs: tuple[str, ...] = ("iceberg",), label: str = "run",
@@ -807,6 +737,7 @@ class TrinoEngine:
         if ctype == "command" and not (workdir / "jvm.config").exists():
             (workdir / "jvm.config").write_text(image_jvm)   # the deployer gets the effective JVM options too
         access_props: dict[str, str] = {}
+        opa_server: opa.Server | None = None
         on_stop: list[Callable[[], None]] = []   # cleanups of what was started so far (Kubernetes, command)
         (workdir / "access-control.properties").unlink(missing_ok=True)
         groups = overrides.get("resource_groups")
@@ -820,23 +751,10 @@ class TrinoEngine:
                 {"resource-groups.configuration-manager": "file",
                  "resource-groups.config-file": "/etc/trino/resource-groups.json"}))
         if access_control:
-            if ctype not in ("docker", "process", "kubernetes"):
-                raise ValueError(f"access control {access_control['name']} needs a docker, process or kubernetes "
-                                 "cluster (the OPA server runs next to Trino)")
-            if ctype == "kubernetes":
-                kube_ = kube.get(cluster)
-                on_stop.append(lambda: kube_.remove_opa(workdir))   # also when deploying it fails half-way
-                opa_url, opa_metrics_url = kube_.deploy_opa(
-                    OPA_IMAGE, Path(access_control.get("policy") or DEFAULT_POLICY).read_text())
-                log.info("access control %s: OPA %s in namespace %s", access_control["name"], OPA_IMAGE,
-                         kube_.namespace)
-            elif ctype == "process":
-                opa_url, opa_metrics_url = self._start_opa_process(access_control, workdir)
-            else:
-                if run(["docker", "network", "inspect", NETWORK], capture=True, check=False).returncode != 0:
-                    run(["docker", "network", "create", NETWORK], capture=True)
-                opa_url, opa_metrics_url = self._start_opa(access_control, workdir)
-            access_props = {k: str(v).format(opa_url=opa_url)
+            policy = Path(access_control.get("policy") or DEFAULT_POLICY)
+            opa_server = opa.start(policy, {**cluster, "type": ctype}, workdir)
+            on_stop.append(opa_server.stop)
+            access_props = {k: str(v).format(opa_url=opa_server.url)
                             for k, v in access_control["trino"]["access-control.properties"].items()}
             (workdir / "access-control.properties").write_text(cfg.format_properties(access_props))
         containers: list[str] = []
@@ -885,7 +803,7 @@ class TrinoEngine:
             base_url = ""   # known after the deploy
             env = {"LDBENCH_ENGINE": self.name, "LDBENCH_IMAGE": target.image, "LDBENCH_LABEL": label,
                    "LDBENCH_VERSION": target.version, "LDBENCH_CONFIG_DIR": str(workdir),
-                   **command_cluster.sizes(cluster, resources)}
+                   **command_cluster.sizes(cluster, resources), **(opa_server.env if opa_server else {})}
             for f in ("deployment.yaml", "coordinator-url", "cpu-meters"):   # written by the deploy script
                 (workdir / f).unlink(missing_ok=True)
             meter_token = cpumeter.render_meter_bundle(workdir)
@@ -951,6 +869,10 @@ class TrinoEngine:
             if deployed and deployed.restarted_at:
                 _check_restarted(base_url, time.monotonic() - deployed.restarted_at)
             info = _cluster_info(base_url)
+            if deployed and opa_server:
+                opa_server.wait(deployed)
+                opa_server.expect_asked(lambda: RunningTrino(target, {}, workdir, base_url, []).session(
+                    None, {}, query_info=False).execute("SELECT 1"))
         except BaseException:   # a cancelled job (SIGTERM -> SystemExit) stops the cluster too
             for c in containers:
                 log.error("%s last log lines:\n%s", c, run(["docker", "logs", "--tail", "40", c], capture=True,
@@ -961,8 +883,7 @@ class TrinoEngine:
                 deployed.close()
             failed = RunningTrino(target, {}, workdir, base_url, containers)
             failed.on_stop = on_stop
-            failed.side_containers = [OPA_CONTAINER] if access_props and ctype == "docker" else []
-            failed.processes = processes + ([OPA_CONTAINER] if access_props and ctype == "process" else [])
+            failed.processes = processes
             failed.stop()
             raise
         effective = {
@@ -980,8 +901,8 @@ class TrinoEngine:
             effective["resource-groups.json"] = groups
         if access_props:
             effective["access-control.properties"] = mask_properties(access_props)
-            effective["access_control"] = {"name": access_control["name"], "opa_image": OPA_IMAGE,
-                                           "policy": Path(access_control.get("policy") or DEFAULT_POLICY).name}
+            effective["access_control"] = {"name": access_control["name"], "opa_image": opa.IMAGE,
+                                           "policy": policy.name}
         if ctype == "command":
             effective["cluster"]["deploy"] = mask_command(cluster["deploy"])
             effective["cluster"]["restarted"] = bool(deployed.restarted_at)   # shares a deployment, see `deployments`
@@ -997,16 +918,11 @@ class TrinoEngine:
             effective["deployment"] = deployment   # the Helm values, secrets masked
         running = RunningTrino(target, effective, workdir, base_url, containers)
         running.on_stop = on_stop
-        running.processes = processes + ([OPA_CONTAINER] if access_props and ctype == "process" else [])
-        if access_props and ctype == "docker":
-            running.side_containers = [OPA_CONTAINER]
-        if access_props:
-            running.opa_metrics_url = opa_metrics_url
+        running.processes = processes
+        running.opa = opa_server
         if ctype == "command":
-            meters_path = workdir / "cpu-meters"
-            running.remote_meters = cpumeter.parse_meter_file(meters_path, meter_token)
-            if not running.remote_meters:
-                running.cpu_meter_reason = "command cluster did not write $LDBENCH_CONFIG_DIR/cpu-meters"
+            running.remote_meters, running.cpu_meter_reason = cpumeter.command_meters(
+                workdir, meter_token, sidecar=opa_server is not None)
         if ctype == "kubernetes" and k is not None:
             running.kube_cluster = k
         return running

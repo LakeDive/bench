@@ -248,6 +248,17 @@ def parse_meter_file(path: Path, token: bytes) -> list[dict[str, Any]]:
     return entries
 
 
+def command_meters(workdir: Path, token: bytes, sidecar: bool = False) -> tuple[list[dict[str, Any]], str | None]:
+    """The CPU meters that the scripts of a command cluster started, and why there are none. `sidecar`: something runs
+    beside the engine (OPA). Without a meter of its own the CPU of the engine would look lower than it is."""
+    meters = parse_meter_file(workdir / "cpu-meters", token)
+    if not meters:
+        return [], "command cluster did not write $LDBENCH_CONFIG_DIR/cpu-meters"
+    if sidecar and not any(m["role"] == "sidecar" for m in meters):
+        return [], "$LDBENCH_CONFIG_DIR/cpu-meters has no line with the role sidecar for OPA"
+    return meters, None
+
+
 def _parse_host_port(addr: str) -> tuple[str, int]:
     u = urlsplit(addr if "://" in addr else f"tcp://{addr}")
     if not u.hostname or not u.port:
