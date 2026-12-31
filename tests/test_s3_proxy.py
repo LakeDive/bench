@@ -788,7 +788,7 @@ def test_timed_runs_never_go_through_the_proxy(monkeypatch, tmp_path):
     monkeypatch.setattr(runconfig, "get_engine", lambda name: fake)
     monkeypatch.setattr(runner, "prepare", lambda cfg: (
         SimpleNamespace(
-            name="tpch", title="TPC-H", builtin=True, overrides={},
+            name="tpch", title="TPC-H", builtin=True, overrides={}, user_queries={},
             engine_overrides=lambda e: {},
             answer_file=lambda qid, sf: None,
             query=lambda qid, sf, eng: SimpleNamespace(id=qid, sql="SELECT 1", statements=["SELECT 1"],
