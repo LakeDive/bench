@@ -80,6 +80,7 @@ export const METRIC_CATALOG: MetricDef[] = [
   { key: 'total_drivers', summaryKeys: ['total_drivers'], label: 'Drivers', short: 'Drivers', kind: 'count', group: 'Memory & I/O' },
   // Access Control
   { key: 'opa_requests', summaryKeys: ['opa_requests'], label: 'OPA requests', short: 'OPA reqs', kind: 'count', group: 'Access Control' },
+  { key: 'opa_memory_bytes', summaryKeys: ['opa_memory_bytes'], label: 'OPA memory', short: 'OPA mem', kind: 'bytes', group: 'Access Control' },
 ];
 
 const CATALOG_BY_KEY = new Map<string, MetricDef>(METRIC_CATALOG.map((m) => [m.key, m]));

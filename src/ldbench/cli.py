@@ -164,8 +164,8 @@ def layouts(benchmark) -> None:
 def _needed_images(trino: str) -> list[tuple[str, str]]:
     """(source on the internet, reference ldbench uses with the current settings) of every image a run can need."""
     from . import dataset, stack, storageproxy
-    from .engines.trino import OPA_IMAGE
     from .engines.trino import target as tgt
+    from .opa import IMAGE as OPA_IMAGE
 
     out = [("chrislusf/seaweedfs:4.55", stack.SEAWEEDFS_IMAGE),
            ("apache/iceberg-rest-fixture:1.10.1", stack.REST_CATALOG_IMAGE),

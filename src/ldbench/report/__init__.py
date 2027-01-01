@@ -1008,6 +1008,7 @@ METRICS = [
     ("scan_equality_delete_files", "Equality delete files", "count"),
     ("dynamic_filters", "Dynamic filters", "count"),
     ("opa_requests", "OPA requests", "count"),
+    ("opa_memory_bytes", "OPA memory", "bytes"),
 ]
 BOOTSTRAP_METRICS = {"wall_ms", "total_cpu_ms", "engine_cpu_ms", "total_scheduled_ms", "elapsed_ms"}
 

@@ -115,7 +115,22 @@ class TranslationError(ValueError):
 
 
 class NotSupported(TranslationError):
-    """An engine cannot answer the query in any form, as its override says."""
+    """An engine cannot answer the query in any form, as its override or its `access_rules` say."""
+
+
+@cache
+def _yaml(path: Path) -> dict:
+    return yaml.safe_load(path.read_text())
+
+
+def rule_kinds(rules: dict, user: str) -> set[str]:
+    """What an engine must enforce for this user (`access_rules` in engines/base.py)."""
+    ours = (rules.get("users") or {}).get(user) or {}
+    kinds = {f"mask:{m['kind']}" for m in ((rules.get("column_masks") or {}).get(ours.get("column_masks")) or {}).values()}
+    if row_filter := (rules.get("row_filters") or {}).get(ours.get("row_filter")):
+        kinds.add("filter:column" if "column" in row_filter else
+                  "filter:user-lookup" if row_filter.get("user_column") else "filter:lookup")
+    return kinds
 
 
 @cache
@@ -513,6 +528,8 @@ class Benchmark:
             from ..engines import get as get_engine
 
             plugin = get_engine(engine)
+            if uq.get("requires"):
+                self._check_rules(plugin, uq.get("user"), uq["requires"])
             for name, cand, shown in self._override_files(plugin, sf, qid_sql):
                 if cand.exists():
                     sql = cand.read_text()
@@ -532,6 +549,18 @@ class Benchmark:
                                   "by": f"sqlglot {sqlglot.__version__}"}
         return Query(qid, self.name, sf, canonical, sql, override, translated, _split_statements(sql),
                      uq.get("user"), uq.get("requires"))
+
+    def rules(self, family: str) -> dict | None:
+        """The benchmark's access rules in neutral form (rules.yaml, see engines/base.py); None: it has none."""
+        ours = (self.access_control.get(family) or {}).get("rules")
+        return _yaml(self.resolve_file(ours, f"access_control.{family}.rules")) if ours else None
+
+    def _check_rules(self, engine, user: str, family: str) -> None:
+        """NotSupported when the user has a rule of a kind that the engine says it does not enforce."""
+        enforced = getattr(engine, "access_rules", None)
+        rules = self.rules(family) if enforced is not None else None
+        if rules and (missing := sorted(rule_kinds(rules, user) - set(enforced))):
+            raise NotSupported(f"not supported by {engine.name}: the access rules of {user} need {', '.join(missing)}")
 
     def queries_for(self, access_control: str | None) -> list[str]:
         """The benchmark's queries that can run with the given access control mode (None: no access control)."""

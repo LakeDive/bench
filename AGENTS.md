@@ -100,12 +100,13 @@ src/ldbench/
   kube/                  cluster type kubernetes: Helm release per configuration, namespace stack, OPA, port-forwards;
                          charts/ holds the vendored Trino chart
   command_cluster.py     cluster type command: deploy, restart and teardown scripts of a profile, signals, retries
+  opa.py                 OPA beside an engine, on every type of cluster; for Trino and for plugins that ask OPA
   images.py procs.py     process runtime: images unpacked without docker, run as processes (no-container hosts)
   colab.py               run a request on a Google Colab runtime (Colab CLI) and fetch the results
   engines/               engine interface (base.py), built-ins and entry-point plugins (__init__.py), the checks of
                          `ldbench engines check` (conformance.py)
   engines/trino/         target resolution and source builds (target.py), version profiles (profiles.yaml,
-                         config.py), engine start incl. OPA (__init__.py), profiler, query info -> query profile
+                         config.py), engine start (__init__.py), profiler, query info -> query profile
                          (queryprofile.py), opa/default.rego
   engines/_process.py    engines that are a Python library: packages from PyPI, the process and its limits, sessions,
                          restarts; _worker.py is the side in that process and imports only the standard library.
@@ -477,6 +478,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the human-facing version.
   the scripts and their bookkeeping run in threads (`command_cluster._in_thread`) and in sessions of their own (a
   terminal's Ctrl-C goes to the whole foreground group). Keep it that way: otherwise a cancelled run can lose the
   servers it just started.
+- **Access control on a command cluster.** Scripts that ignore a file of the configuration give an engine without access
+  control, and its answers look fine. So `opa.Server.expect_asked` and `Deployment._expect_no_opa` check it once per
+  start, and a plugin that asks OPA has to call the first one too.
 - **Stack chosen at run time.** A kubernetes profile picks the stack after import (`stack.configure`), so code must
   read `stack.STACK` / `stack.EXTERNAL` when it runs, never `from .stack import STACK`.
 - **Parameters of the trino client.** `cursor.execute(sql, params)` binds `?` in text order; in a query that

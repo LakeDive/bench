@@ -24,10 +24,9 @@ from typing import Any
 
 import requests
 
-from . import benchmarks, dataset, images, stack, storageproxy
+from . import benchmarks, dataset, images, opa, stack, storageproxy
 from .engines import _process, datafusion, duckdb
 from .engines import get as get_engine
-from .engines.trino import OPA_IMAGE
 from .engines.trino import profiler as trino_profiler
 from .engines.trino import target as trino_target
 from .runconfig import RunConfig
@@ -105,8 +104,8 @@ def _supporting_images(cfg: RunConfig) -> list[tuple[str, str, str]]:
     if ctype in ("docker", "process") and not stack.EXTERNAL:
         out.append(("seaweedfs", stack.SEAWEEDFS_IMAGE, "stack"))
         out.append(("iceberg-rest", stack.REST_CATALOG_IMAGE, "stack"))
-    if any(cfg.access_modes()) and any(t.engine == "trino" for t in cfg.targets):
-        out.append(("opa", OPA_IMAGE, "access-control"))
+    if ctype != "command" and any(cfg.access_modes()) and any(t.engine == "trino" for t in cfg.targets):
+        out.append(("opa", opa.IMAGE, "access-control"))
     if (ctype != "command" and (cfg.storage_requests or cfg.storage_delay)
             and not (cfg.storage_requests and stack.EXTERNAL and not cfg.storage_delay)):
         out.append(("storage-proxy", storageproxy.IMAGE, "storage-proxy"))

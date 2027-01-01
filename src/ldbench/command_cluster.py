@@ -11,6 +11,7 @@
       teardown_attempts: 3
       teardown_timeout: 15m                  # of each script of one attempt
       max_lifetime: 6h                       # from the start of a deployment to LDBENCH_EXPIRES_AT
+      opa_url: http://127.0.0.1:8181         # optional: the scripts can start OPA beside the engine (opa.py)
 
 Every script gets LDBENCH_RUN_ID (the caller's, else one per run) and LDBENCH_DEPLOYMENT_ID (always new), which it puts
 on everything it creates, and LDBENCH_EXPIRES_AT (UTC), after which others may remove it. Two runs can have the same run
@@ -39,6 +40,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+import requests
 
 from . import kube, profiles
 from .masking import mask_command
@@ -79,6 +82,8 @@ def check(cluster: dict) -> None:
     for key in ("teardown_timeout", "max_lifetime"):
         if seconds(cluster.get(key), 1) <= 0:
             raise ValueError(f"cluster.{key} must be positive")
+    if cluster.get("opa_url") and not _is_address(str(cluster["opa_url"])):
+        raise ValueError("cluster.opa_url must be an http(s) address")
     try:
         sizes(cluster, {})
     except (TypeError, ValueError):
@@ -116,6 +121,18 @@ def run_end() -> float:
         raise ValueError(f"LDBENCH_EXPIRES_AT must look like 2026-01-31T18:00:00Z: {given[:80]!r}") from None
 
 
+def _is_address(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
+
+
+def reported_url(workdir: str | Path, name: str) -> str | None:
+    """The address that a script wrote to the file `name` in LDBENCH_CONFIG_DIR; None without a usable one."""
+    path = Path(workdir) / name
+    url = path.read_text().strip() if path.exists() else ""
+    return url.rstrip("/") if _is_address(url) else None
+
+
 class Deployment:
     def __init__(self, cluster: dict, key: str, env: dict[str, str] | None = None):
         """`env`: what the scripts of a deployment that exists already got (from its note)."""
@@ -144,6 +161,7 @@ class Deployment:
         self._deployed = False                   # a deploy script was started: there may be something to remove
         self.span: list[float] = []              # time.monotonic(): first script, last teardown
         self.unused = False                      # torn down because the next configuration did not use it
+        self.opa_metrics_url: str | None = None  # of the OPA that the scripts started last (opa.py)
 
     # ------------------------------------------------------------ deploy and restart
     def start(self, env: dict[str, str], label: str) -> None:
@@ -160,6 +178,20 @@ class Deployment:
         _in_thread(lambda: out.append(self._try_start(what)))
         if out[0]:
             raise RuntimeError(f"the cluster's {what} command {out[0]}")
+        if self.opa_metrics_url and not env.get("LDBENCH_OPA_IMAGE"):
+            self._expect_no_opa()
+
+    def _expect_no_opa(self) -> None:
+        """Without this, an engine that still has the access control configuration of the one before would be measured
+        as one without access control."""
+        try:
+            runs = requests.get(self.opa_metrics_url, timeout=5).ok
+        except requests.RequestException:
+            runs = False
+        if runs:
+            raise RuntimeError("the OPA of the configuration before still runs: the cluster's restart command has to "
+                               "remove it, and the engine's access control configuration, when LDBENCH_OPA_IMAGE is empty")
+        self.opa_metrics_url = None
 
     def _try_start(self, what: str) -> str | None:
         try:
@@ -179,7 +211,9 @@ class Deployment:
                 self._deployed = True
                 self._remember()
             with _output() as out:
-                proc = subprocess.Popen(["bash", "-c", command], env={**os.environ, **self.env}, stdout=out,
+                # LDBENCH_OPA_IMAGE is also a setting of ldbench; the scripts get it only when they have to start OPA
+                proc = subprocess.Popen(["bash", "-c", command],
+                                        env={**os.environ, "LDBENCH_OPA_IMAGE": "", **self.env}, stdout=out,
                                         stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
             self._proc = proc
             try:
@@ -208,13 +242,11 @@ class Deployment:
         """The coordinator: `url` of the profile, or what the deploy script found out."""
         if self.cluster.get("url"):
             return self.cluster["url"].rstrip("/")
-        path = Path(self.env["LDBENCH_CONFIG_DIR"]) / "coordinator-url"
-        url = path.read_text().strip() if path.exists() else ""
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+        url = reported_url(self.env["LDBENCH_CONFIG_DIR"], "coordinator-url")
+        if not url:
             raise RuntimeError("the cluster section has no `url` and the deploy command wrote no http(s) address to "
                                "$LDBENCH_CONFIG_DIR/coordinator-url")
-        return url.rstrip("/")
+        return url
 
     # ------------------------------------------------------------ teardown
     def close(self) -> None:
